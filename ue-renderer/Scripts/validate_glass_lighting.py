@@ -275,9 +275,9 @@ def point_expected(boxes, view=WALL_VIEW):
     return ray_transmittance(boxes, view[1], POINT_CENTRE)
 
 
-def rect_expected(boxes, probe):
-    source_z = 13 - 0.015
-    quarter_size = 0.94 / 4
+def rect_expected(boxes, probe, hardware):
+    source_z = 13 - (0.0035 if hardware else 0.010)
+    quarter_size = 0.625 / 4
     weighted_rgb, weights, samples = [0.0, 0.0, 0.0], [], []
     for x in (8.5 - quarter_size, 8.5 + quarter_size):
         for y in (4.5 - quarter_size, 4.5 + quarter_size):
@@ -432,7 +432,7 @@ def visual(trial, args):
     check("sun-restored", "sun-clear", (1, 1, 1), dark="sun-opaque", tolerance=0.075)
 
     for label, variant in (("rect-partial-green", "green-rect-half"), ("rect-full-green", "green-rect-full")):
-        expected, samples = rect_expected(trial.glass[variant], rect_view[1])
+        expected, samples = rect_expected(trial.glass[variant], rect_view[1], args.path == "hardware")
         check(label, "rect-clear", expected, dark="rect-dark", tolerance=0.1)
         ratios[label]["samples"] = samples
     measured_rect = ratios["rect-partial-green"]["measured"][0]

@@ -116,7 +116,7 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftShallowWaterSources);
     FBridgeRippleFrame Frame;
-    const bool bEnabled = Tier >= 2 && CameraFrames > 0 && Camera;
+    const bool bEnabled = Tier >= 0 && CameraFrames > 0 && Camera;
     if (!bEnabled)
     {
         PlayerWaterMover = {};
@@ -355,11 +355,11 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
     const int32 BodyImpulses = Frame.Impulses.Num();
     if ((WaterfallScanIn -= Dt) <= 0.0f || LastWaterfallGridRevision != WaterGridRevision)
     {
-        FindWaterfallImpacts(Eye, Tier >= 3 ? 12 : 8);
+        FindWaterfallImpacts(Eye, Tier >= 4 ? 16 : (Tier >= 2 ? 12 : 8));
         LastWaterfallGridRevision = WaterGridRevision;
         WaterfallScanIn = 0.17f;
     }
-    TArray<FBridgeWaterfallFX, TInlineAllocator<12>> ImpactFX;
+    TArray<FBridgeWaterfallFX, TInlineAllocator<16>> ImpactFX;
     for (const auto& Fall : NearbyWaterfalls)
     {
         const FVector& P = Fall.PositionMC;
@@ -400,7 +400,7 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
             {
                 WaterParticles->SpawnSurfaceSplash(ToUnreal(At) + FVector(0, 0, 1.5), true,
                     RippleRainRandom.FRandRange(0.72f, 1.23f));
-                RainCrownIn = Tier >= 3 ? 0.042f : 0.065f;
+                RainCrownIn = Tier >= 4 ? 0.032f : (Tier >= 2 ? 0.042f : 0.065f);
             }
         }
     }

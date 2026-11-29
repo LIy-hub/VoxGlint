@@ -97,6 +97,63 @@ float3 McWaterExitSky(float3 Ray)
     return 0.0;
 }
 
+#if PROJECT_SUPPORT_SKY_ATMOSPHERE
+#include "/MinecraftUEViewer/Private/McLunarDisk.ush"
+
+float3 McWaterMoonReflection(FMaterialPixelParameters P, float3 Ray, float3 RayDx, float3 RayDy,
+    float AngularFootprintSq, float Roughness, float4 Moon, float Gain, float Diameter,
+    Texture2D Albedo, SamplerState AlbedoSampler, Texture2D Relief, SamplerState ReliefSampler)
+{
+    [branch] if (Gain <= 0.0 || Ray.z <= 0.0 || !IsSkyAtmosphereRenderedInMain(ResolvedView.EnvironmentComponentsFlags))
+        return 0.0;
+
+    const float SinRadius = sin(radians(0.5 * clamp(Diameter, 0.1, 15.0)));
+    const float PixelAngle = min(0.10, sqrt(AngularFootprintSq));
+    const float SlopeVariance = max(0.0, Roughness * Roughness - 0.025 * 0.025);
+    const float FilterRadius = sqrt(SinRadius * SinRadius + 0.12 * SlopeVariance + 0.25 * PixelAngle * PixelAngle);
+    const float Reach = FilterRadius + 0.5 * PixelAngle;
+    [branch] if (dot(Ray, Moon.xyz) <= 1.0 - 0.5 * Reach * Reach)
+        return 0.0;
+
+    const float3 Origin = (GetTranslatedWorldPosition(P) - ResolvedView.SkyPlanetTranslatedWorldCenterAndViewHeight.xyz) * CM_TO_SKY_UNIT;
+    const float3 Transmission = GetAtmosphereTransmittance(Origin, Ray, ResolvedView.SkyAtmosphereBottomRadiusKm,
+        ResolvedView.SkyAtmosphereTopRadiusKm, View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler);
+    const FMcLunarSurface Surface = McSampleLunarSurface(Albedo, AlbedoSampler, Relief, ReliefSampler,
+        Ray, RayDx, RayDy, Moon.xyz, FilterRadius, PixelAngle);
+
+    // Broaden the reflected disk for unresolved wave slopes while preserving its integrated radiance.
+    const float AreaRatio = (SinRadius * SinRadius) / (FilterRadius * FilterRadius);
+    const float PhaseBackscatter = lerp(0.68, 1.0, sqrt(McLunarPhaseVisibility(Moon.w)));
+    return McGroundMoonRadiance(Surface, Moon.w, PhaseBackscatter) * Transmission * (Gain * Surface.Coverage * AreaRatio);
+}
+
+float3 McWaterNightReflection(float3 ReflectDir, float AngularFootprintSq,
+    float Roughness, Texture2D NightProjection, SamplerState NightProjectionSampler)
+{
+    [branch] if (ReflectDir.z <= 0.0 || !IsSkyAtmosphereRenderedInMain(ResolvedView.EnvironmentComponentsFlags))
+        return 0.0;
+
+    float roughnessSquared = Roughness * Roughness;
+    const float L1 = abs(ReflectDir.x) + abs(ReflectDir.y) + ReflectDir.z;
+    const float OctScale = 0.5 / max(1.0, L1);
+    const float2 octUV = 0.5 + ReflectDir.xy * OctScale;
+    uint CacheWidth, CacheHeight;
+    NightProjection.GetDimensions(CacheWidth, CacheHeight);
+    // The footprint is measured on the sphere. Oct UV discontinuities never enter the mip estimate.
+    const float TexelsPerRadian = OctScale * float(max(CacheWidth, CacheHeight));
+    // The FFT mip folds unresolved slopes into perceptual roughness squared.
+    // Give that residual angular support even if adjacent resolved normals agree.
+    const float SlopeVariance = max(0.0, roughnessSquared - 0.025 * 0.025);
+    const float ConeSq = AngularFootprintSq + 0.12 * SlopeVariance;
+    const float FootprintMip = 0.5 * log2(max(1.0, ConeSq * TexelsPerRadian * TexelsPerRadian));
+    const float RoughnessMip = log2(1.0 + 80.0 * roughnessSquared);
+    const float mip = max(FootprintMip, RoughnessMip);
+    float3 reflected = Texture2DSampleLevel(NightProjection, NightProjectionSampler, octUV, mip).rgb;
+    const float HorizonWidth = clamp(0.5 * sqrt(ConeSq), 0.0015, 0.04);
+    return reflected * smoothstep(0.0, HorizonWidth, ReflectDir.z);
+}
+#endif
+
 bool McWaterExitProjection(float4 Clip, float4 Bounds, out float2 UV)
 {
     UV = Clip.xy / max(Clip.w, 1e-4) * ResolvedView.ScreenPositionScaleBias.xy + ResolvedView.ScreenPositionScaleBias.wz;
@@ -146,6 +203,87 @@ float McWaterScreenReflectionDistance(FMaterialPixelParameters P, float Flat)
     return 1.35;
 }
 
+bool McWaterFindAirHit(float3 Origin, float3 AirNormal, float3 Ray, float4 Start, float4 Direction,
+    float4 Bounds, float TraceLimit, uint Steps, uint Refinements, out float2 UV)
+{
+    UV = 0.0;
+    float PreviousDistance = 0.0;
+    float Distance = min(8.0, TraceLimit);
+    bool RayWasVisible = true;
+    [loop]
+    for (uint Step = 0; Step < Steps; ++Step)
+    {
+        float4 Clip = Start + Direction * Distance;
+        if (!McWaterExitProjection(Clip, Bounds, UV))
+            break;
+        float SceneZ = McWaterExitDepth(UV);
+        bool RayIsVisible = SceneZ <= Clip.z / Clip.w;
+        if (!RayIsVisible && RayWasVisible)
+        {
+            float Near = PreviousDistance;
+            float Far = Distance;
+            [loop]
+            for (uint Refinement = 0; Refinement < Refinements; ++Refinement)
+            {
+                float Mid = 0.5 * (Near + Far);
+                float4 Probe = Start + Direction * Mid;
+                float2 ProbeUV;
+                McWaterExitProjection(Probe, Bounds, ProbeUV);
+                float ProbeZ = McWaterExitDepth(ProbeUV);
+                if (ProbeZ <= Probe.z / Probe.w)
+                    Near = Mid;
+                else
+                {
+                    Far = Mid;
+                    UV = ProbeUV;
+                    SceneZ = ProbeZ;
+                }
+            }
+            float3 Hit = McWaterPositionAtDepth(UV, SceneZ) - Origin;
+            float HitDistance = dot(Hit, Ray);
+            float Tolerance = 2.0 + 0.005 * (Start.w + Far);
+            // Reject foreground silhouettes and geometry on the water side of the surface.
+            if (dot(Hit, AirNormal) > 0.15 && HitDistance > 0.0 && length(Hit - Ray * Far) < Tolerance)
+                return true;
+        }
+        if (Distance >= TraceLimit)
+            break;
+        RayWasVisible = RayIsVisible;
+        PreviousDistance = Distance;
+        Distance = min(Distance * 1.7 + 8.0, TraceLimit);
+    }
+    return false;
+}
+
+float McWaterSkyVisibility(FMaterialPixelParameters P, float3 Ray)
+{
+    const float3 Origin = GetTranslatedWorldPosition(P);
+    const float4 Start = mul(float4(Origin, 1.0), ResolvedView.TranslatedWorldToClip);
+    const float4 Direction = mul(float4(Ray, 0.0), ResolvedView.TranslatedWorldToClip);
+    const float2 DepthSize = SingleLayerWater.SceneWithoutSingleLayerWaterTextureSize;
+    const float4 Bounds = GetSingleLayerWaterRefractionUVMinMax(DepthSize,
+        SingleLayerWater.SceneWithoutSingleLayerWaterInvTextureSize);
+
+    // Clip the last step to the depth viewport so geometry before the screen edge can still be hit.
+    const float4 Screen = ResolvedView.ScreenPositionScaleBias;
+    const float2 StartUV = Start.xy * Screen.xy + Start.w * Screen.wz;
+    const float2 DirectionUV = Direction.xy * Screen.xy + Direction.w * Screen.wz;
+    const float4 Edge = float4(StartUV - Bounds.xy * Start.w, Bounds.zw * Start.w - StartUV);
+    const float4 EdgeDelta = float4(DirectionUV - Bounds.xy * Direction.w, Bounds.zw * Direction.w - DirectionUV);
+    const float MaxDistanceCm = 20000.0;
+    const float4 Exit = select(EdgeDelta < 0.0, Edge / max(-EdgeDelta, 1e-8), MaxDistanceCm);
+    const float Limit = 0.999 * min(MaxDistanceCm, min(min(Exit.x, Exit.y), min(Exit.z, Exit.w)));
+
+    float2 UV;
+    if (Limit <= 0.0 || !McWaterFindAirHit(Origin, normalize(P.TangentToWorld[2]), Ray,
+        Start, Direction, Bounds, Limit, 15, 8, UV))
+        return 1.0;
+
+    // Fade screen-space confidence to the column openness fallback over the last few pixels.
+    const float2 PixelsToEdge = min(UV - Bounds.xy, Bounds.zw - UV) * DepthSize;
+    return 1.0 - smoothstep(0.0, 12.0, min(PixelsToEdge.x, PixelsToEdge.y));
+}
+
 float3 McWaterTraceAir(FMaterialPixelParameters P, float3 Ray, float4 Site)
 {
     float3 Origin = GetTranslatedWorldPosition(P);
@@ -167,49 +305,8 @@ float3 McWaterTraceAir(FMaterialPixelParameters P, float3 Ray, float4 Site)
             return McWaterExitColor(UV);
     }
 
-    float PreviousDistance = 0.0;
-    float Distance = 8.0;
-    bool RayWasVisible = true;
-    [loop]
-    for (uint Step = 0; Step < 13; ++Step)
-    {
-        float4 Clip = Start + Direction * Distance;
-        if (!McWaterExitProjection(Clip, Bounds, UV))
-            break;
-        float SceneZ = McWaterExitDepth(UV);
-        bool RayIsVisible = SceneZ <= Clip.z / Clip.w;
-        if (!RayIsVisible && RayWasVisible)
-        {
-            float Near = PreviousDistance;
-            float Far = Distance;
-            [unroll]
-            for (uint Refinement = 0; Refinement < 5; ++Refinement)
-            {
-                float Mid = 0.5 * (Near + Far);
-                float4 Probe = Start + Direction * Mid;
-                float2 ProbeUV;
-                McWaterExitProjection(Probe, Bounds, ProbeUV);
-                float ProbeZ = McWaterExitDepth(ProbeUV);
-                if (ProbeZ <= Probe.z / Probe.w)
-                    Near = Mid;
-                else
-                {
-                    Far = Mid;
-                    UV = ProbeUV;
-                    SceneZ = ProbeZ;
-                }
-            }
-            float3 Hit = McWaterPositionAtDepth(UV, SceneZ) - Origin;
-            float HitDistance = dot(Hit, Ray);
-            float Tolerance = 2.0 + 0.005 * (Start.w + Far);
-            // Reject occlusion edges and geometry on the wet side of this interface.
-            if (dot(Hit, AirNormal) > 0.15 && HitDistance > 0.0 && length(Hit - Ray * Far) < Tolerance)
-                return McWaterExitColor(UV);
-        }
-        RayWasVisible = RayIsVisible;
-        PreviousDistance = Distance;
-        Distance = Distance * 1.7 + 8.0;
-    }
+    if (McWaterFindAirHit(Origin, AirNormal, Ray, Start, Direction, Bounds, 1e6, 13, 5, UV))
+        return McWaterExitColor(UV);
 
     if (McWaterExitProjection(Direction, Bounds, UV) && ConvertFromDeviceZ(McWaterExitDepth(UV)) > 1000000.0)
         return McWaterExitColor(UV);

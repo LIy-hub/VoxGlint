@@ -16,11 +16,16 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
+import net.minecraft.world.level.block.AmethystClusterBlock;
 import net.minecraft.world.level.block.BambooSaplingBlock;
 import net.minecraft.world.level.block.BaseRailBlock;
+import net.minecraft.world.level.block.BaseTorchBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CandleBlock;
+import net.minecraft.world.level.block.CandleCakeBlock;
 import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.EndRodBlock;
 import net.minecraft.world.level.block.FenceBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.GrowingPlantBlock;
@@ -29,6 +34,7 @@ import net.minecraft.world.level.block.HangingRootsBlock;
 import net.minecraft.world.level.block.LanternBlock;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.SeaPickleBlock;
 import net.minecraft.world.level.block.SporeBlossomBlock;
 import net.minecraft.world.level.block.SugarCaneBlock;
 import net.minecraft.world.level.block.TorchBlock;
@@ -90,7 +96,14 @@ public final class SectionCapture {
     private static final Identifier LAVA_STILL = Identifier.withDefaultNamespace("block/lava_still");
     private static final Identifier LAVA_FLOW = Identifier.withDefaultNamespace("block/lava_flow");
     private boolean materialEmitterFace;
-    private boolean compactFlame;
+    private boolean smallEmitter;
+    private boolean litCandleCake;
+    private List<SurfaceEmission.Patch> cakeSurfacePatches;
+    private Boolean fixtureBody;
+    private boolean fixtureFaces;
+    private boolean cullInnerLeaves;
+    private boolean innerFoliageFaces;
+    private boolean innerFoliageFace;
     private final boolean vegetationShading;
     private int lightColorIndex = -1;
     private double lightRed;
@@ -146,7 +159,21 @@ public final class SectionCapture {
 
     static SectionCapture begin(Map<Identifier, TerrainEmission.Color> colors, boolean vegetation, boolean materialLights,
                                 boolean textureEmission, boolean mineralGlow) {
+        return begin(colors, vegetation, materialLights, textureEmission, mineralGlow, materialLights);
+    }
+
+    static SectionCapture begin(Map<Identifier, TerrainEmission.Color> colors, boolean vegetation, boolean materialLights,
+                                boolean textureEmission, boolean mineralGlow, boolean fixtureFaces) {
+        return begin(colors, vegetation, materialLights, textureEmission, mineralGlow, fixtureFaces, false, false);
+    }
+
+    static SectionCapture begin(Map<Identifier, TerrainEmission.Color> colors, boolean vegetation, boolean materialLights,
+                                boolean textureEmission, boolean mineralGlow, boolean fixtureFaces,
+                                boolean cullInnerLeaves, boolean innerFoliageFaces) {
         var capture = begin(colors, vegetation);
+        capture.fixtureFaces = fixtureFaces;
+        capture.cullInnerLeaves = cullInnerLeaves;
+        capture.innerFoliageFaces = cullInnerLeaves && innerFoliageFaces;
         capture.materialLights = materialLights;
         capture.textureEmission = textureEmission;
         capture.mineralGlow = textureEmission && mineralGlow;
@@ -167,8 +194,13 @@ public final class SectionCapture {
         connectedGlass = null;
     }
 
+    void setInnerFoliageFace(boolean inner) {
+        innerFoliageFace = inner;
+    }
+
     public void putModelQuad(List<BlockStateModelPart> parts, BlockQuadOutput output,
                              float x, float y, float z, BakedQuad quad, QuadInstance instance) {
+        innerFoliageFace = false;
         if (glass && bakedModels != null) {
             if (connectedGlass == null) {
                 connectedGlass = new ConnectedGlass(bakedModels);
@@ -178,9 +210,15 @@ public final class SectionCapture {
                 return;
             }
         }
+        if (litCandleCake) {
+            fixtureBody = isCakeCandleFace(quad);
+        } else if (fixtureBody == null) {
+            // A resource pack may light a normally unlit candle. Classify its casing before its first quad is written.
+            fixtureBody = parts.stream().anyMatch(this::hasPackEmitter);
+        }
         sampleLightColor(parts, quad, instance, x, y, z);
-        if (foliage || quad.materialInfo().layer() == ChunkSectionLayer.CUTOUT) {
-            modelFaces.put(parts, output, x, y, z, quad, instance, region, pos, state, foliage);
+        if ((foliage || quad.materialInfo().layer() == ChunkSectionLayer.CUTOUT) && modelFaces != null) {
+            modelFaces.put(parts, output, x, y, z, quad, instance, region, pos, state, foliage, cullInnerLeaves, this);
         } else {
             output.put(x, y, z, quad, instance);
         }
@@ -193,23 +231,30 @@ public final class SectionCapture {
         this.pos = pos;
         this.state = state;
         materialEmitterFace = false;
+        innerFoliageFace = false;
         emissionMode = TextureEmission.PACKED;
         surfaceLevel = 0;
         modelHasEmitter = null;
-        compactFlame = true;
         modelBucket = UNCLASSIFIED;
         modelCutout = UNCLASSIFIED;
         foliage = isFoliage(state);
         vegetation = !foliage && isVegetation(state);
         glass = BridgeSettings.connectedGlassEnabled() && ConnectedGlass.appliesTo(state);
         int emission = state.getLightEmission();
+        Block block = state.getBlock();
+        litCandleCake = materialLights && block instanceof CandleCakeBlock && state.getValue(CandleCakeBlock.LIT);
+        cakeSurfacePatches = null;
+        smallEmitter = materialLights && (litCandleCake || block instanceof BaseTorchBlock || block instanceof LanternBlock
+                || block instanceof CandleBlock || block instanceof EndRodBlock || block instanceof SeaPickleBlock
+                || block instanceof AmethystClusterBlock);
+        fixtureBody = !smallEmitter ? Boolean.FALSE : emission > 0 ? Boolean.TRUE : null;
         if (emission > 0) {
             int flags = lightFaces(region, pos, state);
             if (flags == FACE_SOURCE) {
                 return;
             }
             addLight(emission, flags);
-            if (!emissionColors.isEmpty()) {
+            if (smallEmitter || !emissionColors.isEmpty()) {
                 lightColorIndex = lights.size() - 1;
             }
         }
@@ -219,6 +264,39 @@ public final class SectionCapture {
         int local = (pos.getX() & 15) | ((pos.getY() & 15) << 4) | ((pos.getZ() & 15) << 8);
         lights.add((local << 12) | (flags << 4) | level);
         lights.add(lightColor(state));
+    }
+
+    private static boolean isCakeCandleFace(BakedQuad quad) {
+        String sprite = quad.materialInfo().sprite().contents().name().getPath();
+        if (sprite.equals("block/candle_lit") || sprite.endsWith("_candle_lit")) return true;
+        if (sprite.startsWith("block/cake_")) return false;
+        // For renamed sprites only infer the candle inside its vanilla 2x2-pixel footprint.
+        // At the shared plane the upward face is frosting and the downward face is wax.
+        boolean above = false;
+        for (int i = 0; i < BakedQuad.VERTEX_COUNT; i++) {
+            var point = quad.position(i);
+            if (Math.abs(point.x() - 0.5f) > 1f / 16 || Math.abs(point.z() - 0.5f) > 1f / 16) return false;
+            float y = point.y();
+            if (y < 0.5f) return false;
+            above |= y > 0.5f;
+        }
+        return above || quad.direction() == Direction.DOWN;
+    }
+
+    private boolean hasPackEmitter(BlockStateModelPart part) {
+        if (packEmits(part.getQuads(null))) return true;
+        for (var face : FACES) if (packEmits(part.getQuads(face))) return true;
+        return false;
+    }
+
+    private boolean packEmits(List<BakedQuad> quads) {
+        for (var quad : quads) {
+            var material = quad.materialInfo();
+            var color = emissionColors.get(material.sprite().contents().name());
+            if (color != null && (color.authored() || textureEmission && material.lightEmission() > 0)
+                    && color.tile() != null && !color.tile().patches(quad).isEmpty()) return true;
+        }
+        return false;
     }
 
     private boolean hasPreferredFace(BlockStateModelPart part) {
@@ -250,6 +328,12 @@ public final class SectionCapture {
             return;
         }
         boolean elementLight = textureEmission && material.lightEmission() > 0;
+        boolean cakeSurface = litCandleCake && !fixtureBody;
+        if (cakeSurface && !color.authored() && !elementLight) {
+            materialEmitterFace = true;
+            if (textureEmission) emissionMode = TextureEmission.DARK;
+            return;
+        }
         if (!color.authored() && state.getLightEmission() == 0 && !elementLight) {
             if (mineralGlow && color.ore()) emissionMode = TextureEmission.ORE_DIM;
             else if (textureEmission && !color.generic()) emissionMode = TextureEmission.DARK;
@@ -305,20 +389,21 @@ public final class SectionCapture {
         if (materialLights && color.tile() != null) {
             materialEmitterFace = true;
             int info = lights.getInt(lightColorIndex - 1);
-            var patches = surfaceLights.computeIfAbsent(lightColorIndex - 1, unused -> new ArrayList<>());
+            List<SurfaceEmission.Patch> patches;
+            if (cakeSurface) {
+                if (cakeSurfacePatches == null) cakeSurfacePatches = new ArrayList<>();
+                patches = cakeSurfacePatches;
+            } else {
+                patches = surfaceLights.computeIfAbsent(lightColorIndex - 1, unused -> new ArrayList<>());
+            }
             int flags = (info >>> 4) & 255;
             if (flags == 0 || (flags & (1 << quad.direction().get3DDataValue())) != 0) {
-                // Compact filaments have higher radiance per unit area than a full luminous block.
-                var pattern = TerrainEmission.builtinPattern(material.sprite().contents().name());
-                double gain = pattern == TerrainEmission.Pattern.LANTERN ? 6 :
-                        (pattern == TerrainEmission.Pattern.TORCH || pattern == TerrainEmission.Pattern.REDSTONE_TORCH ? 40 : 1);
                 double dx = modelX - (pos.getX() & 15);
                 double dy = modelY - (pos.getY() & 15);
                 double dz = modelZ - (pos.getZ() & 15);
                 for (var patch : color.tile().patches(quad)) {
-                    var placed = patch.placed(dx, dy, dz, red * gain, green * gain, blue * gain);
+                    var placed = patch.placed(dx, dy, dz, red, green, blue);
                     if (placed.power() > 0 || textureEmission && placed.sample() != null && placed.sample().tint().lengthSqr() > 0) {
-                        compactFlame &= color.tile().compactFlame;
                         patches.add(placed);
                     }
                 }
@@ -332,8 +417,26 @@ public final class SectionCapture {
     private void finishLightColor() {
         if (lightColorIndex >= 0) {
             var patches = surfaceLights.get(lightColorIndex - 1);
-            if (compactFlame && patches != null) SurfaceEmission.compactFlame(patches);
             int color = TerrainEmission.toRgb(lightRed, lightGreen, lightBlue, lights.getInt(lightColorIndex));
+            if (smallEmitter) {
+                boolean lantern = state.getBlock() instanceof LanternBlock;
+                Vec3 center = lantern ? new Vec3(0.5, state.getValue(LanternBlock.HANGING) ? 0.28 : 0.22, 0.5) : null;
+                double radius = lantern ? 0.09 : 0.035;
+                if (patches == null) {
+                    // The atlas may not have a material record for a native MC light yet.
+                    if (litCandleCake) center = new Vec3(0.5, 14.5 / 16, 0.5);
+                    if (center == null) center = state.getShape(region, pos).bounds().getCenter();
+                    int wickColor = litCandleCake && cakeSurfacePatches != null ? lights.getInt(lightColorIndex) : color;
+                    Vec3 rgb = new Vec3(TerrainEmission.linear(wickColor >> 16 & 255),
+                            TerrainEmission.linear(wickColor >> 8 & 255), TerrainEmission.linear(wickColor & 255));
+                    patches = new ArrayList<>();
+                    patches.add(new SurfaceEmission.Patch(center, new Vec3(0,1,0), new Vec3(1,0,0), 0, radius, rgb));
+                    surfaceLights.put(lightColorIndex - 1, patches);
+                } else {
+                    SurfaceEmission.compactSmallEmitter(patches, center, radius);
+                }
+                if (cakeSurfacePatches != null) patches.addAll(cakeSurfacePatches);
+            }
             lights.set(lightColorIndex, color);
             lightColorIndex = -1;
             lightRed = lightGreen = lightBlue = 0.0;
@@ -370,10 +473,9 @@ public final class SectionCapture {
 
     static int lightFaces(BlockGetter level, BlockPos pos, BlockState state) {
         boolean lava = isLava(state);
-        if (!lava && (state.getRenderShape() != RenderShape.MODEL || transparentBlock(state)
-                || !(state.isSolidRender() || state.isCollisionShapeFullBlock(level, pos)))) {
-            return 0;
-        }
+        if (!lava && state.getRenderShape() != RenderShape.MODEL) return 0;
+        boolean surface = lava || (!transparentBlock(state)
+                && (state.isSolidRender() || state.isCollisionShapeFullBlock(level, pos)));
         Direction front = state.getBlock() instanceof AbstractFurnaceBlock
                 ? state.getValue(AbstractFurnaceBlock.FACING) : null;
         int flags = FACE_SOURCE;
@@ -384,6 +486,12 @@ public final class SectionCapture {
             }
             adjacent.setWithOffset(pos, face);
             BlockState neighbor = level.getBlockState(adjacent);
+            if (!surface) {
+                // A point fixture needs just one opening. Collision alone cannot seal
+                // a face because a grille or a transparent block may still pass light.
+                if (!neighbor.isSolidRender() || transparentBlock(neighbor)) return 0;
+                continue;
+            }
             if (!(lava && isLava(neighbor))
                     && !closesFace(level, adjacent, neighbor, face.getOpposite())) {
                 flags |= 1 << face.get3DDataValue();
@@ -412,6 +520,7 @@ public final class SectionCapture {
         this.fluid = fluid;
         emissionMode = TextureEmission.PACKED;
         materialEmitterFace = false;
+        innerFoliageFace = false;
         surfaceLevel = 0;
         if (textureEmission && fluid != null && fluid.getType().isSame(Fluids.LAVA)) {
             var lava = emissionColors.get(LAVA_STILL);
@@ -471,7 +580,13 @@ public final class SectionCapture {
             }
         }
 
-        int entry = (vegetationShading && vegetation && bucket == BridgeWire.CUTOUT_NO_SHADOW)
+        // Bit 7 identifies fixture bodies on Cutout, vegetation on CutoutNoShadow, and inner leaf planes on Foliage.
+        boolean fixture = fluid == null && Boolean.TRUE.equals(fixtureBody);
+        if (fixture) bucket = fixtureFaces ? BridgeWire.CUTOUT : BridgeWire.CUTOUT_NO_SHADOW;
+        boolean innerFoliage = fluid == null && !fixture && innerFoliageFaces && innerFoliageFace && bucket == BridgeWire.FOLIAGE;
+        int entry = (fixture && fixtureFaces
+                || vegetationShading && vegetation && bucket == BridgeWire.CUTOUT_NO_SHADOW
+                || innerFoliage)
                 ? (bucket | VEGETATION_BIT) : bucket;
         if (fluid == null && materialEmitterFace) entry |= MATERIAL_LIGHT_BIT;
         entry |= emissionMode << 3 | surfaceLevel << 8;
@@ -575,7 +690,9 @@ public final class SectionCapture {
             var patches = surfaceLights.get(i);
             if (patches == null) continue;
             if (patches.size() > SurfaceEmission.MAX_PATCHES) {
-                patches.sort(Comparator.comparingDouble(SurfaceEmission.Patch::power).reversed());
+                // A composite cake puts its single wick first. Rank the remaining surface patches for the wire limit.
+                int firstSurface = patches.getFirst().width() == 0 ? 1 : 0;
+                patches.subList(firstSurface, patches.size()).sort(Comparator.comparingDouble(SurfaceEmission.Patch::power).reversed());
             }
             int extra = 1 + Math.min(patches.size(), SurfaceEmission.MAX_PATCHES) * SurfaceEmission.PATCH_BYTES;
             int bits = 0;
@@ -659,6 +776,7 @@ public final class SectionCapture {
         }
         return switch (id.getPath()) {
             case "soul_torch", "soul_wall_torch", "soul_lantern", "soul_campfire", "soul_fire" -> 0x63DFFF;
+            case "end_portal", "end_gateway" -> 0x4EC5E8;
             case "sea_lantern", "end_rod", "beacon", "pearlescent_froglight" -> 0xD9F4FF;
             case "crying_obsidian", "respawn_anchor" -> 0x9315FF;
             case "amethyst_cluster", "large_amethyst_bud", "medium_amethyst_bud", "small_amethyst_bud" -> 0xB58CFF;

@@ -22,8 +22,13 @@ abstract class MinecraftMixin {
     @Shadow private long lastActiveTime;
 
     @Redirect(method = "<init>", at = @At(value = "INVOKE", target = "Lorg/lwjgl/glfw/GLFW;glfwShowWindow(J)V"))
-    private void minecraftUe$showWindow(long window) {
-        BridgePresentation.showInitially(window);
+    private void minecraftUe$startPresentation(long window) {
+        BridgePresentation.start(window);
+    }
+
+    @Inject(method = "renderFrame", at = @At("HEAD"))
+    private void minecraftUe$preparePresentation(boolean render, CallbackInfo ci) {
+        WorldBridge.INSTANCE.preparePresentation((Minecraft) (Object) this);
     }
 
     @Redirect(method = "renderFrame", at = @At(value = "INVOKE",
@@ -59,8 +64,8 @@ abstract class MinecraftMixin {
     }
 
     @Inject(method = "pauseIfInactive", at = @At("HEAD"), cancellable = true)
-    private void minecraftUe$keepWorldRunning(CallbackInfo ci) {
-        if (WorldBridge.INSTANCE.keepWorldRunning((Minecraft) (Object) this)) {
+    private void minecraftUe$skipInactiveWindowPause(CallbackInfo ci) {
+        if (WorldBridge.INSTANCE.suppressInactiveWindowPause((Minecraft) (Object) this)) {
             lastActiveTime = Util.getMillis();
             ci.cancel();
         }

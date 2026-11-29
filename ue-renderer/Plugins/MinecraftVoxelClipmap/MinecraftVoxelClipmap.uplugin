@@ -1,0 +1,13 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0",
+  "FriendlyName": "Minecraft Voxel Clipmap",
+  "Description": "Builds offline voxel clipmaps and draws packed tiles through the static mesh path",
+  "CanContainContent": true,
+  "EnabledByDefault": false,
+  "Plugins": [{ "Name": "MinecraftAnvil", "Enabled": true, "PlatformAllowList": ["Win64"] }],
+  "Modules": [
+    { "Name": "MinecraftVoxelClipmap", "Type": "Runtime", "LoadingPhase": "PostConfigInit", "PlatformAllowList": ["Win64"] }
+  ]
+}

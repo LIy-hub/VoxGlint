@@ -22,7 +22,9 @@ public:
         int32 ShadowMapped = 0;
     };
 
-    bool Receive(const FIntVector& Section, BridgeWire::FReader Reader, int32 Size);
+    bool Receive(const FIntVector& Section, BridgeWire::FReader Reader, int32 Size, bool bDefer);
+    void BindDeferredSection(const FIntVector& Section);
+    void CommitDeferredSection(const FIntVector& Section);
     void Drop(const FIntVector& Section);
     void Reset();
     void Update(AActor& Owner, const FVector& CameraCm, UDirectionalLightComponent& Sun,
@@ -31,12 +33,16 @@ public:
     bool IsActive() const { return !Sections.IsEmpty() || !Replacements.IsEmpty() || VolumeTexture.IsValid(); }
     bool IsEnabled() const;
     bool NeedsUpdate() const { return (IsEnabled() && !Sections.IsEmpty()) || !Replacements.IsEmpty() || VolumeTexture.IsValid(); }
-    bool HasSections() const { return !Sections.IsEmpty() || !Pending.IsEmpty(); }
+    bool HasSections() const
+    {
+        return !Sections.IsEmpty() || !Pending.IsEmpty() || !AwaitingMesh.IsEmpty() || !Staged.IsEmpty();
+    }
     bool Replaces(ULightComponent& Light) const;
     int32 PendingHandoffCount() const { return PendingHandoffs; }
     FLocalShadowCounts LocalShadowCounts() const;
     int32 PlanarGridCount() const { return PackedPlanes; }
     void Forget(ULocalLightComponent& Light);
+    void UpdateLocalIntensity(ULocalLightComponent& Light) const;
 
 private:
     struct FVolume
@@ -69,6 +75,7 @@ private:
         TStrongObjectPtr<UMaterialInstanceDynamic> Filter;
         FVector4f LastRay{ForceInit};
         uint64 UploadedRevision = MAX_uint64;
+        float IntensityFactor = 0.0f;
     };
 
     struct FReplacement
@@ -86,6 +93,7 @@ private:
         bool bAffectsGi = false;
     };
 
+    void SetSection(const FIntVector& Section, TArray<FVolume>&& Volumes);
     void Rebuild(AActor& Owner, const FVector& CameraCm);
     void BuildNodes(FVolume* Begin, FVolume* End, FVolume* Root);
     bool AppendPlanarGrid(const TArray<FVolume>& Section, const FVector3f& Offset,
@@ -99,6 +107,8 @@ private:
 
     TMap<FIntVector, TArray<FVolume>> Sections;
     TMap<FIntVector, FPendingSection> Pending;
+    TMap<FIntVector, TArray<FVolume>> AwaitingMesh;
+    TMap<FIntVector, TArray<FVolume>> Staged;
     TMap<ULightComponent*, FReplacement> Replacements;
     TArray<FNode> Nodes;
     TBitArray<> GridOccupancy;

@@ -1,0 +1,56 @@
+#include "/Engine/Private/Common.ush"
+#define AP_SUPPORT_SAMPLE_ATMOSHPERE 0
+#include "/Engine/Private/SkyAtmosphereCommon.ush"
+#include "/MinecraftUEViewer/Private/McNightSkyCommon.ush"
+#include "/MinecraftUEViewer/Private/McAurora.ush"
+
+Texture2D GalaxyTexture;
+Texture2D AuroraFieldTexture;
+SamplerState GalaxySampler;
+SamplerState AuroraFieldSampler;
+RWTexture2D<float4> NightProjection;
+uint ProjectionSize;
+float4 AuroraGeometry;
+float4 AuroraMotion;
+float4 AuroraLight;
+float2 AuroraColorShift;
+float3 AuroraTwilight;
+float3 AuroraMoonrise;
+float AuroraClock;
+float2 AtmosphereRadii;
+float2 NightRotation;
+float3 WaterSky; // Galaxy gain, dust contrast and fade.
+
+[numthreads(8, 8, 1)]
+void ProjectWaterNightSkyCS(uint2 Id : SV_DispatchThreadID)
+{
+    float2 oct = (float2(Id) + 0.5) * (2.0 / ProjectionSize) - 1.0;
+    float z = 1.0 - abs(oct.x) - abs(oct.y);
+    if (z <= 0.0)
+    {
+        NightProjection[Id] = 0.0;
+        return;
+    }
+
+    float3 direction = normalize(float3(oct, z));
+    float3 origin = (View.TranslatedWorldCameraOrigin - View.SkyPlanetTranslatedWorldCenterAndViewHeight.xyz) * CM_TO_SKY_UNIT;
+    float3 transmission = GetAtmosphereTransmittance(origin, direction, AtmosphereRadii.x, AtmosphereRadii.y,
+        View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler);
+
+    float3 celestial = McCelestialDirection(direction, NightRotation);
+    float3 detail = Texture2DSampleLevel(GalaxyTexture, GalaxySampler, McGalaxyUV(celestial), 2.3).rgb;
+    float3 galaxy = McGalaxyCaptureRadiance(detail, celestial, WaterSky.y) * WaterSky.x;
+    galaxy *= smoothstep(0.015, 0.155, direction.z) * WaterSky.z;
+
+    FMcAuroraParameters aurora;
+    aurora.Geometry = AuroraGeometry;
+    aurora.Motion = AuroraMotion;
+    aurora.Light = AuroraLight;
+    aurora.ColorShift = AuroraColorShift;
+    aurora.Twilight = AuroraTwilight;
+    aurora.Moonrise = AuroraMoonrise;
+    aurora.Clock = AuroraClock;
+    float3 curtain = EvaluateAuroraWaterFast(AuroraFieldTexture, AuroraFieldSampler, origin, direction,
+        AtmosphereRadii.x, aurora, 0.0018);
+    NightProjection[Id] = float4((curtain + galaxy * (1.0 - McAuroraMilkyWayMask(curtain))) * transmission, 1.0);
+}

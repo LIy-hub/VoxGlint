@@ -26,7 +26,7 @@ final class AtlasPatchStream {
     private static final Runnable COPY_COMPLETED = () -> {};
     private final Map<Integer, Atlas> atlases = new HashMap<>();
     private final LinkedHashSet<Atlas> dirty = new LinkedHashSet<>();
-    private Readback readback;
+    private volatile Readback readback;
 
     void reset() {
         readback = null;
@@ -43,6 +43,10 @@ final class AtlasPatchStream {
         if (readback != null && readback.atlas == atlas) {
             readback = null;
         }
+    }
+
+    boolean hasReadback(int id) {
+        return readback != null && readback.atlas.id == id && readback.failure == null;
     }
 
     void track(int id, TextureAtlas source, int mipCount) {
@@ -96,15 +100,17 @@ final class AtlasPatchStream {
         }
     }
 
-    void capture(int scene) {
+    void capture(int scene, long now) {
         if (readback != null && !readback.atlas.isCurrent()) {
             forget(readback.atlas.id);
         }
-        while (readback == null && !dirty.isEmpty()) {
-            Atlas atlas = dirty.removeFirst();
-            if (!atlas.isCurrent()) {
-                forget(atlas.id);
-                continue;
+        if (readback != null && readback.failure != null) {
+            failed(readback, now, readback.failure);
+        }
+        if (readback == null) {
+            Atlas atlas = pollDirty(now);
+            if (atlas == null) {
+                return;
             }
             List<Region> regions = new ArrayList<>();
             int pixelBytes = 0;
@@ -122,27 +128,48 @@ final class AtlasPatchStream {
             if (!atlas.dirty.isEmpty()) {
                 dirty.add(atlas);
             }
-            readback = new Readback(atlas);
+            readback = new Readback(atlas, regions);
             try {
-                readback.copy(scene, regions, pixelBytes);
+                readback.copy(scene, pixelBytes);
             } catch (RuntimeException failure) {
-                failed(atlas, failure);
+                failed(readback, now, failure);
             }
         }
     }
 
+    private Atlas pollDirty(long now) {
+        var pending = dirty.iterator();
+        while (pending.hasNext()) {
+            Atlas atlas = pending.next();
+            if (!atlas.isCurrent()) {
+                pending.remove();
+                atlases.remove(atlas.id);
+            } else if (atlas.retry.ready(now)) {
+                pending.remove();
+                return atlas;
+            }
+        }
+        return null;
+    }
+
     boolean publish(LocalTransport.Connection connection) {
-        if (readback == null || readback.frame == null
+        if (readback == null || readback.failure != null || readback.frame == null || !readback.atlas.isCurrent()
                 || !connection.sendDynamic(DYNAMIC_TEXTURE_TRANSFER, List.of(readback.frame))) {
             return false;
         }
+        readback.atlas.retry.reset();
         readback = null;
         return true;
     }
 
-    private void failed(Atlas atlas, RuntimeException failure) {
-        LOGGER.warn("Minecraft UE atlas patches stopped for {}", atlas.source.location(), failure);
-        forget(atlas.id);
+    private void failed(Readback attempt, long now, RuntimeException failure) {
+        readback = null;
+        Atlas atlas = attempt.atlas;
+        atlas.dirty.addAll(attempt.regions);
+        dirty.add(atlas);
+        int delayMs = atlas.retry.fail(now);
+        LOGGER.warn("Could not read back Minecraft UE atlas patches for {} (retry in {} ms)",
+                atlas.source.location(), delayMs, failure);
     }
 
     static void splitRegion(List<Region> regions, int mip, int x, int y, int width, int height) {
@@ -181,6 +208,7 @@ final class AtlasPatchStream {
         final GpuTexture gpu;
         final List<Slot> slots = new ArrayList<>();
         final LinkedHashSet<Region> dirty = new LinkedHashSet<>();
+        final TextureReadbackRetry retry = new TextureReadbackRetry();
 
         Atlas(int id, TextureAtlas source, GpuTexture gpu) {
             this.id = id;
@@ -193,13 +221,16 @@ final class AtlasPatchStream {
 
     private final class Readback {
         final Atlas atlas;
-        ByteBuffer frame;
+        final List<Region> regions;
+        volatile ByteBuffer frame;
+        volatile RuntimeException failure;
 
-        Readback(Atlas atlas) {
+        Readback(Atlas atlas, List<Region> regions) {
             this.atlas = atlas;
+            this.regions = regions;
         }
 
-        void copy(int scene, List<Region> regions, int pixelBytes) {
+        void copy(int scene, int pixelBytes) {
             var device = RenderSystem.getDevice();
             GpuBuffer staging = device.createBuffer(() -> "Minecraft UE atlas patch readback",
                     GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_COPY_DST, pixelBytes);
@@ -225,17 +256,19 @@ final class AtlasPatchStream {
             if (staging.isClosed()) {
                 return;
             }
+            ByteBuffer encoded;
             try (staging) {
-                if (readback == this && atlas.isCurrent()) {
-                    try (var mapped = staging.map(true, false)) {
-                        frame = encode(scene, atlas.id, regions, pixelBytes, mapped.data());
-                    }
+                if (readback != this) {
+                    return;
+                }
+                try (var mapped = staging.map(true, false)) {
+                    encoded = encode(scene, atlas.id, regions, pixelBytes, mapped.data());
                 }
             } catch (RuntimeException failure) {
-                if (readback == this) {
-                    failed(atlas, failure);
-                }
+                this.failure = failure;
+                return;
             }
+            frame = encoded;
         }
     }
 }

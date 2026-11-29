@@ -6,12 +6,20 @@
     { "Name": "MinecraftUEViewer", "Type": "Runtime", "LoadingPhase": "PostConfigInit" }
   ],
   "Plugins": [
+    { "Name": "MinecraftAnvil", "Enabled": true, "PlatformAllowList": ["Win64"] },
+    { "Name": "MinecraftVoxelClipmap", "Enabled": true, "PlatformAllowList": ["Win64"] },
     { "Name": "ProceduralMeshComponent", "Enabled": true },
     { "Name": "Niagara", "Enabled": true },
     { "Name": "AndroidFileServer", "Enabled": false },
-    { "Name": "DLSS", "Enabled": true, "Optional": true, "PlatformAllowList": ["Win64"] },
-    { "Name": "FSR", "Enabled": true, "Optional": true, "PlatformAllowList": ["Win64"] },
-    { "Name": "XeSS", "Enabled": true, "Optional": true, "PlatformAllowList": ["Win64"] },
-    { "Name": "StreamlineDLSSG", "Enabled": true, "Optional": true, "PlatformAllowList": ["Win64"] }
+    { "Name": "ChaosCloth", "Enabled": false },
+    { "Name": "Water", "Enabled": false },
+    { "Name": "Landmass", "Enabled": false },
+    { "Name": "DLSS", "Enabled": false, "Optional": true, "PlatformAllowList": ["Win64"] },
+    { "Name": "FSR", "Enabled": false, "Optional": true, "PlatformAllowList": ["Win64"] },
+    { "Name": "XeSS", "Enabled": false, "Optional": true, "PlatformAllowList": ["Win64"] },
+    { "Name": "StreamlineCore", "Enabled": false, "Optional": true, "PlatformAllowList": ["Win64"] },
+    { "Name": "StreamlineDLSSG", "Enabled": false, "Optional": true, "PlatformAllowList": ["Win64"] },
+    { "Name": "StreamlineNGXCommon", "Enabled": false, "Optional": true, "PlatformAllowList": ["Win64"] },
+    { "Name": "StreamlineReflex", "Enabled": false, "Optional": true, "PlatformAllowList": ["Win64"] }
   ]
 }

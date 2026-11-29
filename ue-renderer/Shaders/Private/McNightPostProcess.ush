@@ -1,0 +1,59 @@
+#ifndef MC_NIGHT_POST_PROCESS
+#define MC_NIGHT_POST_PROCESS
+
+static const float3 McNightPostLuma = float3(0.2126, 0.7152, 0.0722);
+
+float3 McNightPostShadowTint(float3 Color, float Luminance, float Weight)
+{
+    float mask = smoothstep(0.003, 0.016, Luminance) * (1.0 - smoothstep(0.035, 0.15, Luminance));
+    float3 tint = Color * float3(0.979, 1.004, 1.023);
+    tint *= Luminance / max(dot(tint, McNightPostLuma), 0.000001);
+    return lerp(Color, tint, mask * Weight);
+}
+
+float3 McNightPostHighlightRolloff(float3 Color, float3 Hdr, float Weight)
+{
+    const float luma = dot(Color, McNightPostLuma);
+    const float hdrLuma = max(0.00001, dot(Hdr, McNightPostLuma));
+    const float mask = smoothstep(0.24, 0.66, luma);
+    // Derive hue on the scene-linear side and use a slow shoulder to keep
+    // the next brightest tones separated after a highlight passes the knee.
+    float highlight = max(0.0, luma - 0.36);
+    float shoulder = min(luma, 0.36) + highlight / (1.0 + 0.48 * highlight);
+    float3 chroma = pow(max(Hdr / hdrLuma, 0.0), 1.0 / 2.2);
+    chroma /= max(dot(chroma, McNightPostLuma), 0.00001);
+    float3 shifted = shoulder * chroma;
+    float overflow = max(shifted.r, max(shifted.g, shifted.b)) - shoulder;
+    float chromaLimit = saturate((1.0 - shoulder) / max(overflow, 0.00001));
+    shifted = lerp(shoulder.xxx, shifted, chromaLimit);
+    return lerp(Color, shifted, 0.30 * mask * Weight);
+}
+
+#if PIXELSHADER && POST_PROCESS_MATERIAL
+float3 McNightPostBloomTap(float2 UV)
+{
+    float3 color = SceneTextureLookup(ClampSceneTextureUV(UV, PPI_PostProcessInput0),
+                                      PPI_PostProcessInput0, true).rgb;
+    return color * smoothstep(0.37, 0.83, dot(color, McNightPostLuma));
+}
+
+float3 McNightPostWideBloom(FMaterialPixelParameters P, float2 UV, float Weight)
+{
+    const float2 texel = GetSceneTextureViewSize(PPI_PostProcessInput0).zw;
+    // A sparse radial filter in screen space leaves the native Bloom untouched.
+    const float2 axisA = float2(18.0, 0.0) * texel;
+    const float2 axisB = float2(0.0, 18.0) * texel;
+    float3 axial = McNightPostBloomTap(UV + axisA) + McNightPostBloomTap(UV - axisA) +
+        McNightPostBloomTap(UV + axisB) + McNightPostBloomTap(UV - axisB);
+    const float2 diagA = float2(32.0, 24.0) * texel;
+    const float2 diagB = float2(-32.0, 24.0) * texel;
+    float3 outer = McNightPostBloomTap(UV + diagA) + McNightPostBloomTap(UV - diagA) +
+        McNightPostBloomTap(UV + diagB) + McNightPostBloomTap(UV - diagB);
+    float3 halo = axial * 0.17 + outer * 0.08;
+    float3 dispersed = McNightPostBloomTap(UV + axisA + 0.25 * texel);
+    halo.rb += (dispersed.rb - McNightPostBloomTap(UV + axisA).rb) * float2(0.09, -0.09);
+    return max(0.0, halo) * (0.05 * Weight);
+}
+#endif
+
+#endif

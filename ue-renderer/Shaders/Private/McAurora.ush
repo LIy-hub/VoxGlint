@@ -1,0 +1,324 @@
+#ifndef MC_AURORA_USH
+#define MC_AURORA_USH
+
+struct FMcAuroraParameters
+{
+    float4 Geometry; // Inner height, outer height, field radius and height shear in km.
+    float4 Motion;   // Horizontal tangent, drift in km/s and transverse offset in km.
+    float4 Light;    // Emission intensity, palette, filament strength and horizon fade sine.
+    float2 ColorShift;
+    float3 Twilight; // Horizontal solar direction and twilight weight.
+    float3 Moonrise; // Horizontal lunar direction and phase-weighted low-moon weight.
+    float Clock;
+};
+
+struct FMcAuroraSegment
+{
+    float Begin;
+    float End;
+    float HeightScale;
+    float RadiusSquaredDelta;
+    float TwiceRadialProjection;
+    float2 Origin;
+    float2 Direction;
+    float HorizonWeight;
+};
+
+static const float3 McAuroraLuma = float3(0.2126, 0.7152, 0.0722);
+
+uint McAuroraSteps(float Tier)
+{
+    return Tier < 0.5 ? 6u : (Tier < 1.5 ? 10u : (Tier < 3.5 ? 12u : 16u));
+}
+
+float McAuroraExitDistance(float Radius, float EyeRadius, float RadialProjection)
+{
+    float difference = max(0.0, (Radius - EyeRadius) * (Radius + EyeRadius));
+    return difference / max(0.00001, sqrt(RadialProjection * RadialProjection + difference) + RadialProjection);
+}
+
+bool McAuroraTraceSegment(float3 OriginKm, float3 Direction, float BottomRadiusKm,
+                         FMcAuroraParameters Aurora, out FMcAuroraSegment Segment)
+{
+    Segment = (FMcAuroraSegment)0;
+    [branch] if (Aurora.Light.x <= 0.001 || BottomRadiusKm <= 0.0)
+        return false;
+
+    float eyeRadius = length(OriginKm);
+    float radialProjection = dot(OriginKm, Direction);
+    float innerRadius = BottomRadiusKm + Aurora.Geometry.x;
+    float outerRadius = BottomRadiusKm + Aurora.Geometry.y;
+    [branch] if (radialProjection <= 0.0 || eyeRadius < BottomRadiusKm - 0.001 || eyeRadius >= outerRadius)
+        return false;
+
+    float begin = McAuroraExitDistance(innerRadius, eyeRadius, radialProjection);
+    float end = McAuroraExitDistance(outerRadius, eyeRadius, radialProjection);
+    float2 tangent = Aurora.Motion.xy;
+    float2 across = float2(-tangent.y, tangent.x);
+    float2 origin = float2(dot(OriginKm.xy, tangent), dot(OriginKm.xy, across) - Aurora.Motion.w);
+    float2 slope = float2(dot(Direction.xy, tangent), dot(Direction.xy, across));
+
+    float nearest = clamp(-dot(origin, slope) / max(dot(slope, slope), 0.000001), begin, end);
+    float2 nearestPoint = origin + nearest * slope;
+    [branch] if (dot(nearestPoint, nearestPoint) >= Aurora.Geometry.z * Aurora.Geometry.z)
+        return false;
+
+    Segment.Begin = begin;
+    Segment.End = end;
+    Segment.HeightScale = rcp((innerRadius + outerRadius) * (Aurora.Geometry.y - Aurora.Geometry.x));
+    Segment.RadiusSquaredDelta = (eyeRadius - innerRadius) * (eyeRadius + innerRadius);
+    Segment.TwiceRadialProjection = 2.0 * radialProjection;
+    Segment.Origin = origin;
+    Segment.Direction = slope;
+    Segment.HorizonWeight = smoothstep(0.0, Aurora.Light.w, radialProjection / max(eyeRadius, 1.0));
+    return end > begin;
+}
+
+float3 McAuroraProtectHighlights(float3 Emission)
+{
+    float luminance = dot(Emission, McAuroraLuma);
+    float excess = max(0.0, luminance - 1.18);
+    float shoulder = min(luminance, 1.18) + excess * rcp(1.0 + 0.43 * excess);
+    float3 color = Emission * (shoulder / max(luminance, 0.000001));
+    float saturation = 1.0 + 0.14 * smoothstep(0.43, 1.55, luminance);
+    color = max(0.0, shoulder + (color - shoulder) * saturation);
+    return color * (shoulder / max(dot(color, McAuroraLuma), 0.000001));
+}
+
+float3 McAuroraSpectrum(float3 Bands, float2 WorldInField, FMcAuroraParameters Aurora)
+{
+    [branch] if (Aurora.Light.y >= 0.5)
+    {
+        // Nitrogen pink-violet, 557.7 nm oxygen green, 630 nm oxygen red.
+        return Bands.x * float3(0.88, 0.045, 0.74) + Bands.y * float3(0.095, 1.26, 0.075) +
+               Bands.z * float3(1.10, 0.085, 0.055);
+    }
+
+    float clock = Aurora.Clock;
+    float phase = dot(WorldInField, float2(0.00125, 0.00172)) + clock * Aurora.ColorShift.y +
+                  0.14 * sin(dot(WorldInField, float2(0.010, -0.008)) - clock * 0.020);
+    float3 weights = saturate(1.0 - 3.0 * abs(frac(phase + float3(0.5, 0.16666667, 0.83333333)) - 0.5));
+    weights *= weights * (3.0 - 2.0 * weights);
+    weights = lerp(float3(1.0, 0.0, 0.0), weights, Aurora.ColorShift.x);
+
+    float3 foot = weights.x * float3(1.60, 0.045, 0.46) + weights.y * float3(0.70, 0.10, 1.42) +
+                  weights.z * float3(1.18, 0.058, 0.87);
+    float3 body = weights.x * float3(0.045, 1.24, 0.46) + weights.y * float3(0.048, 0.98, 1.55) +
+                  weights.z * float3(0.22, 0.71, 1.30);
+    float3 tip = weights.x * float3(0.48, 0.075, 1.19) + weights.y * float3(0.60, 0.082, 1.39) +
+                 weights.z * float3(0.92, 0.095, 1.13);
+    float pulse = sin(clock * 0.083 + 0.46 * sin(clock * 0.017) + dot(WorldInField, float2(0.012, 0.005)));
+    float redness = smoothstep(0.15, 0.95, -pulse);
+    tip = lerp(tip, float3(1.45, 0.056, 0.32), redness * 0.68);
+    return Bands.x * foot + Bands.y * body + Bands.z * tip;
+}
+
+float3 McAuroraCelestialTint(float3 Emission, float3 Direction, FMcAuroraParameters Aurora)
+{
+    [branch] if (max(Aurora.Twilight.z, Aurora.Moonrise.z) <= 0.0001)
+        return Emission;
+
+    float2 horizontal = Direction.xy * rsqrt(max(0.0001, dot(Direction.xy, Direction.xy)));
+    float sunFacing = dot(horizontal, Aurora.Twilight.xy);
+    float3 twilight = lerp(float3(0.92, 0.50, 1.53), float3(1.50, 0.65, 0.88),
+                           smoothstep(-0.60, 0.38, sunFacing));
+    twilight = lerp(twilight, float3(1.62, 0.92, 0.55), smoothstep(0.30, 0.98, sunFacing));
+    float moonFacing = dot(horizontal, Aurora.Moonrise.xy);
+    float nearMoon = smoothstep(0.12, 0.93, moonFacing);
+    float lowSky = 1.0 - smoothstep(0.075, 0.48, Direction.z);
+    float3 moonlit = lerp(float3(0.83, 0.74, 1.29), float3(1.42, 1.03, 0.76), nearMoon);
+    float paletteWeight = Aurora.Light.y >= 0.5 ? 0.32 : 1.0;
+    float brightness = dot(Emission, McAuroraLuma);
+    Emission = lerp(Emission, twilight * (brightness / dot(twilight, McAuroraLuma)),
+                    Aurora.Twilight.z * 0.87 * paletteWeight);
+    return lerp(Emission, moonlit * (brightness / dot(moonlit, McAuroraLuma)),
+                Aurora.Moonrise.z * nearMoon * lowSky * 0.64 * paletteWeight);
+}
+
+float McAuroraMip(float2 StepKm, float2 UVPerKm, float FilterWidth)
+{
+    float2 texels = StepKm * (UVPerKm * (512.0 * FilterWidth));
+    return log2(max(1.0, max(texels.x, texels.y)));
+}
+
+float3 McAuroraIntegrate(Texture2D Field, SamplerState FieldSampler, float3 Direction,
+                        FMcAuroraParameters Aurora, FMcAuroraSegment Segment,
+                        uint Steps, float Jitter, float PixelAngle)
+{
+    const float2 sheetScale = float2(0.00179, 0.00349);
+    const float2 fineScale = sheetScale * float2(1.92, 0.86);
+    float2 shear = Aurora.Geometry.w * float2(0.38, -0.92);
+    float ds = (Segment.End - Segment.Begin) / float(Steps);
+    float midpoint = (Segment.Begin + Segment.End) * 0.5;
+    float heightStep = ds * (Segment.TwiceRadialProjection + 2.0 * midpoint) * Segment.HeightScale;
+    float2 spacing = abs(Segment.Direction) * ds + abs(shear) * heightStep;
+    float2 footprint = max(spacing, midpoint * PixelAngle);
+    float sheetMip = McAuroraMip(footprint, sheetScale, 0.27);
+    float fineMip = McAuroraMip(footprint, fineScale, 0.39);
+    float coarseMip = max(0.0, fineMip - 1.5);
+    // Fitted to the source's P98 at mips 0–4, before damping distant filaments.
+    float filamentRange = max(57.0, 99.0 - 3.0 * fineMip - 2.5 * coarseMip * coarseMip);
+    float strandWeight = Aurora.Light.z * (1.0 - smoothstep(18.0, 62.0, max(footprint.x, footprint.y)));
+    float footWidth = max(0.045, 0.48 * heightStep);
+    float inverseRadiusSquared = rcp(Aurora.Geometry.z * Aurora.Geometry.z);
+    float2 sheetDrift = Aurora.Clock * Aurora.Motion.z * float2(-1.0, 0.24);
+    float2 strandDrift = Aurora.Clock * Aurora.Motion.z * float2(0.46, -0.17);
+    float slowPulse = 1.0 + 0.20 * sin(Aurora.Clock * 0.031 + 0.45 * sin(Aurora.Clock * 0.007));
+    float flashPhase = Aurora.Clock * 0.58 + 0.72 * sin(Aurora.Clock * 0.031);
+
+    float3 bands = 0.0;
+    float transmission = 1.0;
+    [loop] for (uint i = 0; i < Steps; ++i)
+    {
+        float distance = Segment.Begin + (float(i) + Jitter) * ds;
+        float2 horizontal = Segment.Origin + distance * Segment.Direction;
+        float radius2 = dot(horizontal, horizontal) * inverseRadiusSquared;
+        [branch] if (radius2 >= 1.0)
+            continue;
+
+        float h = saturate((Segment.RadiusSquaredDelta + distance * (Segment.TwiceRadialProjection + distance)) *
+                           Segment.HeightScale);
+        float2 fieldKm = horizontal + shear * h;
+        float2 warpUV = (fieldKm + sheetDrift * 0.42) * (sheetScale * 0.36) + float2(0.271, 0.417);
+        float2 warp = Texture2DSampleLevel(Field, FieldSampler, warpUV, max(0.0, sheetMip - 1.45)).gb - 0.5;
+        fieldKm += warp * float2(45.0, 36.0);
+        float rawSheet = Texture2DSampleLevel(Field, FieldSampler, (fieldKm + sheetDrift) * sheetScale, sheetMip).r;
+        // Remap the 512px source's 72–245 byte range. The cubic leaves clear gaps.
+        float sheet = saturate((255.0 * rawSheet - 72.0) / 173.0);
+        [branch] if (sheet < 0.030)
+            continue;
+        sheet *= sheet * sheet;
+        sheet *= 1.0 - smoothstep(0.47, 1.0, radius2);
+
+        float filaments = 0.0;
+        [branch] if (strandWeight > 0.002)
+        {
+            float2 fineUV = (fieldKm + strandDrift) * fineScale + float2(0.596, 0.193);
+            float noise = Texture2DSampleLevel(Field, FieldSampler, fineUV, fineMip).b;
+            // The source blue channel's P40 stays near byte 117 through mip 3.
+            float r = saturate((255.0 * noise - 117.0) / filamentRange);
+            float r4 = (r * r) * (r * r);
+            float r8 = r4 * r4;
+            float flash = smoothstep(0.56, 0.99, sin(dot(fieldKm, float2(0.271, 0.048)) - flashPhase + 2.4 * warp.x));
+            float peaks = strandWeight * r8 * (7.1 + 9.3 * r4 * flash);
+            filaments = peaks / (1.0 + 0.048 * peaks);
+        }
+
+        float foot = smoothstep(0.0, footWidth, h);
+        float vertical = foot * (1.0 - smoothstep(0.70, 1.0, h)) * exp2(-4.0 * h);
+        float middle = smoothstep(0.030, 0.160, h);
+        float top = smoothstep(0.24, 0.66, h);
+        float stepTransmission = rcp(1.0 + 0.0042 * ds * sheet * vertical);
+        float light = transmission * (0.5 + 0.5 * stepTransmission) * sheet * vertical * (slowPulse + filaments);
+        bands += light * float3(1.18 * (1.0 - middle), middle * (1.0 - top), 1.52 * top);
+        transmission *= stepTransmission;
+    }
+
+    // The lower shell dominates emission. A fixed reference height keeps the color phase stable under pixel jitter.
+    float reference = lerp(Segment.Begin, Segment.End, 0.24);
+    float2 colorPoint = Segment.Origin + reference * Segment.Direction;
+    float3 emission = McAuroraSpectrum(bands, colorPoint, Aurora);
+    emission = McAuroraCelestialTint(emission, Direction, Aurora);
+    return McAuroraProtectHighlights(emission * (Aurora.Light.x * Segment.HorizonWeight * ds / 60.0));
+}
+
+float McAuroraMilkyWayMask(float3 Radiance)
+{
+    return min(0.70, 1.05 * dot(Radiance, McAuroraLuma));
+}
+
+float3 EvaluateAuroraWorldDir(Texture2D Field, SamplerState FieldSampler, float3 OriginKm, float3 Direction,
+                              float BottomRadiusKm, FMcAuroraParameters Aurora, float3 Transmittance, float Tier)
+{
+    FMcAuroraSegment segment;
+    [branch] if (!McAuroraTraceSegment(OriginKm, Direction, BottomRadiusKm, Aurora, segment))
+        return 0.0;
+    return McAuroraIntegrate(Field, FieldSampler, Direction, Aurora, segment, McAuroraSteps(Tier), 0.5, 0.0) *
+           Transmittance;
+}
+
+// Directional radiance for reflections. Keep the same field and shell as the
+// sky, with a stable step centre and a footprint independent of screen jitter.
+float3 EvaluateAuroraWorldDir(Texture2D Field, SamplerState FieldSampler, float3 OriginKm, float3 Direction,
+                              float BottomRadiusKm, FMcAuroraParameters Aurora, float3 Transmittance,
+                              uint Steps, float AngularFootprint)
+{
+    FMcAuroraSegment segment;
+    [branch] if (!McAuroraTraceSegment(OriginKm, Direction, BottomRadiusKm, Aurora, segment))
+        return 0.0;
+    Aurora.Light.z = 0.0;
+    return McAuroraIntegrate(Field, FieldSampler, Direction, Aurora, segment, Steps, 0.5, AngularFootprint)
+           * Transmittance;
+}
+
+float3 EvaluateAuroraWaterFast(Texture2D Field, SamplerState FieldSampler, float3 OriginKm, float3 Direction,
+                              float BottomRadiusKm, FMcAuroraParameters Aurora, float AngularFootprint)
+{
+    // The water samples one horizontal plane through the lower auroral curtain.
+    const float centreHeightKm = 85.0;
+    const float heightToPlane = (BottomRadiusKm + centreHeightKm) - OriginKm.z;
+    [branch] if (Aurora.Light.x <= 0.001 || heightToPlane <= 0.0 || Direction.z <= 0.0)
+        return 0.0;
+
+    float distanceKm = heightToPlane / max(Direction.z, 0.001);
+    float2 hitKm = OriginKm.xy + distanceKm * Direction.xy;
+    float2 tangent = Aurora.Motion.xy;
+    float2 across = float2(-tangent.y, tangent.x);
+    float2 horizontal = float2(dot(hitKm, tangent), dot(hitKm, across) - Aurora.Motion.w);
+    float radiusSquared = dot(horizontal, horizontal) / (Aurora.Geometry.z * Aurora.Geometry.z);
+    [branch] if (radiusSquared >= 1.0)
+        return 0.0;
+
+    const float2 sheetScale = float2(0.00179, 0.00349);
+    float height = saturate((centreHeightKm - Aurora.Geometry.x) / (Aurora.Geometry.y - Aurora.Geometry.x));
+    float2 fieldKm = horizontal + Aurora.Geometry.w * float2(0.38, -0.92) * height;
+    float2 drift = Aurora.Clock * Aurora.Motion.z * float2(-1.0, 0.24);
+    // The plane foreshortens near the horizon. Filter the footprint of the reflected ray.
+    float footprintKm = distanceKm * AngularFootprint / max(0.10, Direction.z);
+    float mip = McAuroraMip(footprintKm.xx, sheetScale, 0.27);
+    float2 warpUV = (fieldKm + drift * 0.42) * (sheetScale * 0.36) + float2(0.271, 0.417);
+    float2 warp = Texture2DSampleLevel(Field, FieldSampler, warpUV, max(0.0, mip - 1.45)).gb - 0.5;
+    fieldKm += warp * float2(45.0, 36.0);
+    float sheet = Texture2DSampleLevel(Field, FieldSampler, (fieldKm + drift) * sheetScale, mip).r;
+    sheet = saturate((255.0 * sheet - 72.0) / 173.0);
+    float ridge = smoothstep(0.16, 0.85, sheet);
+    float energy = sheet * smoothstep(0.065, 0.45, sheet) * (1.0 - smoothstep(0.47, 1.0, radiusSquared));
+    energy *= smoothstep(0.0, Aurora.Light.w, Direction.z) * (1.55 * Aurora.Light.x);
+    // Keep the palette's body and edge colours across the projected sheet.
+    float3 bands = lerp(float3(0.72, 0.18, 0.48), float3(0.08, 0.76, 0.20), ridge);
+    float3 emission = McAuroraSpectrum(bands * energy, horizontal, Aurora);
+    return McAuroraProtectHighlights(McAuroraCelestialTint(emission, Direction, Aurora));
+}
+// 9x1 PF_FloatRGBA holds signed, un-convolved, orthonormal real L2 radiance SH in RGB.
+// Project the upper hemisphere with the lower hemisphere set to zero. UE world axes are +X,+Y,+Z.
+// Texels: (0,0), (1,-1), (1,0), (1,1), (2,-2), (2,-1), (2,0), (2,1), (2,2).
+void McAuroraSHBasis(float3 D, out float Basis[9])
+{
+    Basis[0] = 0.2820947918;
+    Basis[1] = 0.4886025119 * D.y;
+    Basis[2] = 0.4886025119 * D.z;
+    Basis[3] = 0.4886025119 * D.x;
+    Basis[4] = 1.0925484306 * D.x * D.y;
+    Basis[5] = 1.0925484306 * D.y * D.z;
+    Basis[6] = 0.3153915653 * (3.0 * D.z * D.z - 1.0);
+    Basis[7] = 1.0925484306 * D.x * D.z;
+    Basis[8] = 0.5462742153 * (D.x * D.x - D.y * D.y);
+}
+
+float3 DecodeMcAuroraLightField(Texture2D<float4> Coefficients, float3 UnitDirectionWS)
+{
+    if (UnitDirectionWS.z < 0.0)
+        return 0.0;
+    float basis[9];
+    McAuroraSHBasis(UnitDirectionWS, basis);
+    float3 value = 0.0;
+    [unroll] for (int k = 0; k < 9; ++k)
+    {
+        // Slight band damping limits ringing near the upper-hemisphere discontinuity.
+        float window = k == 0 ? 1.0 : (k < 4 ? 0.94 : 0.72);
+        value += Coefficients.Load(int3(k, 0, 0)).rgb * (basis[k] * window);
+    }
+    return max(0.0, value);
+}
+
+#endif

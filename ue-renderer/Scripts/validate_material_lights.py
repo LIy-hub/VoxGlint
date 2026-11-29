@@ -82,7 +82,7 @@ def vanilla_materials(jar, masks, contracts, port, output):
                     corners = BOX_CORNERS[FACE_NAMES.index(side)]
                     left, top, right, bottom = face["uv"]
                     uvs = [(left,bottom), (right,bottom), (right,top), (left,top)]
-                    geometry.append(FACE_NAMES.index(side))
+                    geometry.append(FACE_NAMES.index(side) | (0x80 if index > 1 else 0))
                     for corner, (u,v) in zip(corners, uvs):
                         point = [element["to" if k else "from"][i] for i,k in enumerate(corner)]
                         rot = element.get("rotation")

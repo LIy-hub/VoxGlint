@@ -1,10 +1,14 @@
 package dev.minecraftue.bridge;
 
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import net.minecraft.client.renderer.BiomeColors;
+import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.util.ARGB;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
@@ -29,6 +33,9 @@ final class WaterCapture {
     private BlockGetter region;
     private final Long2ObjectOpenHashMap<float[]> heights = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<Cell> cells = new Long2ObjectOpenHashMap<>();
+    private Long2IntOpenHashMap biomeWaterColors;
+    private Long2IntOpenHashMap cornerWaterColors;
+    private BlockPos.MutableBlockPos tintSample;
 
     record Run(int firstQuad, Cell cell) {}
 
@@ -50,6 +57,45 @@ final class WaterCapture {
 
     void useRegion(BlockGetter level) {
         region = level;
+    }
+
+    int surfaceColor(BlockPos cell, float localX, float localZ, int vanillaColor) {
+        if (!(region instanceof BlockAndTintGetter tinted)) return vanillaColor;
+        if (biomeWaterColors == null) {
+            biomeWaterColors = new Long2IntOpenHashMap();
+            cornerWaterColors = new Long2IntOpenHashMap();
+            tintSample = new BlockPos.MutableBlockPos();
+        }
+        int x = cell.getX(), y = cell.getY(), z = cell.getZ();
+        float shade = tinted.cardinalLighting().up();
+        int center = biomeWaterColor(tinted, x, y, z);
+        if ((ARGB.scaleRGB(center, shade) & 0xffffff) != (vanillaColor & 0xffffff)) {
+            return vanillaColor;
+        }
+
+        // Both quads on a shared corner use the same four biome samples, including across sections.
+        int cornerX = (x & ~15) + Math.round(localX);
+        int cornerZ = (z & ~15) + Math.round(localZ);
+        long key = BlockPos.asLong(cornerX, y, cornerZ);
+        int color = cornerWaterColors.getOrDefault(key, -1);
+        if (color < 0) {
+            int nw = biomeWaterColor(tinted, cornerX - 1, y, cornerZ - 1);
+            int ne = biomeWaterColor(tinted, cornerX, y, cornerZ - 1);
+            int sw = biomeWaterColor(tinted, cornerX - 1, y, cornerZ);
+            int se = biomeWaterColor(tinted, cornerX, y, cornerZ);
+            color = (nw == ne && nw == sw && nw == se ? nw : ARGB.meanLinear(nw, ne, sw, se)) & 0xffffff;
+            cornerWaterColors.put(key, color);
+        }
+        return ARGB.color(ARGB.alpha(vanillaColor), ARGB.scaleRGB(color, shade));
+    }
+
+    private int biomeWaterColor(BlockAndTintGetter level, int x, int y, int z) {
+        long key = BlockPos.asLong(x, y, z);
+        int color = biomeWaterColors.getOrDefault(key, -1);
+        if (color >= 0) return color;
+        color = BiomeColors.getAverageWaterColor(level, tintSample.set(x, y, z)) & 0xffffff;
+        biomeWaterColors.put(key, color);
+        return color;
     }
 
     Cell cell(BlockPos pos) {

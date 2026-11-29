@@ -409,6 +409,9 @@ bool FBridgeWindowsInput::ProcessMessage(HWND Hwnd, uint32 Message, WPARAM WPara
             return true;
         }
     }
+    const bool bKeyDown = Message == WM_KEYDOWN || Message == WM_SYSKEYDOWN;
+    const bool bNewKey = bKeyDown && (uint32(LParam) & (1u << 30)) == 0;
+#if !UE_BUILD_SHIPPING
     // Intercept Ctrl+grave before automatic capture can send it to Minecraft.
     if (WParam == VK_OEM_3 && Message == WM_KEYDOWN && (uint32(LParam) & (1u << 30)) == 0)
     {
@@ -434,9 +437,18 @@ bool FBridgeWindowsInput::ProcessMessage(HWND Hwnd, uint32 Message, WPARAM WPara
     {
         return false; // Let UE handle text entry, command history and Escape.
     }
+    if (WParam == VK_F8 && (bKeyDown || Message == WM_KEYUP || Message == WM_SYSKEYUP))
+    {
+        if (bNewKey)
+        {
+            Viewport->ToggleDebugPanel();
+        }
+        OutResult = 0;
+        return true;
+    }
+#endif
     if (!Viewport->IsControlCaptured() && Message != WM_MOUSEHWHEEL)
     {
-        const bool bNewKey = (Message == WM_KEYDOWN || Message == WM_SYSKEYDOWN) && (uint32(LParam) & (1u << 30)) == 0;
         const bool bSystemKey = WParam == VK_MENU || WParam == VK_LWIN || WParam == VK_RWIN || WParam == VK_PROCESSKEY ||
             (KeyIsDown(VK_MENU) && (WParam == VK_TAB || WParam == VK_F4 || WParam == VK_SPACE));
         if (!bNewKey || bSystemKey || !Viewport->CaptureFromKeyboard())

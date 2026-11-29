@@ -1,0 +1,372 @@
+#ifndef MCUE_END_LOD
+#define MCUE_END_LOD
+
+#include "/MinecraftUEViewer/Private/McEndLensCommon.ush"
+
+FDFVector3 McEndPlayerPosition(float3 centerHigh, float3 centerLow, float radius)
+{
+    return DFSubtract(MakeDFVector3(centerHigh, centerLow), float3(0.0, 0.0, radius));
+}
+
+// Shape is (shell radius, bend start, linear-bend start, max polar angle).
+float McEndArcDistance(float d, float4 shape)
+{
+    if (d >= shape.z) return d;
+    float width = shape.z - shape.y;
+    float t = max(0.0, d - shape.y) / width;
+    return t * t * (3.0 * shape.z - width + (width - 2.0 * shape.z) * t);
+}
+
+float3 McEndMapShell(float3 flatRelative, float4 shape, out float2 direction, out float angle)
+{
+    float d = length(flatRelative.xy);
+    angle = min(McEndArcDistance(d, shape) / shape.x, shape.w);
+    direction = d > 1.0 ? flatRelative.xy / d : float2(0, 0);
+    float s, c;
+    sincos(angle, s, c);
+    float effectiveRadius = shape.x - flatRelative.z;
+    return float3(direction * (effectiveRadius * s), shape.x - effectiveRadius * c);
+}
+
+float3 McEndTileRelative(float3 local, float4 tileHigh, float3 tileLow, FDFVector3 player)
+{
+    return DFDemote(DFSubtract(MakeDFVector3(tileHigh.xyz, tileLow), player)) + local;
+}
+
+#if VERTEXSHADER
+float3 McEndShellWpo(FMaterialVertexParameters p,
+    float3 centerHigh, float3 centerLow, float4 shape, bool previous = false)
+{
+    // UE's separate velocity shaders define this even for the standard,
+    // non-stereo permutation. End shell proxies never submit to that pass.
+#if defined(STEREO_MOTION_VECTORS)
+    return 0.0.xxx;
+#else
+    FPrimitiveSceneData primitive = GetPrimitiveData(p);
+    FDFVector3 player = McEndPlayerPosition(centerHigh, centerLow, shape.x);
+    float3 flat = McEndTileRelative(GetPositionPrimitiveSpace(p), primitive.CustomPrimitiveData[0],
+        primitive.CustomPrimitiveData[1].xyz, player);
+    float2 direction;
+    float angle;
+    float3 mapped = McEndMapShell(flat, shape, direction, angle);
+    FDFVector3 base = WSToDF(GetWorldPosition(p));
+    if (previous) base = WSToDF(GetPrevWorldPosition(p));
+    return mapped - DFDemote(DFSubtract(base, player));
+#endif
+}
+
+float3 McEndLiveFrontier(FMaterialVertexParameters p, float2 columnOffset, float frontier,
+    Texture2D liveMask, float4 bounds)
+{
+#if defined(STEREO_MOTION_VECTORS)
+    return float3(frontier, 64.0, 0.0);
+#else
+    FPrimitiveSceneData primitive = GetPrimitiveData(p);
+    int2 pageCenter = int2(primitive.CustomPrimitiveData[0].w, primitive.CustomPrimitiveData[1].w);
+    int2 column = pageCenter - 16 + int2(columnOffset);
+    if (any(column < int2(bounds.xy)) || any(column > int2(bounds.zw)))
+        return float3(frontier, 64.0, 1.0);
+
+    uint width, height;
+    liveMask.GetDimensions(width, height);
+    // Match the CPU's signed-coordinate hash and pair of texels per slot.
+    uint key = uint(column.x) * 0x9e3779b1u ^ uint(column.y) * 0x85ebca77u;
+    key ^= key >> 16;
+    key *= 0x7feb352du;
+    key ^= key >> 15;
+    uint mask = width * height / 2 - 1;
+    uint slot = key & mask;
+    uint2 uv = 0;
+    [loop]
+    for (uint probe = 0; probe <= mask; ++probe, slot = (slot + 1) & mask)
+    {
+        uv = uint2((2 * slot) % width, (2 * slot) / width);
+        float3 tag = liveMask.Load(int3(uv, 0)).xyz;
+        if (tag.z == 0.0) return float3(frontier, 64.0, 1.0);
+        if (all(int2(tag.xy) == column)) break;
+        if (probe == mask) return float3(frontier, 64.0, 1.0);
+    }
+
+    uint3 rows = uint3(liveMask.Load(int3(uv + uint2(1, 0), 0)).xyz);
+    if (rows.y & (1u << 13)) return float3(0.0, 0.0, 0.0); // owning column, row 4
+
+    const float2 local = GetPositionPrimitiveSpace(p).xy;
+    float2 columnPoint = float2(-local.y, local.x) * 0.01 - (columnOffset - 16.0) * 16.0;
+    float distanceSquared = 64.0 * 64.0;
+    [unroll]
+    for (int i = 0; i < 9; ++i)
+    {
+        uint row = rows[i / 3] >> ((i % 3) * 7);
+        float dx = (row & 64u) ? 0.0 : min(columnPoint.x + (float(row & 7u) - 1.0) * 16.0,
+            float((row >> 3) & 7u) * 16.0 - columnPoint.x);
+        float z0 = (i - 4) * 16.0;
+        float dz = max(max(z0 - columnPoint.y, columnPoint.y - z0 - 16.0), 0.0);
+        distanceSquared = min(distanceSquared, dot(float2(dx, dz), float2(dx, dz)));
+    }
+    float distanceBlocks = sqrt(distanceSquared);
+    return float3(distanceBlocks < 23.0 ? min(frontier, distanceBlocks) : frontier, distanceBlocks, 1.0);
+#endif
+}
+
+float3 McEndRotateNormal(FMaterialVertexParameters p, float3 worldNormal,
+    float3 centerHigh, float3 centerLow, float4 shape)
+{
+    FPrimitiveSceneData primitive = GetPrimitiveData(p);
+    float4 tileHigh = primitive.CustomPrimitiveData[0];
+    FDFVector3 player = McEndPlayerPosition(centerHigh, centerLow, shape.x);
+    float3 flat = McEndTileRelative(GetPositionPrimitiveSpace(p), tileHigh, primitive.CustomPrimitiveData[1].xyz, player);
+    float2 direction;
+    float angle;
+    McEndMapShell(flat, shape, direction, angle);
+    float3 axis = float3(direction.y, -direction.x, 0.0);
+    float3 n = normalize(mul(GetLocalToWorld3x3(p), worldNormal));
+    float s, c;
+    sincos(angle, s, c);
+    return n * c + cross(axis, n) * s + axis * dot(axis, n) * (1.0 - c);
+}
+#endif
+
+// Source space uses (MC X, MC Z, MC Y), in blocks. X/Z wrap at the same
+// 1024-block boundary as the CPU vertex stream, including for negative chunks.
+float McEndBlockHash(float3 cell, float period)
+{
+    float3 p = frac((frac(cell / period) * period) * float3(0.1031, 0.11369, 0.13787));
+    p += dot(p, p.yzx + 19.19);
+    return frac((p.x + p.y) * p.z);
+}
+
+float McEndLodMask(float dist, float3 source, float3 centerRelativeCm, float3 viewCm, float4 diskNormalRs)
+{
+    if (dist <= 0.0) return 0.0;
+    // Physically occlude far-side spherical islands that lie BEHIND the central Black Hole's
+    // event horizon shadow, gravitationally lensed core, and optically thick inner Gargantua disk.
+    float3 toPixel = viewCm * 0.01;
+    float3 toHole = (viewCm - centerRelativeCm) * 0.01;
+    float holeDistSq = dot(toHole, toHole);
+    if (dot(toPixel, toHole) > holeDistSq && diskNormalRs.w > 1.0)
+    {
+        float3 rayDir = toPixel * rsqrt(max(dot(toPixel, toPixel), 1.0e-4));
+        float2 lens = McEndLensImpact(rayDir, toHole / diskNormalRs.w, diskNormalRs.xyz);
+        float impact = lens.x;
+        float diskR = lens.y;
+        if (impact < 5.7 || diskR < 0.88)
+        {
+            return 0.0;
+        }
+        float coreClear = smoothstep(5.7, 6.6, impact);
+        float diskClear = smoothstep(0.88, 1.14, diskR);
+        float rimClear = min(coreClear, diskClear);
+        if (rimClear < 0.999)
+        {
+            float dither = McEndBlockHash(floor(source / 16.0), 64.0);
+            if (rimClear < dither)
+            {
+                return 0.0;
+            }
+        }
+    }
+    if (dist >= 23.0) return 1.0;
+    // Chunks break out of the silhouette on their voxel grid. The threshold is
+    // independent of the screen, frame number and ray-tracing sample index.
+    float pocket = McEndBlockHash(floor(source / 8.0), 128.0);
+    float chip = McEndBlockHash(floor(source / 2.0), 512.0);
+    return step(0.065 + 0.73 * pocket + 0.205 * chip, smoothstep(0.0, 23.0, dist));
+}
+
+// Analytic isotropic Trowbridge-Reitz GGX, height-correlated Smith visibility,
+// and dielectric Schlick Fresnel. The finite disk core broadens the incident lobe.
+float McEndLodGGX(float3 n, float3 v, float3 l, float roughness, float f0, float angularWidth)
+{
+    float NoL = saturate(dot(n, l));
+    float NoV = max(0.015, saturate(dot(n, v)));
+    float3 h = (v + l) * rsqrt(max(dot(v + l, v + l), 1.0e-6));
+    float NoH = saturate(dot(n, h));
+    float VoH = saturate(dot(v, h));
+    float alpha = roughness * roughness;
+    float a2 = alpha * alpha + angularWidth * angularWidth;
+    float den = (a2 - 1.0) * NoH * NoH + 1.0;
+    float d = a2 / (3.14159265 * den * den);
+    float vis = 0.5 / max(NoL * sqrt(NoV * NoV * (1.0 - a2) + a2)
+                        + NoV * sqrt(NoL * NoL * (1.0 - a2) + a2), 1.0e-4);
+    float f = f0 + (1.0 - f0) * pow(1.0 - VoH, 5.0);
+    return d * vis * f * NoL;
+}
+
+float3 McEndLodSurface(float3 source, float2 face, float4 packed, float liveEdge, float3 centerRelativeCm, float3 viewCm,
+                       float3 normal, float3 towardEye, float4 key, float3 keyColor,
+                       out float roughness, out float specular, out float ao, out float3 emission)
+{
+    uint id = (uint)clamp(round(packed.r * 255.0), 0.0, 5.0);
+    int axis = (int)clamp(round(face.x), 0.0, 2.0);
+    // Pick the solid's side of a shared grid plane. The normal coordinate must
+    // never contribute a mortar line across the entire face.
+    source[axis] -= 0.012 * sign(face.y);
+    float voxelSize = id == 0u ? 4.0 : (id < 3u ? 2.0 : 1.0);
+    float3 cell = floor(source / voxelSize);
+    float grain = McEndBlockHash(cell, 1024.0 / voxelSize);
+    float chip = McEndBlockHash(floor(source), 1024.0);
+    float2 faceUV = (axis == 0 ? source.yz : (axis == 1 ? source.xz : source.xy)) / voxelSize;
+    float2 borders = 0.5 - abs(frac(faceUV) - 0.5);
+    float fineWeight = 1.0 - smoothstep(600.0, 2300.0, length(viewCm) * 0.01 / voxelSize);
+    float joint = (1.0 - smoothstep(0.014, 0.052, min(borders.x, borders.y))) * fineWeight;
+    float variation = (0.89 + 0.22 * grain) * (1.0 + (chip - 0.5) * 0.16 * fineWeight);
+    float tone = lerp(0.89, 1.10, packed.a);
+    // This transition is independent of the void tear and its dissolution.
+    // The nearest actual submitted column and the live circle are both measured in blocks.
+    float seam = id == 0u ? 1.0 - smoothstep(16.0, 64.0, liveEdge) : 0.0;
+    float3 albedo;
+    float f0;
+    emission = 0.0;
+
+    if (id == 0u) // End stone: clean sunlit vanilla bone-ivory matching end_stone.png smoothly.
+    {
+        float bed = McEndBlockHash(float3(11, 3, floor(source.z / 4.0)), 256.0);
+        float mineral = McEndBlockHash(float3(floor(source.xy / 24.0), floor(source.z / 4.0)), 48.0);
+        float terraceLift = 0.86 + 0.18 * smoothstep(0.12, 0.88, 0.65 * bed + 0.35 * mineral);
+        float blockVar = (0.90 + 0.20 * grain) * (1.0 + (chip - 0.5) * 0.12 * fineWeight);
+        albedo = min(0.92, float3(0.80, 0.75, 0.44) * terraceLift * blockVar * tone) * (1.0 - 0.14 * joint);
+        // Mean of vanilla 26.2 end_stone.png after sRGB decoding at the live seam.
+        float3 liveStone = float3(0.7165, 0.7454, 0.3489) * (0.94 + 0.12 * chip);
+        albedo = lerp(albedo, liveStone, seam);
+        roughness = 0.86;
+        f0 = 0.028;
+    }
+    else if (id == 1u) // Truly deep dark volcanic Obsidian monoliths with tight molten-gold specular edges
+    {
+        albedo = float3(0.012, 0.005, 0.022) * variation * tone;
+        roughness = 0.18 + (grain - 0.5) * 0.05 + joint * 0.05;
+        f0 = 0.055;
+    }
+    else if (id == 2u) // Crisp royal lavender-magenta Purpur End Cities & Ships
+    {
+        albedo = lerp(float3(0.40, 0.16, 0.46), float3(0.64, 0.34, 0.68), grain)
+               * tone * (1.0 - 0.22 * joint);
+        roughness = 0.42;
+        f0 = 0.048;
+    }
+    else if (id == 3u) // High-contrast deep-ink-violet Chorus stems + crisp lilac blossom buds
+    {
+        float flower = step(0.965, packed.a);
+        albedo = lerp(float3(0.065, 0.012, 0.115) * variation, float3(0.48, 0.22, 0.58), flower);
+        emission = float3(0.56, 0.24, 0.74) * (0.28 * flower);
+        roughness = 0.72;
+        f0 = 0.036;
+    }
+    else // Sharp jewel-like neon magenta-violet End Crystals and warm golden-ivory End Rod lanterns
+    {
+        bool crystal = id == 4u;
+        albedo = crystal ? float3(0.38, 0.02, 0.44) : float3(0.72, 0.66, 0.60);
+        emission = (crystal ? float3(3.1, 0.16, 2.55) * 5.6 : float3(1.25, 0.98, 0.74) * 4.4)
+                 * (0.88 + 0.12 * grain);
+        roughness = crystal ? 0.18 : 0.48;
+        f0 = 0.055;
+    }
+
+    float3 n = normalize(normal);
+    float3 v = normalize(towardEye);
+    float3 toAnchor = -centerRelativeCm * 0.01;
+    float3 localL = normalize(toAnchor);
+    float3 eyeToAnchor = toAnchor + viewCm * 0.01;
+    float relativeIrradiance = min(1.55, dot(eyeToAnchor, eyeToAnchor) / max(1.0, dot(toAnchor, toAnchor)));
+    float3 parallelL = normalize(key.xyz);
+    ao = lerp(0.24, 1.0, packed.g);
+    float visibility = lerp(0.22, 1.0, packed.b) * lerp(0.44, 1.0, packed.g);
+    float localCos = saturate(dot(n, localL)) * relativeIrradiance;
+    float parallelCos = saturate(dot(n, parallelL));
+    localCos = lerp(localCos, parallelCos, seam);
+    visibility = lerp(visibility, lerp(0.28, 1.0, packed.b) * lerp(0.66, 1.0, packed.g), seam);
+
+    // Preserve real physical albedo in the GBuffer (NEVER zero out BaseColor on back-facing step risers!)
+    // so Lumen GI and skylight illuminate shadowed facets smoothly without jet-black barcode stripes.
+    float directRatio = parallelCos > 0.02 ? min(1.0, localCos / parallelCos) : 1.0;
+    float extraDiffuse = max(0.0, localCos - parallelCos * directRatio) / 3.14159265;
+    specular = f0 / 0.08;
+    float extraGloss = 0.0;
+    if (id == 1u || id == 2u)
+    {
+        float target = relativeIrradiance * McEndLodGGX(n, v, localL, roughness, f0, 0.042);
+        float parallel = McEndLodGGX(n, v, parallelL, roughness, f0, 0.017);
+        float specShare = min(1.0, target / max(parallel, 1.0e-5));
+        specular *= specShare;
+        extraGloss = min(0.35, max(0.0, target - parallel * specShare));
+        if (id == 1u)
+        {
+            // Deep dark volcanic Obsidian with selective sparkling molten-gold grazing rim highlights
+            // so both massive arches and slender radial spires gleam crisply against pitch-black space.
+            float litMask = saturate(dot(n, localL) * 1.15 + 0.12);
+            float bevelEdge = (1.0 - smoothstep(0.0, 0.12, min(borders.x, borders.y))) * (0.35 + 0.65 * fineWeight);
+            float rimFresnel = pow(1.0 - saturate(dot(n, v)), 3.0);
+            float tightGGX = McEndLodGGX(n, v, localL, 0.16, 0.085, 0.052);
+            float sparkle = (0.042 * rimFresnel + 0.16 * bevelEdge * (0.30 + 0.70 * rimFresnel)) * (0.35 + 0.65 * grain * grain);
+            extraGloss += litMask * relativeIrradiance * min(0.55, 0.42 * tightGGX + sparkle);
+        }
+    }
+    specular *= visibility;
+    // Subtle warm bounce from the sunlit concave ivory shell into shaded recesses.
+    float wrapFill = (id == 0u || id == 2u) ? (0.036 * saturate(0.35 + 0.65 * dot(n, localL)) * ao) : 0.0;
+    emission += keyColor * key.w * (visibility * (albedo * extraDiffuse + extraGloss) + albedo * wrapFill);
+    emission += albedo * float3(0.014, 0.010, 0.030) * ao;
+    float gbufferAtten = lerp(0.84, 1.0, directRatio) * lerp(0.48, 1.0, visibility);
+    return albedo * gbufferAtten;
+}
+
+// Synchronized supernova plasma sweep traveling from the 40% bowl outer rim (theta = ThetaMax)
+// inward toward the live chunk boundary (theta = 0) locked to the sky shockwave wavefront.
+float3 McEndLodSupernovaSweep(float theta, float3 centerRelativeCm, float3 normal, float3 towardEye,
+                              float3 albedo, float ao, float edgeFade,
+                              float4 supernovaEnvelope, float4 supernovaDynamics, float4 supernovaScale)
+{
+    float sweepIntensity = supernovaScale.y;
+    float shockVis = supernovaScale.z;
+    [branch] if (sweepIntensity <= 0.0001 || shockVis <= 0.0001)
+        return 0.0.xxx;
+
+    float waveAlpha = lerp(0.05, 1.70, supernovaEnvelope.z);
+    float waveTheta = 3.14159265 - 2.0 * waveAlpha;
+    // Coarse early-out before atan2/trig/normalize skips ~80% of shell pixels outside the active wave ring.
+    float coarseDelta = waveTheta - theta;
+    [branch] if (coarseDelta > 0.28 || coarseDelta < -0.78)
+        return 0.0.xxx;
+
+    float az = atan2(centerRelativeCm.y, centerRelativeCm.x);
+    float seed = supernovaDynamics.x;
+    float azRipple = 0.026 * sin(az * 5.0 + seed * 6.2831853)
+                   + 0.015 * cos(az * 9.0 - seed * 12.56637);
+    float deltaTheta = coarseDelta + azRipple;
+
+    [branch] if (deltaTheta > 0.24 || deltaTheta < -0.74)
+        return 0.0.xxx;
+
+    float bandWindow = smoothstep(-0.76, -0.34, deltaTheta) * (1.0 - smoothstep(0.14, 0.24, deltaTheta));
+    float lead = exp(-pow(deltaTheta / 0.058, 2.0));
+    float tail = exp(deltaTheta / 0.21);
+    float crest = exp(-pow(deltaTheta / 0.036, 2.0));
+    float wave = (deltaTheta >= 0.0 ? lead : tail) * bandWindow * shockVis;
+
+    float3 n = normalize(normal);
+    float3 v = normalize(towardEye);
+    float3 toCenter = normalize(-centerRelativeCm);
+    float facingCenter = saturate(dot(n, toCenter));
+    float rimFresnel = pow(1.0 - saturate(dot(n, v)), 2.5);
+    float response = (0.14 + 0.86 * facingCenter) * lerp(0.42, 1.0, ao)
+                   + 0.36 * rimFresnel * (0.28 + 0.72 * facingCenter);
+
+    // Vivid electric cyan-white leading crest -> royal End violet trailing wake.
+    float3 crestColor = float3(0.18, 1.24, 1.96);
+    float3 midColor   = float3(0.08, 0.74, 1.86);
+    float3 wakeColor  = float3(0.72, 0.08, 1.58);
+    float3 sweepColor = lerp(wakeColor, midColor, smoothstep(-0.20, -0.015, deltaTheta));
+    sweepColor = lerp(sweepColor, crestColor, crest);
+
+    // Briefly illuminate outer rim-darkened islands as the wave crest sweeps across their silhouettes.
+    float outerReveal = lerp(1.90, 1.0, smoothstep(0.05, 0.85, edgeFade));
+    float edgeMask = smoothstep(0.01, 0.14, edgeFade);
+    float3 surfaceTint = lerp(albedo, float3(0.84, 0.88, 1.00), 0.38) + float3(0.08, 0.08, 0.14);
+    float3 rawSweep = sweepColor * surfaceTint * (wave * response * outerReveal * edgeMask * 15.5 * sweepIntensity);
+
+    float peak = max(rawSweep.r, max(rawSweep.g, rawSweep.b));
+    float bounded = peak <= 36.0 ? peak : 36.0 + (peak - 36.0) * 28.0 / (28.0 + (peak - 36.0));
+    return rawSweep * (bounded / max(peak, 1.0e-5));
+}
+
+#endif

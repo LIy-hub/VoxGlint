@@ -1,0 +1,82 @@
+#ifndef MCUE_END_LENS
+#define MCUE_END_LENS
+
+#include "/MinecraftUEViewer/Private/McEndLensCommon.ush"
+
+#if POST_PROCESS_MATERIAL && SHADING_PATH_DEFERRED
+float3 McEndLensViewRay(float2 uv)
+{
+    float4 clip = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.5, 1.0);
+    float4 world = mul(clip, ResolvedView.ClipToTranslatedWorld);
+    return normalize(world.xyz - ResolvedView.TranslatedWorldCameraOrigin * world.w);
+}
+
+bool McEndLensTerrainDepth(float depth, float3 ray, float4 optics)
+{
+    // Scene depth is view-space Z. Reject the sky dome at every angle,
+    // including where it draws the lensed black hole and its extended halo.
+    return depth > optics.z && depth < optics.w * dot(ray, ResolvedView.ViewForward);
+}
+
+float3 McEndLensColor(float2 uv, float3 color, float depth, float3 centerHigh, float3 centerLow,
+    float4 optics, float3 diskNormal)
+{
+    if (optics.y <= 0.0 || depth <= optics.z) return color;
+    float3 ray = McEndLensViewRay(uv);
+    if (!McEndLensTerrainDepth(depth, ray, optics)) return color;
+    float3 center = DFFastToTranslatedWorld(MakeDFVector3(centerHigh, centerLow), ResolvedView.PreViewTranslation);
+    float3 toHole = center - ResolvedView.TranslatedWorldCameraOrigin;
+    float3 toHoleRs = toHole / optics.x;
+    float weight = McEndLensWeight(ray, toHoleRs, diskNormal);
+    if (weight <= 0.0) return color;
+
+    // Reproject the weak-field sample ray. This also works where the center is
+    // outside the view and the ray still passes near the open shell's rim.
+    float along = dot(ray, toHoleRs);
+    float3 towardHole = toHoleRs - along * ray;
+    float impact = length(towardHole);
+    float alignment = along / max(length(toHoleRs), 1.0);
+    float deflection = min(0.072, 0.56 * (1.0 + alignment) / max(impact, 5.0)) * weight * optics.y;
+    float s, c;
+    sincos(deflection, s, c);
+    float3 sampleRay = ray * c + towardHole * (s / max(impact, 1.0e-4));
+    float4 sampleClip = mul(float4(sampleRay, 0.0), ResolvedView.TranslatedWorldToClip);
+    if (sampleClip.w <= 0.0) return color;
+    float2 projectedUV = (sampleClip.xy / sampleClip.w) * float2(0.5, -0.5) + 0.5;
+
+    float2 aspect = float2(ResolvedView.ViewSizeAndInvSize.x * ResolvedView.ViewSizeAndInvSize.w, 1.0);
+    float4 centerClip = mul(float4(center, 1.0), ResolvedView.TranslatedWorldToClip);
+    float displacementLimit = 0.065;
+    if (centerClip.w > 1.0)
+    {
+        float2 centerUV = (centerClip.xy / centerClip.w) * float2(0.5, -0.5) + 0.5;
+        displacementLimit = min(displacementLimit, 0.65 * length((uv - centerUV) * aspect));
+    }
+    float2 delta = projectedUV - uv;
+    delta *= min(1.0, displacementLimit / max(length(delta * aspect), 1.0e-5));
+    float2 edge = min(uv, 1.0 - uv);
+    float fade = smoothstep(0.0, 0.035, min(edge.x, edge.y));
+    float2 warpedUV = saturate(uv + delta * fade);
+
+    float3 donorRay = McEndLensViewRay(warpedUV);
+    float donorDepth = SceneTextureLookup(ViewportUVToSceneTextureUV(warpedUV, PPI_SceneDepth), PPI_SceneDepth, false).r;
+    if (!McEndLensTerrainDepth(donorDepth, donorRay, optics)) return color;
+    float depthBlend = smoothstep(optics.z, optics.z * 1.15, min(depth, donorDepth));
+    float donorClearance = McEndLensWeight(donorRay, toHoleRs, diskNormal);
+    float safeShift = depthBlend * smoothstep(0.0, 0.35, donorClearance);
+    if (safeShift <= 0.0) return color;
+
+    // Taper the displacement itself so each pixel has a single source silhouette.
+    float2 sampleUV = lerp(uv, warpedUV, safeShift);
+    if (safeShift < 1.0)
+    {
+        float sampleDepth = SceneTextureLookup(ViewportUVToSceneTextureUV(sampleUV, PPI_SceneDepth), PPI_SceneDepth, false).r;
+        if (!McEndLensTerrainDepth(sampleDepth, McEndLensViewRay(sampleUV), optics)) return color;
+    }
+    float2 source = ClampSceneTextureUV(ViewportUVToSceneTextureUV(sampleUV, PPI_PostProcessInput0), PPI_PostProcessInput0);
+    // A filtered tap could gather the sky even when the selected pixel has terrain depth.
+    return SceneTextureLookup(source, PPI_PostProcessInput0, false).rgb * ResolvedView.OneOverPreExposure;
+}
+#endif
+
+#endif

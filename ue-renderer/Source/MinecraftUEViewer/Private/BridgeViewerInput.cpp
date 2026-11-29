@@ -77,7 +77,7 @@ bool ABridgeViewer::StartControl()
         PublishLocalLook(0, false);
     }
     bInputDirty = true;
-    UE_LOG(LogMinecraftInput, Display, TEXT("Control captured (%u)."), InputCapture);
+    UE_LOG(LogMinecraftInput, Verbose, TEXT("Control captured (%u)."), InputCapture);
     return true;
 }
 
@@ -87,7 +87,7 @@ void ABridgeViewer::StopControl(const TCHAR* Reason)
     {
         return;
     }
-    UE_LOG(LogMinecraftInput, Display, TEXT("Control released (%u): %s."), InputCapture, Reason);
+    UE_LOG(LogMinecraftInput, Verbose, TEXT("Control released (%u): %s."), InputCapture, Reason);
     InputCapture = 0;
     bLocalLookSynced = false;
     bLocalLookDirty = false;
@@ -172,6 +172,38 @@ bool ABridgeViewer::AddControlEvent(const BridgeWire::FInputEvent& Event)
     return true;
 }
 
+void ABridgeViewer::UpdateReportedViewport()
+{
+    const UBridgeViewportClient* Viewport = InputViewport.Get();
+    if (!bWindowReceived || !Viewport)
+    {
+        return;
+    }
+    const FIntPoint Size = Viewport->GetBridgeViewportSize();
+    if (ObservedViewportSize == Size)
+    {
+        return;
+    }
+    ObservedViewportSize = Size;
+    if (bSingleWindow && PresentingWindow)
+    {
+        bUiOpaque = false;
+    }
+    // A minimized or oversized viewport retains the last supported request for input.
+    if (!BridgeWire::IsUiSize(Size.X, Size.Y))
+    {
+        return;
+    }
+    ReportedViewport = (uint32(Size.X) << 16) | uint32(Size.Y);
+    if (++ViewportGeneration == 0)
+    {
+        ++ViewportGeneration;
+    }
+    bInputDirty = true;
+    UE_CLOG(bTrace, LogMinecraftInput, Display, TEXT("Minecraft viewport generation=%u size=%dx%d."),
+        ViewportGeneration, Size.X, Size.Y);
+}
+
 bool ABridgeViewer::FlushInput(bool bControlOnly)
 {
     if (!Client)
@@ -200,20 +232,10 @@ bool ABridgeViewer::FlushInput(bool bControlOnly)
     const double Now = FPlatformTime::Seconds();
     if (!bControlOnly)
     {
-        if (UBridgeViewportClient* Viewport = InputViewport.Get())
+        if (UBridgeViewportClient* Viewport = InputViewport.Get(); bSingleWindow && !PresentingWindow && Viewport)
         {
-            const FIntPoint Size = Viewport->GetBridgeViewportSize();
-            if (BridgeWire::IsUiSize(Size.X, Size.Y))
-            {
-                const uint32 Packed = (uint32(Size.X) << 16) | uint32(Size.Y);
-                bInputDirty |= ReportedViewport != Packed;
-                ReportedViewport = Packed;
-            }
-            if (bSingleWindow && !PresentingWindow)
-            {
-                PresentingWindow = Viewport->PollMinecraftPresentation();
-                bInputDirty |= PresentingWindow != 0;
-            }
+            PresentingWindow = Viewport->PollMinecraftPresentation();
+            bInputDirty |= PresentingWindow != 0;
         }
         if (ReadyScene != SceneSerial && bSceneMeshesReceived && CameraFrames > 0 && GetPendingSectionCount() == 0)
         {
@@ -352,6 +374,7 @@ void ABridgeViewer::EncodeInput(double Now)
     WriteBigEndian(InputBytes + 63, AtlasReplyScene);
     InputBytes[67] = uint8(AtlasReplyStatus);
     InputBytes[68] = uint8(EncodedTerrainReleaseCount);
+    WriteBigEndian(InputBytes + InputViewportGenerationOffset, ReportedViewport != 0 ? ViewportGeneration : 0);
     uint8* Cursor = InputBytes + 4 + InputBaseSize;
     for (int32 I = 0; I < EventCount; ++I)
     {

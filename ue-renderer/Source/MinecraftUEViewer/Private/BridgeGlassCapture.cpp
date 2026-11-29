@@ -6,6 +6,7 @@
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Math/Float16Color.h"
+#include "Math/PackedVector.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
@@ -15,6 +16,8 @@
 #include "RenderUtils.h"
 #include "RHIGPUReadback.h"
 #include "UnrealClient.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogMinecraftBridgeExposure, Log, All);
 
 namespace
 {
@@ -37,7 +40,10 @@ struct FBridgeGlassCapture::FPendingReadback
     FIntPoint ViewSize;
     EPixelFormat Format = PF_Unknown;
     float PreExposure = 1.f;
+    float EyeAdaptationExposure = 0.f;
     float ExposureMinEv100 = 0.f;
+    float LocalHighlightContrastScale = 1.f;
+    float LocalShadowContrastScale = 1.f;
     float ExposureMaxEv100 = 0.f;
     int32 LumenDiffuseIndirect = INDEX_NONE;
     int32 LocalExposureStrength = INDEX_NONE;
@@ -50,9 +56,26 @@ struct FBridgeGlassCapture::FPendingReadback
     bool bVirtualShadowMaps = false;
 };
 
+#if !UE_BUILD_SHIPPING
+struct FBridgeGlassCapture::FEyeAdaptationReadback
+{
+    FRHIGPUBufferReadback Data{TEXT("MinecraftExposureProbe")};
+    double SampleAt = 0.0;
+    float DeltaSeconds = 0.0f;
+    FVector Eye = FVector::ZeroVector;
+    float MinEV = 0.0f;
+    float MaxEV = 0.0f;
+};
+#endif
+
 FBridgeGlassCapture::FBridgeGlassCapture(const FAutoRegister& AutoReg, UWorld* World, const FString& InDirectory, bool bInReportSettings)
     : FWorldSceneViewExtension(AutoReg, World), Directory(InDirectory),
-        bTraceHandoffs(FParse::Param(FCommandLine::Get(), TEXT("BridgeGlassTraceHandoffs"))), bReportSettings(bInReportSettings)
+        bTraceHandoffs(FParse::Param(FCommandLine::Get(), TEXT("BridgeGlassTraceHandoffs"))),
+#if !UE_BUILD_SHIPPING
+        bTraceExposure(FParse::Param(FCommandLine::Get(), TEXT("BridgeExposureTrace"))),
+#endif
+        bReportSettings(bInReportSettings),
+        bCaptureLateHdr(FParse::Param(FCommandLine::Get(), TEXT("BridgeCaptureLateHdr")))
 {
 }
 
@@ -141,19 +164,51 @@ void FBridgeGlassCapture::Tick(bool bSceneReady, const FBridgeGlassLighting& Lig
 void FBridgeGlassCapture::SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
     FPostProcessingPassDelegateArray& Callbacks, bool bIsPassEnabled)
 {
-    if (Pass == EPostProcessingPass::BeforeDOF && View.bIsGameView && !View.bIsSceneCapture &&
-        !View.bIsReflectionCapture && !View.bIsOfflineRender && Readback && Readback->Format == PF_Unknown)
+    if (!View.bIsGameView || View.bIsSceneCapture || View.bIsReflectionCapture || View.bIsOfflineRender)
+    {
+        return;
+    }
+    const EPostProcessingPass HdrPass = bCaptureLateHdr ? EPostProcessingPass::MotionBlur : EPostProcessingPass::BeforeDOF;
+    if (Pass == HdrPass && Readback && Readback->Format == PF_Unknown)
     {
         Callbacks.Add(FAfterPassCallbackDelegate::CreateRaw(this, &FBridgeGlassCapture::CaptureHdr));
     }
+#if !UE_BUILD_SHIPPING
+    if (Pass == EPostProcessingPass::Tonemap && bTraceExposure && bIsPassEnabled)
+    {
+        Callbacks.Add(FAfterPassCallbackDelegate::CreateRaw(this, &FBridgeGlassCapture::TraceExposure));
+    }
+#endif
 }
+
+#if !UE_BUILD_SHIPPING
+FScreenPassTexture FBridgeGlassCapture::TraceExposure(FRDGBuilder& Graph, const FSceneView& View,
+    const FPostProcessMaterialInputs& Inputs)
+{
+    constexpr int32 MaxOutstandingSamples = 12;
+    if (FRDGPooledBuffer* Buffer = View.GetEyeAdaptationBuffer();
+        Buffer && ExposureReadbacks.Num() < MaxOutstandingSamples)
+    {
+        auto Sample = MakeShared<FEyeAdaptationReadback, ESPMode::ThreadSafe>();
+        Sample->SampleAt = FPlatformTime::Seconds();
+        Sample->DeltaSeconds = View.Family->Time.GetDeltaWorldTimeSeconds();
+        Sample->Eye = View.ViewLocation;
+        Sample->MinEV = View.FinalPostProcessSettings.AutoExposureMinBrightness;
+        Sample->MaxEV = View.FinalPostProcessSettings.AutoExposureMaxBrightness;
+        AddEnqueueCopyPass(Graph, &Sample->Data, Graph.RegisterExternalBuffer(Buffer), sizeof(FVector4f));
+        ExposureReadbacks.Add(MoveTemp(Sample));
+    }
+    return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
+}
+#endif
 
 FScreenPassTexture FBridgeGlassCapture::CaptureHdr(FRDGBuilder& Graph, const FSceneView& View,
     const FPostProcessMaterialInputs& Inputs)
 {
     const FScreenPassTexture Output = Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
     if (!Readback || Readback->Format != PF_Unknown || !Output.IsValid() ||
-        (Output.Texture->Desc.Format != PF_FloatRGBA && Output.Texture->Desc.Format != PF_A32B32G32R32F))
+        (Output.Texture->Desc.Format != PF_FloatRGBA && Output.Texture->Desc.Format != PF_A32B32G32R32F &&
+            Output.Texture->Desc.Format != PF_FloatR11G11B10))
     {
         return Output;
     }
@@ -164,6 +219,9 @@ FScreenPassTexture FBridgeGlassCapture::CaptureHdr(FRDGBuilder& Graph, const FSc
     Readback->ViewSize = Output.ViewRect.Size();
     Readback->Format = Output.Texture->Desc.Format;
     Readback->PreExposure = View.State ? View.State->GetPreExposure() : 1.f;
+    Readback->EyeAdaptationExposure = View.GetLastEyeAdaptationExposure();
+    Readback->LocalHighlightContrastScale = View.FinalPostProcessSettings.LocalExposureHighlightContrastScale;
+    Readback->LocalShadowContrastScale = View.FinalPostProcessSettings.LocalExposureShadowContrastScale;
     Readback->LumenDiffuseIndirect = LumenDiffuseIndirectOnRenderThread();
     Readback->bViewUsesLumenMethod = View.FinalPostProcessSettings.DynamicGlobalIlluminationMethod ==
         EDynamicGlobalIlluminationMethod::Lumen;
@@ -181,6 +239,28 @@ FScreenPassTexture FBridgeGlassCapture::CaptureHdr(FRDGBuilder& Graph, const FSc
 
 void FBridgeGlassCapture::PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneViewFamily&)
 {
+#if !UE_BUILD_SHIPPING
+    if (bTraceExposure)
+    {
+        ExposureReadbacks.RemoveAll([](const auto& Sample)
+        {
+            if (!Sample->Data.IsReady())
+            {
+                return false;
+            }
+            if (const auto* Data = static_cast<const FVector4f*>(Sample->Data.Lock(sizeof(FVector4f))))
+            {
+                // PostProcessVisualizeHDR.usf reads scale (white), scale/bias (purple) and metered luminance.
+                UE_LOG(LogMinecraftBridgeExposure, Display,
+                    TEXT("ExposureFrame at=%.6f dt=%.6f eye=(%.2f,%.2f,%.2f) min=%.6f max=%.6f exposure=%.9g metered=%.9g compensation=%.9g"),
+                    Sample->SampleAt, Sample->DeltaSeconds, Sample->Eye.X, Sample->Eye.Y, Sample->Eye.Z,
+                    Sample->MinEV, Sample->MaxEV, Data->X, Data->Z, Data->W);
+                Sample->Data.Unlock();
+            }
+            return true;
+        });
+    }
+#endif
     if (bReportSettings && !bSettingsReported)
     {
         bSettingsReported = true;
@@ -205,9 +285,19 @@ void FBridgeGlassCapture::PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneV
         for (int32 X = 0; X < Size.X; ++X)
         {
             const int32 Index = Y * Pitch + X;
-            const FLinearColor Color = Completed->Format == PF_FloatRGBA
-                ? static_cast<const FFloat16Color*>(Bytes)[Index].GetFloats()
-                : static_cast<const FLinearColor*>(Bytes)[Index];
+            FLinearColor Color;
+            switch (Completed->Format)
+            {
+                case PF_FloatR11G11B10:
+                    Color = static_cast<const FFloat3Packed*>(Bytes)[Index].ToLinearColor();
+                    break;
+                case PF_FloatRGBA:
+                    Color = static_cast<const FFloat16Color*>(Bytes)[Index].GetFloats();
+                    break;
+                default:
+                    Color = static_cast<const FLinearColor*>(Bytes)[Index];
+                    break;
+            }
             Sum += FVector(Color.R, Color.G, Color.B);
         }
     }
@@ -217,12 +307,14 @@ void FBridgeGlassCapture::PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneV
     const FString Json = FString::Printf(TEXT("{\"rgb\":[%.9g,%.9g,%.9g],\"pre_exposure\":%.9g,\"sample_width\":%d,\"sample_height\":%d,"
         "\"view_width\":%d,\"view_height\":%d,\"lumen_diffuse_indirect_allow\":%d,\"view_uses_lumen_method\":%s,"
         "\"hardware_lighting\":%s,\"virtual_shadow_maps\":%s,\"mega_lights\":%s,\"fixed_exposure\":%s,\"local_exposure_strength\":%d,"
+        "\"eye_adaptation_exposure\":%.9g,\"local_highlight_contrast_scale\":%.9g,\"local_shadow_contrast_scale\":%.9g,"
         "\"exposure_min_ev100\":%.9g,\"exposure_max_ev100\":%.9g,\"exposure_span_ev100\":%.9g,"
         "\"glass_ray_shadow_sources\":%d,\"glass_vsm_shadow_sources\":%d,\"glass_planar_grids\":%d}\n"),
         Linear.X, Linear.Y, Linear.Z, double(Completed->PreExposure), Size.X, Size.Y, Completed->ViewSize.X,
         Completed->ViewSize.Y, Completed->LumenDiffuseIndirect, BoolValue(Completed->bViewUsesLumenMethod),
         BoolValue(Completed->bHardwareLighting), BoolValue(Completed->bVirtualShadowMaps), BoolValue(Completed->bMegaLights),
-        BoolValue(Completed->bFixedExposure), Completed->LocalExposureStrength, double(Completed->ExposureMinEv100),
+        BoolValue(Completed->bFixedExposure), Completed->LocalExposureStrength, double(Completed->EyeAdaptationExposure),
+        double(Completed->LocalHighlightContrastScale), double(Completed->LocalShadowContrastScale), double(Completed->ExposureMinEv100),
         double(Completed->ExposureMaxEv100), double(Completed->ExposureMaxEv100) - double(Completed->ExposureMinEv100),
         Completed->GlassShadows.RayTraced,
         Completed->bVirtualShadowMaps ? Completed->GlassShadows.ShadowMapped : 0, Completed->PlanarGrids);

@@ -470,10 +470,11 @@ public:
         }
 
         FRDGTextureRef States[] = {Graph.RegisterExternalTexture(RippleA), Graph.RegisterExternalTexture(RippleB)};
-        // A 12.5 ms step at 4 m/s keeps both tiers below the two-dimensional CFL limit.
+        // Keep every ripple grid below the two-dimensional CFL limit (c_max = 4 m/s).
         // Even pairs leave the result in A.
         const float Seconds = FMath::Clamp(RippleFrame.DeltaSeconds, 0.0f, 0.050f);
-        const int32 Steps = 2 * FMath::Clamp(FMath::CeilToInt32(40.0f * Seconds), 1, 2);
+        const float MaxSubstep = Domain.TexelUnits <= 2 ? 0.0085f : 0.0125f;
+        const int32 Steps = 2 * FMath::Clamp(FMath::CeilToInt32(Seconds / (2.0f * MaxSubstep)), 1, 3);
         for (int32 Step = 0; Step < Steps; ++Step)
         {
             auto* Params = Graph.AllocParameters<FRippleStepCS::FParameters>();
@@ -542,8 +543,21 @@ EMaterialValueType UBridgeWaterTexture::GetMaterialType() const { return Slices 
 FBridgeRippleDomain FBridgeRippleDomain::Around(const FVector& EyeMC, int32 Tier)
 {
     FBridgeRippleDomain Domain;
-    Domain.Size = Tier >= 3 ? 512 : 256;
-    Domain.TexelUnits = Tier >= 3 ? 3 : 4;
+    if (Tier >= 4)
+    {
+        Domain.Size = 1024;
+        Domain.TexelUnits = 2;
+    }
+    else if (Tier >= 2)
+    {
+        Domain.Size = 512;
+        Domain.TexelUnits = 3;
+    }
+    else
+    {
+        Domain.Size = 256;
+        Domain.TexelUnits = 4;
+    }
     const double InvTexel = double(UnitsPerBlock) / Domain.TexelUnits;
     Domain.Origin = FIntPoint(FMath::FloorToInt32(EyeMC.X * InvTexel), FMath::FloorToInt32(EyeMC.Z * InvTexel))
         - FIntPoint(Domain.Size / 2);

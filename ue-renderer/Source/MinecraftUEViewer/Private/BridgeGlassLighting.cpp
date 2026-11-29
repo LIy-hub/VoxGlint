@@ -96,7 +96,7 @@ namespace
     }
 }
 
-bool FBridgeGlassLighting::Receive(const FIntVector& Section, BridgeWire::FReader Reader, int32 Size)
+bool FBridgeGlassLighting::Receive(const FIntVector& Section, BridgeWire::FReader Reader, int32 Size, bool bDefer)
 {
     using namespace BridgeWire;
     if (Size < SectionGlassHeaderBytes - 16)
@@ -175,6 +175,39 @@ bool FBridgeGlassLighting::Receive(const FIntVector& Section, BridgeWire::FReade
     }
     Pending.Remove(Section);
 
+    if (bDefer)
+    {
+        AwaitingMesh.Add(Section, MoveTemp(Volumes));
+    }
+    else
+    {
+        AwaitingMesh.Remove(Section);
+        Staged.Remove(Section);
+        SetSection(Section, MoveTemp(Volumes));
+    }
+    return true;
+}
+
+void FBridgeGlassLighting::BindDeferredSection(const FIntVector& Section)
+{
+    TArray<FVolume> Volumes;
+    if (AwaitingMesh.RemoveAndCopyValue(Section, Volumes))
+    {
+        Staged.Add(Section, MoveTemp(Volumes));
+    }
+}
+
+void FBridgeGlassLighting::CommitDeferredSection(const FIntVector& Section)
+{
+    TArray<FVolume> Volumes;
+    if (Staged.RemoveAndCopyValue(Section, Volumes))
+    {
+        SetSection(Section, MoveTemp(Volumes));
+    }
+}
+
+void FBridgeGlassLighting::SetSection(const FIntVector& Section, TArray<FVolume>&& Volumes)
+{
     if (Volumes.IsEmpty())
     {
         if (Sections.Remove(Section)) ++Revision;
@@ -184,12 +217,13 @@ bool FBridgeGlassLighting::Receive(const FIntVector& Section, BridgeWire::FReade
         Sections.Add(Section, MoveTemp(Volumes));
         ++Revision;
     }
-    return true;
 }
 
 void FBridgeGlassLighting::Drop(const FIntVector& Section)
 {
     Pending.Remove(Section);
+    AwaitingMesh.Remove(Section);
+    Staged.Remove(Section);
     if (Sections.Remove(Section)) ++Revision;
 }
 
@@ -204,6 +238,8 @@ void FBridgeGlassLighting::Reset()
     PackedPlanes = 0;
     Sections.Reset();
     Pending.Reset();
+    AwaitingMesh.Reset();
+    Staged.Reset();
     Nodes.Reset();
     GridOccupancy.Reset();
     VolumeTexture.Reset();
@@ -218,6 +254,17 @@ void FBridgeGlassLighting::Forget(ULocalLightComponent& Light)
         if (!Replacement->bSourceSuppressed) --PendingHandoffs;
         Release(Light, *Replacement, false);
         Replacements.Remove(&Light);
+    }
+}
+
+void FBridgeGlassLighting::UpdateLocalIntensity(ULocalLightComponent& Light) const
+{
+    if (const FReplacement* Replacement = Replacements.Find(&Light))
+    {
+        for (const FEmitterSample& Sample : Replacement->Samples)
+        {
+            Sample.Light->SetIntensity(Light.Intensity * Sample.IntensityFactor);
+        }
     }
 }
 
@@ -541,7 +588,9 @@ bool FBridgeGlassLighting::UpdateReplacement(AActor& Owner, ULightComponent& Sou
         {
             const double Side = (Sample & 1) != 0 ? 0.25 : -0.25;
             const double Up = (Sample & 2) != 0 ? 0.25 : -0.25;
-            Position += Rotation.RotateVector(FVector(0, Side * Rect->SourceWidth, Up * Rect->SourceHeight));
+            // Deferred shadow rays do not have the MegaLights end bias that clears the emitting face.
+            const double Offset = Rect->bOverrideRayEndBias ? FMath::Max(0.5, double(Rect->RayEndBias) - 0.5) : 0.5;
+            Position += Rotation.RotateVector(FVector(Offset, Side * Rect->SourceWidth, Up * Rect->SourceHeight));
         }
         const FVector3f Destination = bSun ? TowardSun : FVector3f((Position - AnchorCm) / BlockCm);
         const FVector4f Ray(Destination, bSun ? 1.f : 0.f);
@@ -616,7 +665,8 @@ bool FBridgeGlassLighting::UpdateReplacement(AActor& Owner, ULightComponent& Sou
             {
                 Light.SetCastRaytracedShadows(ShadowMode);
             }
-            Light.SetIntensity(Source.Intensity * Radiance[Channel] / float(SampleCount));
+            SampleState.IntensityFactor = Radiance[Channel] / float(SampleCount);
+            Light.SetIntensity(Source.Intensity * SampleState.IntensityFactor);
             Light.SetDiffuseScale(State->bSourceSuppressed ? (bSun ? State->DiffuseScale : Source.DiffuseScale) : 0.f);
             Light.SetSpecularScale(State->bSourceSuppressed ? (bSun ? State->SpecularScale : Source.SpecularScale) : 0.f);
             if (const auto* Local = Cast<ULocalLightComponent>(&Source))

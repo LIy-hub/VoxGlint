@@ -43,22 +43,82 @@ namespace
 
     bool ValidBlend(int32 Space, uint8 Blend)
     {
-        if (Space == DynamicWorld) return Blend <= 7;
         if (Space != DynamicParticles)
         {
-            return Blend <= BlendAlpha;
+            const uint8 Emission = (Blend >> 1) & 7u;
+            return Emission <= DynamicMaxEmission;
         }
         return (Blend & ~(ParticleBlendMask | ParticleNoDepthTest)) == 0 && (Blend & ParticleBlendMask) <= BlendAdd;
     }
 
-    uint32 MaterialKey(int32 Space, uint32 Texture, uint8 Blend)
+    enum EDynamicBaseMaterial : int32
     {
-        return (uint32(Space) << 16) | (Texture << 4) | Blend;
+        DynBaseMasked = 0,
+        DynBaseTranslucent = 1,
+        DynBaseHandMasked = 2,
+        DynBaseTextMasked = 3,
+        DynBaseHandTextMasked = 4,
+        DynBaseEndPortal = 5,
+        DynBaseAdditive = 6,
+        DynBaseUnlitMasked = 7,
+        DynBaseUnlitTranslucent = 8
+    };
+
+    uint64 MaterialKey(int32 Space, uint32 Texture, uint32 SecondaryTexture, uint8 ShaderKind, uint8 Blend)
+    {
+        return (uint64(ShaderKind) << 36) | (uint64(SecondaryTexture & 0x0fffu) << 24) |
+            (uint64(Space & 0x0fu) << 20) | (uint64(Texture & 0x0fffu) << 8) | uint64(Blend);
     }
 
-    uint32 TextureId(uint32 Key)
+    uint32 SpaceId(uint64 Key)
     {
-        return (Key & 0xffffu) >> 4;
+        return uint32((Key >> 20) & 0x0fu);
+    }
+
+    uint32 TextureId(uint64 Key)
+    {
+        return uint32((Key >> 8) & 0x0fffu);
+    }
+
+    uint32 SecondaryTextureId(uint64 Key)
+    {
+        return uint32((Key >> 24) & 0x0fffu);
+    }
+
+    uint8 ShaderKindId(uint64 Key)
+    {
+        return uint8((Key >> 36) & 0xffu);
+    }
+
+    uint8 BlendFlags(uint64 Key)
+    {
+        return uint8(Key & 0xffu);
+    }
+
+    bool UsesTexture(uint64 Key, uint32 Id)
+    {
+        return TextureId(Key) == Id || SecondaryTextureId(Key) == Id;
+    }
+
+    bool IsEndPortalShader(uint8 ShaderKind)
+    {
+        return ShaderKind == DynamicShaderEndPortal || ShaderKind == DynamicShaderEndGateway;
+    }
+
+    bool ShouldCastDynamicShadow(int32 Space, uint8 Blend, uint8 ShaderKind)
+    {
+        return ShaderKind == DynamicShaderStandard && Space != DynamicHand && Space != DynamicParticles &&
+            (Blend & BlendAlpha) == 0 && (Blend & DynamicNoShadow) == 0;
+    }
+
+    int32 DynamicSortPriority(int32 Space, uint8 Blend)
+    {
+        if (Space == DynamicParticles)
+        {
+            return (Blend & ParticleNoDepthTest) != 0 ? 1 : 0;
+        }
+        const int32 Base = Space == DynamicHand ? 10 : 0;
+        return Base + int32((Blend >> DynamicSortLayerShift) & 3u);
     }
 
     void BuildIndices(TArray<int32>& Indices, int32 Topology, int32 Count)
@@ -107,6 +167,8 @@ namespace
         TArray<FVector> Normals;
         TArray<FVector2D> UVs;
         TArray<FVector2D> Light;
+        TArray<FVector2D> Overlay;
+        TArray<FVector2D> Glint;
         TArray<FColor> Colors;
         TArray<FProcMeshTangent> Tangents;
         TArray<int32> Indices;
@@ -122,6 +184,8 @@ namespace
         Normals.Reserve(VertexCount);
         UVs.Reserve(VertexCount);
         Light.Reserve(VertexCount);
+        Overlay.Reserve(VertexCount);
+        Glint.Reserve(VertexCount);
         Colors.Reserve(VertexCount);
         Tangents.Reserve(VertexCount);
         Indices.Reserve(IndexCount);
@@ -139,6 +203,8 @@ namespace
                 Tangents.Emplace(FVector::CrossProduct(Axis, Normal).GetSafeNormal(), false);
                 UVs.Emplace(Vertex.UV);
                 Light.Emplace((Vertex.Light & 0x0f) / 15.0, (Vertex.Light >> 4) / 15.0);
+                Overlay.Emplace((Vertex.Overlay & 0x0f) / 15.0, (Vertex.Overlay >> 4) < 8 ? 1.0 : 0.0);
+                Glint.Emplace(Vertex.Glint / 255.0, 0.0);
                 Colors.Add(Vertex.Color);
             }
             for (int32 Index : Mesh.Indices)
@@ -155,11 +221,11 @@ namespace
             Existing->ProcIndexBuffer.Num() == Indices.Num() &&
             FMemory::Memcmp(Existing->ProcIndexBuffer.GetData(), Indices.GetData(), Indices.Num() * sizeof(int32)) == 0)
         {
-            Component.UpdateMeshSection(0, Positions, Normals, UVs, Light, {}, {}, Colors, Tangents);
+            Component.UpdateMeshSection(0, Positions, Normals, UVs, Light, Overlay, Glint, Colors, Tangents);
         }
         else
         {
-            Component.CreateMeshSection(0, Positions, Indices, Normals, UVs, Light, {}, {}, Colors, Tangents, false);
+            Component.CreateMeshSection(0, Positions, Indices, Normals, UVs, Light, Overlay, Glint, Colors, Tangents, false);
         }
     }
 }
@@ -183,7 +249,13 @@ void ABridgeViewer::LoadDynamicMaterials()
     static const TCHAR* Paths[] = {
         TEXT("/Game/Bridge/M_McDynamicMasked.M_McDynamicMasked"),
         TEXT("/Game/Bridge/M_McDynamicTranslucent.M_McDynamicTranslucent"),
-        TEXT("/Game/Bridge/M_McDynamicHandMasked.M_McDynamicHandMasked")
+        TEXT("/Game/Bridge/M_McDynamicHandMasked.M_McDynamicHandMasked"),
+        TEXT("/Game/Bridge/M_McDynamicTextMasked.M_McDynamicTextMasked"),
+        TEXT("/Game/Bridge/M_McDynamicHandTextMasked.M_McDynamicHandTextMasked"),
+        TEXT("/Game/Bridge/M_McEndPortal.M_McEndPortal"),
+        TEXT("/Game/Bridge/M_McDynamicAdditive.M_McDynamicAdditive"),
+        TEXT("/Game/Bridge/M_McDynamicUnlitMasked.M_McDynamicUnlitMasked"),
+        TEXT("/Game/Bridge/M_McDynamicUnlitTranslucent.M_McDynamicUnlitTranslucent")
     };
     for (const TCHAR* Path : Paths)
     {
@@ -236,7 +308,21 @@ bool ABridgeViewer::ApplyDynamicTextureRows(BridgeWire::FReader Reader, int32 Si
     const int32 TexHeight = Reader.U16();
     const int32 First = Reader.U16();
     const int32 Rows = Reader.U16();
-    if (Id < 2 || Id >= MaxDynamicTextures + 2 || Width < 1 || Width > MaxAtlasEdge ||
+    if (Id <= DynamicBlockAtlas || Id >= MaxDynamicTextures + 2)
+    {
+        return false;
+    }
+    auto& Pending = DynamicTextureUpload;
+    if (Size == DynamicTextureHeaderBytes && Width == 0 && TexHeight == 0 && First == 0 && Rows == 0)
+    {
+        if (Pending.Id != 0 && Pending.Id != Id)
+        {
+            return false;
+        }
+        Pending = {};
+        return true;
+    }
+    if (Width < 1 || Width > MaxAtlasEdge ||
         TexHeight < 1 || TexHeight > MaxAtlasEdge || Width * TexHeight > MaxDynamicTexturePixels ||
         Rows < 1 || First + Rows > TexHeight || Width * Rows * 4 > AtlasPacketBytes ||
         Size != DynamicTextureHeaderBytes + Width * Rows * 4)
@@ -246,10 +332,9 @@ bool ABridgeViewer::ApplyDynamicTextureRows(BridgeWire::FReader Reader, int32 Si
     UTexture2D* Existing = DynamicTextures.FindRef(Id);
     const int32 OldPixels = Existing ? Existing->GetSizeX() * Existing->GetSizeY() : 0;
     const int32 Pixels = Width * TexHeight;
-    auto& Pending = DynamicTextureUpload;
     if (First == 0)
     {
-        if (DynamicTexturePixels - OldPixels + Pixels > MaxDynamicScenePixels)
+        if (Pending.Id != 0 || DynamicTexturePixels - OldPixels + Pixels > MaxDynamicScenePixels)
         {
             return false;
         }
@@ -297,14 +382,98 @@ bool ABridgeViewer::ApplyDynamicTextureRows(BridgeWire::FReader Reader, int32 Si
         DynamicTexturePixels += Pixels - OldPixels;
         for (auto& Pair : DynamicMaterials)
         {
+            const uint8 Kind = ShaderKindId(Pair.Key);
             if (TextureId(Pair.Key) == Id)
             {
-                Pair.Value->SetTextureParameterValue(TEXT("DynamicTexture"), Texture);
+                Pair.Value->SetTextureParameterValue(
+                    IsEndPortalShader(Kind) ? TEXT("EndSkyTexture") : TEXT("DynamicTexture"), Texture);
+            }
+            if (SecondaryTextureId(Pair.Key) == Id && IsEndPortalShader(Kind))
+            {
+                Pair.Value->SetTextureParameterValue(TEXT("EndPortalTexture"), Texture);
             }
         }
         Pending = {};
         UE_CLOG(bTrace, LogMinecraftDynamic, Verbose, TEXT("Dynamic texture scene=%u id=%u %dx%d."),
             SceneSerial, Id, Width, TexHeight);
+    }
+    return true;
+}
+
+bool ABridgeViewer::ApplyDynamicTextureEvict(BridgeWire::FReader Reader, int32 Size)
+{
+    using namespace BridgeWire;
+    if (Size != 2 * sizeof(uint32))
+    {
+        return false;
+    }
+    if (Reader.U32() != SceneSerial || Height == 0)
+    {
+        return true;
+    }
+    const uint32 Id = Reader.U32();
+    if (Id <= DynamicBlockAtlas || Id >= MaxDynamicTextures + 2)
+    {
+        return false;
+    }
+    for (const auto& State : DynamicSpaces)
+    {
+        for (const auto& Mesh : State.Meshes)
+        {
+            // This includes the current snapshot and meshes waiting for their batch.
+            if (UsesTexture(Mesh.Value.MaterialKey, Id))
+            {
+                return false;
+            }
+        }
+    }
+    if (DynamicTextureUpload.Id == Id)
+    {
+        DynamicTextureUpload = {};
+    }
+
+    // Socket polling can accept a replacement batch and this eviction in the same tick.
+    // Remove the old components before a new texture with the same ID can be applied.
+    for (auto It = DynamicComponents.CreateIterator(); It; ++It)
+    {
+        if (UsesTexture(It.Key(), Id))
+        {
+            It.Value()->SetMaterial(0, nullptr);
+            It.Value()->DestroyComponent();
+            DynamicSpaces[SpaceId(It.Key())].Presented.Remove(It.Key());
+            It.RemoveCurrent();
+        }
+    }
+    auto& World = DynamicSpaces[DynamicWorld];
+    for (auto It = World.Rigid.CreateIterator(); It; ++It)
+    {
+        if (UsesTexture(It.Value().MaterialKey, Id))
+        {
+            if (UProceduralMeshComponent* Component = RigidDynamicComponents.FindRef(It.Key()))
+            {
+                Component->SetMaterial(0, nullptr);
+                Component->DestroyComponent();
+                RigidDynamicComponents.Remove(It.Key());
+            }
+            World.PartOrder.RemoveSingle(It.Key());
+            It.RemoveCurrent();
+        }
+    }
+    for (auto It = DynamicMaterials.CreateIterator(); It; ++It)
+    {
+        if (UsesTexture(It.Key(), Id))
+        {
+            It.Value()->ClearParameterValues();
+            It.RemoveCurrent();
+        }
+    }
+    if (UTexture2D* Texture = DynamicTextures.FindRef(Id))
+    {
+        DynamicTexturePixels -= Texture->GetSizeX() * Texture->GetSizeY();
+        Texture->ReleaseResource();
+        DynamicTextures.Remove(Id);
+        UE_CLOG(bTrace, LogMinecraftDynamic, Verbose, TEXT("Dynamic texture evicted scene=%u id=%u pixels=%d."),
+            SceneSerial, Id, DynamicTexturePixels);
     }
     return true;
 }
@@ -328,11 +497,29 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
     const uint32 Count = Reader.U32();
     if (Space >= DynamicSpaceCount || Id == 0 || Topology < 3 || Topology > 6 || !ValidBlend(Space, Blend) ||
         Count < 3 || Count > MaxDynamicPartVertices || (Topology <= 4 && Count % Topology != 0) ||
-        Size != DynamicMeshHeaderBytes + int32(Count) * DynamicVertexBytes ||
         (Texture == DynamicBlockAtlas && !TerrainAtlases[int32(ETerrainAtlas::Albedo)].IsComplete()) ||
         (Texture > DynamicBlockAtlas && !DynamicTextures.Contains(Texture)))
     {
         return false;
+    }
+    const int32 BaseSize = DynamicMeshHeaderBytes + int32(Count) * DynamicVertexBytes;
+    const bool bHasSpecialExt = Size == BaseSize + DynamicMeshSpecialExtBytes;
+    if (Size != BaseSize && !bHasSpecialExt)
+    {
+        return false;
+    }
+    uint8 ShaderKind = DynamicShaderStandard;
+    uint32 SecondaryTexture = DynamicWhite;
+    if (bHasSpecialExt)
+    {
+        ShaderKind = Reader.Byte();
+        SecondaryTexture = Reader.U32();
+        if (Space == DynamicParticles || ShaderKind > DynamicShaderMax ||
+            (SecondaryTexture == DynamicBlockAtlas && !TerrainAtlases[int32(ETerrainAtlas::Albedo)].IsComplete()) ||
+            (SecondaryTexture > DynamicBlockAtlas && !DynamicTextures.Contains(SecondaryTexture)))
+        {
+            return false;
+        }
     }
     auto& State = DynamicSpaces[Space];
     if (State.Meshes.Contains(Id) || State.Meshes.Num() >= 2 * MaxDynamicInstances ||
@@ -341,7 +528,7 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
         return false;
     }
     BridgeDynamic::FMesh Mesh;
-    Mesh.MaterialKey = MaterialKey(Space, Texture, Blend);
+    Mesh.MaterialKey = MaterialKey(Space, Texture, SecondaryTexture, ShaderKind, Blend);
     Mesh.Vertices.Reserve(Count);
     const float PositionLimit = Space == DynamicParticles ? MaxParticleLocalPosition : 128.0f;
     for (uint32 I = 0; I < Count; ++I)
@@ -359,6 +546,8 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
         const int8 Ny = int8(Reader.Byte());
         const int8 Nz = int8(Reader.Byte());
         const uint8 Light = Reader.Byte();
+        const uint8 Overlay = Reader.Byte();
+        const uint8 Glint = Reader.Byte();
         if (!Within(X, PositionLimit) || !Within(Y, PositionLimit) || !Within(Z, PositionLimit) ||
             !Within(U, 1024) || !Within(V, 1024))
         {
@@ -367,7 +556,7 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
         const FVector Normal = ToDynamicSpace(Space, Nx, Ny, Nz).GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
         const FVector3f Position(ToDynamicSpace(Space, X, Y, Z) * BlockSize);
         Mesh.Bounds += Position;
-        Mesh.Vertices.Add({Position, FVector3f(Normal), FVector2f(U, V), FColor(R, G, B, A), Light});
+        Mesh.Vertices.Add({Position, FVector3f(Normal), FVector2f(U, V), FColor(R, G, B, A), Light, Overlay, Glint});
     }
     BuildIndices(Mesh.Indices, Topology, Count);
     State.Meshes.Add(Id, MoveTemp(Mesh));
@@ -454,18 +643,53 @@ bool ABridgeViewer::ApplyInstanceBatch(BridgeWire::FReader Reader, int32 Size)
     return true;
 }
 
-UMaterialInstanceDynamic* ABridgeViewer::GetDynamicMaterial(uint32 Key)
+UMaterialInstanceDynamic* ABridgeViewer::GetDynamicMaterial(uint64 Key)
 {
     if (UMaterialInstanceDynamic* Existing = DynamicMaterials.FindRef(Key))
     {
         return Existing;
     }
     using namespace BridgeWire;
-    const uint32 Space = Key >> 16;
-    const uint32 Blend = Key & (Space == DynamicWorld ? 1u : ParticleBlendMask);
-    const bool bOverlay = (Key & ParticleNoDepthTest) != 0;
+    const uint32 Space = SpaceId(Key);
+    const uint8 RawBlend = BlendFlags(Key);
+    const uint8 ShaderKind = ShaderKindId(Key);
+    const uint32 Blend = Space == DynamicParticles ? (RawBlend & ParticleBlendMask) : (RawBlend & BlendAlpha);
+    const bool bOverlay = Space == DynamicParticles && (RawBlend & ParticleNoDepthTest) != 0;
     const int32 ParticleMode = Blend == BlendAdd ? BlendAddAlpha : Blend;
-    const int32 DynamicMode = Blend == BlendAlpha ? 1 : Space == DynamicHand ? 2 : 0;
+    int32 DynamicMode = Blend == BlendAlpha ? DynBaseTranslucent : (Space == DynamicHand ? DynBaseHandMasked : DynBaseMasked);
+    if (Space != DynamicParticles)
+    {
+        if (IsEndPortalShader(ShaderKind))
+        {
+            if (DynamicMaterialBases.IsValidIndex(DynBaseEndPortal) && DynamicMaterialBases[DynBaseEndPortal])
+            {
+                DynamicMode = DynBaseEndPortal;
+            }
+        }
+        else if (ShaderKind == DynamicShaderAdditive)
+        {
+            if (DynamicMaterialBases.IsValidIndex(DynBaseAdditive) && DynamicMaterialBases[DynBaseAdditive])
+            {
+                DynamicMode = DynBaseAdditive;
+            }
+        }
+        else if (ShaderKind == DynamicShaderUnlit)
+        {
+            const int32 Preferred = Blend == BlendAlpha ? DynBaseUnlitTranslucent : DynBaseUnlitMasked;
+            if (DynamicMaterialBases.IsValidIndex(Preferred) && DynamicMaterialBases[Preferred])
+            {
+                DynamicMode = Preferred;
+            }
+        }
+        else if (Blend == BlendMasked && (RawBlend & DynamicTextSurface) != 0)
+        {
+            const int32 Preferred = Space == DynamicHand ? DynBaseHandTextMasked : DynBaseTextMasked;
+            if (DynamicMaterialBases.IsValidIndex(Preferred) && DynamicMaterialBases[Preferred])
+            {
+                DynamicMode = Preferred;
+            }
+        }
+    }
     UMaterialInterface* MaterialBase = Space == DynamicParticles
         ? ParticleMaterialBases[ParticleMode + (bOverlay ? 4 : 0)] : DynamicMaterialBases[DynamicMode];
     if (!MaterialBase)
@@ -473,20 +697,50 @@ UMaterialInstanceDynamic* ABridgeViewer::GetDynamicMaterial(uint32 Key)
         return nullptr;
     }
     auto* Material = UMaterialInstanceDynamic::Create(MaterialBase, this);
-    ApplyLightFallback(*Material, Space == DynamicParticles);
-    if (Space == DynamicWorld) Material->SetScalarParameterValue(TEXT("BlockEmissionMode"), float((Key >> 1) & 3u));
+    auto ResolveTexture = [this](uint32 Id) -> UTexture2D*
+    {
+        if (Id == BridgeWire::DynamicWhite)
+        {
+            return nullptr;
+        }
+        return Id == BridgeWire::DynamicBlockAtlas
+            ? TerrainAtlases[int32(BridgeWire::ETerrainAtlas::Albedo)].Texture.Get()
+            : DynamicTextures.FindRef(Id).Get();
+    };
+    const uint32 Id = TextureId(Key);
+    const uint32 SecondaryId = SecondaryTextureId(Key);
+    if (IsEndPortalShader(ShaderKind) && DynamicMode == DynBaseEndPortal)
+    {
+        if (UTexture2D* SkyTex = ResolveTexture(Id))
+        {
+            Material->SetTextureParameterValue(TEXT("EndSkyTexture"), SkyTex);
+        }
+        if (UTexture2D* PortalTex = ResolveTexture(SecondaryId))
+        {
+            Material->SetTextureParameterValue(TEXT("EndPortalTexture"), PortalTex);
+        }
+        Material->SetScalarParameterValue(TEXT("PortalLayers"),
+            ShaderKind == DynamicShaderEndGateway ? 16.0f : 15.0f);
+        Material->SetScalarParameterValue(TEXT("PortalTime"), WeatherSim.Clock);
+        DynamicMaterials.Add(Key, Material);
+        return Material;
+    }
+    if (ShaderKind == DynamicShaderStandard)
+    {
+        ApplyLightFallback(*Material, Space == DynamicParticles);
+        if (Space != DynamicParticles)
+        {
+            Material->SetScalarParameterValue(TEXT("BlockEmissionMode"), float((RawBlend >> 1) & 7u));
+        }
+    }
     if (Space == DynamicParticles && Blend == BlendAdd)
     {
         Material->SetScalarParameterValue(TEXT("AdditiveUsesAlpha"), 0.0f);
     }
-    const uint32 Id = TextureId(Key);
-    if (Id != BridgeWire::DynamicWhite)
+    if (UTexture2D* Texture = ResolveTexture(Id))
     {
-        const bool bBlockAtlas = Id == BridgeWire::DynamicBlockAtlas;
-        UTexture2D* Texture = bBlockAtlas
-            ? TerrainAtlases[int32(BridgeWire::ETerrainAtlas::Albedo)].Texture.Get() : DynamicTextures.FindRef(Id).Get();
         Material->SetTextureParameterValue(TEXT("DynamicTexture"), Texture);
-        if (bBlockAtlas)
+        if (Id == BridgeWire::DynamicBlockAtlas)
         {
             Material->SetScalarParameterValue(TEXT("PointSampleBlockAtlas"), 1.0f);
         }
@@ -499,7 +753,10 @@ void ABridgeViewer::UpdateDynamicLighting()
 {
     for (const auto& Pair : DynamicMaterials)
     {
-        ApplyLightFallback(*Pair.Value, (Pair.Key >> 16) == BridgeWire::DynamicParticles);
+        if (ShaderKindId(Pair.Key) == BridgeWire::DynamicShaderStandard)
+        {
+            ApplyLightFallback(*Pair.Value, SpaceId(Pair.Key) == BridgeWire::DynamicParticles);
+        }
     }
 }
 
@@ -511,6 +768,13 @@ void ABridgeViewer::PresentDynamicMeshes()
     if (!Camera || CameraFrames == 0)
     {
         return;
+    }
+    for (const auto& Pair : DynamicMaterials)
+    {
+        if (IsEndPortalShader(ShaderKindId(Pair.Key)))
+        {
+            Pair.Value->SetScalarParameterValue(TEXT("PortalTime"), WeatherSim.Clock);
+        }
     }
     const double Now = FPlatformTime::Seconds();
     const bool bHardware = BridgeQuality::HardwareLighting();
@@ -532,14 +796,14 @@ void ABridgeViewer::PresentDynamicMeshes()
         {
             HandVerticalFov = State.Pending->VerticalFov;
         }
-        TMap<uint32, TArray<FInstance>> Draws;
+        TMap<uint64, TArray<FInstance>> Draws;
         TSet<uint32> ReferencedRigid;
         State.PartOrder.Reset();
         const double Interval = State.Pending->ReceivedAt - State.LastBatchAt;
         State.LastBatchAt = State.Pending->ReceivedAt;
         for (const FInstance& Instance : State.Pending->Instances)
         {
-            const uint32 Key = State.Meshes.FindChecked(Instance.Mesh).MaterialKey;
+            const uint64 Key = State.Meshes.FindChecked(Instance.Mesh).MaterialKey;
             if (Instance.PartId == 0)
             {
                 Draws.FindOrAdd(Key).Add(Instance);
@@ -548,6 +812,10 @@ void ABridgeViewer::PresentDynamicMeshes()
             const uint32 Part = Instance.PartId;
             UProceduralMeshComponent* Component = RigidDynamicComponents.FindRef(Part);
             const bool bNew = !Component;
+            const uint8 RawBlend = BlendFlags(Key);
+            const uint8 ShaderKind = ShaderKindId(Key);
+            const bool bCastShadow = ShouldCastDynamicShadow(Space, RawBlend, ShaderKind);
+            const int32 SortPriority = DynamicSortPriority(Space, RawBlend);
             if (bNew)
             {
                 UMaterialInstanceDynamic* Material = GetDynamicMaterial(Key);
@@ -558,19 +826,32 @@ void ABridgeViewer::PresentDynamicMeshes()
                 Component = NewObject<UProceduralMeshComponent>(this);
                 Component->SetupAttachment(GetRootComponent());
                 Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-                Component->SetCastShadow((Key & 1u) == 0);
+                Component->SetCastShadow(bCastShadow);
+                Component->bCastContactShadow = bCastShadow;
                 Component->SetVisibleInRayTracing(false);
+                if (ShaderKind != DynamicShaderStandard)
+                {
+                    Component->SetReceivesDecals(false);
+                }
+                if (SortPriority != 0)
+                {
+                    Component->SetTranslucentSortPriority(SortPriority);
+                }
                 Component->SetMaterial(0, Material);
                 RigidDynamicComponents.Add(Part, Component);
             }
             ReferencedRigid.Add(Part);
             State.PartOrder.Add(Part);
             FRigidMotion* Existing = State.Rigid.Find(Part);
-            if (!Existing || Existing->To.Mesh != Instance.Mesh)
+            if (!Existing || Existing->To.Mesh != Instance.Mesh || Existing->MaterialKey != Key)
             {
                 // Upload one part in local coordinates. A transform-only snapshot never touches its vertices.
                 const FInstance Local{Instance.Mesh, Part, FVector::ZeroVector, FQuat::Identity, 1.0f};
                 UpdateComponent(*Component, State, {Local}, FVector::ZeroVector, false);
+                Component->SetCastShadow(bCastShadow);
+                Component->bCastContactShadow = bCastShadow;
+                Component->SetReceivesDecals(ShaderKind == DynamicShaderStandard);
+                Component->SetTranslucentSortPriority(SortPriority);
                 Component->SetMaterial(0, GetDynamicMaterial(Key));
                 ++RigidUploads;
             }
@@ -582,7 +863,7 @@ void ABridgeViewer::PresentDynamicMeshes()
             const bool bWasRayTracing = Existing && Existing->bRayTracing;
             const FInstance From = bContinuous ? Existing->Sample(Now) : Instance;
             const double Duration = bContinuous ? FMath::Clamp(Interval, 1.0 / 120.0, 1.0 / 15.0) : 0.0;
-            State.Rigid.Add(Part, {From, Instance, Now, Duration, bWasRayTracing});
+            State.Rigid.Add(Part, {From, Instance, Now, Duration, bWasRayTracing, Key});
             if (bNew)
             {
                 Component->SetRelativeTransform(FTransform(Instance.Rotation, Instance.Position, FVector(Instance.Scale)));
@@ -627,27 +908,30 @@ void ABridgeViewer::PresentDynamicMeshes()
                 {
                     continue;
                 }
+                const uint8 DrawBlend = BlendFlags(Draw.Key);
+                const uint8 DrawShader = ShaderKindId(Draw.Key);
+                const bool bCastShadow = ShouldCastDynamicShadow(Space, DrawBlend, DrawShader);
+                const int32 SortPriority = DynamicSortPriority(Space, DrawBlend);
                 Component = NewObject<UProceduralMeshComponent>(this);
                 USceneComponent* Parent = bHand ? Camera->GetCameraComponent() : GetRootComponent();
                 Component->SetupAttachment(bLocalPlayer ? LocalPlayerRoot.Get() : Parent);
                 Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-                Component->SetCastShadow(!bHand && !bParticles && (Draw.Key & 1u) == 0);
-                Component->bCastContactShadow = !bHand && !bParticles;
+                Component->SetCastShadow(bCastShadow);
+                Component->bCastContactShadow = bCastShadow;
                 Component->SetVisibleInRayTracing(false);
                 Component->SetMaterial(0, Material);
-                if (bParticles)
+                if (bParticles || DrawShader != DynamicShaderStandard)
                 {
                     Component->SetReceivesDecals(false);
-                    if ((Draw.Key & ParticleNoDepthTest) != 0)
-                    {
-                        Component->SetTranslucentSortPriority(1);
-                    }
+                }
+                if (SortPriority != 0)
+                {
+                    Component->SetTranslucentSortPriority(SortPriority);
                 }
                 if (bHand)
                 {
                     Component->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
                     Component->SetBoundsScale(3.0f);
-                    Component->SetTranslucentSortPriority(10);
                     Component->SetVisibility(bFirstPerson);
                 }
                 if (bLocalPlayer)

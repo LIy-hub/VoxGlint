@@ -1,21 +1,29 @@
-# VoxGlint 桥接协议 v28
+# VoxGlint 0.30.0 桥接协议 v30
 
 一个 Fabric 会话与 UE 建立一条双向 TCP 连接。开发模式默认监听 `127.0.0.1:39182`，自动启动由 UE 监听系统分配的回环端口并向 Fabric 原子写回 `pid version port` 启动记录。TCP 负责握手、输入、窗口、HUD 引用、图集、动态对象、环境和有序世界操作。网格与区段光源正文，以及 MC 权威相机，位于 Fabric 创建的 Windows 会话共享内存。
 
 TCP 消息由大端 `u32` 长度、`u8` 类型及消息体组成。长度包含类型字节，上限为 1 MiB。除特别注明的共享内存布局，消息整数和 IEEE 754 浮点数使用大端。
 
+## 启动与窗口交接
+
+VoxGlint 0.30.0 的 Fabric 与 Windows Shipping 渲染器使用协议 30。托管启动先核对启动记录中的进程 ID 和协议版本，再连接回环端口。开发模式经 TCP Reset 核对协议版本。错配的 UE 返回带原会话 nonce 的 Reset，写完诊断后关闭发送端，并放弃该会话。匹配的 UE 映射共享内存后才回送成功 Reset。客户端显示两端版本，渲染器加载时 Minecraft 保持其原生窗口可见。
+
+单窗口的第一帧由 CPU HUD 传入。当 UE 已绘制该帧、RHI 栅栏已完成、UE 窗口可见且可用时，Minecraft 转移焦点并隐藏原生窗口。改动 UE 视口尺寸或切换无边框全屏后，HUD 和相机使用新视口代次。隐藏的原生窗口可报告 0×0，Minecraft 使用 UE 报告的有效尺寸调整离屏渲染目标。
+
+UE 正常关闭时发送 Close，由 Minecraft 保存并退出。生产托管会话意外断连时，Minecraft 结束该渲染会话，释放远端按键和鼠标状态，在后续帧恢复原生窗口及原生全屏偏好，并保留当前游戏会话。开发模式的手动渲染器仍可在断连后重连。
+
 ## Fabric → UE
 
 | 类型 | 消息体 |
 | --- | --- |
-| 1 · Reset | `u32 0x4D435545`、`u32 28`、`u64 sessionNonce`。Fabric 随后发送 ControlShm。UE 映射两块共享内存并校验会话后，回送相同的 Reset。版本不匹配时 UE 回报自己的版本并关闭连接。 |
+| 1 · Reset | `u32 0x4D435545`、`u32 30`、`u64 sessionNonce`。Fabric 随后发送 ControlShm。UE 映射两块共享内存并校验会话后，回送相同的 Reset。版本不匹配时 UE 回报自己的版本并关闭连接。 |
 | SectionMesh 正文 | `i32 sectionX, sectionY, sectionZ`、六个 `u32 vertexCount`，后接按桶顺序排列的四边形。每面由 `u8 face` 和四个顶点组成，共 101 字节。每个顶点为区段本地 `f32 x, y, z`、图集 `f32 u, v`、`u8 r, g, b, a`、`u8 packedLight`。几何之后追加水面及岸线记录。整条消息原子替换该区段，六桶全空并且两种记录计数为零时移除网格。 |
 | 3 · DropChunk | 一个或多个 `i32 chunkX, chunkZ` 坐标对。移除对应整列区段的网格、光源和滤光体。 |
-| Camera 快照 | 权威相机槽中的前 89 字节。`u32 worldSerial`、`f64 x, y, z`、`f32 forwardX, forwardY, forwardZ`、`f32 upX, upY, upZ`、`f32 verticalFovDegrees, aspectRatio`、`u32 appliedLookSerial`、`u8 playerView`、`f64 playerX, playerY, playerZ`，共 89 字节。随后为 `u32 appliedLookCapture`、`u8 playerMovementFlags`（偏移 93）及 2 字节填零。相机确认 MC 已消费的最近一次相对鼠标移动序号及所属捕获，新世界清为 0。`playerView` 为 0 时隐藏本地玩家与手部，脚下坐标为零。为 1 时显示第一人称手部并让世界模型投影。为 2 时直接绘制世界模型。脚下坐标与相机取自同一帧。`playerMovementFlags` 位 0 表示移动状态已知，位 1 表示 Minecraft 报告该玩家双脚接地，且当前没有飞行、滑翔、旁观、乘骑或入水。旧帧将该字节写作 0，即移动状态未知。 |
+| Camera 快照 | 权威相机槽中的前 89 字节为 `u32 worldSerial`、`f64 x, y, z`、`f32 forwardX, forwardY, forwardZ`、`f32 upX, upY, upZ`、`f32 verticalFovDegrees, aspectRatio`、`u32 appliedLookSerial`、`u8 playerView`、`f64 playerX, playerY, playerZ`。随后为 `u32 appliedLookCapture`、`u8 playerMovementFlags`（偏移 93）、2 字节填零、`u32 viewportGeneration`（偏移 96）及 4 字节填零。相机确认 MC 已消费的最近一次相对鼠标移动序号及所属捕获，新世界清为 0。`playerView` 为 0 时隐藏本地玩家与手部，脚下坐标为零。为 1 时显示第一人称手部并让世界模型投影。为 2 时直接绘制世界模型。脚下坐标与相机取自同一帧。`playerMovementFlags` 位 0 表示移动状态已知，位 1 表示 Minecraft 报告该玩家双脚接地，且当前没有飞行、滑翔、旁观、乘骑或入水。旧帧将该字节写作 0，即移动状态未知。 |
 | 6 · AtlasRows | `u16 mipIndex, mipCount, width, height, firstRow, rowCount`、连续的 BGRA8 Albedo 行。RGB 使用 sRGB，A 为覆盖率。最长边 8192 像素，每条消息的像素数据最多 256 KiB。宽高指当前 mip 层。 |
 | 9 · InputAvailability | `u8 mode`。0 表示输入不可用，1 表示游戏内键盘和相对鼠标，2 表示界面键盘和绝对鼠标，3 表示界面内启用系统输入法，4 表示仅键盘，由 Minecraft 按当前遮罩或界面决定哪些键生效。 |
-| 10 · UI | `u128 mappingGuid`、`u16 width, height`、`u8 slot`、`u8 opaque`、`u32 readbackMicros`。值 `opaque=1` 表示画面覆盖视口，`0` 表示透明界面层。像素从 Windows 共享内存读取。 |
-| 11 · World | `u32 worldSerial`、`i32 minY, height`。进入或重载世界时更换地形、图集、动态网格、光源、环境与相机的代次。`height=0` 表示退出桥接世界。 |
+| 10 · UI | `u128 mappingGuid`、`u16 width, height`、`u8 slot`、`u8 opaque`、`u32 readbackMicros`、`u32 viewportGeneration`，共 30 字节。值 `opaque=1` 表示画面覆盖视口，`0` 表示透明界面层。像素从 Windows 共享内存读取。 |
+| 11 · World | `u32 worldSerial`、`i32 minY, height`，可附带世界种子和本地存档信息。进入或重载世界时更换地形、图集、动态网格、光源、环境与相机的代次。`height=0` 表示退出桥接世界。 |
 | 12 · Window | `i32 clientX, clientY`、`u16 width, height`、`u8 singleWindow`。报告 MC 的初始客户区几何和是否进入单窗口模式。 |
 | 13 · Close | 无消息体。单窗口正常退出时通知另一端。 |
 | 14 · WindowMode | `u8 fullscreen`。单窗口下在 Window 之后同步初始模式及后续变更。0 表示窗口模式，1 表示 UE 无边框全屏。 |
@@ -24,13 +32,13 @@ TCP 消息由大端 `u32` 长度、`u8` 类型及消息体组成。长度包含�
 | 17 · CrackAtlas | `u32 worldSerial` 后接 10 张 16 × 16 的 BGRA8 裂纹纹理。按阶段 0–9 排列，每张图从顶行开始。每个世界或资源代次传一次，先于 CrackUpdate。 |
 | 18 · CrackUpdate | `u32 worldSerial`、`i32 sourceId, blockX, blockY, blockZ`、`u8 stage`。阶段 255 清除同一来源在该坐标的裂纹，此时消息结束。阶段 0–9 还包含 `u32 vertexCount` 和 `vertexCount` 个 `f32 localX, localY, localZ, u, v`。每四个顶点一面，最多 8192 个顶点。位置相对方块，纹理坐标允许重复。更新替换该坐标的裂纹。 |
 | 21 · ControlShm | `u128 controlGuid, terrainGuid`。命名格式为大写 `{GUID}`。两块映射与本次 TCP 会话绑定。 |
-| 23 · GpuUi | `u128 mappingGuid`、`u16 width, height`、`u32 adapterLuidLow`、`i32 adapterLuidHigh`、`u32 adapterNodeMask`、`u8 backend`。单窗口下请求同一 GPU 上的 HUD 纹理。0 表示 OpenGL，1 表示 Vulkan。每次尺寸变化使用新的映射。 |
-| 24 · EnvironmentState | 52 字节。`u32 worldSerial`、`u8 dimension, medium, moonPhase, flags`、`f32 sunAngle, globalRain, thunder, localRain, localSnow, skyFlash`、`u32 skyRgb`（`0x00RRGGBB`）、`f32 fogR, fogG, fogB`、`f32 gameTimeSec`。`dimension` 的 0–3 分别为主世界型、下界、末地型、其他；`medium` 的 0–2 分别为空气或其他介质、水下、岩浆内；`moonPhase` 为 0–7。`sunAngle` 为弧度 `[0, 2π)`，0 为正午天顶。`globalRain` 与 `thunder` 为世界级降水与雷暴强度（进入沙漠不归零）；`localRain` 与 `localSnow` 按相机群系降水类型给出；`skyFlash` 为雷暴天空闪光强度；`gameTimeSec` 为连续游戏时间秒数（暂停时冻结）。 |
-| SectionLights 正文 | `u32 worldSerial`、`i32 sectionX, sectionY, sectionZ`、`u16 count`，后接 `count` 条 `u16 localPos`、`u8 r, g, b, level, flags`。`localPos = x \| (y << 4) \| (z << 8)`，各轴取区段内的 0–15。每区段最多 4096 条，每位置一条。flags 的第 0–5 位依次表示下、上、北、南、西、东六个暴露面，沿暴露面外移时须设置第 6 位，低六位至少设置一位。支持遮盖光源的 UE 允许在仅一个暴露面时设置第 7 位，表示该面外侧 0.20 格内有非透明方块的碰撞形状，UE 改用贴面的矩形光源。flags 为 0 的光源沿用格内位置。RGB 为 sRGB，优先汇总方块模型面的贴图自发光，缺少有效颜色时使用预设。`level` 为发光方块状态的 1–15 级光照，也是按每格衰减一级估算的名义半径。`count=0` 清空该区段的光源。 |
+| 23 · GpuUi | `u128 mappingGuid`、`u16 width, height`、`u32 adapterLuidLow`、`i32 adapterLuidHigh`、`u32 adapterNodeMask`、`u8 backend`、`u32 viewportGeneration`，共 37 字节。单窗口交接后请求同一 GPU 上的 HUD 纹理。0 表示 OpenGL，1 表示 Vulkan。每个尺寸代次使用新的映射。 |
+| 24 · EnvironmentState | 72 字节。`u32 worldSerial`、`u8 dimension, medium, moonPhase, flags`、`f32 sunAngle, globalRain, thunder, localRain, localSnow, skyFlash`、`u32 skyRgb`（`0x00RRGGBB`）、`f32 fogR, fogG, fogB, gameTimeSec`、`f32 nightVision, blindness, darkness, bossFog`、`u8 heldLightLevel, heldLightSide`、`u16 heldLightKelvin`。`dimension` 的 0–3 对应主世界型、下界、末地型、其他。`medium` 的 0–3 对应空气或其他介质、水下、岩浆内、细雪内。`moonPhase` 为 0–7。`flags` 的第 4 位表示已知相机处原始天空光，第 5 位表示其为零。`sunAngle` 单位为弧度 `[0, 2π)`，0 为正午。`gameTimeSec` 为连续游戏时间秒数，暂停时冻结。 |
+| SectionLights 正文 | `u32 worldSerial`、`i32 sectionX, sectionY, sectionZ`、`u16 count`，后接 `count` 条 `u16 localPos`、`u8 r, g, b, level, flags`。`localPos = x \| (y << 4) \| (z << 8)`，各轴取区段内的 0–15。每区段最多 4096 条，每位置一条。flags 的第 0–5 位依次表示下、上、北、南、西、东六个暴露面，第 6 位标记面光源，低六位至少设置一位。仅有一个暴露面时可设置第 7 位，表示该面外侧 0.20 格内有非透明方块的碰撞形状。每个暴露面由一个贴面的矩形光源表示。flags 为 0 的光源沿用格内位置。RGB 为 sRGB，优先汇总方块模型面的贴图自发光，缺少有效颜色时使用预设。`level` 为发光方块状态的 1–15 级光照，也是按每格衰减一级估算的名义半径。`count=0` 清空该区段的光源。 |
 | 27 · NormalAtlasRows | 头部及 BGRA8 行布局同 `AtlasRows`。RGB 为线性 UNORM 切线空间 XYZ，按 `[-1,1]` 编码到 `[0,255]`，Y 向下；A 通道编码线性表面孔隙度 Porosity（`0..255`，来自 LabPBR `_s` 蓝通道 `0..64` 或原版材质表默认值），用于雨天吸水变暗与湿润响应。 |
 | 28 · PbrAtlasRows | 头部及 BGRA8 行布局同 `AtlasRows`。解码后的线性 RGBA 分别存线性粗糙度、金属度、发光、材质 AO。 |
-| 29 · DynamicTextureRows | `u32 worldSerial, textureId`、`u16 width, height, firstRow, rowCount`、BGRA8 行（RGB 为 sRGB）。从第 0 行连续上传，末行到达后替换该 ID 的纹理。纹理 ID 2–513 按场景分配，0 为白色，1 为已传输的方块 Albedo 图集。 |
-| 30 · DynamicMesh | `u32 worldSerial`、`u8 space`、`u32 meshId, textureId`、`u8 blend, topology`、`u32 vertexCount`，每顶点 28 字节。网格由一个材质的一个图元流组成。网格 ID 非零，在场景与空间内唯一。详见下文。 |
+| 29 · DynamicTextureRows | `u32 worldSerial, textureId`、`u16 width, height, firstRow, rowCount`、BGRA8 行（RGB 为 sRGB）。从第 0 行连续上传，末行到达后替换该 ID 的纹理。宽、高、起始行和行数全为零的 16 字节正文取消该场景及 ID 的在途行上传，保留已提交的纹理。纹理 ID 2–513 按场景分配，0 为白色，1 为已传输的方块 Albedo 图集。 |
+| 30 · DynamicMesh | `u32 worldSerial`、`u8 space`、`u32 meshId, textureId`、`u8 blend, topology`、`u32 vertexCount`，每顶点 30 字节。网格由一个材质的一个图元流组成。网格 ID 非零，在场景与空间内唯一。详见下文。 |
 | 31 · InstanceBatch | `u32 worldSerial`、`u8 space`、`f32 handVerticalFovDegrees`、`u16 count`。每实例为 `u32 meshId, rigidPart`、`f64 x, y, z`、`f32 qx, qy, qz, qw, scale`，共 52 字节。`rigidPart=0` 表示普通快照，低 31 位保存当前场景内的稳定对象和部件标识。稳定部件在快照间插值根位置和旋转，第 31 位为 1 的部件同时提交最新烘焙形变。只有 `space=0` 支持非零部件 ID。位置单位为格，旋转为单位四元数，缩放为正的统一倍率。批次替换所选空间的完整快照，数量为 0 时清除。 |
 | 32 · AtlasPatch | `u32 worldSerial, textureId`、`u16 regionCount`。每个区域为 `u16 mipIndex, x, y, width, height` 后接紧密排列的 BGRA8 像素。宽高与坐标按当前 mip 的像素计，原点在左上。`textureId=1` 更新方块 Albedo 图集，2–513 可更新已上传的动态图集第 0 层。每条消息含 1–256 个区域，消息体最多 256 KiB。 |
 | 33 · AtlasReference | `u32 worldSerial`、32 字节资源指纹、20 字节像素校验和。申请读取实例缓存或复用 UE 中已上传的同一套图集。 |
@@ -38,24 +46,39 @@ TCP 消息由大端 `u32` 长度、`u8` 类型及消息体组成。长度包含�
 | 35 · ChunkPrecipitation | 524 字节。`u32 worldSerial`、`i32 chunkX, chunkZ` 后接 `256` 个 `u16`（按 `lz * 16 + lx` 排列）。每格低 11 位编码 `MOTION_BLOCKING` 顶面相对 `minY` 高度（`0..2047`），位 12–13 编码该列在顶面位置的 Minecraft 降水类型（`0=NONE, 1=RAIN, 2=SNOW`），位 14 为有效位。位 11 和 15 分别为可选群系氛围档的低位和高位（`0=普通, 1=干燥, 2=寒冷, 3=潮湿`）。区块加载、方块变更、群系更新时增量同步，随 `DropChunk` 清理。 |
 | 36 · LightningStrike | 40 字节。`u32 worldSerial, entityId`、`f64 x, y, z`、`u32 seed`、`f32 remainingSeconds`。同步 Minecraft 客户端收到的 `LightningBolt` 实体，坐标为原版世界坐标。`seed` 由客户端闪电种子折叠为 32 位，`remainingSeconds` 根据实体剩余生命和闪光次数估算。实体种子变化时重发，走高优先级控制流。 |
 | 37 · ChunkWaterGrid | 每列代表性最高水面及其深度、暴露和障碍标志。见下文。 |
-| 38 · TerrainShm | `u32 worldSerial`、`u64 token`、`u32 offset, meshBytes, lightBytes`、`u8 priority`，共 25 字节。偏移相对地形映射首字节。 `priority=1` 表示玩家附近的编辑或光照变更。共享内存在该偏移依次存放 SectionMesh 和 SectionLights 正文。 |
+| 38 · TerrainShm | `u32 worldSerial`、`u64 token`、`u32 offset, meshBytes, lightBytes`、`u8 priority`，共 25 字节。偏移相对地形映射首字节。 `priority=1` 表示玩家附近的编辑或光照变更。共享内存在该偏移依次存放 SectionMesh 和 SectionLights 正文。编辑批次成员追加 `u64 batchId`，共 33 字节。 |
 | 39 · ChunkWaterBubbles | P2 可选。更新指定区块的气泡柱，计数为 0 时清除。格式及握手见下文。 |
 | 40 · SectionGlass | 可选。原子替换指定区段的滤光材质和形状盒。分片格式及握手见下文。 |
+| 41 · DynamicTextureEvict | `u32 worldSerial, textureId`，共 8 字节。释放指定的动态纹理及该 ID 的在途上传。发送方先释放所有动态空间对该 ID 的网格引用，之后才可重新分配这个 ID。淘汰、纹理行和动态图集补丁共用同一有序队列。 |
+| 42 · BeaconBeam | 可选。`u32 worldSerial`、`i32 x, y, z`、`u16 count`。每段为 `u16 height`、`u32 rgb`，颜色格式为 `0x00RRGGBB`。坐标是信标方块位置，单位为格。从信标底部向上按顺序累加段高。计数为 0 时删除。 |
+| 43 · TerrainEditBatch | 可选。`u32 worldSerial`、`u64 batchId`、`u16 columnCount`，后跟每列 `i32 chunkX, chunkZ`、`u64 sectionMask`。需在它的区段描述符之前发送。 |
+| 44 · ClipmapSettings | 可选。8 字节。依次为 `u8 flags`、`u16 radius`、`u8 loadBudget, quality`、`u16 customDensityPercent`、`u8 customMaxVoxelSize`。 |
 
 ### 天气数据
 
-- `EnvironmentState` 的降水、雷暴强度和天空闪光取自 Minecraft 客户端世界状态。`flags` 位 0 为天气判定已知，置位时位 1–3 分别给出原版 `Level.canHaveWeather()`、`Level.isRaining()` 和 `Level.isThundering()` 的结果。旧包这些位为零，表示判定未知。原版天气能力取决于天空光、维度顶盖和末地维度标识。保留 `globalRain` 和 `thunder` 的视觉过渡强度，原版玩法判定使用整刻状态，其中 `isRaining()` 阈值为 `>0.2`，`isThundering()` 为 `>0.9`。
+- `EnvironmentState` 的降水、雷暴强度和天空闪光取自 Minecraft 客户端世界状态。主世界 `skyFlash` 来自闪电闪光计时；末地维度下同时采集 Minecraft 26.2 的 `ClientLevel.endFlashState()` 末地闪光强度（`[0, 1]`，起始刻保底上升沿），驱动 UE 末地黑洞超新星爆发。`flags` 位 0 为天气判定已知，置位时位 1–3 分别给出原版 `Level.canHaveWeather()`、`Level.isRaining()` 和 `Level.isThundering()` 的结果。旧包这些位为零，表示判定未知。原版天气能力取决于天空光、维度顶盖和末地维度标识。保留 `globalRain` 和 `thunder` 的视觉过渡强度，原版玩法判定使用整刻状态，其中 `isRaining()` 阈值为 `>0.2`，`isThundering()` 为 `>0.9`。
 - 逐列降水类型表示该位置允许的降水，由 `Biome.getPrecipitationAt` 按群系、顶面高度和海平面决定。该列的即时降水同时取决于维度天气能力与 `globalRain`。相机附近的 `localRain` 和 `localSnow` 采样相机方块位置，在禁用天气的维度为零。
 - 新写入端把无降水列标为干燥，把降雪列标为寒冷，把降雨的沼泽、红树林、丛林系列及匹配 `minecraft:is_jungle` 或 `minecraft:has_structure/swamp_hut` 标签的群系标为潮湿，其余列为普通。氛围档仅供表现层选用。旧包的相关位为零，按普通读取，既有的高度、降水类型和有效位兼容。
 - 区块边界用原版 `BiomeManager` 选择群系。若选中的源区块尚未加载，该格有效位为零。源区块载入、更新群系或卸载时，已发送的相邻列会重新采样。顶面高度提供逐列降水遮挡。
 - 在 `fabric-bridge` 中运行 `gradlew.bat verifyWeatherTransport verifyNativeWeatherWorld` 可验证原版群系和真实落雷，并在相应任务的 `build/tmp` 目录中生成 35、36 消息样本。
 
+### 玩家视效与手持光
+
+- `nightVision`、`blindness`、`darkness`、`bossFog` 都是有限的 `[0,1]` 强度。夜视在色调映射前用 GBuffer 的基础颜色和法线提升暗部，强度为 0 时跳过夜视通道。失明、黑暗和 Boss 雾维持色调映射后的深度合成。
+- 手持光只传本地玩家的一路。`heldLightLevel` 为 1–15，`heldLightSide` 的 1、2 分别表示右手、左手，`heldLightKelvin` 为 1700–12000 K。灭灯时三字段均为零。双手均发光时选光级较高者，同级取主手。UE 每帧从当前视点更新专用直接光并根据地形缩短灯位偏移。`mc.HeldLight` 默认为开启。
+
 ### 动态模型与实例
 
 - `space=0` 使用 Minecraft 世界坐标。`space=1` 使用第一人称相机坐标，X 向右、Y 向上、负 Z 向前，FOV 为原版手部垂直视角。`space=2` 用于本地玩家世界模型，轴向与 Minecraft 世界一致，原点由 `Camera` 中的脚下坐标指定。空间 0 和 2 的手部 FOV 字段为 0。
-- `blend=0` 使用透明度遮罩，`blend=1` 使用透明混合。图元类型 3 为三角形，4 为四边形，5 为三角带，6 为三角扇。每顶点为本地 `f32 x, y, z, u, v`、`u8 r, g, b, a`、`i8 normalX, normalY, normalZ`（单位法线乘 127，取整）和 `u8 packedLight`（高四位天空光，低四位方块光）。
+- `blend` 的最低位指定遮罩（0）或透明混合（1）。世界空间的第 1–3 位为自发光模式。UE 仍可解码旧 v30 采集端用模式 4 发送的信标网格。图元类型 3 为三角形，4 为四边形，5 为三角带，6 为三角扇。采集端将钓鱼线展开为四边形。
+- 控制映射能力位 12（`CAP_DYNAMIC_SPECIAL_MATERIALS`）启用动态特殊材质扩展：当 `shaderKind` 或 `secondaryTextureId` 非零时，在 `DynamicMesh` 19 字节头（`vertexCount`）之后、顶点正文之前插入 5 字节 `u8 shaderKind`、`u32 secondaryTextureId`（均大端）。`shaderKind` 为 0 标准、1 末地传送门（15 层视差星空，主纹理为 `end_sky`，副纹理为 `end_portal`）、2 末地折跃门（16 层视差星空）、3 无光加法（如高压苦力怕电弧、凋灵护盾、末影龙死亡射线）、4 无光自发光体（如折跃门光束）。副纹理复用动态纹理命名空间及淘汰保护。未置位该能力位或两者均为零时保持原 19 字节头。
+- 每顶点为本地 `f32 x, y, z, u, v`、`u8 r, g, b, a`、`i8 normalX, normalY, normalZ`（单位法线乘 127，取整）、`u8 packedLight`（高四位天空光，低四位方块光）、`u8 overlay`（低四位 U、高四位 V，默认 `0xA0`）、`u8 glint`（`0..255` 归一化流光强度）。流光叠加在匹配的基础四边形材质上，沿用基础面的覆盖与深度。
 - 单个网格最多 8192 个顶点。每批最多 512 个实例，按所有实例累计，世界空间最多 32768 个顶点，第一人称手部和本地玩家各最多 8192 个顶点。单张动态纹理最多 4,194,304 像素、最长边 8192，场景总计 16,777,216 像素。每条纹理消息的像素数据最多 256 KiB。
 - 同个场景内，发送端先发完纹理行才引用纹理。同一空间先发新增网格，再发引用它们的 `InstanceBatch`。快照可以引用上一快照保留的网格，同一个 ID 可以放置多次。UE 收齐批次后释放该空间未被引用的网格。各动态空间及纹理各自只暂存一个发送批次，与界面和地形按消息轮询。收到新的 `World` 或断线后清空纹理、网格和实例，旧场景的动态消息被丢弃。
+
+### 信标光束
+
+控制映射能力位 8 启用 `BeaconBeam`。Fabric 在场景就绪后扫描客户端已加载区块，只发送激活、变色、熄灭和卸载造成的变化。数据占用独立发送槽和网格组件，UE 生成彩色核心和外层光晕，最后一段沿用 Minecraft 的 2048 格延伸。对应地形区段进入 UE 场景时显示，区段卸载时隐藏。
 
 ### 粒子
 
@@ -82,11 +105,25 @@ Fabric 读回 Minecraft 已绘制的动画 sprite 区域，包含对应 mip 和�
 
 ### 场景同步
 
-`World`、图集控制与行传输、区段描述符、`SectionGlass`、`DropChunk` 与 `SceneReady` 在同一可靠队列中保持顺序。资源重载期间，Fabric 在方块图集装箱及 mip 准备结束后，于专用线程生成或校验完整的 Albedo、Normal、PBR。三张图集及各 mip 存于该实例游戏目录下的 `minecraftue-atlas-cache`。资源指纹覆盖装箱位置、边缘填充、动画首帧、Albedo mip 像素、用于生成静态发光遮罩的动画帧、LabPBR 有效资源字节、默认材质、生成参数与版本。有效缓存允许跳过 LabPBR 解码。
+`World`、图集控制与行传输、`TerrainEditBatch`、区段描述符、`SectionGlass`、`DropChunk` 与 `SceneReady` 在同一可靠队列中保持顺序。资源重载期间，Fabric 在方块图集装箱及 mip 准备结束后，于专用线程生成或校验完整的 Albedo、Normal、PBR。三张图集及各 mip 存于该实例游戏目录下的 `minecraftue-atlas-cache`。资源指纹覆盖装箱位置、边缘填充、动画首帧、Albedo mip 像素、用于生成静态发光遮罩的动画帧、LabPBR 有效资源字节、默认材质、生成参数与版本。有效缓存允许跳过 LabPBR 解码。
+
+### v30 地形编辑批次
+
+控制映射能力位 13 启用编辑批次。Fabric 只向公布该位的 UE 发送消息 43 和加长的消息 38。握手版本、常规区段描述符和共享内存布局沿用原格式。
+
+控制映射能力位 14 启用 World 存档信息。继原本 21 字节正文（含 `u8 hasSeed`、`i64 seed`），依次附加大端 `u16 pathBytes, dimensionBytes`，再写两段无终止符的 UTF-8。路径最多 4096 字节，仅本机集成服务器提供绝对存档路径。维度 ID 为 1–256 字节，例如 `minecraft:the_nether`。连接远程服务器时路径长度为零。未协商该能力时沿用原正文。
+
+控制映射能力位 15 启用远景设置。标志的位 0 为显示远景，位 1 为自动加载单人主世界存档。半径为 32–512 区块，步进 16。加载负载的 0–2 对应 Low、Balanced、Fast。画质的 0–4 对应 Performance、Balanced、High、Ultra、Custom。自定义细节倍率为 50–200%，最大体素为 4、8 或 16 格。新连接先在可靠地形队列发送设置，再发送首个 `World`。后续只在值变化时送出设置。
+
+场景就绪后，Fabric 按客户端 Tick 汇总每次方块状态改动影响的已跟踪区段。有共同区段的编辑合为一批。独立编辑分别提交，单区段编辑可直接替换整份区段网格。批次号在同一场景内为非零递增值。每列仅出现一次，掩码最低位对应 `minY / 16`，每个置位代表一个区段，所有列的置位总数为应收区段数。移除地形的空网格也是一份更新。纯光照变化和初次加载可继续使用常规描述符。
+
+UE 在解码后暂存网格、区段光源和对应的滤光更新。齐全后，同一批次在一个渲染帧提交，每个地形 Region 合并该帧的区段更新。相交的在途批次合并，重叠区段采用最新声明的版本，较早批次的其他区段继续等待。批次期间的常规重建也按发送顺序替换同坐标的旧数据。
+
+批次在 200 毫秒无接收或解码进展，或累计等待 2 秒时提交已就绪成员。照片冻结暂停计时。缺失成员可在其版本仍有效时稍后提交。卸载取消该列的待更新成员，切换场景或断线清理批次。暂存使用 UE 的本地数据，共享内存 token 继续在派工复制后归还。
 
 ### v28 染色玻璃扩展
 
-控制映射的能力位 6（`1u << 6`）启用 `SectionGlass`。Fabric 仅在完成握手并读到该位时发送扩展消息。已有 v28 的握手、地形映射和区段光源布局沿用原格式。
+控制映射的能力位 6（`1u << 6`）启用 `SectionGlass`。Fabric 仅在完成握手并读到该位时发送扩展消息。地形映射和区段光源沿用 v28 的布局。
 
 每个分片的 24 字节头依次为 `u32 worldSerial`、`i32 sectionX, sectionY, sectionZ`、`u16 partIndex, partCount, materialCount, boxCount`。分片以 0 为起点，按序发送，整组 1–256 片。每片材质和形状盒各至多 4096 条。头之后先写材质表，再写形状盒。材质记录为 `f32 Tr, Tg, Tb, dref`，前三个通道为有限的线性 RGB 透过率，取值 `[0,1]`。参考厚度 `dref` 为有限正数，单位为格。
 
@@ -104,9 +141,13 @@ Fabric 在 `World` 后发送 `AtlasReference`。UE 以实例目录中的 `minecr
 
 控制映射能力位 4 启用材质光源。仅为支持该位的 UE，Fabric 可将单条 SectionLights 记录的 `level` 第 7 位置一，低四位仍为 1–15。紧随该记录的 `flags` 写入 `u8 patchCount`（0–32），然后写入对应数量的 23 字节记录。零片表示材质明确关闭直接光。未置位的记录仍为七字节。
 
-每片依次为相对方块原点的 `i16 x,y,z`（单位 1/1024 格）、`i8 normal[3]`、`i8 widthAxis[3]`（各轴除以 127）、`u16 width,height`（单位 1/1024 格）、`u8 r,g,b`（归一化色相的 sRGB 编码）、`f32 power`（面积加权的线性 RGB 最大分量，含紧凑灯具的强度标定）。尺寸均为正时为单面矩形光。宽为零时为火头点光，高字段保存光源半径。仅材质发光的方块使用名义等级 15。网格和扩展光源正文合计仍受原地形映射上限约束，扩展记录无法放下时写入普通光源记录。
+每片依次为相对方块原点的 `i16 x,y,z`（单位 1/1024 格）、`i8 normal[3]`、`i8 widthAxis[3]`（各轴除以 127）、`u16 width,height`（单位 1/1024 格）、`u8 r,g,b`（归一化色相的 sRGB 编码）、`f32 power`（面积加权的线性 RGB 最大分量，含紧凑灯具的强度标定）。尺寸均为正时为单面矩形光。宽为零时为点光，高字段保存光源半径。宽为零且法线朝上的光片表示灯芯点光，同一方块可同时携带资源包指定的表面光片。UE 直接使用灯芯坐标。落地及悬挂灯笼分别以 22 cm 和 28 cm 为中心高度，半径均为 9 cm。仅材质发光的方块使用名义等级 15。网格和扩展光源正文合计仍受原地形映射上限约束，扩展记录无法放下时写入普通光源记录。
 
 控制映射能力位 5 启用按纹理和状态发光。地形 `face` 的位 3–5 表示遮罩模式（0 为 PBR.B、1 为关闭、2 为当前颜色乘静态遮罩、3 为当前颜色自动估计、4 为海晶灯内圈）。位 6 表示顶点光照低四位携带模型自身的发光等级。动态世界模型的 blend 低位保留原透明标志，高两位 1、2、3 分别选择末影箱、已激活和未激活的潮涌核心材质。
+
+能力位 9 允许 Fabric 在普通 `Cutout` 桶内用 `face & 0x80` 标记小灯具本体。UE 将这些面送入独立遮罩材质批次，从阴影和 BLAS 中排除。未公布该位的接收端沿用普通 `CutoutNoShadow` 面。
+
+能力位 10 允许 Fabric 在 `Foliage` 桶内用 `face & 0x80` 标记树冠内部保留的叶-叶共享面。Fabric 侧同时剔除奇数奇偶性共享面及被六个实心/树叶邻居完全包围的核心树叶内部面；UE 将标记为 `0x80` 的内部树叶面路由到独立 `FoliageInner` 批次（复用 `M_McFoliage` 材质），关闭阴影投射，并在启用不透明树叶光追时从 BLAS 中排除。未公布该位的接收端按普通 `Foliage` 面接收。
 
 能力位 7 启用额外地形模式 5，表示围岩中的矿物微光。Fabric 为零级矿石提供颗粒遮罩和该材质模式，`SectionLights` 保持空。在模式 4 下，海晶灯全表面带低强度底光，PBR.B 编码活动纹路的参考白，采样与暗外圈过渡时保持连续。
 
@@ -114,15 +155,17 @@ Fabric 在 `World` 后发送 `AtlasReference`。UE 以实例目录中的 `minecr
 
 Fabric 每 tick 至多采样一次 `EnvironmentState`，有变化时发布。主连接优先传送最新环境，UE 暂存先于同代次 `World` 到达的环境。主世界日月方向、天空、大气、云与雾以这些数据为输入，水下和岩浆内还切换雾与相机色调。
 
+`EnvironmentState.flags` 的高两位可携带相机处的低天空光级别 `1–3`。这两位为零时，第 4、5 位继续区分已知零光、其余已加载区域和未知数据。UE 将天空光级别与附近多列屋顶深度合用，平滑调整室外天光和高度雾散射。
+
 ### 会话共享内存
 
-控制映射固定前缀为 640 B。头部 `u32 magic, version` 和 `u64 sessionNonce` 使用小端。偏移 16 为 UE 发布的 `u64 capabilities`，偏移 24 的 `u64 mappingBytes` 为 0 时沿用 640 B 布局，为 6912 时包含选框槽。其余头部字节保留为零。序号和所有原子字槽均按 8 B 对齐。能力位 1 支持 SectionLights 的遮盖标志。能力位 2 表示 UE 已映射选框槽。能力位 3 支持 `CutoutNoShadow` 中 `face` 最高位 `0x80` 植被标记。
+控制映射固定前缀为 640 B。头部 `u32 magic, version` 和 `u64 sessionNonce` 使用小端。偏移 16 为 UE 发布的 `u64 capabilities`，偏移 24 的 `u64 mappingBytes` 为 0 时沿用 640 B 布局，为 6912 时包含选框槽。偏移 32 为 UE 原子发布的 `u64 outputFps`，高 32 位为场景序号，低 32 位为 `f32` 帧率的位表示。整个值为 0 时隐藏帧率，只有低 32 位为 0 时表示当前帧率不可用。帧生成生效时使用含生成帧的输出帧率。其余头部字节保留为零。序号和所有原子字槽均按 8 B 对齐。能力位 1 支持 SectionLights 的遮盖标志。能力位 2 表示 UE 已映射选框槽。能力位 3 支持 `CutoutNoShadow` 中 `face` 最高位 `0x80` 植被标记。
 
 | 数据 | 序号偏移 | 正文偏移与大小 |
 | --- | ---: | --- |
 | MC 状态 | 64 | 128，192 B 小端。包含世界序号、姿态标志、位置与眼高、鼠标比例、强制视角与传送代次、选框及手持物 |
 | UE 本地转头 | 320 | 384，40 B 小端。含确认代次、时间戳、世界与捕获 ID、转头序号、yaw、pitch 和活动标志 |
-| MC 权威相机 | 448 | 512，96 B。相机字段布局见上表 |
+| MC 权威相机 | 448 | 512，104 B。相机字段布局见上表 |
 | MC 方块选框（可选） | 640 | 704，`u16 revision, edgeCount`、`u32 reserved=0`，后跟最多 256 条相对命中方块原点的 `f32 ax, ay, az, bx, by, bz`。字段为小端 |
 
 Fabric 先发布轮廓，再更新 MC 状态正文偏移 150 的 `u16 selectionRevision`。UE 只绘制修订号对应的轮廓。零计数表示空轮廓，超过边数上限时使用该形状的包围盒。旧端或选框槽未映射时修订号为零，UE 使用整格选框。
@@ -137,7 +180,7 @@ Fabric 完成写入后才将描述符放入可靠队列。UE 在实际派工时�
 
 Fabric 创建 208 字节的小端共享内存 `{大写 GUID}`。UE 使用 `MCUE-HUD-<大写 GUID>` 前缀为三个槽创建 `-T0` 至 `-T2` D3D12 RGBA8 纹理及 `-F0` 至 `-F2` fence。头部偏移 0、4、8 分别是 `i32 status`（0 等待、1 可导入、−1 回退）、`u32 abandoned` 和 `u32 targetFps`。偏移 16 是 `u32 drawn`，24 和 32 分别为 `u64 published, noSlot`。Vulkan 后端中，偏移 40 存 UE 的 `u32 processId`，偏移 160–183 存三个 `u64 textureHandle`，偏移 184–207 存三个 `u64 fenceHandle`。Fabric 复制句柄后查询外部内存类型，专用导入同显卡的 D3D12 图像，并把 D3D12 围栏导入为时间线信号量。
 
-三个槽从偏移 64 开始，各占 32 字节，槽内偏移 0、8、16 分别是 `u64 sequence`、`u64 releasedSequence` 和 `u32 opaque`。Fabric 完成复制后在该槽的 fence 上发出 `2 * sequence - 1`，然后发布槽序号。UE 取最新且 fence 已完成的帧，退还槽时在图形队列上发出 `2 * sequence`，确认完成后写入 `releasedSequence`。元数据通过 acquire/release 发布。Vulkan 复制使用 Minecraft 帧的图形命令编码器，源图为 GENERAL，目标图在 Vulkan 传输与 D3D12 共享之间切换布局和外部队列所有权。Fabric 在 Minecraft 提交当前帧后才发布槽序号。UE 下发的 `targetFps` 取当前有效限帧与 HUD 档位上限的较小值。Performance、Balanced 默认 120 FPS，Baseline、High、Ultra 默认 165 FPS。可用 `-BridgeHudMaxFps` 改写共享路径的档位上限。Fabric 还受 MC 设置中的限帧约束。导入失败、连续活跃采集时同步停滞或改尺寸时，Fabric 放弃映射并通过类型 10 发送界面。系统内存路径以 120 FPS 为上限，仍遵守两端当前限帧。
+三个槽从偏移 64 开始，各占 32 字节，槽内偏移 0、8、16 分别是 `u64 sequence`、`u64 releasedSequence` 和 `u32 opaque`。Fabric 完成复制后在该槽的 fence 上发出 `2 * sequence - 1`，然后发布槽序号。UE 取最新且 fence 已完成的帧，退还槽时在图形队列上发出 `2 * sequence`，确认完成后写入 `releasedSequence`。元数据通过 acquire/release 发布。Vulkan 复制使用 Minecraft 帧的图形命令编码器，源图为 GENERAL，目标图在 Vulkan 传输与 D3D12 共享之间切换布局和外部队列所有权。Fabric 在 Minecraft 提交当前帧后才发布槽序号。UE 下发的 `targetFps` 取当前有效限帧与 HUD 档位上限的较小值。所有预设的共享 HUD 上限默认均为 165 FPS。可用 `-BridgeHudMaxFps` 改写共享路径的档位上限。Fabric 还受 MC 设置中的限帧约束。导入失败、连续活跃采集时同步停滞或改尺寸时，Fabric 放弃映射并通过类型 10 发送界面。系统内存路径以 120 FPS 为上限，仍遵守两端当前限帧。
 
 TCP 连接以 Reset 和两块映射的握手开始。收到 Window 后，UE 回报当前视口尺寸，Fabric 随后开始发送界面。每张图集按 mip 索引从 0 递增，每层从第 0 行连续传到最后一行。每个维度等于基础层的对应维度右移 mip 索引，且必须大于 0。层数上限为 14，由 Minecraft 当前图集决定。三张图集具有相同的各层尺寸、sprite UV 和边缘填充。
 
@@ -177,9 +220,11 @@ UE 映射并验证控制区和地形区以后，在控制区偏移 16 以 releas
 
 ## UE → Fabric
 
-类型 8 · Input 包含 `u32 captureId`、`f32 dx, dy`、`u16 viewportWidth, viewportHeight`、`u32 readyScene`、`u8 releasedUiSlots`、`u8 eventCount`、`u32 debugScene`、`f32 frameMs`、`u32 loadedSections, pendingSections`、`u16 receivedColumns`、`u8 viewDistance`、`u16 fpsLimit`、`u8 vsync`、`u16 debugPanelBottom`、`u32 lookSerial`、`u64 presentingWindow`、`u32 atlasReplyScene`、`u8 atlasReplyStatus`、`u8 terrainReleaseCount`，接着是按顺序排列的输入事件及 `terrainReleaseCount` 个 `u64 token`。长度含类型时，固定部分为 65 B，每条最多归还 32 个 token。图集状态依次是 0 无申请、1 拒绝、2 就绪、3 正在准备，只对匹配的场景生效。相对鼠标轴正方向为右、下。启用控制时，每条含非零相对鼠标移动的消息分配一个非零 `lookSerial`，等待 Camera 确认。`readyScene` 报告已完成玩家区块绘制准备的世界序号，未就绪为 0。槽掩码的位 0–2 分别确认对应的共享内存槽。
+类型 8 · Input 包含 `u32 captureId`、`f32 dx, dy`、`u16 viewportWidth, viewportHeight`、`u32 readyScene`、`u8 releasedUiSlots`、`u8 eventCount`、`u32 debugScene`、`f32 frameMs`、`u32 loadedSections, pendingSections`、`u16 receivedColumns`、`u8 viewDistance`、`u16 fpsLimit`、`u8 vsync`、`u16 debugPanelBottom`、`u32 lookSerial`、`u64 presentingWindow`、`u32 atlasReplyScene`、`u8 atlasReplyStatus`、`u8 terrainReleaseCount`、`u32 viewportGeneration`，接着是按顺序排列的输入事件及 `terrainReleaseCount` 个 `u64 token`。长度含类型时，固定部分为 69 B，每条最多归还 32 个 token。图集状态依次是 0 无申请、1 拒绝、2 就绪、3 正在准备，只对匹配的场景生效。相对鼠标轴正方向为右、下。启用控制时，每条含非零相对鼠标移动的消息分配一个非零 `lookSerial`，等待 Camera 确认。`readyScene` 报告已完成玩家区块绘制准备的世界序号，未就绪为 0。槽掩码的位 0–2 分别确认对应的共享内存槽。
 
 单窗口模式下，Fabric 等启动遮罩消失、主菜单可用后才发送 Window，随后收到视口尺寸时开始采集界面。UE 提交首张界面帧后显示自身窗口，并以 `presentingWindow` 回报本机 HWND，准备期间为 0。Minecraft 在收到这个回执后隐藏原生窗口。
+
+UE 每次观测到新的可用视口像素尺寸时递增 `viewportGeneration`。该计数回绕时跳过 0，首次得到可用尺寸前宽、高和代次均为 0。双窗口及交接前的 HUD、相机使用代次 0。交接后，Fabric 仅在 Minecraft 实际 framebuffer 达到目标宽高时标记对应代次，CPU HUD 在发起读回时记录代次，GPU HUD 按代次创建纹理池。UE 只采纳尺寸和代次均匹配的 HUD，并确认释放过期的 CPU 槽。相机宽高比按代次独立采纳，等待期间沿用最近一次采纳的宽高比。新的透明 HUD 从同一尺寸代次的相机宽高比就绪时开始合成，完全覆盖视口的界面可先显示。HUD 与相机可来自该尺寸下的不同 Minecraft 渲染帧。相机姿态、位置、选框和本地转头各自独立同步。
 
 `debugScene` 是统计和本帧控制输入归属的世界序号。Fabric 跳过旧世界的控制事件，继续应用视口和槽释放信息。`frameMs` 是 UE 引擎的平滑帧时间，0 表示尚无样本。`loadedSections` 是已有地形网格的区段数，`pendingSections` 是 UE 收到后等待上传的区段数，`receivedColumns` 是 UE 已接收且仍在范围内的区块列数。地形处于活动状态时约每 250 毫秒采样，未捕获输入时也发送。随后回报当前视距、实际限帧（含空闲降帧）及垂直同步状态。`debugPanelBottom` 是右上角浮窗加间距占视口高度的比例，按 `0..65535` 编码，0 表示隐藏。
 

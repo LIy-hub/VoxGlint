@@ -28,6 +28,9 @@ float3 McWaterGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Textur
     [branch] if (Enabled < 0.5 || Ready < 0.5 || GridInfo.w < 0.5 || ((uint)round(VertexMask * 255.0) & 64u) == 0)
         return 0.0;
     float3 Local = McWaterRelativeCoordinates(WSToDF(GetWorldPosition(P)), GridInfo.xyz);
+    float3 Eye = McWaterRelativeCoordinates(WSToDF(GetWorldCameraOrigin(P)), GridInfo.xyz);
+    const float Near = McWaterNearWeight(Eye.xy - Local.xy);
+    [branch] if (Near <= 0.0) return 0.0;
     // Evaluate the same source coordinate from either side of a region boundary.
     Local = round(Local * 64.0) / 64.0;
     [branch] if (any(Local.xy < 1.0) || any(Local.xy >= 255.0)) return 0.0;
@@ -46,11 +49,10 @@ float3 McWaterGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Textur
     float RippleDamping = smoothstep(1.05, 2.55, Clearance);
     // The CPU waterline is queried from the original triangles within one metre
     // of a half-submerged eye. Anchor that patch while leaving the nearby crests free.
-    float3 Eye = McWaterRelativeCoordinates(WSToDF(GetWorldCameraOrigin(P)), GridInfo.xyz);
     float NearEye = 1.0 - smoothstep(0.09, 0.22, abs(Eye.z - Local.z));
     float EyeAnchor = 1.0 - NearEye * (1.0 - smoothstep(1.1, 3.3, length(Eye.xy - Local.xy)));
-    WaveDamping *= EyeAnchor;
-    RippleDamping *= EyeAnchor;
+    WaveDamping *= EyeAnchor * Near;
+    RippleDamping *= EyeAnchor * Near;
     [branch] if (max(WaveDamping, RippleDamping) <= 0.0) return 0.0;
 
     FDFVector3 OriginUE = DFTwoProduct(float3(GridInfo.y, -GridInfo.x, GridInfo.z), float3(100.0, 100.0, 100.0));
@@ -96,29 +98,61 @@ float McWaterIce(FMaterialPixelParameters P, Texture2D Field, float3 GridOrigin,
     return smoothstep(0.04, 0.87, lerp(A, B, S.y));
 }
 
-float3 McWaterP3Reflection(FMaterialPixelParameters P, float4 Strike, float2 SkyFlash, float4 Site, float Role,
-    float Roughness, float Foam, float Enabled, float SkyFallback)
+float McWaterReflectionTransmission(FMaterialPixelParameters P, float Role, float Haze)
 {
-    [branch] if (Enabled < 0.5 || Role > 0.5 || P.TangentToWorld[2].z < 0.3)
+    const float Grazing = 1.0 - smoothstep(0.035, 0.18, P.CameraVector.z);
+    [branch] if (Haze <= 0.0 || Role > 0.5 || Grazing <= 0.0 || P.TangentToWorld[2].z < 0.3)
+        return 1.0;
+    const float3 RayM = (GetTranslatedWorldPosition_NoMaterialOffsets(P) - ResolvedView.TranslatedWorldCameraOrigin) * 0.01;
+    // The native SLW composite adds the reflected lobe after the fogged base pass.
+    // Attenuate the grazing lobe independently of the near-shore grid and the FFT.
+    const float AirPath = smoothstep(116.0, 224.0, length(RayM));
+    return 1.0 - 0.58 * saturate(Haze) * Grazing * AirPath;
+}
+
+float3 McWaterP3Reflection(FMaterialPixelParameters P, float4 Strike, float2 SkyFlash, float4 Site, float Coverage,
+    float Role, float Roughness, float Foam, float Transmission, float Enabled, float SkyFallback, float NightEnabled,
+    Texture2D NightProjection, SamplerState NightProjectionSampler, float4 NightMoon, float MoonGain, float MoonDiameter,
+    Texture2D LunarAlbedo, SamplerState LunarAlbedoSampler, Texture2D LunarRelief, SamplerState LunarReliefSampler)
+{
+    const bool HasP3 = Enabled > 0.5;
+    const float StormLight = max(Strike.w, SkyFlash.x);
+    [branch] if (MoonGain <= 0.0 && (!HasP3 || max(max(SkyFallback, NightEnabled), StormLight) < 0.002))
         return 0.0;
-    float Open = Site.x < 0.0 ? 1.0 : saturate(Site.w * 3.0);
-    [branch] if (Open <= 0.0 || max(SkyFallback, max(Strike.w, SkyFlash.x)) < 0.002) return 0.0;
-    float3 N = normalize(P.WorldNormal);
+    const float3 N = normalize(P.WorldNormal);
+    const float3 Ray = reflect(-P.CameraVector, N);
+    // Take derivatives before any per-pixel visibility or face tests.
+    const float3 RayDx = ddx(Ray);
+    const float3 RayDy = ddy(Ray);
+    const float AngularFootprintSq = max(dot(RayDx, RayDx), dot(RayDy, RayDy));
+    const float Open = lerp(1.0, saturate(Site.w * 3.0), Coverage);
+    [branch] if (Open <= 0.0 || Role > 0.5 || P.TangentToWorld[2].z < 0.3) return 0.0;
     float Facing = saturate(dot(N, P.CameraVector));
     float Fresnel = 0.0204 + 0.9796 * pow(1.0 - Facing, 5.0);
-    float3 Ray = reflect(-P.CameraVector, N);
     float3 Sky = 0.0;
 #if MATERIAL_SHADINGMODEL_SINGLELAYERWATER && !HIT_PROXY_SHADER && !SCENE_TEXTURES_DISABLED && !SHADING_PATH_MOBILE && SINGLE_LAYER_WATER_SHADING_QUALITY == SINGLE_LAYER_WATER_SHADING_QUALITY_FULL && defined(PreIntegratedGF)
     // SSR can supply local highlights with the real skylight disabled. Sample the
     // atmosphere in that case so off-screen sky still lights open-water waves.
-    [branch] if (SkyFallback > 0.5)
+    [branch] if (HasP3 && SkyFallback > 0.5)
     {
         float3 SkyRay = normalize(float3(Ray.xy, max(0.01, Ray.z + Roughness * Roughness * 0.1)));
         Sky = McWaterExitSky(SkyRay) * 0.82;
     }
+    #if PROJECT_SUPPORT_SKY_ATMOSPHERE && !LUMEN_CARD_CAPTURE
+    [branch] if (ResolvedView.RenderingReflectionCaptureMask == 0.0)
+    {
+        float3 Night = McWaterMoonReflection(P, Ray, RayDx, RayDy, AngularFootprintSq, Roughness,
+            NightMoon, MoonGain, MoonDiameter, LunarAlbedo, LunarAlbedoSampler, LunarRelief, LunarReliefSampler);
+        [branch] if (HasP3 && NightEnabled > 0.5)
+            Night += McWaterNightReflection(Ray, AngularFootprintSq, Roughness, NightProjection, NightProjectionSampler);
+        [branch] if (any(Night > 0.0))
+            Sky += Night * McWaterSkyVisibility(P, Ray);
+    }
+    #endif
 #endif
     const float Reflectance = Open * Fresnel * (1.0 - 0.81 * Foam);
-    [branch] if (max(Strike.w, SkyFlash.x) < 0.002) return Sky * Reflectance;
+    Sky *= Transmission;
+    [branch] if (!HasP3 || StormLight < 0.002) return Sky * Reflectance;
     float3 PosEyeRelative = (GetTranslatedWorldPosition(P) - ResolvedView.TranslatedWorldCameraOrigin) * 0.01;
     float3 ToBolt = Strike.xyz - PosEyeRelative;
     float Distance = max(1.0, length(ToBolt));

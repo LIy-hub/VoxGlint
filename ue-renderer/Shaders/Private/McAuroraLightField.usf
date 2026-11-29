@@ -1,0 +1,88 @@
+#include "/Engine/Private/Common.ush"
+#define AP_SUPPORT_SAMPLE_ATMOSHPERE 0
+#include "/Engine/Private/SkyAtmosphereCommon.ush"
+#include "/MinecraftUEViewer/Private/McNightSkyCommon.ush"
+#include "/MinecraftUEViewer/Private/McAurora.ush"
+
+Texture2D GalaxyTexture;
+Texture2D AuroraFieldTexture;
+SamplerState GalaxySampler;
+SamplerState AuroraFieldSampler;
+RWTexture2D<float4> LightField;
+float4 AuroraGeometry;
+float4 AuroraMotion;
+float4 AuroraLight;
+float2 AuroraColorShift;
+float3 AuroraTwilight;
+float3 AuroraMoonrise;
+float AuroraClock;
+float AuroraQualityTier;
+float3 AtmosphereRadiiAndAnchorHeight;
+float2 NightRotation;
+float4 NightSky; // Galaxy gain, airglow gain, overcast and the sealed night fade.
+
+groupshared float3 PartialSH[9][128];
+
+[numthreads(128, 1, 1)]
+void ProjectAuroraLightFieldCS(uint Index : SV_GroupIndex)
+{
+    const float z = (float(Index) + 0.5) / 128.0;
+    const float phi = 6.28318530718 * frac(float(Index) * 0.61803398875);
+    float s, c;
+    sincos(phi, s, c);
+    const float r = sqrt(1.0 - z * z);
+    const float3 direction = float3(r * c, r * s, z);
+    const float bottom = AtmosphereRadiiAndAnchorHeight.x;
+    const float top = AtmosphereRadiiAndAnchorHeight.y;
+    const float3 anchor = float3(0.0, 0.0, bottom + AtmosphereRadiiAndAnchorHeight.z);
+    float3 transmittance = GetAtmosphereTransmittance(anchor, direction, bottom, top,
+                                                      View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler);
+
+    const float3 celestial = McCelestialDirection(direction, NightRotation);
+    float3 galaxy = Texture2DSampleLevel(GalaxyTexture, GalaxySampler, McGalaxyUV(celestial), 6.0).rgb;
+    float lum = dot(galaxy, McNightLuma);
+    float band = 1.0 - smoothstep(0.12, 0.46, abs(dot(celestial, McGalacticNorth)));
+    float squared = lum * lum;
+    float width = lerp(0.025, 0.009, band);
+    float toe = 0.035 + 0.965 * squared / (squared + width * width);
+    float excess = max(0.0, lum - 0.04);
+    float energy = (min(0.04, lum) + excess / (1.0 + 24.0 * excess)) * toe * lerp(0.45, 1.0, band);
+    float3 galaxyLight = lerp(1.0, McGalaxyChroma(galaxy, lum, celestial), 0.78) *
+                    (energy * NightSky.x * smoothstep(-0.022, 0.215, z) * (1.0 - 0.72 * NightSky.z)) * transmittance;
+
+    float unused;
+    float airglowPath = McAirglowPath(anchor, direction, bottom, unused);
+    float3 airglow = NightSky.y * (airglowPath * transmittance * float3(0.20, 0.64, 0.45) * (1.0 - 0.55 * NightSky.z) +
+                            float3(6.0, 10.0, 31.0) * smoothstep(-0.02, 0.14, z) * (1.0 - 0.65 * NightSky.z));
+
+    FMcAuroraParameters aurora;
+    aurora.Geometry = AuroraGeometry;
+    aurora.Motion = AuroraMotion;
+    aurora.Light = AuroraLight;
+    aurora.ColorShift = AuroraColorShift;
+    aurora.Twilight = AuroraTwilight;
+    aurora.Moonrise = AuroraMoonrise;
+    aurora.Clock = AuroraClock;
+    float3 emission = EvaluateAuroraWorldDir(AuroraFieldTexture, AuroraFieldSampler, anchor, direction,
+                                            bottom, aurora, transmittance, AuroraQualityTier);
+    galaxyLight *= 1.0 - McAuroraMilkyWayMask(emission);
+    float3 radiance = (galaxyLight + airglow) * NightSky.w + emission;
+    float basis[9];
+    McAuroraSHBasis(direction, basis);
+    [unroll] for (uint k = 0; k < 9; ++k)
+        PartialSH[k][Index] = radiance * basis[k];
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll] for (uint stride = 64; stride > 0; stride >>= 1)
+    {
+        if (Index < stride)
+        {
+            [unroll] for (uint k = 0; k < 9; ++k)
+                PartialSH[k][Index] += PartialSH[k][Index + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (Index < 9)
+        LightField[uint2(Index, 0)] = float4(PartialSH[Index][0] * (6.28318530718 / 128.0), 1.0);
+}

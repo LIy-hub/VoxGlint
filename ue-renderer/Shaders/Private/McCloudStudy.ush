@@ -1,0 +1,67 @@
+// Body of the Cloud Study volume material's Custom expression.
+// Inputs: Position (absolute Unreal centimeters), Height (normalized shell altitude), Lattice.
+// The material also includes McVolumeCloud.ush.
+struct FCloudValueNoise
+{
+    float Sample(Texture3D values, SamplerState valueSampler, float3 p)
+    {
+        float3 cell = floor(p);
+        float3 f = p - cell;
+        float3 cubic = f * f * (3.0 - 2.0 * f);
+        // The periodic texture stores lattice values, not a pre-shaped noise field.
+        // Sample at cubic-interpolated coordinates so the filtering lerps the 8 corners.
+        float3 uv = (cell + cubic + 0.5) / 64.0;
+        return Texture3DSampleLevel(values, valueSampler, uv, 0.0).r;
+    }
+};
+
+FCloudValueNoise noise;
+float h = saturate(Height);
+float2 localKm = Position.xy * 1.0e-5 + float2(13.0, -13.0);
+float3 shapeP = float3(localKm, h * 1.50) * 0.45 + ShapeOffset.xyz;
+float3 weatherP = float3(localKm * 0.064 + WeatherOffset.xy, 19.85);
+float weather = noise.Sample(Lattice, LatticeSampler, weatherP);
+float coverage = 0.5 + 0.5 * saturate(3.0 * weather - 0.75);
+float profile = saturate(h / 0.20) * saturate((1.0 - h) / 0.20);
+
+float fbm = 1.0 / 30.0;
+float amplitude = 0.5;
+[unroll]
+for (int octave = 0; octave < 2; ++octave)
+{
+    fbm += amplitude * noise.Sample(Lattice, LatticeSampler, shapeP);
+    shapeP *= 3.0;
+    amplitude *= 0.5;
+}
+
+// Fade the high octaves toward their mean, preserving average coverage.
+const float detailMean = 0.5 * (0.125 + 0.0625 + 0.03125);
+const float densityCutoff = 0.5 * h + 0.1;
+float detail = detailMean;
+float detailWeight = McCloudDetailWeight(McCloudViewDistanceKm(Parameters));
+[branch] if (detailWeight >= 0.01)
+{
+    float samplingWeight = McCloudSamplingWeight(detailWeight);
+    // The normalized lattice is in [0, 1]. If even the largest detail value
+    // cannot cross the density cutoff, all three fine samples are unnecessary.
+    float upperDetail = detailMean * (1.0 + samplingWeight);
+    [branch] if ((2.0 * (fbm + upperDetail) * coverage - 0.9) * profile <= densityCutoff)
+        return float2(0.0, 0.84);
+
+    float detailNoise = 0.0;
+    [unroll]
+    for (int octave = 2; octave < 5; ++octave)
+    {
+        detailNoise += amplitude * noise.Sample(Lattice, LatticeSampler, shapeP);
+        shapeP *= 3.0;
+        amplitude *= 0.5;
+    }
+    detail = lerp(detailMean, detailNoise, samplingWeight);
+}
+fbm += detail;
+
+float density = saturate((2.0 * fbm * coverage - 0.9) * profile - densityCutoff);
+
+// Approximate skylight lost through the column while native shadow rays handle the sun.
+float skyVisibility = lerp(0.84, 0.43, saturate(2.0 * density) * (1.0 - h));
+return float2(density * 0.07, skyVisibility);

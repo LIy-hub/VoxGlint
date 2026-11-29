@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import time
+import os
 from pathlib import Path
+import sys
+import time
 from typing import Any, Dict, List
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 
 from build_datapack import write_prism_datapack
 from build_part_dark import (
@@ -24,6 +30,8 @@ from build_part_surface import (
 )
 from refine_details import apply_refinements
 from voxel_canvas import MAIN_FLOOR_Y, VoxelCanvas
+
+PREVIEW_DIR = os.path.join(SCRIPT_DIR, "qa_previews")
 
 MEGALIGHTS_80B_BUDGET = 850
 
@@ -82,15 +90,14 @@ def main() -> int:
     parser.add_argument("--minecraft-jar", required=True, type=Path, help="The Minecraft 26.2 client JAR")
     parser.add_argument("--output", required=True, type=Path, help="New destination directory for the showcase")
     args = parser.parse_args()
-    template = args.template_save.resolve()
+    template_save = args.template_save.resolve()
     minecraft_jar = args.minecraft_jar.resolve()
-    output = args.output.resolve()
-    for required in (template / "level.dat", template / "data/minecraft/game_rules.dat", minecraft_jar):
+    output_save = args.output.resolve()
+    for required in (template_save / "level.dat", minecraft_jar):
         if not required.is_file():
             parser.error(f"File not found: {required}")
-    if output.exists() or output.is_relative_to(template):
+    if args.output.is_symlink() or output_save.exists() or output_save.is_relative_to(template_save):
         parser.error("Choose a new output directory outside the template save")
-
     t0 = time.perf_counter()
     print("[1/7] Initializing 256x128x256 voxel canvas...")
     c = VoxelCanvas()
@@ -119,20 +126,18 @@ def main() -> int:
     if not missing_blocks and not invalid_props:
         print(f"  OK: 100% block IDs & properties verified against MC 26.2 JAR (auto-connected: {connected}).")
 
-    # Claim the output directory at the point of writing. A concurrent run cannot overwrite it.
-    output.mkdir(parents=True)
-    preview_dir = output / "qa_previews"
     print("[5/7] Auditing MegaLights 80-block budgets, waypoints, attachments & generating previews...")
     light_audit = c.audit_lights()
     wp_audit = c.audit_waypoints()
     attach_audit = c.audit_attachments()
     elev_audit = audit_bubble_elevators(c)
-    previews = c.render_previews(preview_dir)
+    previews = c.render_previews(PREVIEW_DIR)
 
-    print(f"[6/7] Baking 3D lighting & exporting MC 26.2 Anvil save -> {output} ...")
+    print(f"[6/7] Baking 3D lighting & exporting MC 26.2 Anvil save -> {output_save} ...")
+    output_save.mkdir(parents=True, exist_ok=False)
     stats = c.export_save(
-        save_dir=output,
-        template_save_dir=template,
+        save_dir=output_save,
+        template_save_dir=template_save,
         level_name="Prism Foundry RTX Showcase",
         spawn_xyz=(0, MAIN_FLOOR_Y + 1, 12),
         spawn_yaw=180.0,
@@ -140,14 +145,14 @@ def main() -> int:
         initial_time_ticks=2400,
         pre_connected=connected,
     )
-    write_prism_datapack(output, c.waypoints)
+    write_prism_datapack(output_save, c.waypoints)
 
     # Copy a crisp 64x64 save icon from top_surface.png so the world looks great in the MC world list!
     try:
         from PIL import Image
 
-        with Image.open(preview_dir / "top_surface.png") as top_img:
-            top_img.resize((64, 64), Image.LANCZOS).save(output / "icon.png")
+        top_img = Image.open(os.path.join(PREVIEW_DIR, "top_surface.png")).resize((64, 64), Image.LANCZOS)
+        top_img.save(os.path.join(output_save, "icon.png"))
     except Exception as exc:
         print("  Warning: could not write icon.png:", exc)
 
@@ -190,8 +195,8 @@ def main() -> int:
         "bubble_elevator_audit": elev_audit,
         "previews": previews,
     }
-    report_path = preview_dir / "qa_report.json"
-    with report_path.open("w", encoding="utf-8") as f:
+    report_path = os.path.join(PREVIEW_DIR, "qa_report.json")
+    with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
 
     print(f"\nDone in {report['elapsed_seconds']}s!")

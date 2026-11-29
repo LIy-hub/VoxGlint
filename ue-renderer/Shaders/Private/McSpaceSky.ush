@@ -1,0 +1,212 @@
+#ifndef MC_SPACE_SKY_USH
+#define MC_SPACE_SKY_USH
+
+#include "/MinecraftUEViewer/Private/McSolarDisk.ush"
+
+#if MATERIAL_SKY_ATMOSPHERE && PROJECT_SUPPORT_SKY_ATMOSPHERE
+float3 McOrbitalGalaxyRadiance(Texture2D map, SamplerState mapSampler, float3 direction, float3 dx, float3 dy)
+{
+    float2 uv = McGalaxyUV(direction);
+#if PIXELSHADER
+    float3 survey = Texture2DSampleGrad(map, mapSampler, uv,
+        McGalaxyGradient(direction, dx), McGalaxyGradient(direction, dy)).rgb;
+    float pole = 1.0 - smoothstep(0.008, 0.115, length(direction.xy));
+    [branch] if (pole > 0.0)
+    {
+        // Longitude converges at each pole. Widen that axis's footprint to suppress radial streaks.
+        float3 filtered = Texture2DSampleGrad(map, mapSampler, uv,
+            float2(0.10 * pole + 1.0 / 8192.0, 0.0), float2(0.0, 0.001)).rgb;
+        survey = lerp(survey, filtered, pole);
+    }
+#else
+    float3 survey = Texture2DSampleLevel(map, mapSampler, uv, 0.0).rgb;
+#endif
+    return survey * (13.0 / (1.0 + dot(survey, McNightLuma) * 0.8));
+}
+
+float3 McSpaceAtmosphereRadiance(float3 radiance, float factor, float insideDisk)
+{
+    // The ground Rayleigh tint and sky luminance multiplier push the scattering LUT blue.
+    // Give the filmic transform room in green for both blue Rayleigh and warm grazing scatter.
+    float strength = smoothstep(0.0, 0.18, factor);
+    float blue = smoothstep(0.5, 1.05, radiance.b / max(radiance.r, 0.0001));
+    float green = max(radiance.g, 0.68 * max(radiance.b, radiance.r));
+    float3 corrected = float3(lerp(radiance.r, min(radiance.r, 0.63 * green), blue), green, radiance.b);
+    corrected *= dot(radiance, McNightLuma) / max(dot(corrected, McNightLuma), 0.0001);
+    float scatter = lerp(0.78, 0.31, insideDisk * smoothstep(0.16, 0.66, factor));
+    return lerp(radiance, corrected * scatter, strength);
+}
+
+struct FMcSpaceSurface
+{
+    float Coverage;
+    float DistanceKm;
+    float ViewCos;
+};
+
+FMcSpaceSurface McIntersectSpaceSurface(float3 centerKm, float3 ray, float radiusKm)
+{
+    FMcSpaceSurface hit = (FMcSpaceSurface)0;
+    float closestKm = dot(centerKm, ray);
+    float3 impact = cross(centerKm, ray);
+    float discriminant = radiusKm * radiusKm - dot(impact, impact);
+    float edge = 0.01;
+#if PIXELSHADER
+    edge = max(edge, 0.5 * fwidth(discriminant));
+#endif
+    hit.Coverage = closestKm > 0.0 ? smoothstep(-edge, edge, discriminant) : 0.0;
+    float halfChord = sqrt(max(0.0, discriminant));
+    hit.DistanceKm = max(0.0, closestKm - halfChord);
+    hit.ViewCos = halfChord / radiusKm;
+    return hit;
+}
+
+float3 McSpaceSunCorona(float3 eyeKm, float3 ray, float radiusKm, float topKm,
+    float diameterDegrees, float intensity, float scale, float clock)
+{
+    float3 sunDir = ResolvedView.AtmosphereLightDirection[0].xyz;
+    float3 delta = ray - sunDir;
+    float distanceSquared = dot(delta, delta);
+    float diskRadius = radians(diameterDegrees * 0.5);
+    float outerRadius = diskRadius * (1.0 + 13.0 * scale);
+    [branch] if (distanceSquared >= outerRadius * outerRadius)
+        return 0.0;
+
+    float radii = sqrt(distanceSquared) / diskRadius;
+    float offset = max(radii - 0.90, 0.0) / scale;
+    float inner = 0.028 * exp2(-4.9 * offset);
+    float outer = 0.0030 * exp2(-0.78 * offset);
+    float3 reference = abs(sunDir.x) < 0.99 ? float3(1, 0, 0) : float3(0, 1, 0);
+    float3 east = normalize(reference - sunDir * dot(reference, sunDir));
+    float azimuth = atan2(dot(delta, cross(sunDir, east)), dot(delta, east));
+    float rays = 0.63 * cos(17.0 * azimuth + 1.25 * sin(3.0 * azimuth + offset * 0.23)) +
+                 0.37 * cos(43.0 * azimuth - offset * 0.19 + clock * 0.01);
+    float envelope = smoothstep(0.72, 0.98, radii) * (1.0 - smoothstep(10.0, 13.0, offset));
+    float luma = dot(ResolvedView.AtmosphereLightDiscLuminance[0].rgb, McNightLuma);
+#if PIXELSHADER
+    float detailCap = lerp(5.0, 11.0, smoothstep(0.025, 0.065, ResolvedView.TanAndInvTanHalfFOV.y));
+    luma = lerp(luma, min(luma, detailCap * ResolvedView.OneOverPreExposure), McSolarDetailWeight());
+#endif
+    float3 transmittance = McSpaceSolarTransmission(McSkyToBackgroundTransmittance(eyeKm, ray, radiusKm, topKm));
+    return (inner + outer * (1.0 + 0.026 * rays)) * envelope * intensity * luma *
+        float3(1.0, 0.994, 0.980) * transmittance;
+}
+
+float3 McSpaceSurfaceTransmittance(float3 eyeKm, float3 normal, float3 outgoing, float radiusKm, float topKm)
+{
+    // Reciprocity gives the view segment as T(surface -> vacuum) / T(view -> vacuum).
+    // Use outward zenith cosines at the grazing edge, where a radius bias would move the limb.
+    float2 uv;
+    getTransmittanceLutUvs(radiusKm + 0.001, saturate(dot(normal, outgoing)), radiusKm, topKm, uv);
+    float3 surfaceToVacuum = DecodeTransmittance(
+        Texture2DSampleLevel(View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler, uv, 0).rgb);
+    float eyeRadiusSq = dot(eyeKm, eyeKm);
+    [branch] if (eyeRadiusSq < topKm * topKm)
+    {
+        float eyeRadiusKm = sqrt(eyeRadiusSq);
+        getTransmittanceLutUvs(max(radiusKm, eyeRadiusKm), dot(eyeKm / eyeRadiusKm, outgoing), radiusKm, topKm, uv);
+        float3 eyeToVacuum = DecodeTransmittance(
+            Texture2DSampleLevel(View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler, uv, 0).rgb);
+        return saturate(surfaceToVacuum / max(eyeToVacuum, 0.00001));
+    }
+    return surfaceToVacuum;
+}
+
+float3x3 McEarthGeographicFrame(float2 scroll)
+{
+    float2 s, c;
+    sincos(float2(scroll.x, 0.99 - scroll.y), s, c);
+    return float3x3(c.x, 0.0, s.x,
+                    s.y * s.x, c.y, -s.y * c.x,
+                    -c.y * s.x, s.y, c.y * c.x);
+}
+
+float2 McEarthMapGradient(float3 mapNormal, float3 dNormal, float inverseEquator, float pole)
+{
+    float longitude = (mapNormal.x * dNormal.y - mapNormal.y * dNormal.x) * inverseEquator * inverseEquator;
+    return float2(longitude * (1.0 / (2.0 * PI)) * (1.0 - pole),
+                  -dNormal.z * inverseEquator * (1.0 / PI));
+}
+
+float McEarthOceanGlint(float3 normal, float3 view, float3 sun, float nDotL, float nDotV)
+{
+    float3 halfway = normalize(view + sun);
+    float nDotH = saturate(dot(normal, halfway));
+    const float alphaSquared = 0.0169;
+    float denominator = 1.0 + (alphaSquared - 1.0) * nDotH * nDotH;
+    float distribution = alphaSquared / (PI * denominator * denominator);
+    float visibility = 0.5 / max(nDotL * sqrt(alphaSquared + (1.0 - alphaSquared) * nDotV * nDotV) +
+        nDotV * sqrt(alphaSquared + (1.0 - alphaSquared) * nDotL * nDotL), 0.001);
+    float grazing = 1.0 - saturate(dot(view, halfway));
+    float fresnel = 0.0204 + 0.9796 * grazing * grazing * grazing * grazing * grazing;
+    return distribution * visibility * fresnel;
+}
+
+float3 McShadeSpaceSurface(Texture2D albedoMap, SamplerState albedoSampler,
+    Texture2D dataMap, SamplerState dataSampler, float3 centerKm, float3 ray, float3 rayDx, float3 rayDy,
+    FMcSpaceSurface hit, float radiusKm, float topKm, float2 scroll, float clock, float3 sunDir)
+{
+    float inverseRadius = rcp(radiusKm);
+    float3 normal = (hit.DistanceKm * ray - centerKm) * inverseRadius;
+    float3x3 toMap = McEarthGeographicFrame(scroll);
+    float3 mapNormal = mul(toMap, normal);
+    float2 uv = float2(0.5 + atan2(mapNormal.y, mapNormal.x) * (1.0 / (2.0 * PI)),
+                       0.5 - asin(clamp(mapNormal.z, -1.0, 1.0)) * (1.0 / PI));
+    float equatorial = length(mapNormal.xy);
+    float inverseEquator = rcp(max(equatorial, 0.008));
+    float pole = 1.0 - smoothstep(0.008, 0.115, equatorial);
+    float nDotV = saturate(hit.ViewCos);
+    float3 correction = ray / max(nDotV, 0.03);
+    float footprint = hit.DistanceKm * inverseRadius;
+    float3 dNormalX = mul(toMap, rayDx + correction * dot(normal, rayDx)) * footprint;
+    float3 dNormalY = mul(toMap, rayDy + correction * dot(normal, rayDy)) * footprint;
+    float2 dx = McEarthMapGradient(mapNormal, dNormalX, inverseEquator, 0.0);
+    float2 dy = McEarthMapGradient(mapNormal, dNormalY, inverseEquator, 0.0);
+    // Broaden the longitude footprint near the pole without wrapping over either polar row.
+    dx.x += (dx.x < 0.0 ? -1.0 : 1.0) * (0.045 * pole);
+
+    float4 packed = Texture2DSampleGrad(dataMap, dataSampler, uv, dx, dy);
+    float2 cloudUV = uv + float2(clock * (1.0 / 1400000.0) * (1.0 - pole), 0.0);
+    float cloudSample = Texture2DSampleGrad(dataMap, dataSampler, cloudUV, dx, dy).g;
+    float cloudDensity = smoothstep(0.015, 0.86, cloudSample);
+    float nDotL = dot(normal, sunDir);
+    float3 radiance = 0.0;
+    [branch] if (nDotL > 0.0)
+    {
+        float3 albedo = Texture2DSampleGrad(albedoMap, albedoSampler, uv, dx, dy).rgb;
+        float seaIce = smoothstep(0.65, 0.97, abs(mapNormal.z)) * smoothstep(0.12, 0.42, min(albedo.r, albedo.g));
+        float water = packed.r * (1.0 - seaIce);
+        float3 ocean = min(albedo * float3(0.28, 0.40, 0.58) + float3(0.001, 0.002, 0.006),
+            float3(0.017, 0.037, 0.062));
+        albedo = lerp(albedo, ocean, water);
+
+        // Trace the sunward tangent to the mean weather layer, limiting the grazing offset.
+        float3 mapSun = mul(toMap, sunDir) - mapNormal * nDotL;
+        float2 shadowOffset = McEarthMapGradient(mapNormal, mapSun, inverseEquator, pole) *
+            (0.00165 / max(nDotL, 0.12));
+        float displacedCloud = Texture2DSampleGrad(dataMap, dataSampler, cloudUV + shadowOffset, dx, dy).g;
+        float cloudShadow = 1.0 - 0.63 * smoothstep(0.02, 0.84, displacedCloud);
+        float relief = 1.0 + 0.17 * packed.a * (1.0 - water) * (1.0 - smoothstep(0.03, 0.36, nDotL));
+        float3 diffuse = lerp(albedo * cloudShadow * relief, float3(0.64, 0.65, 0.66), cloudDensity) / PI;
+        float clearWater = smoothstep(0.94, 0.998, water) * (1.0 - smoothstep(0.20, 0.60, cloudDensity));
+        float specular = 0.0;
+        [branch] if (clearWater > 0.0)
+            specular = McEarthOceanGlint(normal, -ray, sunDir, nDotL, nDotV) * clearWater * cloudShadow;
+
+        float2 lightUV;
+        getTransmittanceLutUvs(radiusKm + 0.001, nDotL, radiusKm, topKm, lightUV);
+        float3 sunlight = ResolvedView.AtmosphereLightIlluminanceOuterSpace[0].rgb *
+            DecodeTransmittance(Texture2DSampleLevel(View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler,
+                lightUV, 0.0).rgb);
+        radiance = sunlight * nDotL * (diffuse + specular);
+    }
+    else if (nDotL < -0.05)
+    {
+        float lights = packed.b * smoothstep(0.05, 0.23, -nDotL) * (1.0 - cloudDensity * 0.85);
+        radiance = float3(214.0, 126.0, 60.0) * lights;
+    }
+
+    return radiance * McSpaceSurfaceTransmittance(-centerKm, normal, -ray, radiusKm, topKm);
+}
+#endif
+#endif

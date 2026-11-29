@@ -5,12 +5,8 @@
   "name": "VoxGlint",
   "icon": "assets/minecraft_ue_bridge/icon.png",
   "description": "Renders Minecraft Java Edition in real time with Unreal Engine while preserving Minecraft gameplay and UI.",
-  "license": "Apache-2.0",
-  "contact": {
-    "sources": "https://github.com/LIy-hub/VoxGlint",
-    "issues": "https://github.com/LIy-hub/VoxGlint/issues"
-  },
   "environment": "client",
+  "accessWidener": "minecraft_ue_bridge.accesswidener",
   "mixins": ["minecraft_ue_bridge.mixins.json"],
   "depends": {
     "fabricloader": ">=0.19.5",

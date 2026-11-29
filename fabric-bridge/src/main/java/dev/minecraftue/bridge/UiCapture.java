@@ -62,8 +62,12 @@ public final class UiCapture {
         if (current == null || !supportsSize(width, height) || (!BridgePresentation.isHidden() && now < nextCapture)) {
             return;
         }
+        int generation = BridgePresentation.viewportGeneration(current.connection, width, height);
+        if (BridgePresentation.hasHandedOff(current.connection) && generation == 0) {
+            return;
+        }
         boolean opaque = !WorldBridge.INSTANCE.isSceneBridged();
-        if (BridgePresentation.isHidden() && gpu.capture(current.connection, target, opaque, now)) {
+        if (generation != 0 && gpu.capture(current.connection, target, generation, opaque, now)) {
             current.lastSlot = -1;
             return;
         }
@@ -81,7 +85,7 @@ public final class UiCapture {
                 nextCapture = now + INTERVAL_NS;
                 readback.pending = true;
                 device.createCommandEncoder().copyTextureToBuffer(target.getColorTexture(), readback.buffer, 0,
-                        () -> publish(current, readback, width, height, opaque, now), 0);
+                        () -> publish(current, readback, width, height, generation, opaque, now), 0);
                 return;
             }
         }
@@ -97,7 +101,8 @@ public final class UiCapture {
         return Math.min(Math.min(gpu.frameLimit(), viewerLimit), userLimit);
     }
 
-    private void publish(Source current, Readback readback, int width, int height, boolean opaque, long captureTime) {
+    private void publish(Source current, Readback readback, int width, int height, int generation,
+                         boolean opaque, long captureTime) {
         try {
             if (source != current || gpu.active() || readback.buffer.isClosed()) {
                 return;
@@ -105,7 +110,8 @@ public final class UiCapture {
             try (var mapped = readback.buffer.map(true, false)) {
                 ByteBuffer pixels = mapped.data();
                 int dimensions = (width << 16) | height;
-                if (current.lastSlot >= 0 && current.dimensions == dimensions && current.opaque == opaque
+                if (current.lastSlot >= 0 && current.dimensions == dimensions
+                        && current.generation == generation && current.opaque == opaque
                         && pixels.mismatch(current.pixels(current.lastSlot, pixels.remaining())) < 0) {
                     return;
                 }
@@ -116,12 +122,14 @@ public final class UiCapture {
                 current.pixels(slot, pixels.remaining()).put(pixels);
                 VarHandle.fullFence();
                 current.dimensions = dimensions;
+                current.generation = generation;
                 current.lastSlot = slot;
                 current.opaque = opaque;
                 int readbackMicros = (int) Math.min(Integer.MAX_VALUE, (System.nanoTime() - captureTime) / 1_000);
-                current.connection.sendUi(BridgeWire.frame(BridgeWire.UI, 26)
+                current.connection.sendUi(BridgeWire.frame(BridgeWire.UI, BridgeWire.UI_NOTICE_BYTES)
                         .putLong(current.id.getMostSignificantBits()).putLong(current.id.getLeastSignificantBits())
-                        .putInt(dimensions).put((byte) slot).put((byte) (opaque ? 1 : 0)).putInt(readbackMicros).flip());
+                        .putInt(dimensions).put((byte) slot).put((byte) (opaque ? 1 : 0)).putInt(readbackMicros)
+                        .putInt(generation).flip());
             }
         } finally {
             readback.pending = false;
@@ -149,6 +157,7 @@ public final class UiCapture {
         final WinNT.HANDLE mapping;
         final Pointer address;
         int dimensions;
+        int generation;
         int lastSlot = -1;
         boolean opaque;
 

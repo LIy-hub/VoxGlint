@@ -84,7 +84,7 @@ def sample_ue_time(line):
     return int(match[2]), stamp.timestamp() * 1000
 
 
-def verify_priority(port, log):
+def verify_priority(port, log, *, require_active_lights=True):
     start = log.end()
     with BridgeReplay(port) as bridge:
         bridge.publish_camera(camera_frame(1, (7.5, 7.38, -16.5)))
@@ -118,7 +118,10 @@ def verify_priority(port, log):
         print(f"PASS near coalesced tokens {older}->{edited}, returned at index {releases.index(edited)}, "
               f"96 bulk; send-to-commit={sample_ue_time(commit)[1] - publish_ms:.2f} ms "
               f"(sendall entry to UE log UTC, frame {sample_ue_time(commit)[0]})", flush=True)
-        log.wait(r"SceneLighting .*lightSections=1 sources=2 active=2", after=start)
+        light_stats = r"SceneLighting .*lightSections=1 sources=2"
+        if require_active_lights:
+            light_stats += r" active=2"
+        log.wait(light_stats, after=start)
         log.wait(r"Live .*meshes=97 .*pending=0", after=start)
         removal_start = log.end()
         empty = section(0, 0, b"", b"")[5:]

@@ -1,0 +1,329 @@
+#ifndef MC_NIGHT_SKY_COMMON_USH
+#define MC_NIGHT_SKY_COMMON_USH
+
+// Galactic basis in ICRS, as used by the NASA SVS celestial-coordinate star map.
+static const float3 McGalacticCenter = float3(-0.05487556, -0.87343709, -0.48383502);
+static const float3 McGalacticEast = float3(0.49410943, -0.44482963, 0.74698224);
+static const float3 McGalacticNorth = float3(-0.86766615, -0.19807637, 0.45598378);
+static const float3 McNightLuma = float3(0.2126, 0.7152, 0.0722);
+
+float3 McCelestialDirection(float3 WorldRay, float2 Rotation)
+{
+    float2 rotated = float2(dot(WorldRay.xy, float2(Rotation.x, Rotation.y)),
+                            dot(WorldRay.xy, float2(-Rotation.y, Rotation.x)));
+    const float3 pole = normalize(float3(0.42, -0.58, 0.70));
+    const float3 core = normalize(float3(0.0, 0.0, 1.0) - pole * pole.z);
+    const float3 east = cross(pole, core);
+    float3 direction = float3(rotated, WorldRay.z);
+    return dot(direction, core) * McGalacticCenter +
+           dot(direction, east) * McGalacticEast +
+           dot(direction, pole) * McGalacticNorth;
+}
+
+float2 McGalaxyUV(float3 Direction)
+{
+    // The input is centred at RA=0 and right ascension increases to the left.
+    return float2(0.5 - atan2(Direction.y, Direction.x) * 0.1591549431,
+                  0.5 - asin(clamp(Direction.z, -1.0, 1.0)) * 0.3183098862);
+}
+
+#if PIXELSHADER
+void McSkyRayFootprint(float3 Ray, out float3 RayDx, out float3 RayDy)
+{
+    // Differentiate the normalized perspective ray in world space. The view
+    // rect is the primary render resolution, including TSR screen percentage.
+    float3 right = ResolvedView.ViewRight;
+    float3 up = ResolvedView.ViewUp;
+    float forwardCosine = max(0.0, dot(Ray, ResolvedView.ViewForward));
+    float2 pixelStep = 2.0 * ResolvedView.TanAndInvTanHalfFOV.xy * ResolvedView.ViewSizeAndInvSize.zw;
+    float2 perspectiveStep = IsOrthoProjection(ResolvedView) ? 0.0.xx : pixelStep * forwardCosine;
+    RayDx = (right - Ray * dot(right, Ray)) * perspectiveStep.x;
+    RayDy = (Ray * dot(up, Ray) - up) * perspectiveStep.y;
+}
+#endif
+
+// Project the ray footprint analytically to keep the gradients continuous at the longitude wrap.
+float2 McGalaxyGradient(float3 Direction, float3 DirectionDerivative)
+{
+    float equatorialSquared = max(dot(Direction.xy, Direction.xy), 0.00001);
+    float longitude = (Direction.x * DirectionDerivative.y - Direction.y * DirectionDerivative.x) /
+                      equatorialSquared;
+    float latitude = DirectionDerivative.z * rsqrt(equatorialSquared);
+    return float2(-longitude * 0.1591549431, -latitude * 0.3183098862);
+}
+
+float3 McGalaxyChroma(float3 Radiance, float Luminance, float3 Direction)
+{
+    float3 sourceChroma = Radiance / max(Luminance, 0.00001);
+    float redBlue = (Radiance.r - Radiance.b) / max(Radiance.r + Radiance.b, 0.00001);
+    float midtones = smoothstep(0.007, 0.038, Luminance);
+    float highlights = smoothstep(0.042, 0.103, Luminance);
+    float center = smoothstep(0.83, 0.994, dot(Direction, McGalacticCenter));
+    float warmth = smoothstep(0.04, 0.39, redBlue) * lerp(0.34, 0.95, center);
+    float3 indigo = lerp(float3(0.38, 0.67, 1.75), float3(0.70, 0.58, 1.72), warmth);
+    float3 ice = lerp(float3(0.42, 1.04, 1.63), float3(0.51, 1.16, 1.46), midtones);
+    float3 champagne = lerp(float3(1.55, 0.94, 0.56), float3(1.39, 1.00, 0.76), highlights);
+    float3 palette = lerp(indigo, lerp(ice, champagne, warmth), midtones);
+
+    // Select strongly red source knots in the arms, with a soft luminance window.
+    float rose = smoothstep(0.48, 0.86, sourceChroma.r - sourceChroma.g) *
+                 midtones * (1.0 - highlights) * (1.0 - 0.55 * center);
+    palette = lerp(palette, float3(1.69, 0.60, 1.34), rose * 0.52);
+
+    // Expand highlight chroma at constant luminance before display tonemapping.
+    float3 chroma = lerp(palette, sourceChroma, 0.25);
+    chroma /= max(dot(chroma, McNightLuma), 0.001);
+    chroma = max(0.0, 1.0 + (chroma - 1.0) * (1.0 + 0.18 * highlights));
+    return chroma / max(dot(chroma, McNightLuma), 0.001);
+}
+
+float3 McGalaxyCaptureRadiance(float3 Detail, float3 Direction, float DustContrast)
+{
+    float band = 1.0 - smoothstep(0.12, 0.46, abs(dot(Direction, McGalacticNorth)));
+    float bandWeight = lerp(0.45, 1.0, band);
+    float dust = saturate(DustContrast * 0.74);
+    float luma = dot(Detail, McNightLuma);
+    float toe = lerp(0.035, 1.0, smoothstep(0.0025, lerp(0.035, 0.019, band), luma));
+    float excess = max(0.0, luma - 0.040);
+    float shoulder = min(luma, 0.040) + excess / (1.0 + 24.0 * excess);
+    return McGalaxyChroma(Detail, luma, Direction) * (shoulder * bandWeight * lerp(1.0, toe, dust));
+}
+
+float3 McGalaxyRadiance(Texture2D GalaxyMap, SamplerState GalaxySampler, float3 Direction,
+                       float3 DirectionDx, float3 DirectionDy, float DustContrast, float VeilMipBias,
+                       float VeilMix, float FlowStrength, float Clock, bool ReflectionCapture, bool GemStars)
+{
+    float2 uv = McGalaxyUV(Direction);
+#if PIXELSHADER
+    float2 uvDx = McGalaxyGradient(Direction, DirectionDx);
+    float2 uvDy = McGalaxyGradient(Direction, DirectionDy);
+    float3 detail = Texture2DSampleGrad(GalaxyMap, GalaxySampler, uv, uvDx, uvDy).rgb;
+#else
+    float3 detail = Texture2DSampleLevel(GalaxyMap, GalaxySampler, uv, 0.0).rgb;
+#endif
+    // Preserve the radiance used by the existing capture and lighting paths.
+    [branch] if (ReflectionCapture)
+        return McGalaxyCaptureRadiance(detail, Direction, DustContrast);
+
+    float latitude = abs(dot(Direction, McGalacticNorth));
+    float band = 1.0 - smoothstep(0.12, 0.46, latitude);
+    float bandWeight = lerp(0.45, 1.0, band);
+    float dust = saturate(DustContrast * 0.74);
+    float detailLuma = dot(detail, McNightLuma);
+
+#if PIXELSHADER
+    // A larger analytic footprint preserves longitude wrapping and the relative mip bias.
+    float veilFootprint = exp2(VeilMipBias);
+    float3 veil = Texture2DSampleGrad(GalaxyMap, GalaxySampler, uv, uvDx * veilFootprint, uvDy * veilFootprint).rgb;
+#else
+    float3 veil = Texture2DSampleLevel(GalaxyMap, GalaxySampler, uv, VeilMipBias).rgb;
+#endif
+    float veilLuma = dot(veil, McNightLuma);
+    float2 luma = float2(detailLuma, veilLuma);
+    float2 toeWidth = lerp(float2(0.019, 0.025), float2(0.0079, 0.009), band);
+    float2 squared = luma * luma;
+    float2 toe = lerp(0.035, 1.0, squared / (squared + toeWidth * toeWidth));
+    float2 excess = max(0.0, luma - 0.040);
+    float2 shoulder = min(luma, 0.040) + excess / (1.0 + 24.0 * excess);
+    float2 energy = shoulder * lerp(1.0, toe, dust);
+    if (GemStars)
+    {
+        float outsideBand = smoothstep(0.18, 0.91, latitude);
+        float2 dimTexture = 1.0 - smoothstep(0.002, 0.036, luma);
+        energy *= 1.0 - 0.12 * outsideBand * dimTexture;
+    }
+
+    // Advect a warped angular field over the static panorama, with zero mean over 120 seconds.
+    float2 domain = float2(dot(Direction, McGalacticEast), dot(Direction, McGalacticNorth)) * float2(5.0, 9.0);
+    float2 warp = sin(domain.yx * float2(1.25, 1.05) + float2(1.7, -0.6));
+    float phase = dot(domain + 0.70 * warp, float2(0.9, 0.72)) + 0.65 * dot(Direction, McGalacticCenter);
+    float flow = sin(phase - Clock * (6.28318530718 / 120.0)) * FlowStrength * smoothstep(0.002, 0.015, veilLuma);
+
+    float3 chroma = lerp(1.0, McGalaxyChroma(veil, veilLuma, Direction), 0.78);
+    // This RGB offset has zero Rec.709 luminance. Both color inputs vary on the veil's scale.
+    chroma += flow * float3(-0.16, 0.060, -0.1232133);
+    // Keep the broad veil in the galactic plane so stray bright stars leave a sharp profile.
+    float veilWeight = VeilMix * smoothstep(0.22, 0.83, band);
+    return chroma * (lerp(energy.x, energy.y * (1.0 + flow), veilWeight) * bandWeight);
+}
+
+uint McStarHash(uint Value)
+{
+    Value ^= Value >> 16;
+    Value *= 0x7feb352du;
+    Value ^= Value >> 15;
+    Value *= 0x846ca68bu;
+    return Value ^ (Value >> 16);
+}
+
+float McStarRandom(uint Value)
+{
+    return float(McStarHash(Value) & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+float3 McStarTint(float Random, float Saturation)
+{
+    // Linear Rec.709 samples along the Planckian locus at 3200, 4700, 6500 and 15000 K.
+    float temperature = lerp(3200.0, 15000.0, Random * Random);
+    float3 tint = lerp(float3(1.0, 0.53, 0.24), float3(1.0, 0.77, 0.55),
+                       saturate((temperature - 3200.0) / 1500.0));
+    tint = lerp(tint, float3(1.0, 0.94, 0.99), saturate((temperature - 4700.0) / 1800.0));
+    tint = lerp(tint, float3(0.48, 0.62, 1.0), saturate((temperature - 6500.0) / 8500.0));
+    tint = lerp(1.0.xxx, tint, saturate(Saturation));
+    return tint / dot(tint, McNightLuma);
+}
+
+float3 McScintillateStar(float3 Tint, float Clock, float Strength, float Seed)
+{
+    // Stable per-star periods and phases keep nearby stars from pulsing in unison.
+    float phase = Clock * lerp(0.48, 0.91, Seed) + Seed * 27.0;
+    float2 pulse = sin(float2(phase, phase + 1.18));
+    const float redToBlue = 0.2126 / 0.0722;
+    float redOffset = min(Tint.r, Tint.b / redToBlue) * (0.32 * Strength * pulse.y);
+    Tint += float3(redOffset, 0.0, -redOffset * redToBlue);
+    return Tint * (1.0 + Strength * pulse.x);
+}
+
+float3 McScintillateGem(float3 Tint, float Clock, float Strength, uint Hash)
+{
+    const float turn = 6.28318530718;
+    float primary = turn * (Clock / lerp(1.6, 4.5, McStarRandom(Hash + 227u)) + McStarRandom(Hash + 241u));
+    float overtone = primary * 1.73 + turn * McStarRandom(Hash + 251u);
+    float pulse = 0.75 * sin(primary) + 0.25 * sin(overtone);
+    const float redToBlue = 0.2126 / 0.0722;
+    float redOffset = min(Tint.r, Tint.b / redToBlue) * (0.022 * sin(overtone + 1.18));
+    return (Tint + float3(redOffset, 0.0, -redOffset * redToBlue)) * (1.0 + Strength * pulse);
+}
+
+float McStarFlux(float Random, float Minimum)
+{
+    // Inverse CDF of a truncated flux power law dN/dF proportional to F^-2.5.
+    return pow(lerp(pow(Minimum, -1.5), 1.0, Random), -0.66666667);
+}
+
+float McStarPlacement(Texture2D GalaxyMap, SamplerState GalaxySampler,
+                      float3 StarDirection, float ClusterStrength)
+{
+    // Sample a fixed footprint at the star centre so selection is invariant to camera motion.
+    float3 average = Texture2DSampleLevel(GalaxyMap, GalaxySampler, McGalaxyUV(StarDirection), 2.5).rgb;
+    float luminance = dot(average, McNightLuma);
+    float brightBand = smoothstep(0.004, 0.034, luminance);
+    float inPlane = 1.0 - smoothstep(0.09, 0.26, abs(dot(StarDirection, McGalacticNorth)));
+    float dustLane = inPlane * (1.0 - smoothstep(0.004, 0.016, luminance));
+    return saturate(0.56 + saturate(ClusterStrength) * (0.42 * brightBand - 0.52 * dustLane));
+}
+
+float McFilteredStar(float DistanceSquared, float Sigma, float PixelSigma)
+{
+    float variance = Sigma * Sigma;
+    float filteredVariance = max(variance + PixelSigma * PixelSigma, 0.000001);
+    return (variance / filteredVariance) * exp(-0.5 * DistanceSquared / filteredVariance);
+}
+
+// Sparse hero cores share the coarse lattice, with a separately selected population.
+void McAccumulateStars(Texture2D GalaxyMap, SamplerState GalaxySampler,
+                       float3 Direction, float PixelAngle, float GridScale, float ClusterStrength,
+                       float DimProbability, float HeroProbability, float HeroRadiusDeg,
+                       float HeroSaturation, float HaloFraction, bool DrawDim, bool DrawHero,
+                       float Clock, float Scintillation, float GemStrength,
+                       inout float3 Dim, inout float3 Hero)
+{
+    float3 position = Direction * GridScale;
+    float3 cell = floor(position);
+    uint3 key = asuint(int3(cell));
+    uint hash = McStarHash(key.x * 1597334677u ^ key.y * 3812015801u ^
+                          key.z * 2798796415u ^ uint(GridScale));
+    bool bright = HeroProbability > 0.0 && McStarRandom(hash ^ 0x68bc21ebu) < HeroProbability;
+    [branch] if (bright ? DrawHero : (DrawDim && McStarRandom(hash) < DimProbability))
+    {
+        float3 jitter = (float3(McStarRandom(hash + 11u), McStarRandom(hash + 23u),
+                               McStarRandom(hash + 47u)) - 0.5) * 0.22;
+        float3 center = cell + 0.5 + jitter;
+        float3 delta = position - center;
+        float squared = dot(delta, delta);
+        // Compact tails keep the support inside the same lattice cell across pixel quads.
+        float support = 1.0 - smoothstep(0.29 * 0.29, 0.382 * 0.382, squared);
+        [branch] if (support > 0.0)
+        {
+            float placement = McStarPlacement(GalaxyMap, GalaxySampler, normalize(center), ClusterStrength);
+            [branch] if (McStarRandom(hash + 61u) >= placement)
+                return;
+
+            float radial = dot(delta, Direction);
+            float tangentSquared = max(0.0, squared - radial * radial);
+            support *= exp(-0.5 * radial * radial / (0.205 * 0.205));
+            float pixelsPerCell = PixelAngle * GridScale;
+            float pixelSigma = pixelsPerCell * 0.35;
+            float flux = McStarFlux(McStarRandom(hash + 79u), bright ? 0.22 : 0.13);
+            float colorIndex = McStarRandom(hash + 97u);
+            float gem = GemStrength > 0.0 ? (bright ? 1.0 : smoothstep(0.17, 0.30, flux)) : 0.0;
+            float3 tint = McStarTint(colorIndex, bright ? HeroSaturation : lerp(0.56, 0.89, gem));
+            [branch] if (gem > 0.0)
+            {
+                tint = McScintillateGem(tint, Clock, GemStrength * gem, hash);
+            }
+            else if (Scintillation > 0.0 && (bright || flux > 0.18))
+            {
+                float strength = Scintillation * (bright ? 1.0 : 0.65 * smoothstep(0.18, 0.45, flux));
+                tint = McScintillateStar(tint, Clock, strength, McStarRandom(hash + 131u));
+            }
+
+            if (bright)
+            {
+                float radius = HeroRadiusDeg * lerp(0.8, 1.18, smoothstep(0.24, 0.84, flux));
+                float sigma = radians(clamp(radius, 0.01, 0.10)) * GridScale;
+                const float haloScale = 2.7;
+                float core = McFilteredStar(tangentSquared, sigma, pixelSigma);
+                float blend = lerp(HaloFraction, max(HaloFraction, 0.12), gem);
+                float halo = 0.0;
+                [branch] if (blend > 0.0)
+                    halo = McFilteredStar(tangentSquared, sigma * haloScale, pixelSigma) /
+                           (haloScale * haloScale);
+                Hero += support * lerp(core, halo, blend) * flux * tint;
+            }
+            else
+            {
+                float sigma = lerp(0.054, 0.085, McStarRandom(hash + 113u));
+                float profile = McFilteredStar(tangentSquared, sigma, pixelSigma);
+                [branch] if (gem > 0.0)
+                {
+                    const float haloScale = 2.5;
+                    float halo = McFilteredStar(tangentSquared, sigma * haloScale, pixelSigma) / (haloScale * haloScale);
+                    profile = lerp(profile, halo, 0.06 * gem);
+                }
+                float lod = 1.0 - smoothstep(0.64, 1.05, pixelsPerCell);
+                Dim += support * profile * lod * flux * tint;
+            }
+        }
+    }
+}
+
+float2 McNightRaySphere(float3 OriginKm, float3 Direction, float RadiusKm)
+{
+    float r = length(OriginKm);
+    float b = dot(OriginKm, Direction);
+    float c = (r - RadiusKm) * (r + RadiusKm);
+    float discriminant = b * b - c;
+    if (discriminant < 0.0)
+        return -1.0.xx;
+    float root = sqrt(discriminant);
+    return float2(-b - root, -b + root);
+}
+
+float McAirglowPath(float3 OriginKm, float3 Direction, float PlanetRadiusKm, out float MidpointKm)
+{
+    const float innerRadius = PlanetRadiusKm + 88.0;
+    const float outerRadius = PlanetRadiusKm + 92.0;
+    float2 outerHit = McNightRaySphere(OriginKm, Direction, outerRadius);
+    float2 innerHit = McNightRaySphere(OriginKm, Direction, innerRadius);
+    float begin = max(0.0, outerHit.x);
+    float end = max(0.0, outerHit.y);
+    if (innerHit.x > begin)
+        end = min(end, innerHit.x);
+    else if (innerHit.y > begin)
+        begin = innerHit.y;
+    MidpointKm = (begin + end) * 0.5;
+    return max(0.0, end - begin) * 0.25;
+}
+
+#endif

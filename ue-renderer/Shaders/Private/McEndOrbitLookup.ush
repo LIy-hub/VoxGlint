@@ -1,0 +1,105 @@
+#ifndef MC_END_ORBIT_LOOKUP_USH
+#define MC_END_ORBIT_LOOKUP_USH
+
+// Finite-observer Schwarzschild transfer. Rotational symmetry lets all pixels at
+// one impact parameter share u(phi), irrespective of the orientation of their
+// orbital plane. RG32F, bilinear/clamp, one mip. A table is valid for one r0.
+#define MC_END_ORBIT_WIDTH 1024
+#define MC_END_ORBIT_CAPTURE_COLUMNS 256
+#define MC_END_ORBIT_INTERVALS 128
+#define MC_END_ORBIT_HEIGHT (MC_END_ORBIT_INTERVALS + 2)
+
+static const float McEndOrbitPhiMax = 12.5663706144;
+static const float McEndOrbitCriticalImpact = 2.59807621135;
+static const float McEndOrbitMinImpact = 0.35;
+static const float McEndOrbitMaxImpact = 34.0;
+static const float McEndOrbitMinOffset = 0.00003125;
+
+float McEndAcceleration(float U)
+{
+    return U * (1.5 * U - 1.0);
+}
+
+// Classical RK4 specialized for the autonomous Binet system (u',v')=(v,1.5u²-u).
+float2 McEndOrbitStep(float2 State, float H)
+{
+    float u = State.x, v = State.y;
+    float a = McEndAcceleration(u);
+    float mid = u + 0.5 * H * v;
+    float b = McEndAcceleration(mid);
+    float c = McEndAcceleration(mid + 0.25 * H * H * a);
+    float d = McEndAcceleration(u + H * v + 0.5 * H * H * b);
+    return State + H * float2(v + (H / 6.0) * (a + b + c), (a + 2.0 * (b + c) + d) / 6.0);
+}
+
+float McEndCrossingU(float2 A, float2 B, float H, float T)
+{
+    float t2 = T * T;
+    return lerp(A.x, B.x, t2 * (3.0 - 2.0 * T)) +
+           H * ((T - 2.0 * t2 + T * t2) * A.y + (T * t2 - t2) * B.y);
+}
+
+// Column centres sample log(|b-b_critical|) on two disjoint intervals. Interpolation
+// never mixes a captured geodesic with an escaping one across the critical curve.
+float McEndOrbitImpactAtColumn(uint Column)
+{
+    if (Column < MC_END_ORBIT_CAPTURE_COLUMNS)
+    {
+        float t = 1.0 - float(Column) / float(MC_END_ORBIT_CAPTURE_COLUMNS - 1);
+        float range = (McEndOrbitCriticalImpact - McEndOrbitMinImpact) / McEndOrbitMinOffset;
+        return McEndOrbitCriticalImpact - McEndOrbitMinOffset * exp2(t * log2(range));
+    }
+    float t = float(Column - MC_END_ORBIT_CAPTURE_COLUMNS) /
+              float(MC_END_ORBIT_WIDTH - MC_END_ORBIT_CAPTURE_COLUMNS - 1);
+    float range = (McEndOrbitMaxImpact - McEndOrbitCriticalImpact) / McEndOrbitMinOffset;
+    return McEndOrbitCriticalImpact + McEndOrbitMinOffset * exp2(t * log2(range));
+}
+
+float McEndOrbitColumnUV(float Impact)
+{
+    float offset = max(abs(Impact - McEndOrbitCriticalImpact), McEndOrbitMinOffset);
+    bool captured = Impact < McEndOrbitCriticalImpact;
+    float span = captured ? McEndOrbitCriticalImpact - McEndOrbitMinImpact :
+                            McEndOrbitMaxImpact - McEndOrbitCriticalImpact;
+    float t = saturate(log2(offset / McEndOrbitMinOffset) / log2(span / McEndOrbitMinOffset));
+    float column = captured ? (1.0 - t) * float(MC_END_ORBIT_CAPTURE_COLUMNS - 1) :
+        float(MC_END_ORBIT_CAPTURE_COLUMNS) + t * float(MC_END_ORBIT_WIDTH - MC_END_ORBIT_CAPTURE_COLUMNS - 1);
+    return (column + 0.5) / float(MC_END_ORBIT_WIDTH);
+}
+
+struct FMcEndOrbitLookup
+{
+    float ColumnUV;
+    float TerminalPhase;
+    bool Escaped;
+};
+
+// Row zero contains (terminal phase, signed observer radius). Zero denotes unavailable.
+// Positive radius means escape; negative radius means capture. The cubic Binet invariant determines the physical fate of an inward
+// ray starting outside the photon sphere; check against it after interpolation.
+bool McEndOpenOrbit(Texture2D Table, SamplerState TableSampler, float Impact, float RadialCosine,
+                    float SlabWeight, float ObserverRadius, out FMcEndOrbitLookup Orbit)
+{
+    Orbit = (FMcEndOrbitLookup)0;
+    if (RadialCosine >= -0.20 || SlabWeight > 0.0 || Impact < 0.62 ||
+        Impact > McEndOrbitMaxImpact || abs(Impact - McEndOrbitCriticalImpact) < 0.00025)
+        return false;
+
+    Orbit.ColumnUV = McEndOrbitColumnUV(Impact);
+    float2 meta = Texture2DSampleLevel(Table, TableSampler,
+        float2(Orbit.ColumnUV, 0.5 / float(MC_END_ORBIT_HEIGHT)), 0.0).rg;
+    Orbit.Escaped = Impact > McEndOrbitCriticalImpact;
+    Orbit.TerminalPhase = meta.x;
+    return meta.x > 0.0 && meta.x <= McEndOrbitPhiMax && abs(meta.y - (Orbit.Escaped ? ObserverRadius : -ObserverRadius)) < 0.0001;
+}
+
+// Rows 1..129 sample (u,du/dphi) at phi=j*4pi/128. The next texel after the
+// terminating step contains the terminal state, so filtering near it is defined.
+float2 McEndReadOrbitState(Texture2D Table, SamplerState TableSampler, FMcEndOrbitLookup Orbit, float Phase)
+{
+    float row = 1.0 + saturate(Phase / McEndOrbitPhiMax) * float(MC_END_ORBIT_INTERVALS);
+    return Texture2DSampleLevel(Table, TableSampler,
+        float2(Orbit.ColumnUV, (row + 0.5) / float(MC_END_ORBIT_HEIGHT)), 0.0).rg;
+}
+
+#endif

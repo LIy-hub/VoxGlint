@@ -21,6 +21,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -30,6 +31,7 @@ import org.joml.Vector3fc;
 import org.slf4j.Logger;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.function.Consumer;
 
 public final class WorldBridge {
@@ -38,6 +40,7 @@ public final class WorldBridge {
     private final SceneMeshStream terrain = new SceneMeshStream();
     private final SceneEffectsStream effects = new SceneEffectsStream();
     private final DynamicSceneStream dynamic = new DynamicSceneStream();
+    private final BeaconSceneStream beacons = new BeaconSceneStream();
     private final PrecipitationGridStream precipitation = new PrecipitationGridStream();
     private final WaterGridStream waterGrid = new WaterGridStream();
     private final LightningStream lightning = new LightningStream();
@@ -53,12 +56,14 @@ public final class WorldBridge {
     private GpuTexture atlasSource;
     private MeshOptions meshOptions;
     private VideoSettings advertisedVideo;
+    private FarTerrainSettings advertisedFarTerrain;
     private int advertisedInput = -1;
     private int advertisedFullscreen = -1;
     private boolean advertisedWindow;
     private int sceneSerial;
     private boolean sceneBridged;
     private boolean sceneReady;
+    private LocalPlayer pendingRespawn;
     private boolean terrainFailed;
     private boolean sampleEnvironment;
     private EnvironmentState advertisedEnvironment;
@@ -91,13 +96,15 @@ public final class WorldBridge {
     public void close() {
         terrain.close();
         dynamic.reset();
+        beacons.reset();
         if (transport != null) {
-            transport.close();
+            transport.close(BridgePresentation.hasHandedOff());
         }
     }
 
     private void refreshConnection(Minecraft minecraft) {
         start();
+        BridgePresentation.updateStartupScreen(minecraft, transport);
         LocalTransport.Connection ready = transport.current();
         if (connection != ready) {
             connection = ready;
@@ -106,11 +113,13 @@ public final class WorldBridge {
             advertisedFullscreen = -1;
             advertisedWindow = false;
             advertisedVideo = null;
+            advertisedFarTerrain = null;
             controlShm = ready == null ? null : ready.controlShm;
             selectionOutlineSupported = controlShm != null && controlShm.supports(ControlSharedMemory.CAP_SELECTION_OUTLINE);
             terrain.reset();
             effects.reset();
             dynamic.reset();
+            beacons.reset();
             precipitation.reset();
             waterGrid.reset();
             lightning.reset();
@@ -154,10 +163,31 @@ public final class WorldBridge {
     }
 
     public void tick(Minecraft minecraft) {
+        FarTerrainControls.openRequestedScreen(minecraft);
         refreshConnection(minecraft);
         if (inputConnection() == null) {
             return;
         }
+        if (connection.controlShm.supports(ControlSharedMemory.CAP_CLIPMAP_SETTINGS)) {
+            FarTerrainSettings settings = FarTerrainSettings.current();
+            // Keep the initial settings ahead of World in the reliable terrain queue.
+            if (!settings.equals(advertisedFarTerrain)) {
+                if (!connection.sendTerrain(settings.encode())) {
+                    return;
+                }
+                advertisedFarTerrain = settings;
+            }
+        }
+        var listener = minecraft.getConnection();
+        boolean restartForRespawn = pendingRespawn != null && pendingRespawn == minecraft.player
+                && listener != null && !listener.hasClientLoaded();
+        if (restartForRespawn && listener.getPlayerCompiledSectionCallback() == null) {
+            // The server sends the respawn position before it starts the client's chunk wait.
+            publishControlState(minecraft, true);
+            return;
+        }
+        pendingRespawn = null;
+
         ClientLevel currentLevel = minecraft.player != null ? minecraft.level : null;
         if (currentLevel != null && currentLevel.getHeight() > BridgeWire.MAX_HEIGHT) {
             currentLevel = null;
@@ -167,8 +197,8 @@ public final class WorldBridge {
         GpuTexture currentTexture = currentAtlas == null ? null : currentAtlas.getTexture();
         MeshOptions currentOptions = new MeshOptions(minecraft.options.ambientOcclusion().get(),
                 minecraft.options.cutoutLeaves().get(), minecraft.options.biomeBlendRadius().get(),
-                BridgeSettings.connectedGlassEnabled());
-        if (level != currentLevel || (currentLevel != null && (modelSource != currentModels
+                BridgeSettings.connectedGlassEnabled(), BridgeSettings.cullInnerLeavesEnabled());
+        if (restartForRespawn || level != currentLevel || (currentLevel != null && (modelSource != currentModels
                 || atlasSource != currentTexture || !currentOptions.equals(meshOptions)))) {
             level = currentLevel;
             modelSource = currentModels;
@@ -177,6 +207,7 @@ public final class WorldBridge {
             terrain.reset();
             effects.reset();
             dynamic.reset();
+            beacons.reset();
             precipitation.reset();
             waterGrid.reset();
             lightning.reset();
@@ -190,15 +221,37 @@ public final class WorldBridge {
             overrideEpoch++;
             teleportEpoch++;
             connection.changeInputScene(sceneSerial + 1);
-            if (!connection.sendTerrain(BridgeWire.frame(BridgeWire.WORLD, 12).putInt(++sceneSerial)
-                    .putInt(level == null ? 0 : level.getMinY()).putInt(level == null ? 0 : level.getHeight()).flip())) {
+            var server = minecraft.getSingleplayerServer();
+            var serverLevel = (server != null && level != null) ? server.getLevel(level.dimension()) : null;
+            boolean hasSeed = serverLevel != null;
+            long worldSeed = hasSeed ? serverLevel.getSeed() : 0L;
+            byte[] save = null;
+            byte[] dimension = null;
+            if (level != null && connection.controlShm.supports(ControlSharedMemory.CAP_WORLD_SAVE)) {
+                dimension = level.dimension().identifier().toString().getBytes(StandardCharsets.UTF_8);
+                save = serverLevel != null ? server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize()
+                        .toString().getBytes(StandardCharsets.UTF_8) : new byte[0];
+                if (save.length > BridgeWire.MAX_WORLD_SAVE_PATH_BYTES) {
+                    save = new byte[0];
+                }
+            }
+            boolean hasSaveInfo = dimension != null && dimension.length <= BridgeWire.MAX_WORLD_DIMENSION_BYTES;
+            int metadataBytes = hasSaveInfo ? 4 + save.length + dimension.length : 0;
+            ByteBuffer world = BridgeWire.frame(BridgeWire.WORLD, 21 + metadataBytes).putInt(++sceneSerial)
+                    .putInt(level == null ? 0 : level.getMinY()).putInt(level == null ? 0 : level.getHeight())
+                    .put((byte) (hasSeed ? 1 : 0)).putLong(worldSeed);
+            if (hasSaveInfo) {
+                world.putShort((short) save.length).putShort((short) dimension.length).put(save).put(dimension);
+            }
+            if (!connection.sendTerrain(world.flip())) {
                 return;
             }
             publishControlState(minecraft, false);
             if (level != null) {
                 try {
                     terrain.start(minecraft, currentLevel, currentAtlas,
-                            connection.controlShm.supports(ControlSharedMemory.CAP_STAINED_GLASS));
+                            connection.controlShm.supports(ControlSharedMemory.CAP_STAINED_GLASS),
+                            connection.controlShm.supports(ControlSharedMemory.CAP_TERRAIN_EDIT_BATCH));
                     dynamic.trackBlockAtlas(currentAtlas);
                 } catch (RuntimeException failure) {
                     fallBackToMinecraft(minecraft, failure);
@@ -210,9 +263,9 @@ public final class WorldBridge {
             return;
         }
         sampleEnvironment = true;
-        if (!sceneReady && connection.readyScene == sceneSerial && minecraft.getConnection() != null) {
+        if (!sceneReady && connection.readyScene == sceneSerial && listener != null) {
             // Replace the vanilla compiled-section signal with confirmation from the renderer owning the scene.
-            Runnable ready = minecraft.getConnection().getPlayerCompiledSectionCallback();
+            Runnable ready = listener.getPlayerCompiledSectionCallback();
             if (ready != null) {
                 ready.run();
                 sceneReady = true;
@@ -229,6 +282,7 @@ public final class WorldBridge {
                 precipitation.tick(connection, sceneSerial, level, minecraft.player.chunkPosition(),
                         advertisedVideo.viewDistance());
                 lightning.tick(connection, sceneSerial, level);
+                beacons.tick(connection, sceneSerial, level);
             }
             terrain.tick(connection, sceneSerial, SectionPos.of(minecraft.player),
                     eye, advertisedVideo.viewDistance());
@@ -243,6 +297,7 @@ public final class WorldBridge {
         terrain.reset();
         effects.reset();
         dynamic.reset();
+        beacons.reset();
         hasEyePose = false;
         hasEyeHeight = false;
         lastGameplayLook = false;
@@ -268,6 +323,12 @@ public final class WorldBridge {
         publishControlState(minecraft, false, true);
     }
 
+    public void onServerRespawn(Minecraft minecraft) {
+        onTeleport(minecraft);
+        // An in-dimension respawn replaces the player and starts a new load on the same ClientLevel.
+        pendingRespawn = level != null && level == minecraft.level && !terrainFailed ? minecraft.player : null;
+    }
+
     public void syncControlState(Minecraft minecraft) {
         publishControlState(minecraft, false, false);
     }
@@ -286,7 +347,7 @@ public final class WorldBridge {
             return false;
         }
         LocalPlayer player = minecraft.player;
-        return RemoteControls.gameplayScreen(minecraft)
+        return RemoteControls.acceptsGameplayInput(minecraft)
                 && player != null
                 && minecraft.options.getCameraType().isFirstPerson()
                 && !minecraft.options.smoothCamera
@@ -485,30 +546,36 @@ public final class WorldBridge {
     }
 
     private LocalTransport.Connection presentationConnection() {
-        return connection != null && connection.viewport != 0 && transport.current() == connection ? connection : null;
+        return connection != null && connection.viewport.packedSize() != 0 && transport.current() == connection ? connection : null;
     }
 
-    public boolean keepWorldRunning(Minecraft minecraft) {
+    public boolean suppressInactiveWindowPause(Minecraft minecraft) {
+        // Vanilla updates the pause flag after rendering. Closing the menu must suppress the focus check immediately.
         return inputConnection() != null && RemoteControls.gameplayScreen(minecraft);
+    }
+
+    public void preparePresentation(Minecraft minecraft) {
+        if (transport != null) {
+            BridgePresentation.beforeFrame(minecraft, transport);
+        }
     }
 
     public boolean beginRenderFrame(Minecraft minecraft, boolean renderLevel) {
         refreshConnection(minecraft);
-        LocalTransport.Connection peer = presentationConnection();
-        if (transport.takeCloseRequest() && BridgePresentation.isHidden()) {
-            minecraft.stop();
-        }
-        if (!BridgePresentation.canCapture(minecraft)) {
-            peer = null;
-        }
+        LocalTransport.Connection peer = BridgePresentation.canCapture(minecraft) ? transport.current() : null;
         BridgePresentation.update(minecraft, peer);
-        UiCapture.INSTANCE.setConnection(peer);
+        UiCapture.INSTANCE.setConnection(peer != null && peer.viewport.generation() != 0 ? peer : null);
         sceneBridged = inputConnection() != null && renderLevel && minecraft.level != null && minecraft.player != null
                 && (!terrainFailed || minecraft.level != level) && minecraft.level.getHeight() <= BridgeWire.MAX_HEIGHT;
         return sceneBridged;
     }
 
     public boolean isSceneBridged() { return sceneBridged; }
+
+    /** Returns -1 for a hidden counter and 0 while its FPS sample is unavailable. */
+    public float outputFps() {
+        return controlShm != null && debugStats() != null ? controlShm.readOutputFps(sceneSerial) : -1;
+    }
 
     public void atlasAnimated(TextureAtlas atlas) {
         dynamic.atlasAnimated(atlas);
@@ -585,6 +652,15 @@ public final class WorldBridge {
         lastAspectRatio = aspect;
         hasEyePose = true;
         Minecraft client = Minecraft.getInstance();
+        int width = client.getWindow().getWidth();
+        int height = client.getWindow().getHeight();
+        int generation = BridgePresentation.viewportGeneration(connection, width, height);
+        if (generation != 0) {
+            float framebufferAspect = (float) width / height;
+            if (!(Math.abs(aspect - framebufferAspect) <= framebufferAspect * 0.0001f)) {
+                generation = 0;
+            }
+        }
         publishControlState(client, false);
 
         LocalPlayer player = client.player;
@@ -610,16 +686,17 @@ public final class WorldBridge {
             }
         }
         pose.put((byte) movementFlags);
+        pose.putInt(ControlSharedMemory.CAMERA_VIEWPORT_GENERATION_OFFSET, generation);
         controlShm.publishCamera(pose);
     }
 
-    public void captureEnvironment(ClientLevel currentLevel, Camera camera, CameraRenderState state, float partialTick) {
-        if (!sampleEnvironment || connection == null || level == null || currentLevel != level
+    public void captureEnvironment(Minecraft client, Camera camera, CameraRenderState state, float partialTick) {
+        if (!sampleEnvironment || connection == null || level == null || client.level != level
                 || terrainFailed || !state.initialized || state.isPanoramicMode) {
             return;
         }
         sampleEnvironment = false;
-        EnvironmentState environment = EnvironmentState.sample(level, camera, state, partialTick);
+        EnvironmentState environment = EnvironmentState.sample(client, level, camera, state, partialTick);
         if (!environment.equals(advertisedEnvironment)) {
             connection.sendEnvironment(environment.encode(sceneSerial));
             advertisedEnvironment = environment;
@@ -627,19 +704,17 @@ public final class WorldBridge {
     }
 
     private record MeshOptions(boolean ambientOcclusion, boolean cutoutLeaves, int biomeBlendRadius,
-                               boolean connectedGlass) {}
+                               boolean connectedGlass, boolean cullInnerLeaves) {}
 
     private record VideoSettings(int viewDistance, int fpsLimit, int flags, int filtering, int anisotropy) {
         private static VideoSettings read(Minecraft minecraft) {
             int fps = minecraft.options.framerateLimit().get();
             int flags = (minecraft.options.enableVsync().get() ? 1 : 0)
                     | (minecraft.options.inactivityFpsLimit().get() == InactivityFpsLimit.AFK ? 2 : 0);
-            int filtering = switch (minecraft.options.textureFiltering().get()) {
-                case NONE -> 0;
-                case RGSS -> 1;
-                case ANISOTROPIC -> 2;
-            };
-            int anisotropy = filtering == 2 ? minecraft.options.maxAnisotropyValue() : 1;
+            BridgeSettings.TerrainFiltering terrainFiltering = BridgeSettings.currentTerrainFiltering();
+            int filtering = terrainFiltering.wireValue;
+            int anisotropy = terrainFiltering == BridgeSettings.TerrainFiltering.ANISOTROPIC
+                    ? BridgeSettings.currentTerrainAnisotropy() : 1;
             return new VideoSettings(Math.clamp(minecraft.options.getEffectiveRenderDistance(), 2, BridgeWire.MAX_VIEW_DISTANCE),
                     fps == BridgeWire.UNLIMITED_FPS ? 0 : fps, flags, filtering, anisotropy);
         }

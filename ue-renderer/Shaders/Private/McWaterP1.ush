@@ -24,45 +24,97 @@ float McWaterColumnTop(uint Cell)
     return (Cell & 2047u) + (((Cell >> 11) & 63u) / 64.0);
 }
 
+float McWaterNearWeight(float2 OffsetM)
+{
+    // The window may move a whole chunk. Finish blending before its closest edge.
+    return 1.0 - smoothstep(80.0, 104.0, length(OffsetM));
+}
+
 #if PIXELSHADER
+
+float McWaterPixelNearWeight(FMaterialPixelParameters P)
+{
+    return McWaterNearWeight((GetTranslatedWorldPosition_NoMaterialOffsets(P) -
+        ResolvedView.TranslatedWorldCameraOrigin).xy * 0.01);
+}
 
 float3 McWaterRelativeMC(FMaterialPixelParameters P, float3 Origin)
 {
     return McWaterRelativeCoordinates(WSToDF(GetWorldPosition_NoMaterialOffsets(P)), Origin);
 }
 
-float4 McWaterSite(FMaterialPixelParameters P, Texture2D Grid, Texture2D Field, float3 Origin,
-    float GridReady, float P1, float Role)
+float McWaterSiteMatch(uint Cell, float Z)
 {
-    if (P1 < 0.5 || GridReady < 0.5 || Role > 0.5) return float4(-1, 0, 0, 0);
-    float3 Local = McWaterRelativeMC(P, Origin);
-    int2 Index = int2(floor(Local.xy));
-    uint Cell = McWaterColumn(Grid, Index);
-    if ((Cell & (3u << 26)) != (3u << 26)) return float4(-1, 0, 0, 0);
-    float Height = McWaterColumnTop(Cell);
-    if (abs(Local.z - Height) > 0.54) return float4(-1, 0, 0, 0);
-    float4 Limits = Field.Load(int3(Index, 0)) * 255.0;
-    float Edge = min(min(Local.x, 256.0 - Local.x), min(Local.y, 256.0 - Local.y));
-    float Valid = smoothstep(0.0, 6.0, Edge);
-    float Sky = (Cell & (1u << 28)) != 0 ? Valid : -Valid;
-    return float4(lerp(1.0, Limits.x / 16.0, Valid), Limits.y / 8.0 * Valid,
-        (Cell >> 17) & 31, Sky);
+    if ((Cell & (3u << 26)) != (3u << 26)) return 0.0;
+    return 1.0 - smoothstep(0.26, 0.54, abs(Z - McWaterColumnTop(Cell)));
 }
 
-float3 McWaterP1Waves(float4 Site, float P1, float2 Mode)
+float4 McWaterSite(FMaterialPixelParameters P, Texture2D Grid, Texture2D Field, Texture2D Surface, float3 Origin,
+    float GridReady, float P1, float Role, out float Coverage)
+{
+    Coverage = 0.0;
+    const float4 Invalid = float4(-1, 0, 0, 0);
+    [branch] if (P1 < 0.5 || GridReady < 0.5 || Role > 0.5) return Invalid;
+    const float Near = McWaterPixelNearWeight(P);
+    [branch] if (Near <= 0.0) return Invalid;
+
+    const float3 Local = McWaterRelativeMC(P, Origin);
+    [branch] if (any(Local.xy < 0.5) || any(Local.xy >= 255.5)) return Invalid;
+    const int2 Centre = int2(floor(Local.xy));
+    const uint Cell = McWaterColumn(Grid, Centre);
+    const float4 Decode = float4(255.0 / 16.0, 255.0 / 8.0, 255.0 / 31.0, 1.0);
+    // With two cells of clearance, the four sample cells are all open at the same height.
+    [branch] if (McWaterSiteMatch(Cell, Local.z) == 1.0 &&
+                  abs(Local.z - McWaterColumnTop(Cell)) < 0.24 &&
+                  Field.Load(int3(Centre, 0)).b >= (32.0 / 255.0))
+    {
+        Coverage = Near;
+        return Surface.SampleLevel(GlobalBilinearClampedSampler, Local.xy / 256.0, 0) * Decode;
+    }
+
+    // At banks, bridges and missing columns, blend decoded values only from the same water layer.
+    const float2 At = Local.xy - 0.5;
+    const int2 Base = int2(floor(At));
+    const float2 F = frac(At);
+    float4 Sum = 0.0;
+    float Support = 0.0;
+    float KnownDry = 0.0;
+    [unroll] for (int Y = 0; Y < 2; ++Y)
+    {
+        [unroll] for (int X = 0; X < 2; ++X)
+        {
+            const int2 Tap = Base + int2(X, Y);
+            const uint TapCell = McWaterColumn(Grid, Tap);
+            const float Match = McWaterSiteMatch(TapCell, Local.z);
+            const float Bilinear = (X == 0 ? 1.0 - F.x : F.x) * (Y == 0 ? 1.0 - F.y : F.y);
+            const float Weight = Match * Bilinear;
+            KnownDry += (TapCell == (1u << 26) ? Bilinear : 0.0);
+            Sum += Surface.Load(int3(Tap, 0)) * Weight;
+            Support += Weight;
+        }
+    }
+    Coverage = Support > 0.0001 ? Near * saturate(Support + KnownDry) : 0.0;
+    return Support > 0.0001 ? Sum * (Decode / Support) : Invalid;
+}
+
+float3 McWaterP1Waves(float4 Site, float Coverage, float P1, float2 Mode, float Ice)
 {
     if (P1 < 0.5) return 1.0;
     if (Mode.x > 0.5) return 0.0;
-    if (Site.x < 0.0) return float3(0.0, 0.13, 0.45);
-    float Open = saturate(Site.w);
-    float Width = smoothstep(0.4, 6.0, Site.x);
-    float Fetch = smoothstep(1.0, 19.0, Site.y);
-    float Depth = smoothstep(1.0, 4.0, Site.z);
-    float Long = saturate(Width * Fetch * Open * Depth);
-    float Middle = lerp(0.12, 1.0, saturate((0.46 * Width + 0.54 * Fetch) * Open)) * lerp(0.68, 1.0, Depth);
-    float Fine = lerp(0.43, 1.0, max(Open * saturate(Fetch * 1.6), Width * 0.55));
-    if (Mode.y > 1.5) return float3(0.0, 0.12, Fine * 0.8);
-    return float3(Long, Middle, Fine);
+    const bool Falling = Mode.y > 1.5;
+    // Only the local damping depends on the column grid. The periodic FFT bands
+    // also describe open water outside the grid, at their original amplitude.
+    const float3 OpenWater = Falling ? float3(0.0, 0.12, 0.16) : 1.0.xxx;
+    [branch] if (Coverage <= 0.0) return OpenWater;
+    const float Open = saturate(Site.w);
+    const float Width = smoothstep(0.4, 6.0, Site.x);
+    const float Fetch = smoothstep(1.0, 19.0, Site.y);
+    const float Depth = smoothstep(1.0, 4.0, Site.z);
+    const float Long = saturate(Width * Fetch * Open * Depth);
+    const float Middle = lerp(0.12, 1.0, saturate((0.46 * Width + 0.54 * Fetch) * Open)) * lerp(0.68, 1.0, Depth);
+    const float Fine = lerp(0.43, 1.0, max(Open * saturate(Fetch * 1.6), Width * 0.55));
+    const float3 Local = Falling ? float3(0.0, 0.12, Fine * 0.8) : float3(Long, Middle, Fine);
+    return lerp(OpenWater, Local * lerp(1.0, 0.35, Ice), Coverage);
 }
 
 float McWaterP1Rain(FMaterialPixelParameters P, Texture2D Grid, float3 Origin, float GridValid,
@@ -234,7 +286,7 @@ float McWaterShoreDensity(FMaterialPixelParameters P, Texture2D Grid, float3 Sur
 
 float McWaterP1Density(FMaterialPixelParameters P, Texture2D Grid, Texture2D Field, float3 Origin, float GridReady,
     float SceneDepth, float SurfaceDepth, float Refraction, float2 Mode, float Drop, float4 Site,
-    float P1, float EyeInWater)
+    float Coverage, float P1, float EyeInWater)
 {
     if (P1 < 0.5 || EyeInWater > 0.5 || Mode.x > 1.5) return 1.0;
     float3 Start = McWaterRelativeMC(P, Origin);
@@ -242,13 +294,15 @@ float McWaterP1Density(FMaterialPixelParameters P, Texture2D Grid, Texture2D Fie
     // Earlier face records only mark the falling body. Recognise a raised lip in the column field.
     if (Mode.x < 0.5 && Mode.y < 1.5 && Drop < 0.5)
     {
-        if (Site.x < 0.0) return 1.0;
+        if (Coverage <= 0.0) return 1.0;
         const bool RaisedLip = Site.z >= 1.5 && Site.x <= 2.0 &&
             Field.Load(int3(int2(floor(Start.xy)), 0)).a >= 0.5;
         if (!RaisedLip)
         {
-            return Mode.y < 0.5 && Site.z <= 6.0 && P.TangentToWorld[2].z > 0.8
-                ? McWaterShoreDensity(P, Grid, Start, SceneDepth, SurfaceDepth, Refraction) : 1.0;
+            const float Shallow = Coverage * (1.0 - smoothstep(4.5, 7.5, Site.z)) *
+                smoothstep(0.76, 0.86, P.TangentToWorld[2].z);
+            [branch] if (Mode.y >= 0.5 || Shallow <= 0.0) return 1.0;
+            return lerp(1.0, McWaterShoreDensity(P, Grid, Start, SceneDepth, SurfaceDepth, Refraction), Shallow);
         }
     }
     // PNO leaves a flat interface undistorted. Trace its animated slope deviation inside water
@@ -265,12 +319,19 @@ float McWaterP1Density(FMaterialPixelParameters P, Texture2D Grid, Texture2D Fie
     float3 Sample = McWaterBackgroundSample(P, SceneDepth, SurfaceDepth, Refraction);
     float ViewGap = max(0.0, Sample.z - SurfaceDepth);
     float ViewCos = max(0.001, dot(-P.CameraVector, ResolvedView.ViewForward));
-    float Path = McWaterP1WetPath(Start, TraceRay, ViewGap / (100.0 * ViewCos), Grid, GridReady, Fallback) * 100.0;
-    if (Path < 0.0 || ViewGap < 0.01) return 1.0;
+    if (ViewGap < 0.01) return 1.0;
+    const float ViewPath = ViewGap / ViewCos;
+    const float Near = Mode.x < 0.5 && Mode.y < 1.5 && Drop < 0.5 ? Coverage : McWaterPixelNearWeight(P);
     // SLW also darkens the background by its vertical distance below the entry surface.
-    // Remove the part of that lighting path in air when our ray has exited the water.
-    float AirBelow = max(0.0, -Ray.z) * max(0.0, ViewGap / ViewCos - Path);
-    return saturate(Path / max(0.01, ViewGap + AirBelow));
+    const float Down = max(0.0, -Ray.z);
+    const float FallbackCm = Fallback * 100.0;
+    const float Far = FallbackCm < 0.0 ? 1.0 :
+        saturate(FallbackCm / max(0.01, ViewGap + Down * max(0.0, ViewPath - FallbackCm)));
+    [branch] if (Near <= 0.0) return Far;
+    const float Path = McWaterP1WetPath(Start, TraceRay, ViewPath / 100.0, Grid, GridReady, Fallback) * 100.0;
+    const float Density = Path < 0.0 ? 1.0 :
+        saturate(Path / max(0.01, ViewGap + Down * max(0.0, ViewPath - Path)));
+    return lerp(Far, Density, Near);
 }
 
 float McWaterP1Air(FMaterialPixelParameters P, float2 Strength, float2 Drop, float2 Mode)

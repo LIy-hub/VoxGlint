@@ -18,6 +18,7 @@ public:
     static bool IsInterfaceEnabled();
     bool UseSceneCaustics() const { return bSceneCaustics; }
     void UpdateLighting(const FBridgeWaterSunInputs& Input);
+    void SetGameplayViewEffects(FVector4f Strengths, bool bPowderSnow, bool bUnderwater, float FogRangeBlocks, float DeltaSeconds);
 
     void CommitSection(const FIntVector& Section, int32 RegionWidth, int32 MinY, const McTerrain::FSectionData& Data);
     void RemoveSection(const FIntVector& Section);
@@ -45,6 +46,7 @@ private:
     FVector3f Tint = FVector3f(0.0497f, 0.183f, 0.955f);
     float ExposureWeight = 0.0f;
     float FilmSeconds = 0.0f;
+    float NightVisionBlend = 0.0f;
     bool bHasCamera = false;
     bool bEyeWet = false;
     bool bFilmArmed = false;

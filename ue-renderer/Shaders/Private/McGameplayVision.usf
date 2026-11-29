@@ -1,0 +1,54 @@
+#include "/Engine/Private/Common.ush"
+
+Texture2D<float4> SceneColor;
+Texture2D<float> SceneDepth;
+int2 SceneColorMin;
+int2 SceneColorSize;
+float4 Effects;
+float FogRangeBlocks;
+uint PowderSnow;
+
+float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    uint ColorWidth, ColorHeight;
+    SceneColor.GetDimensions(ColorWidth, ColorHeight);
+    float2 ColorSv = UVAndScreenPos.xy * float2(ColorWidth, ColorHeight);
+    int2 ColorPixel = clamp(int2(ColorSv), SceneColorMin, SceneColorMin + SceneColorSize - 1);
+    float4 Scene = SceneColor.Load(int3(ColorPixel, 0));
+    // At the tonemap hook, the scene color may already have been upscaled. Depth remains in the render view rect.
+    float2 Normalized = saturate((ColorSv - SceneColorMin) / SceneColorSize);
+    int2 DepthMin = int2(View.ViewRectMinAndSize.xy);
+    int2 DepthSize = int2(View.ViewRectMinAndSize.zw);
+    int2 DepthPixel = DepthMin + clamp(int2(Normalized * DepthSize), 0, DepthSize - 1);
+    float Depth = SceneDepth.Load(int3(DepthPixel, 0));
+    bool IsSky = Depth <= 0.0;
+    float Distance = FogRangeBlocks;
+    if (!IsSky)
+    {
+        float3 WorldOffset = SvPositionToTranslatedWorld(float4(float2(DepthPixel) + 0.5, Depth, 1.0)) - View.TranslatedWorldCameraOrigin;
+        Distance = min(length(WorldOffset) * 0.01, FogRangeBlocks);
+    }
+
+    float3 Color = Scene.rgb;
+    if (PowderSnow != 0)
+    {
+        float SnowOpacity = 1.0 - exp(-2.2 * Distance);
+        Color = lerp(Color, float3(0.79, 0.87, 0.93), SnowOpacity);
+    }
+    if (Effects.w > 0.0)
+    {
+        float Haze = IsSky ? 1.0 : smoothstep(4.0, min(72.0, FogRangeBlocks * 0.72), Distance);
+        Color *= 1.0 - Effects.w * (0.10 + 0.36 * Haze);
+    }
+    if (Effects.y > 0.0 || Effects.z > 0.0)
+    {
+        float BlindEnd = lerp(FogRangeBlocks, 5.0, Effects.y);
+        float DarkEnd = lerp(FogRangeBlocks, 15.0, pow(Effects.z, 0.32));
+        float Blind = sqrt(Effects.y) * smoothstep(BlindEnd * 0.25, BlindEnd, Distance);
+        float Dark = saturate(1.20 * Effects.z) * smoothstep(DarkEnd * 0.68, DarkEnd, Distance);
+        Color *= 1.0 - max(Blind, Dark);
+    }
+
+    return float4(Color, Scene.a);
+}

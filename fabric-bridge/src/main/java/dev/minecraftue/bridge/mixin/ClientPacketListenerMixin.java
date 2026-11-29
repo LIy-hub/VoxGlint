@@ -1,5 +1,6 @@
 package dev.minecraftue.bridge.mixin;
 
+import dev.minecraftue.bridge.FarTerrainControls;
 import dev.minecraftue.bridge.WorldBridge;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -16,6 +17,13 @@ import java.util.Set;
 
 @Mixin(ClientPacketListener.class)
 abstract class ClientPacketListenerMixin {
+    @Inject(method = "sendCommand", at = @At("HEAD"), cancellable = true)
+    private void minecraftUe$localCommand(String command, CallbackInfo ci) {
+        if (FarTerrainControls.handleCommand(command)) {
+            ci.cancel();
+        }
+    }
+
     @Inject(method = "handleMovePlayer", at = @At("TAIL"))
     private void minecraftUe$onServerMovePlayer(ClientboundPlayerPositionPacket packet, CallbackInfo ci) {
         Set<Relative> relatives = packet.relatives();
@@ -31,6 +39,6 @@ abstract class ClientPacketListenerMixin {
 
     @Inject(method = "handleRespawn", at = @At("TAIL"))
     private void minecraftUe$onServerRespawn(ClientboundRespawnPacket packet, CallbackInfo ci) {
-        WorldBridge.INSTANCE.onTeleport(Minecraft.getInstance());
+        WorldBridge.INSTANCE.onServerRespawn(Minecraft.getInstance());
     }
 }

@@ -2,7 +2,7 @@
   "required": true,
   "package": "dev.minecraftue.bridge.mixin",
   "compatibilityLevel": "JAVA_25",
-  "client": ["MinecraftMixin", "CameraMixin", "LevelChunkMixin", "ClientChunkCacheMixin",
+  "client": ["MinecraftMixin", "TitleScreenMixin", "LoadingOverlayMixin", "CameraMixin", "LevelChunkMixin", "ClientChunkCacheMixin",
     "SectionCompilerMixin", "TerrainModelRendererMixin", "BufferBuilderAccessor",
     "SpriteContentsAccessor", "KeyboardHandlerMixin", "InputConstantsMixin", "MouseHandlerMixin",
     "GameRendererMixin", "HudMixin", "ContainerDragAccessor", "WindowMixin", "VideoSettingsScreenMixin", "ScreenMixin",

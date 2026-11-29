@@ -80,6 +80,12 @@ final class SectionLightingContract {
         expect(world, origin, Blocks.LIGHT.defaultBlockState(), 0, "invisible light retains a center source");
         expect(world, origin, Blocks.TORCH.defaultBlockState(), 0, "torch retains a center source");
         expect(world, origin, Blocks.BEACON.defaultBlockState(), 0, "beacon transparent model retains a center source");
+        var enclosedFixture = new Fixture();
+        for (Direction direction : Direction.values()) enclosedFixture.states.put(origin.relative(direction), stone);
+        var smallLantern = Blocks.LANTERN.defaultBlockState();
+        expect(enclosedFixture, origin, smallLantern, SURFACE, "six opaque neighbors seal a point fixture");
+        enclosedFixture.states.put(origin.north(), Blocks.GLASS.defaultBlockState());
+        expect(enclosedFixture, origin, smallLantern, 0, "a glass opening keeps one point fixture");
 
         SectionCapture capture = SectionCapture.begin(Map.of());
         try {
@@ -111,6 +117,7 @@ final class SectionLightingContract {
             TextureEmissionContract.verify(output.resolve("texture-emission"), new Fixture());
         }
         testVegetationBuckets(origin);
+        testInnerFoliageCulling(origin);
         testConnectedGlass(origin);
         System.out.println("Section lighting contract passed");
     }
@@ -224,6 +231,155 @@ final class SectionLightingContract {
 
     private static BakedQuad.MaterialInfo glassMaterial(TextureAtlasSprite sprite) {
         return new BakedQuad.MaterialInfo(sprite, ChunkSectionLayer.TRANSLUCENT, null, -1, true, 0);
+    }
+
+    private static void testInnerFoliageCulling(BlockPos origin) {
+        var leaves = Blocks.OAK_LEAVES.defaultBlockState();
+        var stone = Blocks.STONE.defaultBlockState();
+        try (var sprite = glassSprite("block/oak_leaves")) {
+            var material = new BakedQuad.MaterialInfo(sprite, ChunkSectionLayer.CUTOUT, null, -1, true, 0);
+            var builder = new QuadCollection.Builder();
+            var quads = new HashMap<Direction, BakedQuad>();
+            for (Direction face : Direction.values()) {
+                BakedQuad quad = unitCubeFace(face, material);
+                quads.put(face, quad);
+                builder.addCulledFace(face, quad);
+            }
+            var model = new SingleVariant(new SimpleModelWrapper(builder.build(), false, new Material.Baked(sprite, false)));
+            var models = new BlockStateModelSet(Map.of(leaves, model), model);
+            var parts = new ArrayList<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart>();
+            model.collectParts(net.minecraft.util.RandomSource.create(0), parts);
+            var instance = new QuadInstance();
+
+            // 1. Isolated leaf block: all 6 faces stay outer shadow-casting FOLIAGE.
+            var singleWorld = new Fixture();
+            singleWorld.states.put(origin, leaves);
+            var single = emitLeafFaces(singleWorld, models, parts, quads, instance, origin, leaves, true, true);
+            check(single.size() == 6, "isolated leaf keeps all 6 outer faces: " + single.size());
+            for (var entry : single.entrySet()) {
+                check(entry.getValue() == BridgeWire.FOLIAGE, "isolated outer face must stay FOLIAGE: " + entry.getKey());
+            }
+
+            // 2. Three leaves in a row: even(8,10,8) - odd(9,10,8) - even(10,10,8).
+            var rowWorld = new Fixture();
+            BlockPos evenPos = new BlockPos(8, 10, 8);
+            BlockPos oddPos = new BlockPos(9, 10, 8);
+            BlockPos evenPos2 = new BlockPos(10, 10, 8);
+            rowWorld.states.put(evenPos, leaves);
+            rowWorld.states.put(oddPos, leaves);
+            rowWorld.states.put(evenPos2, leaves);
+
+            // Toggle OFF: keeps positive leaf-to-leaf faces untagged (shadow-casting), only deduplicates negative planes.
+            var oddOff = emitLeafFaces(rowWorld, models, parts, quads, instance, oddPos, leaves, false, true);
+            check(oddOff.size() == 5 && !oddOff.containsKey(Direction.WEST) && oddOff.get(Direction.EAST) == BridgeWire.FOLIAGE,
+                    "toggle off keeps positive EAST face as shadow-casting FOLIAGE and only drops negative WEST");
+            var evenOff = emitLeafFaces(rowWorld, models, parts, quads, instance, evenPos, leaves, false, true);
+            check(evenOff.get(Direction.EAST) == BridgeWire.FOLIAGE,
+                    "toggle off does not tag even shared EAST face as inner foliage");
+
+            // Toggle ON: thins odd-parity shared planes and tags retained inner planes when UE supports the capability.
+            var evenEmitted = emitLeafFaces(rowWorld, models, parts, quads, instance, evenPos, leaves, true, true);
+            check(evenEmitted.size() == 6, "even outer leaf keeps 5 outer faces + 1 inner EAST face");
+            check(evenEmitted.get(Direction.EAST) == (BridgeWire.FOLIAGE | BridgeWire.FACE_VEGETATION),
+                    "even shared EAST face is tagged as inner foliage when negotiated");
+            for (Direction dir : Direction.values()) {
+                if (dir != Direction.EAST) {
+                    check(evenEmitted.get(dir) == BridgeWire.FOLIAGE, "outer face stays shadow-casting FOLIAGE: " + dir);
+                }
+            }
+            var evenLegacy = emitLeafFaces(rowWorld, models, parts, quads, instance, evenPos, leaves, true, false);
+            check(evenLegacy.get(Direction.EAST) == BridgeWire.FOLIAGE,
+                    "legacy receiver without CAP_INNER_FOLIAGE_FACES receives untagged FOLIAGE");
+
+            var oddEmitted = emitLeafFaces(rowWorld, models, parts, quads, instance, oddPos, leaves, true, true);
+            check(oddEmitted.size() == 4, "odd leaf culls negative WEST and odd-parity positive EAST: " + oddEmitted.keySet());
+            check(!oddEmitted.containsKey(Direction.WEST) && !oddEmitted.containsKey(Direction.EAST),
+                    "both internal leaf-to-leaf faces on odd leaf are culled");
+            for (var entry : oddEmitted.entrySet()) {
+                check(entry.getValue() == BridgeWire.FOLIAGE, "remaining outer faces on odd leaf cast shadow");
+            }
+
+            // 3. Enclosed core leaf (even parity) surrounded on all 6 sides by leaves/solid culls all positive inner faces.
+            var coreWorld = new Fixture();
+            BlockPos core = new BlockPos(4, 10, 4);
+            coreWorld.states.put(core, leaves);
+            for (Direction dir : Direction.values()) {
+                coreWorld.states.put(core.relative(dir), dir == Direction.WEST ? stone : leaves);
+            }
+            var enclosedOff = emitLeafFaces(coreWorld, models, parts, quads, instance, core, leaves, false, true);
+            check(enclosedOff.size() == 4, "toggle off keeps enclosed core leaf's 3 positive faces + WEST: " + enclosedOff.keySet());
+            var enclosedEmitted = emitLeafFaces(coreWorld, models, parts, quads, instance, core, leaves, true, true);
+            check(enclosedEmitted.size() == 1 && enclosedEmitted.containsKey(Direction.WEST),
+                    "fully enclosed core leaf culls all 5 leaf-to-leaf faces: " + enclosedEmitted.keySet());
+
+            // Opening one neighbor exposes the block to air, restoring its 3 even-parity inner faces (as no-shadow inner foliage).
+            coreWorld.states.remove(core.west());
+            var exposedEmitted = emitLeafFaces(coreWorld, models, parts, quads, instance, core, leaves, true, true);
+            check(exposedEmitted.size() == 4, "exposing one side restores 3 positive inner faces + 1 outer WEST: " + exposedEmitted.keySet());
+            check(exposedEmitted.get(Direction.WEST) == BridgeWire.FOLIAGE, "air-facing WEST face casts shadow");
+            for (Direction posDir : new Direction[]{Direction.UP, Direction.SOUTH, Direction.EAST}) {
+                check(exposedEmitted.get(posDir) == (BridgeWire.FOLIAGE | BridgeWire.FACE_VEGETATION),
+                        "restored positive leaf-to-leaf face is inner foliage: " + posDir);
+            }
+
+            // 4. Negative coordinates maintain alternating parity across x=0.
+            var negWorld = new Fixture();
+            BlockPos negEven = new BlockPos(-1, 64, -1); // -1 + 64 - 1 = 62 (even)
+            BlockPos negOdd = new BlockPos(0, 64, -1);   // 0 + 64 - 1 = 63 (odd)
+            negWorld.states.put(negEven, leaves);
+            negWorld.states.put(negOdd, leaves);
+            var negEvenFaces = emitLeafFaces(negWorld, models, parts, quads, instance, negEven, leaves, true, true);
+            var negOddFaces = emitLeafFaces(negWorld, models, parts, quads, instance, negOdd, leaves, true, true);
+            check(negEvenFaces.get(Direction.EAST) == (BridgeWire.FOLIAGE | BridgeWire.FACE_VEGETATION),
+                    "negative even leaf keeps inner EAST across x=0");
+            check(!negOddFaces.containsKey(Direction.WEST), "adjacent leaf across x=0 drops duplicate WEST");
+        }
+    }
+
+    private static Map<Direction, Integer> emitLeafFaces(
+            Fixture world, BlockStateModelSet models,
+            List<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart> parts,
+            Map<Direction, BakedQuad> quads, QuadInstance instance,
+            BlockPos pos, BlockState state, boolean cullInnerLeaves, boolean innerFoliageCap) {
+        var emittedDirs = new ArrayList<Direction>();
+        var capture = SectionCapture.begin(Map.of(), true, false, false, false, false, cullInnerLeaves, innerFoliageCap);
+        try {
+            capture.useBakedModels(models);
+            capture.beginBlock(world, pos, state);
+            for (Direction dir : Direction.values()) {
+                capture.putModelQuad(parts, (x, y, z, q, inst) -> {
+                    capture.selectLayer(ChunkSectionLayer.CUTOUT, emittedDirs.size() * 4);
+                    emittedDirs.add(q.direction());
+                }, 0, 0, 0, quads.get(dir), instance);
+            }
+            int[] counts = new int[BridgeWire.TERRAIN_BUCKETS];
+            byte[] buckets = capture.bucketsFor(ChunkSectionLayer.CUTOUT, emittedDirs.size() * 4, counts);
+            check(counts[BridgeWire.FOLIAGE] == emittedDirs.size() * 4, "all leaf quads land in wire FOLIAGE bucket");
+            var result = new HashMap<Direction, Integer>();
+            for (int i = 0; i < emittedDirs.size(); i++) {
+                result.put(emittedDirs.get(i), buckets[i] & (SectionCapture.BUCKET_MASK | BridgeWire.FACE_VEGETATION));
+            }
+            return result;
+        } finally {
+            SectionCapture.end();
+        }
+    }
+
+    private static BakedQuad unitCubeFace(Direction face, BakedQuad.MaterialInfo material) {
+        return switch (face) {
+            case DOWN -> new BakedQuad(new Vector3f(0, 0, 0), new Vector3f(1, 0, 0), new Vector3f(1, 0, 1), new Vector3f(0, 0, 1),
+                    0, 0, 0, 0, face, material);
+            case UP -> new BakedQuad(new Vector3f(0, 1, 0), new Vector3f(0, 1, 1), new Vector3f(1, 1, 1), new Vector3f(1, 1, 0),
+                    0, 0, 0, 0, face, material);
+            case NORTH -> new BakedQuad(new Vector3f(0, 0, 0), new Vector3f(0, 1, 0), new Vector3f(1, 1, 0), new Vector3f(1, 0, 0),
+                    0, 0, 0, 0, face, material);
+            case SOUTH -> new BakedQuad(new Vector3f(0, 0, 1), new Vector3f(1, 0, 1), new Vector3f(1, 1, 1), new Vector3f(0, 1, 1),
+                    0, 0, 0, 0, face, material);
+            case WEST -> new BakedQuad(new Vector3f(0, 0, 0), new Vector3f(0, 0, 1), new Vector3f(0, 1, 1), new Vector3f(0, 1, 0),
+                    0, 0, 0, 0, face, material);
+            case EAST -> new BakedQuad(new Vector3f(1, 0, 0), new Vector3f(1, 1, 0), new Vector3f(1, 1, 1), new Vector3f(1, 0, 1),
+                    0, 0, 0, 0, face, material);
+        };
     }
 
     private static void testVegetationBuckets(BlockPos origin) {

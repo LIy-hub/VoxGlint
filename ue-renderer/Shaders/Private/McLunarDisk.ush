@@ -1,0 +1,130 @@
+#ifndef MC_LUNAR_DISK
+#define MC_LUNAR_DISK
+
+struct LunarLighting
+{
+    float3 Radial(float2 uv)
+    {
+        float lon = (uv.x - 0.5) * 6.28318530718;
+        float lat = (0.5 - uv.y) * 3.14159265359;
+        return float3(sin(lon) * cos(lat), sin(lat), cos(lon) * cos(lat));
+    }
+
+    float3 East(float3 radial)
+    {
+        float2 xz = radial.xz;
+        if (dot(xz, xz) < 1e-8) return float3(1.0, 0.0, 0.0);
+        return normalize(float3(radial.z, 0.0, -radial.x));
+    }
+
+    float3 GradeAlbedo(float3 color)
+    {
+        // Keep bright ejecta rays while separating the darker maria and crater floors.
+        float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
+        return color * pow(saturate(luminance), 0.22);
+    }
+
+    float Intensity(float3 radial, float3 normalTS, float3 view, float phase, float latitude, float relief,
+                    float earthshine)
+    {
+        float3 east = East(radial);
+        float3 south = cross(east, radial);
+        float3 normal = normalize(radial * max(normalTS.z, 0.001) +
+                                  relief * (east * normalTS.x + south * normalTS.y));
+
+        // Minecraft indexes from full through waning (left lit), new, then waxing (right lit).
+        float angle = phase * 0.78539816339;
+        float latitudeRad = radians(latitude);
+        float3 light = float3(-sin(angle) * cos(latitudeRad), sin(latitudeRad), cos(angle) * cos(latitudeRad));
+        float emissionCos = saturate(dot(radial, view));
+        float incidenceCos = saturate(dot(normal, light));
+        float terrainHorizon = smoothstep(-0.06, 0.015, dot(radial, light));
+
+        // Mostly Lommel-Seeliger scattering with a small diffuse term for limb falloff.
+        float scatter = 2.0 * incidenceCos / max(emissionCos + incidenceCos, 0.015);
+        float phaseFade = smoothstep(-1.0, -0.94, cos(angle));
+        return terrainHorizon * lerp(scatter, incidenceCos, 0.18) * phaseFade +
+               earthshine * smoothstep(0.0, 0.45, emissionCos);
+    }
+
+    float OrbitIntensity(float3 radial, float3 normalTS, float phase)
+    {
+        float3 east = East(radial);
+        float3 south = cross(east, radial);
+        float3 normal = normalize(radial * max(normalTS.z, 0.001) +
+                                  1.8 * (east * normalTS.x + south * normalTS.y));
+        float angle = phase * 0.78539816339;
+        float3 light = float3(-sin(angle) * 0.994522, 0.104528, cos(angle) * 0.994522);
+        float horizon = smoothstep(-0.008, 0.018, dot(radial, light));
+        float incidence = saturate(dot(normal, light));
+        float scatter = 2.0 * incidence / max(radial.z + incidence, 0.015);
+        return horizon * lerp(scatter, incidence, 0.11) * smoothstep(-1.0, -0.94, cos(angle));
+    }
+};
+
+float McLunarPhaseVisibility(float Phase)
+{
+    return Phase == 4.0 ? 0.0 : saturate(0.5 + 0.5 * cos(Phase * 0.78539816339));
+}
+
+float3 McLunarRight(float3 MoonDirection)
+{
+    // The Minecraft orbit lies in YZ. A fixed X reference keeps lunar north continuous at zenith.
+    float3 rightRef = abs(MoonDirection.x) < 0.99 ? float3(1, 0, 0) : float3(0, 1, 0);
+    return normalize(rightRef - MoonDirection * dot(rightRef, MoonDirection));
+}
+
+struct FMcLunarSurface
+{
+    float Coverage;
+    float3 Albedo;
+    float3 Radial;
+    float3 NormalTS;
+};
+
+FMcLunarSurface McSampleLunarSurface(Texture2D Albedo, SamplerState AlbedoSampler,
+    Texture2D Relief, SamplerState ReliefSampler, float3 Ray, float3 RayDx, float3 RayDy,
+    float3 MoonDirection, float SinRadius, float PixelAngle)
+{
+    float3 right = McLunarRight(MoonDirection);
+    float3 up = cross(MoonDirection, right);
+    float2 disk = float2(dot(Ray, right), dot(Ray, up)) / SinRadius;
+    float diskLength = length(disk);
+    FMcLunarSurface surface;
+    surface.Coverage = saturate((1.0 - diskLength) / max(PixelAngle / SinRadius, 0.0001) + 0.5);
+    disk *= min(1.0, 0.99999 / max(diskLength, 1e-5));
+    float3 radial = float3(disk, sqrt(saturate(1.0 - dot(disk, disk))));
+    float2 uv = float2(0.5 + atan2(radial.x, radial.z) / 6.28318530718,
+                       0.5 - asin(clamp(radial.y, -1.0, 1.0)) / 3.14159265359);
+    LunarLighting lunar;
+#if PIXELSHADER
+    // Pass explicit gradients at the divergent limb and over water waves.
+    float2 diskDx = float2(dot(RayDx, right), dot(RayDx, up)) / SinRadius;
+    float2 diskDy = float2(dot(RayDy, right), dot(RayDy, up)) / SinRadius;
+    float3 sphereDx = float3(diskDx, -dot(disk, diskDx) / max(radial.z, 0.035));
+    float3 sphereDy = float3(diskDy, -dot(disk, diskDy) / max(radial.z, 0.035));
+    float3 east = lunar.East(radial);
+    float3 south = cross(east, radial);
+    float lonScale = 6.28318530718 * max(length(radial.xz), 0.035);
+    float2 uvDx = float2(dot(east, sphereDx) / lonScale, dot(south, sphereDx) / 3.14159265359);
+    float2 uvDy = float2(dot(east, sphereDy) / lonScale, dot(south, sphereDy) / 3.14159265359);
+    float3 color = Texture2DSampleGrad(Albedo, AlbedoSampler, uv, uvDx, uvDy).rgb;
+    float2 slope = Texture2DSampleGrad(Relief, ReliefSampler, uv, uvDx, uvDy).rg * 2.0 - 1.0;
+#else
+    float3 color = Texture2DSampleLevel(Albedo, AlbedoSampler, uv, 1).rgb;
+    float2 slope = Texture2DSampleLevel(Relief, ReliefSampler, uv, 1).rg * 2.0 - 1.0;
+#endif
+    surface.Albedo = lunar.GradeAlbedo(color);
+    surface.Radial = radial;
+    surface.NormalTS = float3(slope, sqrt(saturate(1.0 - dot(slope, slope))));
+    return surface;
+}
+
+float3 McGroundMoonRadiance(FMcLunarSurface Surface, float Phase, float PhaseBackscatter)
+{
+    LunarLighting lunar;
+    float lit = lunar.Intensity(Surface.Radial, Surface.NormalTS, float3(0, 0, 1), Phase, 6.0, 1.35, 0.0);
+    return Surface.Albedo * lit * (28.0 * PhaseBackscatter);
+}
+
+#endif

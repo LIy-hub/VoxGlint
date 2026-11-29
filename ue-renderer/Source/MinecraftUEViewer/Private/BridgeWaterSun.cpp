@@ -183,12 +183,14 @@ void FBridgeWaterSun::Reset()
 
 void FBridgeWaterSun::SetLightFunction(UDirectionalLightComponent& Light, bool bEnabled)
 {
-    UMaterialInstanceDynamic* Material = bEnabled ? LightFunction.Get() : nullptr;
+    if (!bEnabled && BoundLight.Get() != &Light)
+    {
+        return;
+    }
+    UMaterialInterface* Material = bEnabled ? static_cast<UMaterialInterface*>(LightFunction.Get()) : LightFunction->Parent.Get();
     if (Light.LightFunctionMaterial != Material)
     {
         Light.SetLightFunctionMaterial(Material);
-        Light.SetLightFunctionFadeDistance(8200.0f);
-        Light.SetLightFunctionDisabledBrightness(1.0f);
     }
     BoundLight = bEnabled ? &Light : nullptr;
 }
@@ -273,7 +275,7 @@ FBridgeWaterSunFrame FBridgeWaterSun::Update(const FBridgeWaterSunInputs& Input,
     const FVector2f Horizontal = FVector2f(Frame.SunAir.X, Frame.SunAir.Y) / WaterIOR;
     Frame.SunWater = FVector3f(Horizontal.X, Horizontal.Y, FMath::Sqrt(FMath::Max(0.0f, 1.0f - Horizontal.SquaredLength())));
     Frame.Radiance = Input.Radiance;
-    Frame.Steps = bVolume ? (Input.Tier >= 3 ? 14 : bWide ? 10 : 6) : 0;
+    Frame.Steps = bVolume ? (Input.Tier >= 4 ? 24 : Input.Tier >= 3 ? 16 : Input.Tier >= 2 ? 14 : 6) : 0;
     Frame.bCaustics = bCaustics && LightFunction.IsValid() && Input.CausticTexture;
 
     if (Frame.bCaustics)

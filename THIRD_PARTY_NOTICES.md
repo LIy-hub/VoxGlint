@@ -17,16 +17,34 @@ VoxGlint uses Unreal® Engine. Unreal® is a trademark or registered trademark o
 
 Unreal® Engine, Copyright 1998 – 2026, Epic Games, Inc. All rights reserved.
 
-源项目以单独安装的 UE 5.8.4 为依赖。`Prepare-RendererAssets.ps1` 从本机引擎的体积云预设和 Niagara 模板生成本地 .uasset，相关 Epic 内容依其原许可使用。公开 Win64 渲染器 ZIP 中的 UE 运行时、烘焙的 Epic 内容及第三方运行库适用各自条款。随包的 `WINDOWS-RUNTIME-TERMS.md` 说明使用条件，相关版权及许可声明保持效力。[Unreal Engine EULA](https://www.unrealengine.com/eula/unreal)
+源项目依赖单独安装的 UE 5.8.4。体积云预设和 Niagara 模板取自引擎，相关 Epic 内容依其原许可使用。Win64 发行包中的 UE 运行时、烘焙的 Epic 内容及第三方运行库适用各自条款。`WINDOWS-RUNTIME-TERMS.md` 说明使用条件，`licenses/unreal-engine/` 收录构建所用引擎安装附带的第三方许可。[Unreal Engine EULA](https://www.unrealengine.com/eula/unreal)
 
-发行包中的 Unreal Engine 授权技术仅限作为 VoxGlint 二进制发行版的一部分使用。法律允许的最大范围内，任何与该授权技术相关的明示、默示或法定陈述、保证及条件均予以排除，VoxGlint 贡献者及 Epic 不承担与该授权技术相关的责任。
-
-Win64 渲染器使用 Microsoft Visual C++ v14 x64 运行库。运行库安装程序由 Microsoft 提供，适用 Microsoft 的下载条款。[Microsoft 运行库说明](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170#latest-supported-redistributable-version)
+Win64 渲染器依赖系统安装的 Microsoft Visual C++ v14 x64 运行库。需要安装时可直接从 Microsoft 获取。[Microsoft 运行库说明](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170#latest-supported-redistributable-version)
 
 ## 可选显卡组件
 
 DLSS、Streamline、FSR 和 XeSS 的适配代码保留在本仓库。使用各自适用于 UE 5.8 和 Win64 的官方插件，可本地构建相应的超分和帧生成功能。厂商插件包及 SDK 按各上游包所附的许可使用。[NVIDIA DLSS](https://developer.nvidia.com/rtx/dlss) · [AMD FSR for Unreal Engine](https://gpuopen.com/learn/ue-fsr/) · [Intel XeSS Unreal Engine Plugin](https://github.com/GameTechDev/XeSSUnrealPlugin/releases/tag/v3.2.1)
 
+启用厂商插件的 Windows Shipping 包将插件模块集成到渲染器，并附上所选运行库及其声明。开发者从厂商取得适配 UE 5.8 的插件源包和 SDK。
+
+| Windows 组件 | 随包许可 |
+| --- | --- |
+| NVIDIA DLSS 4.5 for Unreal Engine 8.9.0，NGX 310.9.16，Streamline 2.14.16 | NGX/DLSS 运行库适用随附的 NVIDIA RTX SDK 许可及补充条款。Streamline SDK 的许可另附在 `licenses/nvidia/`。Streamline MIT 的适用范围以其许可文本为准。UE 插件源包的使用依厂商分发条款。 |
+| AMD FSR for Unreal Engine 4.1.2 | UE 插件 MIT 声明和 AMD FSR SDK 2.4 的二进制分发条款在 `licenses/amd/`。随附的上采样、帧生成和 D3D12 加载器使用各自 SDK 版本的二进制。 |
+| Intel XeSS Unreal Engine Plugin 3.2.1 | UE 插件 MIT 声明、XeSS SDK 二进制条款与随附第三方声明在 `licenses/intel/`。 |
+
+NVIDIA、AMD 和 Intel 的名称与标记归各自权利人。硬件、驱动和运行路径决定当前可用的功能和算法版本。 [NVIDIA RTX SDK 许可](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt) · [Streamline v2.14.16 许可](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt) · [AMD FSR 4.1.2](https://gpuopen.com/learn/amd-fsr-ue-plugin-412/) · [Intel XeSS 3.2.1](https://github.com/GameTechDev/XeSSUnrealPlugin/releases/tag/v3.2.1)
+
+## 加载画面署名
+
+加载画面以文字标注所集成的 Unreal Engine、NVIDIA DLSS、AMD FSR 和 Intel XeSS。相关名称及商标归各自权利人。随包 NVIDIA RTX SDK 的署名、标识和再分发条件见许可第 7 节。 [NVIDIA RTX SDK 许可](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt)
+
 ## 月面数据
 
-可选的真实月面由 NASA 的 CGI Moon Kit 生成。资料署名为 NASA's Scientific Visualization Studio，制图 Ernie Wright，科学贡献 Noah Petro。底层数据来自 LRO 的 LOLA 和 LROC 仪器团队，彩色拼接数据由 Arizona State University 收集。绘制月面的脚本随源仓库提供，原始 TIFF 和生成的纹理留在本机生成目录。包含这些纹理的二进制包也保留本段署名。[NASA CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) · [NASA 媒体使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)
+真实月面由 NASA 的 CGI Moon Kit 生成。资料署名为 NASA's Scientific Visualization Studio，制图 Ernie Wright，科学贡献 Noah Petro。底层数据来自 LRO 的 LOLA 和 LROC 仪器团队，彩色拼接数据由 Arizona State University 收集。[NASA CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) · [NASA 媒体使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)
+
+## 星空、地球与太阳数据
+
+- **星空**由 NASA/Goddard Space Flight Center Scientific Visualization Studio 的 Deep Star Maps 2020 生成，制图 Ernie Wright。Gaia DR2 数据来自 ESA/Gaia/DPAC。 [NASA 原始数据及完整署名](https://svs.gsfc.nasa.gov/4851/)
+- **地球**使用 NASA Earth Observatory 的 Blue Marble Next Generation、Black Marble、全球云层和 GEBCO 高程，以及 NASA GIBS 的 Terra MODIS 陆水掩码。[Blue Marble](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-topography-bathymetry/) · [Black Marble](https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/) · [全球云层](https://visibleearth.nasa.gov/images/57747/blue-marble-clouds) · [GEBCO 高程](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/topography-bathymetry-maps/) · [NASA GIBS](https://gibs.earthdata.nasa.gov/colormaps/v1.3/MODIS_Land_Water_Mask.xml)
+- **太阳**的光球纹理来自 NASA/SDO 的 HMI 日面观测。资料由 NASA/SDO 与 AIA、EVE、HMI 科学团队提供。[SDO 数据使用规则](https://sdo.gsfc.nasa.gov/data/rules.php)

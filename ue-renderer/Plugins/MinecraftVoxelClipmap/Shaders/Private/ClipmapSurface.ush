@@ -1,0 +1,201 @@
+#pragma once
+
+// Keep the sub-block detail stable across tile origins, LODs and large world coordinates.
+float3 ClipmapWrappedWorldPosition(FMaterialPixelParameters Parameters)
+{
+    const FDFVector3 World = WSToDF(GetWorldPosition(Parameters));
+    const float InvPeriod = 1.0 / 65536.0;
+    return frac(frac(World.High * InvPeriod) + World.Low * InvPeriod) * 65536.0;
+}
+
+float ClipmapSurfaceGrain(FMaterialPixelParameters Parameters)
+{
+    const float3 Footprint = fwidth(GetTranslatedWorldPosition(Parameters));
+    const float Span = max(Footprint.x, max(Footprint.y, Footprint.z));
+    [branch] if (Span >= 36.0)
+    {
+        return 0.0;
+    }
+    const float3 World = ClipmapWrappedWorldPosition(Parameters);
+    const uint3 Cell = uint3(World / 32.0);
+    uint Hash = (Cell.x * 1597334677u) ^ (Cell.y * 3812015801u) ^ (Cell.z * 2798796415u);
+    Hash = (Hash ^ (Hash >> 16)) * 2246822519u;
+    const float Noise = float(Hash >> 16) * (2.0 / 65535.0) - 1.0;
+    return Noise * (1.0 - smoothstep(12.0, 36.0, Span));
+}
+
+float ClipmapBakedAmbient(float2 Light)
+{
+    const float AO = lerp(0.30, 1.0, saturate(Light.x));
+    const float SkyLight = saturate(Light.y);
+    return AO * lerp(0.06, 1.0, SkyLight * SkyLight);
+}
+
+float3 ClipmapSolidRadiance(FMaterialPixelParameters Parameters, float3 Color, float2 BakedLight,
+    float PackedRoughness, float Emissive, float3 Sky, float3 Sun, float3 LightDirection, float3 TowardEye,
+    float LiveJoin)
+{
+    // Shade these distant diffuse surfaces in the base pass with the same sky and sun as the scene.
+    const float Grain = ClipmapSurfaceGrain(Parameters);
+    const float3 BaseColor = Color * (1.0 + Grain * 0.05);
+    const float Roughness = clamp(lerp(0.89, 0.91, saturate(PackedRoughness)) * (1.0 + Grain * 0.05), 0.85, 0.95);
+    const float3 Normal = Parameters.TangentToWorld[2];
+    const float Canopy = saturate(BakedLight.y);
+    const float Visibility = ClipmapBakedAmbient(BakedLight);
+    const float Hemisphere = 0.74 + 0.26 * saturate(Normal.z);
+    const float SkyWeight = smoothstep(-0.08, 0.35, LightDirection.z);
+    const float3 FixtureAmbient = max(Sky * 0.42, float3(0.29, 0.30, 0.32));
+    const float3 BridgeAmbient = Sky * lerp(0.025, 0.11, SkyWeight) + float3(0.025, 0.027, 0.031);
+    const float3 Ambient = lerp(FixtureAmbient, BridgeAmbient, LiveJoin) * (Visibility * Hemisphere);
+    const float SunDot = dot(Normal, LightDirection);
+    const float NoL = saturate((SunDot + 0.13) / 1.13);
+    const float SunWeight = lerp(0.19 * lerp(0.35, 1.0, NoL), 0.29 * saturate(SunDot), LiveJoin);
+    const float3 Direct = Sun * (SunWeight * Canopy * Canopy);
+
+    // A low dielectric F0 and a broad GGX lobe keep the response of grass, soil and rock matte.
+    const float3 HalfVector = LightDirection + TowardEye;
+    const float NoH = saturate(dot(Normal, HalfVector) * rsqrt(max(dot(HalfVector, HalfVector), 1.0e-4)));
+    const float Alpha = Roughness * Roughness;
+    const float Alpha2 = Alpha * Alpha;
+    const float Denominator = 1.0 + (Alpha2 - 1.0) * NoH * NoH;
+    const float Specular = 0.0035 * Alpha2 / (Denominator * Denominator);
+    return BaseColor * (Ambient + Direct + saturate(Emissive) * 0.85) + Direct * (Specular * NoL);
+}
+
+float3 ClipmapOverworldSolidRadiance(FMaterialPixelParameters Parameters, float3 Color, float2 BakedLight,
+    float PackedRoughness, float Emissive, float3 Sky, float3 Sun, float3 LightDirection, float3 TowardEye,
+    float LiveJoin, float Detail)
+{
+    const float3 Normal = Parameters.TangentToWorld[2];
+    const float Daylight = smoothstep(0.02, 0.60, LightDirection.z);
+    const float Twilight = smoothstep(-0.17, 0.06, LightDirection.z);
+    const float3 SkyCeiling = max(Sky, 0.0) * lerp(0.46, 0.15, Daylight);
+    const float3 SkyFloor = float3(0.025, 0.029, 0.036) * lerp(0.6, 2.1, Twilight);
+    const float3 Zenith = lerp(max(SkyCeiling, float3(0.29, 0.30, 0.32)), SkyCeiling + SkyFloor, LiveJoin);
+    const float3 Ground = Zenith * lerp(float3(0.58, 0.44, 0.38), float3(0.42, 0.47, 0.53), Daylight);
+    const float3 Ambient = lerp(Ground, Zenith, 0.5 + 0.5 * Normal.z) * ClipmapBakedAmbient(BakedLight);
+    const float Canopy = saturate(BakedLight.y);
+    const float SunDot = dot(Normal, LightDirection);
+    const float NoL = saturate((SunDot + 0.13) / 1.13);
+    const float SunWeight = lerp(0.19 * lerp(0.35, 1.0, NoL), 0.29 * saturate(SunDot), LiveJoin);
+    const float3 Direct = Sun * (SunWeight * Canopy * Canopy);
+
+    float Grain = 0.0;
+    float Specular = 0.0;
+    [branch] if (Detail > 0.5)
+    {
+        Grain = ClipmapSurfaceGrain(Parameters);
+        const float Roughness = clamp(lerp(0.89, 0.91, saturate(PackedRoughness)) * (1.0 + Grain * 0.05), 0.85, 0.95);
+        const float3 HalfVector = LightDirection + TowardEye;
+        const float NoH = saturate(dot(Normal, HalfVector) * rsqrt(max(dot(HalfVector, HalfVector), 1.0e-4)));
+        const float Alpha = Roughness * Roughness;
+        const float Alpha2 = Alpha * Alpha;
+        const float Denominator = 1.0 + (Alpha2 - 1.0) * NoH * NoH;
+        Specular = 0.0035 * Alpha2 / (Denominator * Denominator) * NoL;
+    }
+    return Color * (1.0 + Grain * 0.05) * (Ambient + Direct + saturate(Emissive) * 0.85) + Direct * Specular;
+}
+
+float ClipmapCoverage(FMaterialPixelParameters Parameters, float4 CenterHigh, float4 CenterLow,
+    Texture2D LoadedChunks, float UseLoadedChunks)
+{
+    const float3 Relative = DFFastSubtractDemote(WSToDF(GetWorldPosition(Parameters)),
+        MakeDFVector3(float3(CenterHigh.xy, 0), float3(CenterLow.xy, 0)));
+    const float Distance = max(abs(Relative.x), abs(Relative.y));
+    [branch] if (UseLoadedChunks > 0.5)
+    {
+        // On a vertical face at a chunk edge use the chunk that owns the face.
+        const float2 Owned = Relative.xy - 0.25 * Parameters.TangentToWorld[2].xy;
+        const int Radius = (int)(CenterLow.w / 1600.0);
+        const int2 Chunk = int2(floor(float2(-Owned.y, Owned.x) / 1600.0)) + Radius;
+        if (all(Chunk >= 0) && all(Chunk < 2 * Radius) && LoadedChunks.Load(int3(Chunk, 0)).r > 0.5)
+        {
+            return 0.0;
+        }
+    }
+    return 1.0 - smoothstep(CenterHigh.w, CenterLow.w, Distance);
+}
+
+float ClipmapOverworldCoverage(FMaterialPixelParameters Parameters, float4 CenterHigh, float4 CenterLow,
+    Texture2D LoadedChunks, float UseLoadedChunks, float4 LoadedBounds, Texture2D SaveDistance,
+    SamplerState SaveDistanceSampler, float SaveEdgeStart, out float Haze)
+{
+    const float2 Relative = DFFastSubtractDemote(WSToDF(GetWorldPosition(Parameters)),
+        MakeDFVector3(float3(CenterHigh.xy, 0), float3(CenterLow.xy, 0))).xy;
+    const float2 ChunkPosition = float2(-Relative.y, Relative.x) * (1.0 / 1600.0);
+    const float Radius = CenterLow.w * (1.0 / 1600.0);
+    Haze = 0.0;
+    [branch] if (UseLoadedChunks > 0.5)
+    {
+        // Offset vertical pixels into the owning chunk before checking the live mask.
+        const float2 OwnedCm = Relative - 0.25 * Parameters.TangentToWorld[2].xy;
+        const float2 Owned = float2(-OwnedCm.y, OwnedCm.x) / 1600.0;
+        [branch] if (all(Owned >= LoadedBounds.xy) && all(Owned < LoadedBounds.zw))
+        {
+            if (LoadedChunks.Load(int3(int2(floor(Owned)) + int(Radius), 0)).r > 0.5)
+            {
+                return 0.0;
+            }
+        }
+    }
+
+    const float Distance = max(abs(Relative.x), abs(Relative.y));
+    Haze = smoothstep(CenterHigh.w, CenterLow.w, Distance);
+    [branch] if (Haze < 1.0 && SaveEdgeStart >= 0.0 && Distance > SaveEdgeStart)
+    {
+        const float2 ToEye = GetTranslatedWorldPosition(Parameters).xy - ResolvedView.TranslatedWorldCameraOrigin.xy;
+        const float CameraDistance = max(abs(ToEye.x), abs(ToEye.y));
+        [branch] if (CameraDistance > 19200.0)
+        {
+            const float2 UV = ChunkPosition / (2.0 * Radius) + 0.5;
+            const float Field = SaveDistance.SampleLevel(SaveDistanceSampler, UV, 0.0).r;
+            const float SaveFade = (1.0 - smoothstep(0.095, 1.0, Field)) * smoothstep(19200.0, 32000.0, CameraDistance);
+            Haze = 1.0 - (1.0 - Haze) * (1.0 - SaveFade);
+        }
+    }
+    return 1.0 - Haze;
+}
+
+float ClipmapDitherCoverage(FMaterialPixelParameters Parameters, float Coverage)
+{
+    [branch] if (Coverage <= 0.0 || Coverage >= 1.0)
+    {
+        return Coverage;
+    }
+    return Coverage > InterleavedGradientNoise(Parameters.SvPosition.xy, View.StateFrameIndexMod8) ? 1.0 : 0.0;
+}
+
+float3 ClipmapReflectedSkyDirection(float3 Normal, float3 TowardEye, float Haze, out float Fresnel)
+{
+    const float Grazing = 1.0 - saturate(dot(Normal, TowardEye));
+    const float Grazing2 = Grazing * Grazing;
+    Fresnel = 0.022 + 0.65 * Grazing2 * Grazing2 * Grazing;
+    float3 Reflection = reflect(-TowardEye, Normal);
+    Reflection.z = lerp(max(Reflection.z, 0.012), 0.012, Haze);
+    return normalize(Reflection);
+}
+
+float3 ClipmapWaterReflection(FMaterialPixelParameters Parameters, float3 FaceNormal, float3 TowardEye,
+    float Time, float Haze, out float Fresnel)
+{
+    const float3 Relative = GetTranslatedWorldPosition(Parameters) - ResolvedView.TranslatedWorldCameraOrigin;
+    const float DistanceSquared = dot(Relative, Relative);
+    float3 Normal = FaceNormal;
+    [branch] if (DistanceSquared < 34000.0 * 34000.0 && FaceNormal.z > 0.0)
+    {
+        const float DistanceFade = 1.0 - smoothstep(4000.0 * 4000.0, 34000.0 * 34000.0, DistanceSquared);
+        const float2 XY = ClipmapWrappedWorldPosition(Parameters).xy * (1.0 / 65536.0);
+        const float2 Phase = float2(dot(XY, float2(83, 51)), dot(XY, float2(-39, 108)))
+            + Time * float2(21.0 / 128.0, -15.0 / 128.0);
+        const float Modulation = sin(6.2831853 * frac(dot(XY, float2(27, -34)) + Time * (13.0 / 128.0)));
+        const float2 Wave = sin(6.2831853 * frac(Phase + Modulation * float2(0.20, 0.24)));
+        Normal = normalize(FaceNormal + float3(Wave, 0) * (0.015 * DistanceFade * FaceNormal.z));
+    }
+    return ClipmapReflectedSkyDirection(Normal, TowardEye, Haze, Fresnel);
+}
+
+float3 ClipmapWaterReflection(FMaterialPixelParameters Parameters, float3 FaceNormal, float3 TowardEye,
+    float Time, out float Fresnel)
+{
+    return ClipmapWaterReflection(Parameters, FaceNormal, TowardEye, Time, 0.0, Fresnel);
+}

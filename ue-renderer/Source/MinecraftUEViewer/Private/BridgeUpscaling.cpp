@@ -3,6 +3,7 @@
 #include "DynamicRHI.h"
 #include "HAL/IConsoleManager.h"
 #include "Modules/ModuleManager.h"
+#include "PostProcess/PostProcessMaterialInputs.h"
 #include "RenderingThread.h"
 #include "SceneViewExtension.h"
 #include "TemporalUpscaler.h"
@@ -22,6 +23,15 @@ namespace BridgeUpscaling
         constexpr const TCHAR* EnableVariables[] = {
             nullptr, TEXT("r.NGX.DLSS.Enable"), TEXT("r.FidelityFX.FSR.Enabled"), TEXT("r.XeSS.Enabled")
         };
+
+        int32 ClosestQualityForPercentage(float Pct)
+        {
+            if (Pct >= 95.0f) return 4; // Native AA
+            if (Pct >= 63.0f) return 0; // Quality
+            if (Pct >= 55.0f) return 1; // Balanced
+            if (Pct >= 45.0f) return 2; // Performance
+            return 3;                   // Ultra Performance
+        }
 
         class FUpscalerObserver final : public FSceneViewExtensionBase
         {
@@ -50,14 +60,43 @@ namespace BridgeUpscaling
                         }
                     }
                 }
-                Observed.Store(Method);
-                ObservedRevision.Store(RenderRevision);
+                PendingMethod = Method;
+                if (GUsingNullRHI)
+                {
+                    Observed.Store(Method);
+                    ObservedRevision.Store(RenderRevision);
+                }
+            }
+
+            void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
+                FPostProcessingPassDelegateArray& Callbacks, bool) override
+            {
+                if (Pass == EPostProcessingPass::BeforeDOF && View.bIsGameView && !View.bIsSceneCapture &&
+                    !View.bIsReflectionCapture && !View.bIsPlanarReflection)
+                {
+                    Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FUpscalerObserver::ReadSizes));
+                }
             }
 
             TAtomic<EMethod> Observed{EMethod::Pending};
             TAtomic<uint32> ObservedRevision{0};
+            TAtomic<uint64> Dimensions{0};
             uint32 RequestedRevision = 0;
             uint32 RenderRevision = 0;
+
+        private:
+            FScreenPassTexture ReadSizes(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
+            {
+                const FIntPoint Input = Inputs.GetInput(EPostProcessMaterialInput::SceneColor).ViewRect.Size();
+                const FIntPoint Output = View.UnscaledViewRect.Size();
+                Dimensions.Store(uint64(uint16(Input.X)) | (uint64(uint16(Input.Y)) << 16) |
+                    (uint64(uint16(Output.X)) << 32) | (uint64(uint16(Output.Y)) << 48));
+                Observed.Store(PendingMethod);
+                ObservedRevision.Store(RenderRevision);
+                return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
+            }
+
+            EMethod PendingMethod = EMethod::TSR;
         };
 
         TSharedPtr<FUpscalerObserver, ESPMode::ThreadSafe> Observer;
@@ -73,14 +112,22 @@ namespace BridgeUpscaling
         }
     }
 
-    FSettings Resolve(int32 Requested, int32 Quality)
+    FSettings Resolve(int32 Requested, int32 Quality, int32 TargetHeight, int32 ViewportHeight)
     {
         FSettings Result;
         Result.Requested = static_cast<EMethod>(FMath::Clamp(Requested, 0, 3));
-        Result.Quality = FMath::Clamp(Quality, 0, 2);
+        Result.Quality = Quality == INDEX_NONE ? 0 : FMath::Clamp(Quality, 0, 4);
+        const bool bHasTargetHeight = TargetHeight > 0 && ViewportHeight > 0;
+        const float RawTargetPct = bHasTargetHeight ? (float(TargetHeight) * 100.0f / float(ViewportHeight)) : 0.0f;
+
         if (Result.Requested == EMethod::TSR || !GDynamicRHI ||
             GDynamicRHI->GetInterfaceType() != ERHIInterfaceType::D3D12 || GMaxRHIFeatureLevel < ERHIFeatureLevel::SM6)
         {
+            if (bHasTargetHeight)
+            {
+                Result.bCustomScale = true;
+                Result.RenderPercentage = FMath::Clamp(RawTargetPct, 33.0f, 150.0f);
+            }
             return Result;
         }
 
@@ -94,7 +141,24 @@ namespace BridgeUpscaling
             {
                 break;
             }
-            constexpr UDLSSMode Modes[] = {UDLSSMode::Quality, UDLSSMode::Balanced, UDLSSMode::Performance};
+            if (bHasTargetHeight)
+            {
+                if (UDLSSLibrary::IsDLSSSupported())
+                {
+                    float MinPct = 33.34f, MaxPct = 100.0f;
+                    UDLSSLibrary::GetDLSSScreenPercentageRange(MinPct, MaxPct);
+                    MinPct = MinPct > 0.0f ? FMath::Max(MinPct, 33.34f) : 33.34f;
+                    MaxPct = MaxPct > 0.0f ? FMath::Min(MaxPct, 100.0f) : 100.0f;
+                    Result.RenderPercentage = FMath::Clamp(RawTargetPct, MinPct, MaxPct);
+                    Result.Quality = ClosestQualityForPercentage(Result.RenderPercentage);
+                    Result.bCustomScale = true;
+                }
+                break;
+            }
+            constexpr UDLSSMode Modes[] = {
+                UDLSSMode::Quality, UDLSSMode::Balanced, UDLSSMode::Performance,
+                UDLSSMode::UltraPerformance, UDLSSMode::DLAA
+            };
             bool bSupported = false;
             bool bFixed = false;
             float Min = 0.0f, Max = 0.0f, Sharpness = 0.0f;
@@ -104,6 +168,10 @@ namespace BridgeUpscaling
             {
                 Result.RenderPercentage = 0.0f;
             }
+            else if (Mode == 4 && Result.RenderPercentage <= 0.0f)
+            {
+                Result.RenderPercentage = 100.0f;
+            }
             break;
         }
 #endif
@@ -111,6 +179,12 @@ namespace BridgeUpscaling
             if (FModuleManager::Get().IsModuleLoaded(TEXT("FFXFSRTemporalUpscaling")))
             {
                 Result.Active = EMethod::FSR;
+                if (bHasTargetHeight)
+                {
+                    Result.bCustomScale = true;
+                    Result.RenderPercentage = FMath::Clamp(RawTargetPct, 33.34f, 100.0f);
+                    Result.Quality = ClosestQualityForPercentage(Result.RenderPercentage);
+                }
                 return Result;
             }
             break;
@@ -118,11 +192,25 @@ namespace BridgeUpscaling
         case EMethod::XeSS:
         {
             constexpr EXeSSQualityMode Modes[] = {
-                EXeSSQualityMode::Quality, EXeSSQualityMode::Balanced, EXeSSQualityMode::Performance
+                EXeSSQualityMode::Quality, EXeSSQualityMode::Balanced, EXeSSQualityMode::Performance,
+                EXeSSQualityMode::UltraPerformance, EXeSSQualityMode::AntiAliasing
             };
             if (FModuleManager::Get().IsModuleLoaded(TEXT("XeSSCore")) && UXeSSBlueprintLibrary::IsXeSSSupported())
             {
-                UXeSSBlueprintLibrary::GetXeSSQualityModeInformation(Modes[Mode], Result.RenderPercentage);
+                if (bHasTargetHeight)
+                {
+                    Result.bCustomScale = true;
+                    Result.RenderPercentage = FMath::Clamp(RawTargetPct, 33.34f, 100.0f);
+                    Result.Quality = ClosestQualityForPercentage(Result.RenderPercentage);
+                }
+                else
+                {
+                    UXeSSBlueprintLibrary::GetXeSSQualityModeInformation(Modes[Mode], Result.RenderPercentage);
+                    if (Mode == 4 && Result.RenderPercentage <= 0.0f)
+                    {
+                        Result.RenderPercentage = 100.0f;
+                    }
+                }
             }
             break;
         }
@@ -134,10 +222,16 @@ namespace BridgeUpscaling
         {
             Result.Active = Result.Requested;
         }
+        else if (bHasTargetHeight)
+        {
+            // Fallback to TSR still honors the requested target render height.
+            Result.bCustomScale = true;
+            Result.RenderPercentage = FMath::Clamp(RawTargetPct, 33.0f, 150.0f);
+        }
         return Result;
     }
 
-    void Apply(const FSettings& Settings)
+    void Apply(const FSettings& Settings, bool bForceFsrQualityRefresh)
     {
         if (!Observer)
         {
@@ -153,7 +247,8 @@ namespace BridgeUpscaling
 
         const int32 Active = int32(Settings.Active);
         const IConsoleVariable* FsrEnabled = IConsoleManager::Get().FindConsoleVariable(EnableVariables[int32(EMethod::FSR)]);
-        const bool bLeavingFsr = Settings.Active != EMethod::FSR && FsrEnabled && FsrEnabled->GetInt() != 0;
+        const bool bWasFsrEnabled = FsrEnabled && FsrEnabled->GetInt() != 0;
+        const bool bLeavingFsr = Settings.Active != EMethod::FSR && bWasFsrEnabled;
         for (int32 Index = 1; Index < UE_ARRAY_COUNT(EnableVariables); ++Index)
         {
             if (Index != Active)
@@ -172,11 +267,18 @@ namespace BridgeUpscaling
         }
         if (Settings.Active == EMethod::FSR)
         {
-            SetInt(TEXT("r.FidelityFX.FSR.QualityMode"), Settings.Quality + 1);
+            constexpr int32 FsrModes[] = {1, 2, 3, 4, 0};
+            const int32 FsrMode = FsrModes[FMath::Clamp(Settings.Quality, 0, 4)];
+            if (bForceFsrQualityRefresh && bWasFsrEnabled && !Settings.bCustomScale)
+            {
+                SetInt(TEXT("r.FidelityFX.FSR.QualityMode"), FsrMode == 0 ? 1 : 0);
+            }
+            SetInt(TEXT("r.FidelityFX.FSR.QualityMode"), FsrMode);
         }
         if (Settings.Active == EMethod::XeSS)
         {
-            SetInt(TEXT("r.XeSS.Quality"), 3 - Settings.Quality);
+            constexpr int32 XeSSModes[] = {3, 2, 1, 0, 6};
+            SetInt(TEXT("r.XeSS.Quality"), XeSSModes[FMath::Clamp(Settings.Quality, 0, 4)]);
         }
         if (Active != 0)
         {
@@ -188,6 +290,11 @@ namespace BridgeUpscaling
     {
         return Observer && Observer->ObservedRevision.Load() == Observer->RequestedRevision
             ? Observer->Observed.Load() : EMethod::Pending;
+    }
+
+    uint64 ObservedDimensions()
+    {
+        return Observer ? Observer->Dimensions.Load() : 0;
     }
 
     const TCHAR* Name(EMethod Method)

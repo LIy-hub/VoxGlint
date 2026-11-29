@@ -19,7 +19,8 @@ import java.util.UUID;
 final class ControlSharedMemory implements AutoCloseable {
     static final int MAGIC = BridgeWire.MAGIC;
     static final int VERSION = BridgeWire.VERSION;
-    static final int CAMERA_SAMPLE_BYTES = 96;
+    static final int CAMERA_VIEWPORT_GENERATION_OFFSET = 96;
+    static final int CAMERA_SAMPLE_BYTES = 104;
     static final int CAMERA_MOVEMENT_KNOWN = 1 << 0;
     static final int CAMERA_GROUNDED_ON_FOOT = 1 << 1;
 
@@ -42,6 +43,7 @@ final class ControlSharedMemory implements AutoCloseable {
 
     private static final long UE_CAPS = 16;
     private static final long MAPPING_SIZE = 24;
+    private static final long UE_OUTPUT_FPS = 32;
     private static final long CAP_WATER_BUBBLES = 1;
     static final long CAP_COVERED_FACE_LIGHTS = 1L << 1;
     static final long CAP_SELECTION_OUTLINE = 1L << 2;
@@ -50,6 +52,14 @@ final class ControlSharedMemory implements AutoCloseable {
     static final long CAP_TEXTURE_EMISSION = 1L << 5;
     static final long CAP_STAINED_GLASS = 1L << 6;
     static final long CAP_MINERAL_GLOW = 1L << 7;
+    static final long CAP_BEACON_BEAMS = 1L << 8;
+    static final long CAP_SMALL_EMITTER_FACES = 1L << 9;
+    static final long CAP_INNER_FOLIAGE_FACES = 1L << 10;
+    static final long CAP_DYNAMIC_RENDER_STATES = 1L << 11;
+    static final long CAP_DYNAMIC_SPECIAL_MATERIALS = 1L << 12;
+    static final long CAP_TERRAIN_EDIT_BATCH = 1L << 13;
+    static final long CAP_WORLD_SAVE = 1L << 14;
+    static final long CAP_CLIPMAP_SETTINGS = 1L << 15;
     private static final long MC_SEQ = 64;
     private static final long MC_DATA = 128;
     private static final long LOOK_SEQ = 320;
@@ -96,6 +106,18 @@ final class ControlSharedMemory implements AutoCloseable {
 
     synchronized boolean supports(long capability) {
         return !closed && ((long) VH_LONG.getAcquire(segment, UE_CAPS) & capability) != 0;
+    }
+
+    synchronized float readOutputFps(int scene) {
+        if (closed) {
+            return -1;
+        }
+        long sample = (long) VH_LONG.getAcquire(segment, UE_OUTPUT_FPS);
+        if (sample == 0 || (int) (sample >>> 32) != scene) {
+            return -1;
+        }
+        float fps = Float.intBitsToFloat((int) sample);
+        return Float.isFinite(fps) && fps > 0 ? fps : 0;
     }
 
     UUID id() {

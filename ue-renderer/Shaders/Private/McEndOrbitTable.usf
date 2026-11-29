@@ -1,0 +1,88 @@
+#include "/Engine/Private/Common.ush"
+#include "/MinecraftUEViewer/Private/McEndOrbitLookup.ush"
+
+float ObserverRadius;
+uint StepBudget;
+RWTexture2D<float2> OutOrbit;
+
+// Differentiate the same cubic Hermite interpolant used by the direct disk
+// crossing. Both texture channels therefore describe the same orbit.
+float2 McEndDenseOrbit(float2 A, float2 B, float H, float T)
+{
+    float t2 = T * T;
+    float v = (6.0 * T * (1.0 - T) / H) * (B.x - A.x)
+            + (3.0 * t2 - 4.0 * T + 1.0) * A.y + (3.0 * t2 - 2.0 * T) * B.y;
+    return float2(McEndCrossingU(A, B, H, T), v);
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 Thread : SV_DispatchThreadID)
+{
+    uint col = Thread.x;
+    if (col >= MC_END_ORBIT_WIDTH)
+        return;
+
+    float u0 = rcp(max(ObserverRadius, 4.5));
+    float b = McEndOrbitImpactAtColumn(col);
+    // Inward null rays have positive du/dphi; this first integral is algebraically
+    // identical to -u0 * c_r * sqrt(1-u0) / c_phi for a static local observer.
+    float v2 = rcp(b * b) - u0 * u0 * (1.0 - u0);
+    float2 state = float2(u0, sqrt(max(0.0, v2)));
+    OutOrbit[uint2(col, 1)] = state;
+    float2 meta = 0.0; // Unreachable b, ambiguous fate or an orbit still circling at 4pi.
+    uint row = 1; // Next sample index j; texture row is j+1.
+    float phi = 0.0;
+    const float spacing = McEndOrbitPhiMax / float(MC_END_ORBIT_INTERVALS);
+    float nominal = McEndOrbitPhiMax / float(clamp(StepBudget, 18u, 64u));
+    // A small invariant error becomes a large azimuth error after a photon-sphere
+    // turn. Resolve the incoming leg too, before the ray has reached large u.
+    nominal *= lerp(0.35, 1.0, smoothstep(0.005, 0.18, abs(b - McEndOrbitCriticalImpact)));
+
+    [loop] while (v2 >= 0.0 && row <= MC_END_ORBIT_INTERVALS && phi < McEndOrbitPhiMax)
+    {
+        float nearPhotonSphere = smoothstep(0.36, 0.49, state.x) * (1.0 - smoothstep(0.92, 1.0, state.x));
+        float h = min(nominal * lerp(0.76, 0.32, nearPhotonSphere), 0.24 / max(abs(state.y), 0.01));
+        h = min(h, McEndOrbitPhiMax - phi);
+        float2 next = McEndOrbitStep(state, h);
+        bool escaped = next.x <= 0.0;
+        bool ended = escaped || next.x >= 1.0;
+        float last = 1.0;
+        if (ended)
+        {
+            // A bracketed crossing also handles highly radial rays at the horizon.
+            float lo = 0.0, hi = 1.0;
+            float boundary = escaped ? 0.0 : 1.0;
+            [unroll] for (uint j = 0; j < 12; ++j)
+            {
+                float mid = (lo + hi) * 0.5;
+                float u = McEndCrossingU(state, next, h, mid);
+                if (escaped ? u > boundary : u < boundary) lo = mid;
+                else hi = mid;
+            }
+            last = (lo + hi) * 0.5;
+            // The analytic critical impact independently classifies an inward ray
+            // viewed from r>=4.5. Ask the direct integrator to resolve any discrepancy.
+            if (escaped == (b > McEndOrbitCriticalImpact))
+                meta = float2(phi + last * h, escaped ? ObserverRadius : -ObserverRadius);
+        }
+        float endPhi = phi + last * h;
+        [loop] while (row <= MC_END_ORBIT_INTERVALS && float(row) * spacing <= endPhi)
+        {
+            float t = saturate((float(row) * spacing - phi) / h);
+            OutOrbit[uint2(col, row + 1)] = McEndDenseOrbit(state, next, h, t);
+            ++row;
+        }
+        if (ended)
+        {
+            state = McEndDenseOrbit(state, next, h, last);
+            state.x = escaped ? 0.0 : 1.0;
+            break;
+        }
+        state = next;
+        phi = endPhi;
+    }
+    // Defined padding supports bilinear filtering up to the last crossing.
+    [loop] for (; row <= MC_END_ORBIT_INTERVALS; ++row)
+        OutOrbit[uint2(col, row + 1)] = state;
+    OutOrbit[uint2(col, 0)] = meta;
+}

@@ -1,6 +1,5 @@
 param(
     [string]$Project = (Join-Path $PSScriptRoot '../MinecraftUEViewer.uproject'),
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
     [Parameter(Mandatory)][string]$Name,
     [Parameter(Mandatory)][string]$Output,
     [ValidateRange(0,7)][int]$DebugView = 1,
@@ -11,10 +10,12 @@ param(
     [switch]$CheckV25,
     [ValidateSet(26,27,28)][int]$Protocol = 28,
     [switch]$RayTracing,
-    [ValidateSet('glass-fall','stacked-water')][string]$Fixture = 'glass-fall'
+    [ValidateSet('glass-fall','stacked-water')][string]$Fixture = 'glass-fall',
+    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' })
 )
 $ErrorActionPreference = 'Stop'
-$renderer = Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor.exe'
+$engine = $EngineRoot
+$renderer = Join-Path $engine 'Engine/Binaries/Win64/UnrealEditor.exe'
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 $out = (New-Item -ItemType Directory -Path (Join-Path $Output $Name)).FullName
 $shots = (New-Item -ItemType Directory -Path (Join-Path $out 'shots')).FullName

@@ -26,12 +26,12 @@ abstract class WindowMixin implements NativeWindowMode {
             target = "Lcom/mojang/blaze3d/platform/DisplayData;isFullscreen()Z"))
     private boolean minecraftUe$createWindowed(DisplayData display) {
         minecraftUe$startupFullscreen = display.isFullscreen();
-        return !BridgePresentation.REQUESTED && minecraftUe$startupFullscreen;
+        return !BridgePresentation.REQUESTED && !BridgePresentation.isHidden() && minecraftUe$startupFullscreen;
     }
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void minecraftUe$restoreStartupPreference(CallbackInfo ci) {
-        if (BridgePresentation.REQUESTED) {
+        if (BridgePresentation.REQUESTED || BridgePresentation.isHidden()) {
             fullscreen = minecraftUe$startupFullscreen;
         }
     }

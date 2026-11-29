@@ -1,0 +1,874 @@
+#ifndef MC_END_BLACK_HOLE_USH
+#define MC_END_BLACK_HOLE_USH
+
+#include "/MinecraftUEViewer/Private/McEndSky.ush"
+#include "/MinecraftUEViewer/Private/McEndOrbitLookup.ush"
+#include "/MinecraftUEViewer/Private/McEndLensCommon.ush"
+
+struct FMcEndBlackHoleParams
+{
+    float3 CenterRs;   // Observer to singularity, logical shell axes, in Schwarzschild radii.
+    float3 DiskNormal;
+    float3 DiskAxis;   // Unit vector in the disk; positive rotation is about DiskNormal.
+    float3 OutflowAxis; // World-fixed outer stream, expressed in logical shell axes.
+    float4 WorldToLogical; // Inverse shell rotation, normalized UE quaternion (xyzw).
+    float4 SupernovaEnvelope; // (Ignition, PeakFlash, ShockwaveProgress, Afterglow)
+    float4 SupernovaDynamics; // (BurstSeed, JetStrength, JetReach, FlowPhase)
+    float4 SupernovaScale;    // (MasterIntensity, ShellSweepIntensity, ShockwaveVisibility, ShellArrivalPulse)
+    float Brightness;
+    float Clock;       // Animation seconds, already scaled by the rotation control.
+    float Palette;
+    float Steps;
+    float OrbitReady;
+    float ScreenLens;
+};
+
+static const float McEndPi = 3.14159265359;
+static const float McEndInvTau = 0.15915494309;
+static const float McEndCriticalB = 2.59807621135; // 3 sqrt(3) / 2, in Rs.
+static const float McEndInnerRadius = 1.65;        // Soft redshifted plunging wisps toward the photon sphere.
+static const float McEndOuterRadius = McEndLensDiskRadius;
+static const float McEndOutflowRadius = 15.8;      // Clean symmetric outer feathered corona (no lopsided comet handle).
+
+float3 McEndRotateIntoShell(float3 V, float4 Q)
+{
+    float3 twiceCross = 2.0 * cross(Q.xyz, V);
+    return V + Q.w * twiceCross + cross(Q.xyz, twiceCross);
+}
+
+// 5-stop high-contrast filmic blackbody / relativistic plasma palette.
+// Palette 0: Cinematic Gargantua Gold Flame (dark mahogany ember -> burnt orange -> molten gold -> incandescent white-gold).
+// Palette 1: Noble End Cold Plasma (abyssal indigo -> royal violet -> luminous sapphire -> icy cyan-white).
+// Palette 2: Astrophysical Relativistic Blue-Gold (ember -> amber -> ivory -> blueshifted ice-white).
+float3 McEndPaletteRamp(float Heat, float Palette)
+{
+    float h = saturate(Heat);
+    float3 c0, c1, c2, c3, c4;
+    if (Palette >= 1.5)
+    {
+        c0 = float3(0.18, 0.020, 0.004);
+        c1 = float3(0.84, 0.22, 0.032);
+        c2 = float3(1.24, 0.80, 0.36);
+        c3 = float3(1.18, 1.16, 1.18);
+        c4 = float3(0.82, 1.04, 1.44);
+    }
+    else if (Palette >= 0.5)
+    {
+        c0 = float3(0.05, 0.020, 0.18);
+        c1 = float3(0.28, 0.10, 0.78);
+        c2 = float3(0.42, 0.50, 1.20);
+        c3 = float3(0.76, 0.96, 1.32);
+        c4 = float3(1.16, 1.24, 1.38);
+    }
+    else
+    {
+        c0 = float3(0.14, 0.014, 0.002);
+        c1 = float3(0.76, 0.115, 0.010);
+        c2 = float3(1.24, 0.42, 0.052);
+        c3 = float3(1.34, 0.86, 0.32);
+        c4 = float3(1.28, 1.17, 0.96);
+    }
+
+    float3 col = lerp(c0, c1, smoothstep(0.00, 0.28, h));
+    col = lerp(col, c2, smoothstep(0.24, 0.56, h));
+    col = lerp(col, c3, smoothstep(0.52, 0.82, h));
+    col = lerp(col, c4, smoothstep(0.78, 1.00, h));
+    return col;
+}
+
+float3 McEndSpectrum(float Shift, float Radius, float FilamentHeat, float DustLane, float Palette)
+{
+    // Steep Novikov-Thorne radial cooling: searing inner core wrapping around the shadow,
+    // transitioning into fiery molten amber-orange and glowing burnt-copper outer spiral arms.
+    float radialTemp = pow(max(Radius, 2.30) / 3.15, -0.68) * smoothstep(1.56, 2.48, Radius);
+    float dopplerTemp = pow(max(Shift, 0.24), 0.78);
+    float observedTemp = radialTemp * dopplerTemp * (0.58 + 0.72 * FilamentHeat) * (1.0 - 0.56 * DustLane);
+    float heat = saturate(0.03 + 0.64 * observedTemp);
+    return McEndPaletteRamp(heat, Palette);
+}
+
+// Multi-scale ridged Keplerian plasma turbulence sampled solely from the clean periodic
+// channels Field.g (10x9+19x15) and Field.b (43x19+83x37).
+// Returns float4(sculptedPlasma, fineRidges, macroArm, dustLane).
+float4 McEndTurbulence(Texture2D Field, SamplerState FieldSampler, float Phase, float R,
+                       float LogR, float Height, float Epoch, float Footprint, float RadialSurge)
+{
+    float s, c;
+    sincos(6.28318530718 * (Phase + 0.42 * LogR), s, c);
+    float2 spiralPlane = (0.044 * R) * float2(c, s);
+
+    float dLogR = Footprint / max(0.35, R * 0.693147);
+    float dPhase = Footprint / max(1.0, 6.2831853 * R);
+#if PIXELSHADER
+    const float mipBias = -0.65;
+#else
+    // Ray-hit path tracing has no screen-space quad derivatives; keep explicit mip unbiased to avoid moire.
+    const float mipBias = 0.25;
+#endif
+    float macroMip = max(0.0, log2(max(1.0, 512.0 * 0.044 * Footprint)) + mipBias * 0.6);
+
+    // 1. Broad billowing spiral arms & domain warp (Cartesian sheared plane, zero seam).
+    float2 macroUV = spiralPlane + Epoch * float2(0.271, 0.193);
+    float macroG = Texture2DSampleLevel(Field, FieldSampler, macroUV, macroMip).g;
+    float warp = macroG - 0.5;
+
+    // 2. Primary ridged plasma rivers stretched tightly along the Keplerian spiral.
+    float2 ribbonUV = float2(1.0 * Phase + 0.58 * LogR + 0.042 * warp,
+                             1.38 * LogR - RadialSurge + 0.082 * warp + 0.042 * Height)
+                      + Epoch * float2(0.19, 0.31);
+    float ribbonMip = max(0.0, log2(max(1.0, 512.0 * max(dPhase, 1.38 * dLogR))) + mipBias);
+    float ribbonG = Texture2DSampleLevel(Field, FieldSampler, ribbonUV, ribbonMip).g;
+
+    // 3. Razor-fine glowing plasma striations: swap U/V on Field.b (43x19) so its
+    // 2.25:1 anisotropy elongates sharply along the orbital trajectory.
+    float2 threadUV = float2(1.88 * LogR - 1.35 * RadialSurge + 0.055 * warp - 0.058 * Height,
+                             1.0 * Phase + 0.92 * LogR + 0.028 * warp)
+                      + Epoch * float2(0.41, 0.13);
+    float threadMip = max(0.0, log2(max(1.0, 512.0 * max(1.88 * dLogR, dPhase))) + mipBias * 0.85);
+    float threadB = Texture2DSampleLevel(Field, FieldSampler, threadUV, threadMip).b;
+
+    // 4. Secondary azimuthal arc breakup & dark midplane absorption dust rifts (2*Phase wraps seamlessly).
+    float2 dustUV = float2(2.0 * Phase + 0.78 * LogR - 0.036 * warp,
+                           0.96 * LogR - 0.85 * RadialSurge - 0.062 * warp + 0.032 * Height)
+                    + Epoch * float2(0.37, 0.23);
+    float dustMip = max(0.0, log2(max(1.0, 512.0 * max(2.0 * dPhase, 0.96 * dLogR))) + mipBias * 0.9);
+    float dustG = Texture2DSampleLevel(Field, FieldSampler, dustUV, dustMip).g;
+
+    // Ridged multifractal shaping turns smooth bands into incandescent plasma veins & fiery dark troughs.
+    float macroArm = smoothstep(0.14, 0.88, macroG);
+    float arcBreak = smoothstep(0.16, 0.86, 0.58 * macroG + 0.42 * dustG);
+    float ribbonRidge = pow(saturate(1.0 - abs(2.0 * ribbonG - 1.0)), 1.75);
+    float ribbonBody = smoothstep(0.24, 0.84, ribbonG);
+    float threadRidge = pow(saturate(1.0 - abs(2.0 * threadB - 1.0)), 1.55);
+
+    float sculpted = saturate((0.52 * ribbonRidge + 0.48 * ribbonBody) * (0.42 + 0.88 * arcBreak)
+                              + 0.34 * threadRidge * (0.35 + 0.65 * ribbonBody));
+
+    // Carved smoky dark-ember absorption rifts weaving between luminous rivers in the mid/outer disk.
+    float dustRift = smoothstep(0.46, 0.80, dustG * 0.64 + (1.0 - ribbonG) * 0.36);
+    float dustEnv = smoothstep(2.90, 5.2, R) * (1.0 - smoothstep(12.2, 16.5, R)) * exp2(-3.4 * Height * Height);
+    float dustLane = dustRift * dustEnv;
+
+    return float4(sculpted, threadRidge, macroArm, dustLane);
+}
+
+// Front-to-back radiative transfer through one proper path segment of the 3D accretion plasma.
+void McEndPlasma(Texture2D Field, SamplerState FieldSampler, FMcEndBlackHoleParams P,
+                 float2 DiskPosition, float AngularMomentum, float Height, float Ds, float Footprint,
+                 float EmissiveWeight, inout float3 Light, inout float Transmission)
+{
+    float r = max(length(DiskPosition), 0.01);
+    float plunge = smoothstep(McEndInnerRadius, 2.45, r);
+    float outerEdge = 1.0 - smoothstep(6.6, McEndOuterRadius, r);
+    float window = plunge * plunge * outerEdge;
+    if (window <= 0.0001 || Transmission <= 0.002)
+        return;
+
+    float azimuth = atan2(DiskPosition.y, DiskPosition.x) * McEndInvTau;
+    float logR = log2(r);
+    float omega = 0.46 * rsqrt(r * r * r) * McEndInvTau;
+    const float period = 64.0;
+    float epoch = floor(P.Clock / period);
+    float phase = frac(P.Clock / period);
+    float a = azimuth - (phase * period) * omega;
+    float b = azimuth - ((phase - 1.0) * period) * omega;
+    float radialSurge = P.SupernovaScale.x > 0.0001 ? P.SupernovaDynamics.w * 0.14 : 0.0;
+    float4 turb = McEndTurbulence(Field, FieldSampler, a, r, logR, Height, epoch, Footprint, radialSurge);
+    float mixAge = smoothstep(0.38, 0.92, phase);
+    [branch] if (mixAge > 0.0)
+        turb = lerp(turb, McEndTurbulence(Field, FieldSampler, b, r, logR, Height, epoch + 1.0, Footprint, radialSurge), mixAge);
+
+    float stream = turb.x;
+    float threads = turb.y;
+    float macroArm = turb.z;
+    float dustLane = turb.w;
+
+    // Break the outer boundary organically into feathery glowing spiral wisps all 360 degrees around the disk.
+    float outerBreakup = lerp(1.0, smoothstep(0.18, 0.82, macroArm * 0.55 + stream * 0.60), smoothstep(6.4, McEndOuterRadius, r));
+    window *= outerBreakup;
+
+    // Relativistic Doppler boost & gravitational redshift measured by a static local observer.
+    float beta = min(0.68, rsqrt(max(2.0, 2.0 * (r - 1.0))));
+    float doppler = sqrt(1.0 - beta * beta) / max(0.27, 1.0 + beta * AngularMomentum / r);
+    float gravity = sqrt(max(0.08, 1.0 - 1.0 / r));
+    float shift = doppler * gravity;
+    float beaming = clamp(pow(max(shift, 0.25), 1.85), 0.36, 2.30);
+
+    // 3D vertical stratification: dense midplane with crisp dust veins + soft flared upper/lower corona.
+    float h2 = Height * Height;
+    float coreVertical = exp2(-3.8 * h2);
+    float coronaVertical = exp2(-1.15 * h2);
+    float vertProfile = lerp(coronaVertical, coreVertical, 0.78);
+
+    // High optical depth in the inner/mid disk so foreground plasma solidly occludes the shadow underside
+    // while keeping crisp glowing golden spiral lanes and deep crimson outer filaments.
+    float gasDensity = (0.56 + 1.15 * stream + 0.45 * threads) * (0.72 + 0.50 * macroArm);
+    float opticalEnvelope = smoothstep(1.90, 2.68, r) * outerEdge * outerBreakup;
+    float extinction = opticalEnvelope * (gasDensity * 1.32 + dustLane * 2.10) * vertProfile;
+    float alpha = 1.0 - exp2(-Ds * extinction * 4.40);
+
+    // Sculpted fiery radiance: blazing white-gold inner throat wrapping the dark event horizon + rich fiery spiral arms.
+    float radialPower = pow(max(r, 2.38) / 3.15, -1.38) * window;
+    float innerRimBoost = 1.0 + 1.05 * exp2(-pow((r - 2.85) * 0.85, 2.0));
+    float filamentHot = saturate(stream * 0.64 + threads * 0.44);
+    float filamentRadiance = (0.18 + 1.38 * pow(stream, 1.28) + 0.68 * threads * (0.34 + 0.66 * stream))
+                           * (1.0 - 0.82 * dustLane);
+    float verticalEmit = lerp(0.46, 1.0, coreVertical);
+
+    float3 chroma = McEndSpectrum(shift, r, filamentHot, dustLane, P.Palette);
+    float supernovaBoost = 1.0;
+    if (P.SupernovaScale.x > 0.0001)
+    {
+        float master = P.SupernovaScale.x;
+        float ign = P.SupernovaEnvelope.x;
+        float peak = P.SupernovaEnvelope.y;
+        float glow = P.SupernovaEnvelope.w;
+        float innerMask = 1.0 - smoothstep(2.15, 5.8, r);
+        float outerMask = smoothstep(4.2, 10.2, r);
+        float peakEnergy = saturate((0.72 * ign + 1.18 * peak) * master);
+        float glowEnergy = saturate(glow * master);
+        // Energy-stratified supernova palette (ACES-aware vivid chroma):
+        // incandescent white-cyan throat -> blazing electric blue-cyan inner -> deep End violet outer.
+        float3 afterglowCol = lerp(float3(1.38, 0.88, 0.38), float3(0.76, 0.14, 1.42), outerMask * 0.85);
+        float3 burstCol = lerp(float3(0.06, 0.88, 1.86), float3(0.68, 0.08, 1.62), outerMask);
+        burstCol = lerp(burstCol, float3(1.32, 1.58, 1.88), saturate(innerMask * 0.84 + filamentHot * 0.38 * peak));
+        chroma = lerp(chroma, afterglowCol, glowEnergy * 0.74);
+        chroma = lerp(chroma, burstCol, peakEnergy);
+        filamentRadiance *= 1.0 + saturate(master) * (0.28 * threads * (ign + peak));
+        supernovaBoost = 1.0 + master * (1.20 * ign * (0.35 + 1.15 * innerMask)
+                                       + 2.25 * peak * (0.45 + 0.90 * innerMask)
+                                       + 0.72 * glow);
+    }
+    float3 source = chroma * (EmissiveWeight * 2.85 * filamentRadiance * radialPower * innerRimBoost * beaming * verticalEmit * supernovaBoost);
+
+    Light += Transmission * alpha * source;
+    Transmission *= 1.0 - alpha;
+}
+
+float McEndHalfHeight(float R)
+{
+    // Razor-crisp hot inner edge flaring into a sculptural volumetric outer disk.
+    return 0.056 + 0.024 * R + 0.0012 * R * R;
+}
+
+float2 McEndDiskCoordinates(FMcEndBlackHoleParams P, float3 V)
+{
+    return float2(dot(P.DiskAxis, V), dot(cross(P.DiskNormal, P.DiskAxis), V));
+}
+
+void McEndDiskCrossing(Texture2D Field, SamplerState FieldSampler, FMcEndBlackHoleParams P,
+                       float3 Radial, float3 Tangent, float U, float V, float PixelSize, int Order,
+                       inout float3 Light, inout float Transmission)
+{
+    float r = rcp(U);
+    float3 travel = normalize(-V * rsqrt(max(0.05, 1.0 - U)) * Radial + U * Tangent);
+    float incidence = abs(dot(P.DiskNormal, travel));
+    float halfPath = min(3.2, McEndHalfHeight(r) / max(0.040, incidence));
+    float2 position = r * McEndDiskCoordinates(P, Radial);
+    float2 direction = McEndDiskCoordinates(P, travel);
+    float angularMomentum = position.x * direction.y - position.y * direction.x;
+    float footprint = PixelSize / max(0.24, sqrt(max(0.02, incidence)));
+
+    if (Order >= 2)
+    {
+        // Higher-order lensed images (n >= 2) collapse below 1 pixel onto b_crit;
+        // McEndPhotonRing analytically integrates the alias-free convergent photon ring.
+        return;
+    }
+
+    // 4 symmetric stratified taps resolve the optically thick midplane and soft upper/lower corona
+    // while keeping primary-view GPU frame delta tightly bounded.
+    [unroll] for (int tap = 0; tap < 4; ++tap)
+    {
+        float h = (float(tap) - 1.5) * 0.50;
+        McEndPlasma(Field, FieldSampler, P, position + h * halfPath * direction, angularMomentum, h,
+                    0.50 * halfPath, footprint, 1.0, Light, Transmission);
+    }
+}
+
+// Exact Binet elliptic turning-angle quadrature for near-critical escaping geodesics.
+float McEndVacuumTurn(float Impact, float U)
+{
+    float angle = acos(clamp(1.0 - 13.5 / (Impact * Impact), -1.0, 1.0)) / 3.0;
+    float s, c;
+    sincos(angle, s, c);
+    float turning = (1.0 - c + 1.732050808 * s) / 3.0;
+    float gap = max(0.000001, c - 0.577350269 * s);
+    float span = 1.154700538 * s;
+    float x = sqrt(max(0.0, (turning - U) / gap));
+    float endT = log(x + sqrt(1.0 + x * x));
+    float3 t = endT * float3(0.112701665, 0.5, 0.887298335);
+    float3 sh = sinh(t);
+    return 4.0 * endT * dot(float3(0.277777778, 0.444444444, 0.277777778),
+                            rsqrt(max(0.01, span - gap * sh * sh)));
+}
+
+void McEndShadeOrbitHit(Texture2D Field, SamplerState FieldSampler, FMcEndBlackHoleParams P,
+                        float Phase, float2 UVState, float3 E1, float3 E2, float Footprint, int Order,
+                        inout float3 Light, inout float Transmission)
+{
+    [branch] if (UVState.x >= 1.0 / McEndOutflowRadius && UVState.x <= 1.0 / McEndInnerRadius)
+    {
+        float s, c;
+        sincos(Phase, s, c);
+        McEndDiskCrossing(Field, FieldSampler, P, c * E1 + s * E2, c * E2 - s * E1,
+                          UVState.x, UVState.y, Footprint, Order, Light, Transmission);
+    }
+}
+
+// Razor-refined, analytically pixel-filtered photon ring hugging b = b_crit,
+// physically occluded where the dense foreground accretion disk sweeps in front of it.
+float3 McEndPhotonRing(FMcEndBlackHoleParams P, float Impact, float Cr, float LimbBias, float PixelRs)
+{
+    if (Cr >= 0.0)
+        return 0.0;
+    float d = Impact - McEndCriticalB;
+    float rw = max(0.016, PixelRs * 1.05);
+    float innerEdge = smoothstep(-rw * 0.90, rw * 0.20, d);
+    float outerDecay = exp(-max(0.0, d) / (rw * 1.45)) + 0.28 * exp(-max(0.0, d) / (0.095 + rw * 2.0));
+    float ring = innerEdge * outerDecay;
+
+    float dopplerWeight = lerp(0.42, 1.65, smoothstep(-0.85, 0.85, LimbBias));
+    float ringHeat = lerp(0.84, 1.0, smoothstep(-0.85, 0.85, LimbBias));
+    float3 ringColor = McEndPaletteRamp(ringHeat, P.Palette);
+    float energyNorm = 0.022 / max(0.016, rw);
+    float3 baseRing = ring > 0.001 ? ringColor * (ring * dopplerWeight * (1.05 + 0.38 * energyNorm)) : 0.0.xxx;
+
+    if (P.SupernovaScale.x <= 0.0001)
+        return baseRing;
+
+    float master = P.SupernovaScale.x;
+    float ign = P.SupernovaEnvelope.x;
+    float peak = P.SupernovaEnvelope.y;
+    float glow = P.SupernovaEnvelope.w;
+    // Phase 1 implosive compression ring tightening inward onto b_crit as Ignition ramps up.
+    float pinchRadius = McEndCriticalB + 0.26 * (1.0 - ign);
+    float pinchW = max(0.032, rw * 2.2);
+    float pinchRing = exp(-pow((Impact - pinchRadius) / pinchW, 2.0)) * ign * (1.0 - 0.65 * peak);
+    // Razor-sharp incandescent white overload hugging b_crit + electric blue-cyan inner corona.
+    float sharpCore = innerEdge * exp(-max(0.0, d) / (rw * 2.1 + 0.028));
+    float cyanRim = innerEdge * exp(-max(0.0, d) / (0.26 + rw * 3.0));
+    float overload = (1.75 * ign + 3.20 * peak + 0.68 * glow) * master;
+    float3 whiteOverload = float3(1.42, 1.62, 1.90) * (sharpCore * overload + pinchRing * 2.2 * master);
+    float3 rimTint = lerp(float3(0.06, 0.92, 1.88), float3(0.72, 0.12, 1.58), saturate(glow * 1.1 - peak));
+    float3 rimOverload = rimTint * (cyanRim * (0.95 * ign + 1.95 * peak + 0.58 * glow) * master);
+    return baseRing + (whiteOverload + rimOverload) * lerp(0.70, 1.30, smoothstep(-0.85, 0.85, LimbBias));
+}
+
+// Tight, luminous relativistic scattering corona hugging the inner accretion arches.
+// Decays cleanly into deep obsidian starry space (no background fog) and keeps the shadow pitch-black.
+float3 McEndCoronaHalo(FMcEndBlackHoleParams P, float3 Ray, float Impact, float Cr, float LimbBias, bool Capture)
+{
+    if (Cr >= 0.15)
+        return 0.0;
+    float d = max(0.0, Impact - McEndCriticalB);
+    float shadowCut = smoothstep(McEndCriticalB - 0.12, McEndCriticalB + 0.20, Impact);
+    float backFade = 1.0 - smoothstep(-0.15, 0.15, Cr);
+
+    float planeCos = abs(dot(Ray, P.DiskNormal));
+    float diskAlign = lerp(0.58, 1.42, exp(-planeCos * planeCos * 9.0));
+    float limbBias = lerp(0.40, 1.55, smoothstep(-0.80, 0.85, LimbBias));
+
+    // Concentrated radiant aureole hugging the inner core and bright limb; vanishes rapidly into deep space.
+    float tightAura = exp(-d * 1.08) * shadowCut;
+    float midGlow = exp(-d * 0.48) * rcp(1.0 + 0.24 * d * d) * shadowCut * diskAlign;
+    float softGlare = exp(-d * 0.28) * rcp(1.0 + 0.18 * d * d) * shadowCut * diskAlign;
+
+    float3 coreTint = McEndPaletteRamp(lerp(0.50, 0.84, smoothstep(-0.8, 0.8, LimbBias)), P.Palette);
+    float3 outerTint = McEndPaletteRamp(lerp(0.24, 0.46, smoothstep(-0.8, 0.8, LimbBias)), P.Palette);
+    if (P.SupernovaScale.x > 0.0001)
+    {
+        float master = P.SupernovaScale.x;
+        float ign = P.SupernovaEnvelope.x;
+        float peak = P.SupernovaEnvelope.y;
+        float glow = P.SupernovaEnvelope.w;
+        float peakMix = saturate((0.65 * ign + 1.15 * peak) * master);
+        float glowMix = saturate(glow * master);
+        coreTint = lerp(coreTint, float3(0.88, 0.34, 1.36), glowMix * 0.65);
+        coreTint = lerp(coreTint, float3(0.10, 0.96, 1.88), peakMix);
+        outerTint = lerp(outerTint, float3(0.66, 0.10, 1.56), saturate(peakMix * 0.85 + glowMix * 0.70));
+        float haloBoost = 1.0 + master * (1.05 * ign + 2.15 * peak + 0.78 * glow);
+        coreTint *= haloBoost;
+        outerTint *= haloBoost;
+    }
+    float3 corona = coreTint * (0.083 * tightAura + 0.022 * midGlow) * limbBias
+                  + outerTint * (0.003 * softGlare * limbBias);
+    return corona * backFade * (Capture ? 0.35 : 1.0);
+}
+
+// High-headroom chromaticity-preserving highlight curve calibrated for EV100 2.6.
+// Delivers blazing incandescent brightness and clean golden bloom while keeping rich
+// filament contrast inside the approaching wing (no blown-out flat white pancake).
+float3 McEndProtectHighlights(float3 Light, float SupernovaPeak)
+{
+    float luma = dot(Light, McNightLuma);
+    float knee = 1.45 + 0.45 * saturate(SupernovaPeak);
+    float excess = max(0.0, luma - knee);
+    float shoulder = min(luma, knee) + excess / (1.0 + 0.38 * excess);
+    float3 radiance = Light * (11.5 * shoulder / max(luma, 0.000001));
+    float peak = max(radiance.r, max(radiance.g, radiance.b));
+    float capKnee = 44.0 + 12.0 * saturate(SupernovaPeak);
+    float capSpan = 32.0 + 18.0 * saturate(SupernovaPeak);
+    float aboveKnee = max(0.0, peak - capKnee);
+    float bounded = min(peak, capKnee) + aboveKnee * capSpan / (capSpan + aboveKnee);
+    return radiance * (bounded / max(peak, 0.000001));
+}
+
+float3 McEndProtectSupernovaOverlay(float3 Light)
+{
+    float peak = max(Light.r, max(Light.g, Light.b));
+    if (peak <= 0.000001)
+        return 0.0.xxx;
+    float capKnee = 48.0;
+    float capSpan = 52.0;
+    float aboveKnee = max(0.0, peak - capKnee);
+    float bounded = min(peak, capKnee) + aboveKnee * capSpan / (capSpan + aboveKnee);
+    return Light * (bounded / peak);
+}
+
+// Layer 1C: Anamorphic horizontal flare aligned to the accretion disk + seed-rotated starburst spikes.
+float3 McEndSupernovaFlare(FMcEndBlackHoleParams P, float3 Ray, float3 ToHole, float Impact, bool Capture)
+{
+    float master = P.SupernovaScale.x;
+    float ign = P.SupernovaEnvelope.x;
+    float peak = P.SupernovaEnvelope.y;
+    float glow = P.SupernovaEnvelope.w;
+    float drive = (0.38 * ign + 1.10 * peak + 0.16 * glow) * master;
+    float cosA = dot(Ray, ToHole);
+    [branch] if (drive <= 0.015 || cosA <= 0.32)
+        return 0.0.xxx;
+
+    float3 diskRight = P.DiskAxis - dot(P.DiskAxis, ToHole) * ToHole;
+    float rightLen = length(diskRight);
+    float3 fallbackAxis = abs(ToHole.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+    diskRight = rightLen > 0.001 ? diskRight / rightLen : normalize(cross(ToHole, fallbackAxis));
+    float3 diskUp = cross(ToHole, diskRight);
+
+    float2 proj = float2(dot(Ray, diskRight), dot(Ray, diskUp)) / max(cosA, 0.32);
+    float distSq = dot(proj, proj);
+    [branch] if (distSq > 0.95)
+        return 0.0.xxx;
+
+    float seed = P.SupernovaDynamics.x;
+    // Sleek cinematic horizontal anamorphic streak aligned to the accretion disk (+/- 6 deg seed roll).
+    float barRoll = (seed - 0.5) * 0.20;
+    float bs, bc;
+    sincos(barRoll, bs, bc);
+    float2 bp = float2(bc * proj.x - bs * proj.y, bs * proj.x + bc * proj.y);
+    float absBx = abs(bp.x);
+    float absBy = abs(bp.y);
+
+    float yWidth = 0.0028 + 0.0068 * absBx;
+    float barBody = exp(-absBy / yWidth) * exp(-absBx / 0.72) * rcp(1.0 + 9.0 * absBx * absBx);
+    float barCore = exp(-absBy / (0.0014 + 0.0028 * absBx)) * exp(-absBx / 0.42) * rcp(1.0 + 16.0 * absBx * absBx);
+
+    // Subtle, razor-fine seed-rotated 4-point optical diffraction starburst (no wide cones).
+    float crossAngle = seed * 6.2831853 + 0.42;
+    float cs, cc;
+    sincos(crossAngle, cs, cc);
+    float2 cp1 = float2(cc * proj.x - cs * proj.y, cs * proj.x + cc * proj.y);
+    float spikeA = exp(-abs(cp1.y) / (0.0018 + 0.0048 * abs(cp1.x))) * exp(-abs(cp1.x) / 0.28) * rcp(1.0 + 22.0 * cp1.x * cp1.x);
+    float spikeB = exp(-abs(cp1.x) / (0.0018 + 0.0048 * abs(cp1.y))) * exp(-abs(cp1.y) / 0.28) * rcp(1.0 + 22.0 * cp1.y * cp1.y);
+    float starburst = (spikeA + spikeB) * (0.22 * ign + 0.78 * peak);
+
+    // Strictly preserve the pitch-black event horizon shadow silhouette at the center.
+    float shadowCut = smoothstep(McEndCriticalB * 0.72, McEndCriticalB * 1.15, Impact);
+    float radial = sqrt(distSq);
+    float3 streakTint = lerp(float3(0.06, 0.88, 1.88), float3(0.64, 0.10, 1.55), smoothstep(0.16, 0.62, radial));
+    float3 flare = float3(1.36, 1.58, 1.90) * (barCore * 11.5 + starburst * 4.2)
+                 + streakTint * (barBody * 7.8 + starburst * 3.8);
+    float fwdFade = smoothstep(0.08, 0.32, cosA);
+    return flare * (drive * fwdFade * shadowCut * (Capture ? 0.30 : 1.0));
+}
+
+// Layer 2: Relativistic bipolar polar jets along +/- DiskNormal with helical plasma filaments
+// and far-end fracture/retraction during Phase 4 cooling.
+float3 McEndRelativisticJets(Texture2D Field, SamplerState FieldSampler, FMcEndBlackHoleParams P,
+                             float3 Ray, float R0, float PixelAngle, bool Escaped,
+                             float StrongWeight, float DiskTransmission, bool Capture)
+{
+    float jetStrength = P.SupernovaDynamics.y;
+    float jetReach = P.SupernovaDynamics.z;
+    [branch] if (jetStrength <= 0.0005 || jetReach <= 0.005)
+        return 0.0.xxx;
+
+    float3 axis = normalize(P.DiskNormal);
+    float rn = dot(Ray, axis);
+    float denom = max(1.0e-5, 1.0 - rn * rn);
+    float crDot = dot(P.CenterRs, Ray);
+    float cnDot = dot(P.CenterRs, axis);
+    float s = (rn * crDot - cnDot) / denom;
+    float t = crDot + s * rn;
+    [branch] if (t <= 0.5)
+        return 0.0.xxx;
+
+    float z = abs(s);
+    float activeLen = lerp(3.5, R0 * 2.85, jetReach);
+    [branch] if (z < 1.2 || z > activeLen * 1.18)
+        return 0.0.xxx;
+
+    float3 closestOnRay = t * Ray;
+    float3 closestOnAxis = P.CenterRs + s * axis;
+    float3 delta = closestOnRay - closestOnAxis;
+    float perpDist = length(delta);
+
+    float halfWidth = 0.28 + 0.030 * z + 0.00016 * z * z;
+    halfWidth = max(halfWidth, PixelAngle * t * 1.35);
+    [branch] if (perpDist > halfWidth * 3.8)
+        return 0.0.xxx;
+
+    // Occlude the receding far jet arm behind the black hole event horizon & foreground accretion disk.
+    float jetOcclude = (t > R0 && !Escaped) ? 0.0
+        : lerp(1.0, DiskTransmission, smoothstep(R0 - 2.5, R0 + 2.5, t) * StrongWeight);
+    if (jetOcclude <= 0.001)
+        return 0.0.xxx;
+
+    float baseMask = smoothstep(1.40, 3.60, z);
+    float uZ = z / max(activeLen, 1.0);
+    float tipFade = 1.0 - smoothstep(0.68, 1.08, uZ);
+    float peak = P.SupernovaEnvelope.y;
+    float glow = P.SupernovaEnvelope.w;
+    float headShock = exp(-pow((uZ - 0.90) * 7.0, 2.0)) * peak * smoothstep(0.12, 0.85, jetReach);
+
+    // Dual-frequency helical relativistic plasma strands from a SINGLE periodic Field.gb fetch.
+    float3 sideDir = cross(Ray, axis);
+    float sideLen = length(sideDir);
+    float across = sideLen > 1.0e-5 ? dot(delta, sideDir / sideLen) / max(halfWidth, 0.001) : 0.0;
+    float seed = P.SupernovaDynamics.x;
+    float flowPhase = P.SupernovaDynamics.w;
+    float axialCoord = log2(1.0 + z * 0.22) * 1.25 - flowPhase * 0.44;
+    float polarity = s >= 0.0 ? 1.0 : -1.0;
+    float2 helixGB = Texture2DSampleLevel(Field, FieldSampler,
+        float2(axialCoord + 0.22 * across * polarity + seed * 0.43, 0.40 * across + 0.50 + seed * 0.71), 1.0).gb;
+    float helix1 = helixGB.x;
+    float helix2 = helixGB.y;
+
+    // Phase 4 far-end fracture and pinch-off dissolution back toward the core.
+    float coolingFrac = saturate(glow * 1.25 - peak * 1.15);
+    float dissolveField = 0.55 * helix1 + 0.45 * helix2;
+    float farBreak = smoothstep(0.10, 0.90, uZ) * coolingFrac;
+    float pinchMask = smoothstep(farBreak * 0.88, farBreak * 0.88 + 0.22, dissolveField);
+
+    float rNorm = perpDist / max(halfWidth, 0.001);
+    float edgeWin = 1.0 - smoothstep(2.9, 3.8, rNorm);
+    float spine = exp(-rNorm * rNorm * 5.4);
+    float innerSheath = exp(-rNorm * rNorm * 1.35) * (0.55 + 0.90 * helix1);
+    float outerCocoon = exp(-rNorm * 0.88) * (0.42 + 0.82 * helix2) * edgeWin;
+
+    float3 jetCol = float3(1.32, 1.58, 1.92) * (spine * (1.28 + 0.95 * helix2 + 1.45 * headShock))
+                  + float3(0.05, 0.88, 1.88) * (innerSheath * 1.15)
+                  + float3(0.64, 0.08, 1.58) * (outerCocoon * 0.42);
+    float axialAtten = rcp(1.0 + 0.022 * z);
+    return jetCol * (17.0 * baseMask * tipFade * pinchMask * axialAtten * jetStrength * jetOcclude * (Capture ? 0.32 : 1.0));
+}
+
+// Layer 3: Expanding spherical plasma shockwave ring + starfield spatial ripple + nebula illumination drive.
+float3 McEndSupernovaShockwave(Texture2D Field, SamplerState FieldSampler, FMcEndBlackHoleParams P,
+                               float3 Ray, float3 ToHole, float Impact, bool Escaped, bool Capture,
+                               inout float3 SkyRay, out float NebulaIllum)
+{
+    NebulaIllum = 0.0;
+    float master = P.SupernovaScale.x;
+    float shockVis = P.SupernovaScale.z;
+    float glow = P.SupernovaEnvelope.w;
+    [branch] if (master <= 0.0001 || (shockVis <= 0.0005 && glow <= 0.0005))
+        return 0.0.xxx;
+
+    float progress = P.SupernovaEnvelope.z;
+    float waveAngle = lerp(0.05, 1.70, progress);
+    float cosView = clamp(dot(Ray, ToHole), -1.0, 1.0);
+    // Cheap cosine pre-check avoids acos on rays far outside the blast band.
+    float cosOuter = cos(min(3.14159, waveAngle + 0.18));
+    float cosInner = cos(max(0.0, waveAngle - 0.40));
+    bool insideBand = (shockVis > 0.0005) && (cosView >= cosOuter) && (cosView <= cosInner);
+    if (!insideBand)
+    {
+        // Fast cosine-space swept nebula wake behind the wavefront (zero acos / zero texture fetch).
+        float cosWave = cos(waveAngle);
+        float sweptWake = smoothstep(cosWave - 0.06, cosWave + 0.06, cosView)
+                        * smoothstep(0.015, 0.14, progress) * (0.42 * shockVis + 0.42 * glow);
+        NebulaIllum = sweptWake * master;
+        return 0.0.xxx;
+    }
+
+    float viewAngle = acos(cosView);
+    float rawDelta = viewAngle - waveAngle;
+    float leadW = lerp(0.014, 0.034, progress);
+    float trailW = lerp(0.032, 0.090, progress);
+    float sweptWake = (1.0 - smoothstep(-0.06, 0.06, rawDelta)) * smoothstep(0.015, 0.14, progress)
+                    * (0.42 * shockVis + 0.42 * glow);
+    NebulaIllum = sweptWake * master;
+
+    float bandWindow = smoothstep(-0.38, -0.16, rawDelta) * (1.0 - smoothstep(0.10, 0.18, rawDelta));
+    if (bandWindow <= 0.0005)
+        return 0.0.xxx;
+
+    float3 upRef = abs(ToHole.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+    float3 tangX = normalize(cross(upRef, ToHole));
+    float3 tangY = cross(ToHole, tangX);
+    float ringAz = atan2(dot(Ray, tangY), dot(Ray, tangX)) * McEndInvTau;
+
+    // Single dual-frequency periodic Field.gb fetch along curved blast coordinates
+    // gives billowing macro clouds (.g) + razor-fine cosmic shock filaments (.b) with half the bandwidth.
+    float seed = P.SupernovaDynamics.x;
+    float flowPhase = P.SupernovaDynamics.w;
+    float2 swUV = float2(ringAz * 2.0 + 0.30 * viewAngle + seed * 0.73,
+                         viewAngle * 2.60 - progress * 2.70 - flowPhase * 0.08);
+    float2 swGB = Texture2DSampleLevel(Field, FieldSampler, swUV, 1.0).gb;
+    float swN1 = swGB.x;
+    float swN2 = swGB.y;
+
+    float anglePerturb = ((swN1 - 0.5) * 0.038 + (swN2 - 0.5) * 0.018) * smoothstep(0.0, 0.22, progress);
+    float dAngle = rawDelta + anglePerturb;
+
+    // Spatial/gravitational starfield ripple passing along the blast crest.
+    float rippleEnv = exp(-pow(dAngle / (leadW * 2.0), 2.0)) * shockVis * saturate(master) * bandWindow;
+    if (!Capture && rippleEnv > 0.002)
+    {
+        float3 radial = Ray - dot(Ray, ToHole) * ToHole;
+        float rLen = length(radial);
+        if (rLen > 1.0e-4)
+        {
+            float rippleShift = -sin(clamp(dAngle / max(leadW * 1.35, 0.01), -3.14159, 3.14159))
+                              * (0.013 + 0.006 * (swN1 - 0.5)) * rippleEnv;
+            SkyRay = normalize(SkyRay + (radial / rLen) * rippleShift);
+        }
+    }
+
+    // Intense transient nebula burst right behind the shockwave crest.
+    float waveIllum = exp(-pow(max(dAngle, 0.0) / (leadW * 1.8), 2.0))
+                    * exp(-max(-dAngle, 0.0) / (trailW * 2.2)) * bandWindow;
+    NebulaIllum = max(NebulaIllum, (waveIllum * 1.35 * shockVis + sweptWake * 0.72) * master);
+
+    float shockProfile = dAngle >= 0.0
+        ? exp(-(dAngle * dAngle) / (leadW * leadW))
+        : exp(-(-dAngle) / trailW);
+    float razorCrest = exp(-pow(dAngle / (leadW * 0.72), 2.0));
+    float ridge = pow(saturate(1.0 - abs(2.0 * swN2 - 1.0)), 1.65);
+    float filament = (0.36 + 0.96 * ridge + 0.34 * swN1) * smoothstep(0.08, 0.72, swN1 * 0.6 + ridge * 0.4);
+
+    // Leading electric cyan-white shock front transitioning smoothly into lacy End violet plasma wake.
+    float3 crestCol = lerp(float3(0.08, 1.02, 1.92), float3(1.18, 1.56, 1.92), saturate(ridge * 0.70));
+    float3 wakeCol = lerp(float3(0.28, 0.04, 1.04), float3(0.72, 0.08, 1.60), smoothstep(-trailW * 1.8, 0.0, dAngle));
+    float3 ringCol = lerp(wakeCol, crestCol, saturate(razorCrest * 0.90 + smoothstep(-0.028, 0.008, dAngle) * 0.42));
+
+    float shadowCut = Escaped ? 1.0 : smoothstep(McEndCriticalB, McEndCriticalB + 0.5, Impact);
+    float emergeFade = smoothstep(0.0, 0.14, progress);
+    float expandFade = lerp(1.15, 0.74, progress) * emergeFade;
+    return ringCol * (8.2 * shockProfile * filament * expandFade * bandWindow * shockVis * master * shadowCut * (Capture ? 0.35 : 1.0));
+}
+
+float3 McEvaluateEndBlackHoleSky(float3 Ray, float3 dx, float3 dy, bool capture,
+                                FMcEndSkyParams Sky, FMcEndBlackHoleParams P,
+                                Texture2D Galaxy, SamplerState GalaxySampler,
+                                Texture2D Field, SamplerState FieldSampler,
+                                Texture2D OrbitTable, SamplerState OrbitTableSampler)
+{
+    Ray = McEndRotateIntoShell(Ray, P.WorldToLogical);
+    dx = McEndRotateIntoShell(dx, P.WorldToLogical);
+    dy = McEndRotateIntoShell(dy, P.WorldToLogical);
+    float screenWeight = capture ? 0.0 : saturate(P.ScreenLens) * McEndLensWeight(Ray, P.CenterRs, P.DiskNormal);
+    float pixel = max(0.000025, max(length(dx), length(dy)));
+    float r0 = max(4.5, length(P.CenterRs));
+    float3 e1 = -normalize(P.CenterRs);
+    float cr = clamp(dot(Ray, e1), -1.0, 1.0);
+    float3 transverse = Ray - cr * e1;
+    float cp = length(transverse);
+    float u0 = rcp(r0);
+    float lapse = sqrt(1.0 - u0);
+    float impact = r0 * cp / lapse;
+    float weak = (1.0 - cr) / max(impact, 0.00001);
+    float3 bend = cp * e1 - cr * transverse / max(cp, 0.00001);
+    float3 weakRay = normalize(Ray - weak * bend);
+    float3 weakSkyRay = normalize(lerp(weakRay, Ray, screenWeight));
+
+    float3 wingVec = cross(P.DiskNormal, -e1);
+    float wingLen = length(wingVec);
+    float3 wingDir = wingLen > 0.0001 ? wingVec / wingLen : P.DiskAxis;
+    float3 e2 = cp > 0.000001 ? transverse / max(cp, 0.000001) : normalize(cross(P.DiskNormal, e1));
+    float limbBias = dot(e2, wingDir) * smoothstep(0.0, 0.05, wingLen);
+    float brightness = max(0.0, P.Brightness);
+
+    // At the ends of both smooth intervals the strong solution already has zero weight.
+    // The fast path therefore has identical radiance, sky direction and footprint.
+    bool supernovaActive = P.SupernovaScale.x > 0.0001;
+    float3 toHole = -e1;
+    float strongWeight = (1.0 - smoothstep(McEndOutflowRadius + 0.8, McEndOutflowRadius + 4.0, impact))
+                       * (1.0 - smoothstep(0.0, 0.25, cr) * smoothstep(McEndOutflowRadius, McEndOutflowRadius + 3.0, r0));
+    [branch] if (strongWeight <= 0.0)
+    {
+        if (!supernovaActive)
+            return McEndBackground(Galaxy, GalaxySampler, weakSkyRay, dx, dy, capture, Sky);
+        float nebulaIllum = 0.0;
+        float3 shockwave = McEndSupernovaShockwave(Field, FieldSampler, P, Ray, toHole, impact, true, capture,
+                                                   weakSkyRay, nebulaIllum);
+        float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, r0, pixel, true, 0.0, 1.0, capture);
+        float3 flare = McEndSupernovaFlare(P, Ray, toHole, impact, capture);
+        return McEndProtectSupernovaOverlay(shockwave + jets + flare)
+             + McEndBackgroundLensed(Galaxy, GalaxySampler, weakSkyRay, dx, dy, capture, Sky, 1.0, nebulaIllum);
+    }
+
+    float3 light = 0.0;
+    float transmission = 1.0;
+    float n1 = dot(e1, P.DiskNormal);
+    [branch] if (cp <= 0.000001 && abs(n1) > 0.10)
+        return cr < 0.0 ? 0.0.xxx : McEndBackground(Galaxy, GalaxySampler, Ray, dx, dy, capture, Sky);
+
+    float n2 = dot(e2, P.DiskNormal);
+    float coordinateRadial = cr * lapse;
+    float2 state = float2(u0, -u0 * coordinateRadial / max(cp, 0.000001));
+    float phi = 0.0;
+    float crossing = frac(atan2(-n1, n2 + 1e-15) / McEndPi) * McEndPi;
+    float slabWeight = 1.0 - smoothstep(0.0025, 0.0064, n1 * n1 + n2 * n2);
+    slabWeight = max(slabWeight, (1.0 - smoothstep(0.08, 0.13, abs(n1))) *
+                                   (1.0 - smoothstep(0.12, 0.48, impact)));
+    float3 slabLight = 0.0;
+    float slabTransmission = 1.0;
+    int budget = capture ? 24 : int(clamp(P.Steps, 44.0, 64.0));
+    float stepScale = (capture ? 1.65 : 56.0 / float(budget));
+    bool escaped = false;
+    int crossingOrder = 0;
+
+#if PIXELSHADER
+    [branch] if (!capture && P.OrbitReady > 0.5)
+    {
+        FMcEndOrbitLookup orbit;
+        [branch] if (McEndOpenOrbit(OrbitTable, OrbitTableSampler, impact, cr, slabWeight, r0, orbit))
+        {
+            phi = orbit.TerminalPhase;
+            escaped = orbit.Escaped;
+            [loop] for (int eventIndex = 0; eventIndex < 2 && crossing <= phi; ++eventIndex)
+            {
+                float2 hit = McEndReadOrbitState(OrbitTable, OrbitTableSampler, orbit, crossing);
+                McEndShadeOrbitHit(Field, FieldSampler, P, crossing, hit, e1, e2, pixel * r0, eventIndex,
+                                   light, transmission);
+                crossing += McEndPi;
+            }
+            budget = 0;
+        }
+    }
+#endif
+
+    [loop] for (int i = 0; i < budget; ++i)
+    {
+        float nearPhotonSphere = smoothstep(0.36, 0.58, state.x) * (1.0 - smoothstep(0.92, 1.0, state.x));
+        float h = stepScale * lerp(0.355, 0.148, nearPhotonSphere);
+        float maxDeltaU = (slabWeight > 0.0 && cp < 0.1) ? 0.032 : 0.30;
+        h = min(h, maxDeltaU / max(abs(state.y), 0.01));
+        float2 next = McEndOrbitStep(state, h);
+
+        [branch] if (slabWeight < 1.0 && crossing <= phi + h)
+        {
+            float t = saturate((crossing - phi) / h);
+            float hitU = McEndCrossingU(state, next, h, t);
+            McEndShadeOrbitHit(Field, FieldSampler, P, crossing, float2(hitU, lerp(state.y, next.y, t)),
+                               e1, e2, pixel * r0, crossingOrder, light, transmission);
+            crossing += McEndPi;
+            ++crossingOrder;
+        }
+        [branch] if (slabWeight > 0.0)
+        {
+            float midU = McEndCrossingU(state, next, h, 0.5);
+            [branch] if (midU >= 1.0 / McEndOutflowRadius && midU <= 1.0 / McEndInnerRadius)
+            {
+                float s, c;
+                sincos(phi + h * 0.5, s, c);
+                float r = rcp(midU);
+                float height = r * (c * n1 + s * n2) / McEndHalfHeight(r);
+                [branch] if (abs(height) <= 1.0)
+                {
+                    float midV = (state.y + next.y) * 0.5;
+                    float3 radial = c * e1 + s * e2;
+                    float3 tangent = c * e2 - s * e1;
+                    float3 velocity = -midV * rsqrt(max(0.05, 1.0 - midU)) * radial + midU * tangent;
+                    float ds = h * r * r * length(velocity);
+                    float2 diskPos = McEndDiskCoordinates(P, radial) * r;
+                    float2 diskDir = McEndDiskCoordinates(P, normalize(velocity));
+                    McEndPlasma(Field, FieldSampler, P, diskPos, diskPos.x * diskDir.y - diskPos.y * diskDir.x,
+                                height, ds, pixel * r0, 1.0, slabLight, slabTransmission);
+                }
+            }
+        }
+        [branch] if (next.x <= 0.0 || next.x >= 1.0)
+        {
+            escaped = next.x <= 0.0;
+            phi += h * (escaped ? state.x / max(0.0000001, state.x - next.x) : 1.0);
+            break;
+        }
+        state = next;
+        phi += h;
+        [branch] if (state.x > 0.59 && state.y > 0.0)
+        {
+            if (impact <= McEndCriticalB && state.x > 0.655)
+                break;
+            [branch] if (impact > McEndCriticalB && impact < 2.615)
+            {
+                phi += McEndVacuumTurn(impact, state.x);
+                state.y = -state.y;
+                crossing += McEndPi * ceil(max(0.0, phi - crossing) / McEndPi);
+            }
+        }
+    }
+
+    light = lerp(light, slabLight, slabWeight);
+    transmission = lerp(transmission, slabTransmission, slabWeight);
+
+    // Analytic anti-aliased photon ring & tight coronal aura, cleanly occluded where the dense
+    // foreground accretion disk sweeps across the shadow while remaining full-strength around open rims.
+    light += (transmission * transmission) * McEndPhotonRing(P, impact, cr, limbBias, pixel * r0);
+    light += transmission * McEndCoronaHalo(P, Ray, impact, cr, limbBias, capture);
+
+    float supernovaPeak = supernovaActive ? saturate((0.55 * P.SupernovaEnvelope.x + P.SupernovaEnvelope.y) * P.SupernovaScale.x) : 0.0;
+    float3 emission = strongWeight * McEndProtectHighlights(light * brightness, supernovaPeak);
+    float3 supernovaOverlay = 0.0.xxx;
+    float nebulaIllum = 0.0;
+    [branch] if (!escaped)
+    {
+        if (supernovaActive)
+        {
+            float3 shockwave = McEndSupernovaShockwave(Field, FieldSampler, P, Ray, toHole, impact, false, capture,
+                                                       weakSkyRay, nebulaIllum);
+            float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, r0, pixel, false, strongWeight, transmission, capture);
+            float3 flare = McEndSupernovaFlare(P, Ray, toHole, impact, capture);
+            supernovaOverlay = McEndProtectSupernovaOverlay(shockwave + jets + flare);
+        }
+        if (strongWeight < 1.0)
+            emission += (1.0 - strongWeight) * McEndBackgroundLensed(Galaxy, GalaxySampler, weakSkyRay, dx, dy, capture, Sky, 1.0, nebulaIllum);
+        return emission + supernovaOverlay;
+    }
+
+    float se, ce;
+    sincos(phi, se, ce);
+    float3 exitDir = ce * e1 + se * e2;
+    float3 inputPolar = -cp * e1 + cr * e2;
+    float3 outputPolar = -se * e1 + ce * e2;
+    float3 azimuthal = cross(e1, e2);
+    float radialStretch = cr >= 0.0 ? 1.0 : min(96.0, 1.0 + 2.0 * r0 * abs(cr) /
+        max(0.01, impact * max(0.025, impact - McEndCriticalB)));
+    float absSe = abs(se);
+    float azimuthStretch = max(absSe, 0.09 * cp) / max(0.00001, cp);
+    float starLensingWeight = cr >= 0.0 ? 1.0 :
+        smoothstep(0.06, 0.34, absSe) * rcp(1.0 + 0.14 * max(0.0, radialStretch - 1.5));
+
+    float3 skyDx = outputPolar * (dot(dx, inputPolar) * radialStretch) + azimuthal * (dot(dx, azimuthal) * azimuthStretch);
+    float3 skyDy = outputPolar * (dot(dy, inputPolar) * radialStretch) + azimuthal * (dot(dy, azimuthal) * azimuthStretch);
+    float weakBlend = 1.0 - strongWeight;
+    exitDir = normalize(lerp(exitDir, weakRay, weakBlend));
+    exitDir = normalize(lerp(exitDir, Ray, screenWeight));
+    float undistortedFootprint = lerp(weakBlend, 1.0, screenWeight);
+    starLensingWeight = lerp(starLensingWeight, 1.0, undistortedFootprint);
+    if (supernovaActive)
+    {
+        float3 shockwave = McEndSupernovaShockwave(Field, FieldSampler, P, Ray, toHole, impact, true, capture,
+                                                   exitDir, nebulaIllum);
+        float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, r0, pixel, true, strongWeight, transmission, capture);
+        float3 flare = McEndSupernovaFlare(P, Ray, toHole, impact, capture);
+        supernovaOverlay = McEndProtectSupernovaOverlay(shockwave + jets + flare);
+    }
+    return emission + supernovaOverlay
+         + lerp(1.0, transmission, strongWeight) * McEndBackgroundLensed(Galaxy, GalaxySampler, exitDir,
+                      lerp(skyDx, dx, undistortedFootprint), lerp(skyDy, dy, undistortedFootprint),
+                      capture, Sky, starLensingWeight, nebulaIllum);
+}
+
+#endif

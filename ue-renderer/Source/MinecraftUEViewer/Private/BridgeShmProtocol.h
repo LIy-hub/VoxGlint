@@ -5,6 +5,7 @@
 #include "BridgeWire.h"
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -32,6 +33,14 @@ namespace BridgeShm
     constexpr uint64 CapTextureEmission = 1ull << 5;
     constexpr uint64 CapGlassLighting = 1ull << 6;
     constexpr uint64 CapMineralGlow = 1ull << 7;
+    constexpr uint64 CapBeaconBeams = 1ull << 8;
+    constexpr uint64 CapSmallEmitterFaces = 1ull << 9;
+    constexpr uint64 CapInnerFoliageFaces = 1ull << 10;
+    constexpr uint64 CapDynamicRenderStates = 1ull << 11;
+    constexpr uint64 CapDynamicSpecialMaterials = 1ull << 12;
+    constexpr uint64 CapTerrainEditBatch = 1ull << 13;
+    constexpr uint64 CapWorldSave = 1ull << 14;
+    constexpr uint64 CapClipmapSettings = 1ull << 15;
 
     struct alignas(64) FShmHeader
     {
@@ -40,7 +49,8 @@ namespace BridgeShm
         uint64 Nonce;
         uint64 UeCapabilities;
         uint64 MappingBytes;
-        uint64 Reserved[4];
+        uint64 UeOutputFps; // High 32 bits: world serial. Low 32 bits: float FPS. Zero hides the counter.
+        uint64 Reserved[3];
     };
 
     struct FMcToUeState
@@ -94,12 +104,13 @@ namespace BridgeShm
         uint32 Flags;
     };
 
-    constexpr int32 CameraSampleBytes = 96;
+    constexpr int32 CameraViewportGenerationOffset = 96;
+    constexpr int32 CameraSampleBytes = 104;
     constexpr uint8 CameraMovementKnown = 1u << 0;
     constexpr uint8 CameraGroundedOnFoot = 1u << 1;
     struct FCameraSample
     {
-        uint8 Bytes[CameraSampleBytes]; // Big-endian pose, u32 look capture, u8 movement flags, then two zero bytes.
+        uint8 Bytes[CameraSampleBytes]; // Big-endian pose, look capture, movement flags, padding, viewport generation, padding.
     };
 
     template <size_t Bytes>
@@ -142,6 +153,7 @@ namespace BridgeShm
 
     static_assert(std::atomic_ref<uint64>::is_always_lock_free);
     static_assert(sizeof(FShmHeader) == 64);
+    static_assert(offsetof(FShmHeader, UeOutputFps) == 32);
     static_assert(sizeof(FMcToUeState) == 192);
     static_assert(sizeof(FUeToMcLook) == 40);
     static_assert(sizeof(FControlSharedMemory) == 640);
@@ -159,7 +171,8 @@ namespace BridgeShm
     static_assert(offsetof(FMcToUeState, SelectionRevision) == 150);
     static_assert(offsetof(FMcToUeState, MainHandModelHash) == 152);
     static_assert(offsetof(FMcToUeState, EyeX) == 168);
-    static_assert(BridgeWire::CameraPayloadBytes + sizeof(uint32) <= CameraSampleBytes);
+    static_assert(BridgeWire::CameraPayloadBytes + sizeof(uint32) + sizeof(uint8) + 2 == CameraViewportGenerationOffset);
+    static_assert(CameraViewportGenerationOffset + sizeof(uint32) + 4 == CameraSampleBytes);
 
     constexpr uint32 TerrainHeaderBytes = 64;
     constexpr uint32 TerrainPageBytes = 16 * 1024;
@@ -308,6 +321,15 @@ namespace BridgeShm
             if (Memory)
             {
                 std::atomic_ref(Memory->Header.UeCapabilities).store(Capabilities, std::memory_order_release);
+            }
+        }
+
+        void WriteOutputFps(uint32 WorldSerial, float Fps)
+        {
+            if (Memory)
+            {
+                const uint64 Sample = WorldSerial != 0 ? (uint64(WorldSerial) << 32) | std::bit_cast<uint32>(Fps) : 0;
+                std::atomic_ref(Memory->Header.UeOutputFps).store(Sample, std::memory_order_release);
             }
         }
 

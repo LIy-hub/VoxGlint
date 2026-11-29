@@ -62,21 +62,25 @@ namespace
         for (int32 Pass = 0; Pass < 2; ++Pass)
         {
             const int32 Step = Pass == 0 ? 1 : -1;
-            const int32 Start = Pass == 0 ? 0 : Distance.Num() - 1;
-            for (int32 Index = Start; Index >= 0 && Index < Distance.Num(); Index += Step)
+            const int32 FirstColumn = Pass == 0 ? 0 : Width - 1;
+            const int32 EndColumn = Pass == 0 ? Width : -1;
+            const int32 FirstRow = Pass == 0 ? 0 : Height - 1;
+            const int32 EndRow = Pass == 0 ? Height : -1;
+            for (int32 Y = FirstRow; Y != EndRow; Y += Step)
             {
-                uint8& Here = Distance[Index];
-                if (Here == 0) continue;
-                const int32 X = Index % Width;
-                const int32 Y = Index / Width;
-                const bool bBefore = X - Step >= 0 && X - Step < Width;
-                const bool bAfter = X + Step >= 0 && X + Step < Width;
-                if (bBefore) Here = FMath::Min(Here, uint8(Distance[Index - Step] + 1));
-                if (Y - Step < 0 || Y - Step >= Height) continue;
-                const int32 PreviousRow = Index - Step * Width;
-                Here = FMath::Min(Here, uint8(Distance[PreviousRow] + 1));
-                if (bBefore) Here = FMath::Min(Here, uint8(Distance[PreviousRow - Step] + 1));
-                if (bAfter) Here = FMath::Min(Here, uint8(Distance[PreviousRow + Step] + 1));
+                uint8* Row = Distance.GetData() + Y * Width;
+                const uint8* Previous = Y == FirstRow ? nullptr : Row - Step * Width;
+                for (int32 X = FirstColumn; X != EndColumn; X += Step)
+                {
+                    uint8& Here = Row[X];
+                    if (Here == 0) continue;
+                    const bool bBefore = X != FirstColumn;
+                    if (bBefore) Here = FMath::Min(Here, uint8(Row[X - Step] + 1));
+                    if (!Previous) continue;
+                    Here = FMath::Min(Here, uint8(Previous[X] + 1));
+                    if (bBefore) Here = FMath::Min(Here, uint8(Previous[X - Step] + 1));
+                    if (X + Step != EndColumn) Here = FMath::Min(Here, uint8(Previous[X + Step] + 1));
+                }
             }
         }
     }
@@ -84,7 +88,7 @@ namespace
 
 void ABridgeViewer::InitializeWaterGrid()
 {
-    for (auto* Target : {&WaterGridTexture, &WaterFieldTexture})
+    for (auto* Target : {&WaterGridTexture, &WaterFieldTexture, &WaterSurfaceTexture})
     {
         *Target = UTexture2D::CreateTransient(WaterGridSize, WaterGridSize, PF_B8G8R8A8);
         if (UTexture2D* Texture = Target->Get())
@@ -130,7 +134,9 @@ bool ABridgeViewer::ApplyChunkWaterGrid(BridgeWire::FReader Reader, int32 Size)
         }
     }
     const FIntPoint Chunk(X, Z);
-    if (!ChunkWaterData.Contains(Chunk) && ChunkWaterData.Num() >= MaxChunks) return false;
+    const TArray<uint32>* Previous = ChunkWaterData.Find(Chunk);
+    if (!Previous && ChunkWaterData.Num() >= MaxChunks) return false;
+    if (Previous && *Previous == Cells) return true;
     if (!Cells.ContainsByPredicate([](uint32 Cell) { return Cell != 0; }))
     {
         if (ChunkWaterData.Remove(Chunk)) DirtyWaterChunks.Add(Chunk);
@@ -150,7 +156,7 @@ uint32 ABridgeViewer::WaterColumn(FIntPoint Block) const
 void ABridgeViewer::UpdateWaterGrid()
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftWaterGridUpdate);
-    if (!WaterGridTexture || !WaterFieldTexture || CameraFrames == 0) return;
+    if (!WaterGridTexture || !WaterFieldTexture || !WaterSurfaceTexture || CameraFrames == 0) return;
     const FIntPoint Center(FMath::FloorToInt(CameraPositionMC.X / 16.0), FMath::FloorToInt(CameraPositionMC.Z / 16.0));
     const FIntPoint Origin = (Center - FIntPoint(8, 8)) * 16;
     const FIntRect Window(Origin, Origin + FIntPoint(WaterGridSize, WaterGridSize));
@@ -195,6 +201,42 @@ void ABridgeViewer::UpdateWaterGrid()
     bWaterGridReady = true;
     ++WaterGridRevision;
 
+    const FIntRect Field = Intersection(Expanded(Raw, FetchLimit), Window);
+    if (Field.Width() <= 0 || Field.Height() <= 0) return;
+    const FIntRect Work = Expanded(Field, FetchLimit + 1);
+    const int32 WorkWidth = Work.Width();
+    const auto WorkIndex = [&](FIntPoint P)
+    {
+        return (P.Y - Work.Min.Y) * WorkWidth + (P.X - Work.Min.X);
+    };
+    TArray<uint32> Cells;
+    TArray<uint8> Shore;
+    TArray<uint8> Clearance;
+    TArray<uint8> IceDistance;
+    TArray<FIntPoint> Queue;
+    TArray<FIntPoint> IceQueue;
+    Cells.SetNumZeroed(Work.Area());
+    Shore.Init(ShoreLimit * 2, Work.Area());
+    Clearance.Init(0, Work.Area());
+    IceDistance.Init(4, Work.Area());
+    // Snapshot overlapping chunk spans once. Both the raw upload and the derived
+    // fields then reuse the same values without a hash lookup per cell.
+    for (int32 ChunkZ = Work.Min.Y >> 4; ChunkZ <= ((Work.Max.Y - 1) >> 4); ++ChunkZ)
+    {
+        for (int32 ChunkX = Work.Min.X >> 4; ChunkX <= ((Work.Max.X - 1) >> 4); ++ChunkX)
+        {
+            const TArray<uint32>* Chunk = ChunkWaterData.Find(FIntPoint(ChunkX, ChunkZ));
+            if (!Chunk) continue;
+            const FIntPoint ChunkMin(ChunkX * 16, ChunkZ * 16);
+            const FIntRect Span = Intersection(Work, FIntRect(ChunkMin, ChunkMin + FIntPoint(16, 16)));
+            for (int32 Z = Span.Min.Y; Z < Span.Max.Y; ++Z)
+            {
+                const int32 Source = (Z - ChunkMin.Y) * 16 + (Span.Min.X - ChunkMin.X);
+                FMemory::Memcpy(Cells.GetData() + WorkIndex(FIntPoint(Span.Min.X, Z)),
+                    Chunk->GetData() + Source, Span.Width() * sizeof(uint32));
+            }
+        }
+    }
     const FIntRect RawUpload = Intersection(Raw, Window);
     if (RawUpload.Width() > 0 && RawUpload.Height() > 0)
     {
@@ -204,37 +246,11 @@ void ABridgeViewer::UpdateWaterGrid()
         {
             for (int32 X = RawUpload.Min.X; X < RawUpload.Max.X; ++X)
             {
-                const uint32 Cell = WaterColumn(FIntPoint(X, Z));
+                const uint32 Cell = Cells[WorkIndex(FIntPoint(X, Z))];
                 Pixels.Emplace(uint8(Cell), uint8(Cell >> 8), uint8(Cell >> 16), uint8(Cell >> 24));
             }
         }
         Upload(*WaterGridTexture, FIntRect(RawUpload.Min - Origin, RawUpload.Max - Origin), MoveTemp(Pixels));
-    }
-
-    const FIntRect Field = Intersection(Expanded(Raw, FetchLimit), Window);
-    if (Field.Width() <= 0 || Field.Height() <= 0) return;
-    const FIntRect Work = Expanded(Field, FetchLimit + 1);
-    const auto WorkIndex = [&](FIntPoint P)
-    {
-        return (P.Y - Work.Min.Y) * Work.Width() + (P.X - Work.Min.X);
-    };
-    TArray<uint32> Cells;
-    TArray<uint8> Shore;
-    TArray<uint8> Clearance;
-    TArray<uint8> IceDistance;
-    TArray<FIntPoint> Queue;
-    TArray<FIntPoint> IceQueue;
-    Cells.SetNumUninitialized(Work.Area());
-    Shore.Init(ShoreLimit * 2, Work.Area());
-    Clearance.Init(0, Work.Area());
-    IceDistance.Init(4, Work.Area());
-    for (int32 Z = Work.Min.Y; Z < Work.Max.Y; ++Z)
-    {
-        for (int32 X = Work.Min.X; X < Work.Max.X; ++X)
-        {
-            const FIntPoint P(X, Z);
-            Cells[WorkIndex(P)] = WaterColumn(P);
-        }
     }
     for (int32 Z = Work.Min.Y + 1; Z < Work.Max.Y - 1; ++Z)
     {
@@ -263,7 +279,7 @@ void ABridgeViewer::UpdateWaterGrid()
             Clearance[Index] = bOpenSurface ? 8 : 0;
         }
     }
-    PropagateClearance(Clearance, Work.Width(), Work.Height());
+    PropagateClearance(Clearance, WorkWidth, Work.Height());
     for (int32 I = 0; I < Queue.Num(); ++I)
     {
         const FIntPoint P = Queue[I];
@@ -304,8 +320,14 @@ void ABridgeViewer::UpdateWaterGrid()
 
     // Wind heading is shared with PushEnvironmentMaterialParameters, in UE axes (1, 0.42).
     // Fetch marches in the opposite direction, in Minecraft axes (+0.42, -1).
-    TArray<FColor> FieldPixels;
+    int32 FetchOffsets[FetchLimit];
+    for (int32 I = 1; I <= FetchLimit; ++I)
+    {
+        FetchOffsets[I - 1] = (I * 42 + 50) / 100 - I * WorkWidth;
+    }
+    TArray<FColor> FieldPixels, SurfacePixels;
     FieldPixels.Reserve(Field.Area());
+    SurfacePixels.Reserve(Field.Area());
     for (int32 Z = Field.Min.Y; Z < Field.Max.Y; ++Z)
     {
         for (int32 X = Field.Min.X; X < Field.Max.X; ++X)
@@ -316,17 +338,19 @@ void ABridgeViewer::UpdateWaterGrid()
             if (!HasWater(Cell))
             {
                 FieldPixels.Emplace(0, 0, 0, 0);
+                SurfacePixels.Emplace(0, 0, 0, 0);
                 continue;
             }
             int32 Fetch = 0;
-            for (int32 I = 1; I <= FetchLimit; ++I)
+            const int32 CellHeight = FixedHeight(Cell);
+            for (const int32 Offset : FetchOffsets)
             {
-                const uint32 N = Cells[WorkIndex(P + FIntPoint((I * 42 + 50) / 100, -I))];
-                if (!SameLayer(Cell, N) || (N & Obstacle))
+                const uint32 N = Cells[From + Offset];
+                if (!HasWater(N) || (N & Obstacle) || FMath::Abs(CellHeight - FixedHeight(N)) > 35)
                 {
                     break;
                 }
-                Fetch = I;
+                ++Fetch;
             }
             bool bRaisedLip = false;
             if (Shore[From] <= 4 && ((Cell >> 17) & 31u) > 1)
@@ -345,13 +369,19 @@ void ABridgeViewer::UpdateWaterGrid()
                     }
             }
             const uint8 IceWeight = uint8((4 - IceDistance[From]) * 127 / 4);
-            FieldPixels.Emplace(Shore[From] * 8, FMath::Min(255, Fetch * 8), Clearance[From] * 16,
-                (bRaisedLip ? 128 : 0) | IceWeight);
+            const int32 ShoreU8 = Shore[From] * 8;
+            const int32 FetchU8 = FMath::Min(255, Fetch * 8);
+            FieldPixels.Emplace(ShoreU8, FetchU8, Clearance[From] * 16, (bRaisedLip ? 128 : 0) | IceWeight);
+            // This texture stores independent filterable values. The raw column and ice/lip flags stay exact.
+            const uint8 DepthU8 = uint8(FMath::Min(8u, (Cell >> 17) & 31u) * 31u);
+            SurfacePixels.Emplace(ShoreU8, FetchU8, DepthU8, (Cell & Sky) ? 255 : 0);
         }
     }
-    Upload(*WaterFieldTexture, FIntRect(Field.Min - Origin, Field.Max - Origin), MoveTemp(FieldPixels));
+    const FIntRect SurfaceUpload(Field.Min - Origin, Field.Max - Origin);
+    Upload(*WaterFieldTexture, SurfaceUpload, MoveTemp(FieldPixels));
+    Upload(*WaterSurfaceTexture, SurfaceUpload, MoveTemp(SurfacePixels));
     UE_CLOG(bTrace, LogTemp, VeryVerbose, TEXT("WaterGrid scene=%u raw=%d derived=%d uploadedBytes=%d"),
         SceneSerial, FMath::Max(0, RawUpload.Width()) * FMath::Max(0, RawUpload.Height()),
-        Field.Area(), (FMath::Max(0, RawUpload.Width()) * FMath::Max(0, RawUpload.Height()) + Field.Area()) * 4);
+        Field.Area(), (FMath::Max(0, RawUpload.Width()) * FMath::Max(0, RawUpload.Height()) + 2 * Field.Area()) * 4);
 }
 

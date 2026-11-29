@@ -1,0 +1,77 @@
+#ifndef MC_NIGHT_CLOUD_LIGHTING_USH
+#define MC_NIGHT_CLOUD_LIGHTING_USH
+
+static const float3 McCloudLuma = float3(0.2126, 0.7152, 0.0722);
+
+bool McNightCloudMainView()
+{
+    return ResolvedView.RealTimeReflectionCapture == 0.0 &&
+           ResolvedView.RenderingReflectionCaptureMask == 0.0;
+}
+
+float3 McCloudSH(float3 worldOffset, float3 sh0, float3 shX, float3 shY, float3 shZ, float ceiling)
+{
+    float3 worldRay = worldOffset * rsqrt(max(1.0, dot(worldOffset, worldOffset)));
+    float3 n = normalize(lerp(float3(0, 0, 1), worldRay, 0.40));
+    float3 diffuse = max(0.0, sh0 + shX * n.x + shY * n.y + shZ * n.z);
+    float y = dot(diffuse, McCloudLuma);
+    float knee = min(0.50, ceiling * 0.75);
+    float excess = max(0.0, y - knee);
+    float width = max(0.001, ceiling - knee);
+    return diffuse * (1.0 - excess * excess / max(0.001, y * (excess + width)));
+}
+
+float McCloudThinEdge(float extinction)
+{
+    float tau = extinction * 40.0;
+    return smoothstep(0.08, 0.24, tau) * (1.0 - smoothstep(0.62, 1.20, tau));
+}
+
+float3 McCloudDiffuseEmission(float3 extinction, float3 albedo, float height, float ambient,
+                              float3 worldOffset, float3 sh0, float3 shX, float3 shY, float3 shZ,
+                              float strength, float ceiling, float3 legacyTint)
+{
+    float3 legacy = extinction * legacyTint * ambient * lerp(0.28, 1.0, height);
+    [branch] if (strength <= 0.0 || !McNightCloudMainView())
+        return legacy;
+
+    float tau = dot(extinction, McCloudLuma) * 40.0;
+    float thinEdge = smoothstep(0.015, 0.13, tau) * (1.0 - smoothstep(0.52, 1.35, tau));
+    float cloudTop = smoothstep(0.33, 0.78, height) * (1.0 - smoothstep(1.15, 2.35, tau));
+    float rim = thinEdge * smoothstep(0.08, 0.40, height);
+    float blend = saturate(strength * max(cloudTop, 0.68 * rim));
+    [branch] if (blend <= 0.0)
+        return legacy;
+
+    float3 diffuse = McCloudSH(worldOffset, sh0, shX, shY, shZ, ceiling);
+    return lerp(legacy, extinction * albedo * diffuse, blend);
+}
+
+float3 McCloudPearlEmission(float3 extinction, float height, float3 viewRay, float4 moon)
+{
+    // Moon.w is the illuminated lunar fraction times the night and intensity controls.
+    [branch] if (moon.w <= 0.0 || height <= 0.22 || !McNightCloudMainView())
+        return 0.0;
+
+    float c = dot(viewRay, moon.xyz);
+    [branch] if (c <= 0.90630779 || c >= 0.99619470)
+        return 0.0;
+
+    // A shallow optical-depth window and the upper cloud profile keep thick cores dark.
+    float ring = smoothstep(0.90630779, 0.940, c) * (1.0 - smoothstep(0.991, 0.99619470, c));
+    float edge = McCloudThinEdge(dot(extinction, McCloudLuma));
+    float upper = smoothstep(0.22, 0.72, height);
+    float lunarReach = lerp(0.54, 1.0, smoothstep(0.04, 0.55, moon.z));
+    float weight = moon.w * ring * edge * upper * lunarReach;
+    [branch] if (weight <= 0.0)
+        return 0.0;
+
+    float cyan = 1.0 - smoothstep(0.930, 0.951, c);
+    float pink = smoothstep(0.977, 0.987, c);
+    float3 spectrum = lerp(float3(1.0, 0.82, 0.45), float3(0.40, 0.87, 1.0), cyan);
+    spectrum = lerp(spectrum, float3(1.0, 0.48, 0.70), pink);
+    // Scale the radiance by extinction to keep the native integral stable across step sizes.
+    return extinction * spectrum * (0.92 * weight);
+}
+
+#endif

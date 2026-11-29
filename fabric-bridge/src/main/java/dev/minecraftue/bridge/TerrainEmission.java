@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 
 final class TerrainEmission {
+    private static final Identifier LIT_REDSTONE_LAMP = Identifier.withDefaultNamespace("block/redstone_lamp_on");
     private static final double[] SRGB_TO_LINEAR = new double[256];
 
     static {
@@ -136,8 +137,11 @@ final class TerrainEmission {
             double r = 0.0, g = 0.0, b = 0.0;
             int width = generic ? Math.min(sprite.width(), 32) : sprite.width();
             int height = generic ? Math.min(sprite.height(), 32) : sprite.height();
-            var tile = new SurfaceEmission.Tile(width, height,
-                    !authored && (pattern == Pattern.TORCH || pattern == Pattern.REDSTONE_TORCH));
+            boolean wholeFace = !authored && sprite.name().getNamespace().equals("minecraft")
+                    || rule == TextureEmission.Rule.LUMINOUS_BODY || rule == TextureEmission.Rule.SEA_LANTERN
+                    || sprite.name().equals(LIT_REDSTONE_LAMP)
+                    || pattern == Pattern.LANTERN || pattern == Pattern.TORCH || pattern == Pattern.REDSTONE_TORCH;
+            var tile = new SurfaceEmission.Tile(width, height, wholeFace);
             tile.animated = sprite.frames().length > 1;
             tile.sampleMode = mode;
             if (sprite.name().getPath().equals("block/lava_flow")) {

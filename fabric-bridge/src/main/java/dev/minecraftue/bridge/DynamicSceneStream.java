@@ -27,12 +27,17 @@ import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BeaconBlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.level.block.entity.SignText;
+import net.minecraft.world.level.block.entity.TheEndPortalBlockEntity;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -53,6 +58,8 @@ final class DynamicSceneStream {
     private final DynamicTextureStream textures = new DynamicTextureStream();
     private final DynamicMeshCapture geometry = new DynamicMeshCapture(textures);
     private boolean textureEmission;
+    private boolean dynamicRenderStates;
+    private boolean dynamicSpecialMaterials;
     private final Stream world = new Stream(DYNAMIC_WORLD, MAX_DYNAMIC_WORLD_VERTICES, 30);
     private final Stream hand = new Stream(DYNAMIC_HAND, MAX_DYNAMIC_HAND_VERTICES, 60);
     private final Stream localPlayer = new Stream(DYNAMIC_LOCAL_PLAYER, MAX_DYNAMIC_LOCAL_PLAYER_VERTICES, 60);
@@ -95,6 +102,7 @@ final class DynamicSceneStream {
             return;
         }
         long now = System.nanoTime();
+        BitSet protectedTextures = textures.beginCapture(connection, now);
         int playerView = playerView(camera, client.player);
         boolean playerPresent = playerView != PLAYER_VIEW_NONE;
         boolean handsVisible = playerView == PLAYER_VIEW_FIRST_PERSON && !renderState.guiRenderState.isHudHidden
@@ -103,6 +111,10 @@ final class DynamicSceneStream {
         boolean capturePlayer = localPlayer.due(connection, now, playerPresent != localPlayer.wasVisible);
         boolean captureWorld = world.due(connection, now, false);
         textureEmission = connection.controlShm.supports(ControlSharedMemory.CAP_TEXTURE_EMISSION);
+        dynamicRenderStates = connection.controlShm.supports(ControlSharedMemory.CAP_DYNAMIC_RENDER_STATES);
+        dynamicSpecialMaterials = connection.controlShm.supports(ControlSharedMemory.CAP_DYNAMIC_SPECIAL_MATERIALS);
+        geometry.setDynamicRenderStates(dynamicRenderStates);
+        geometry.setDynamicSpecialMaterials(dynamicSpecialMaterials);
         boolean captureParticles = particles.due(connection, now, false);
         if (captureHand || capturePlayer || captureWorld || captureParticles) {
             var entities = client.getEntityRenderDispatcher();
@@ -138,7 +150,11 @@ final class DynamicSceneStream {
                 particles.publish(connection, scene, 0);
             }
         }
-        textures.flush(client, connection, scene);
+        world.protectTextures(connection, protectedTextures);
+        hand.protectTextures(connection, protectedTextures);
+        localPlayer.protectTextures(connection, protectedTextures);
+        particles.protectTextures(connection, protectedTextures);
+        textures.flush(client, connection, scene, now);
     }
 
     private void captureParticles(Minecraft client, Camera camera, CameraRenderState cameraState, DeltaTracker delta,
@@ -211,6 +227,12 @@ final class DynamicSceneStream {
                     continue;
                 }
                 for (BlockEntity block : chunk.getBlockEntities().values()) {
+                    if (block instanceof BeaconBlockEntity) {
+                        continue;
+                    }
+                    if (block instanceof SignBlockEntity sign && isEmptySign(sign, client.isTextFilteringEnabled())) {
+                        continue;
+                    }
                     double distance = block.getBlockPos().distToCenterSqr(eye.x, eye.y, eye.z);
                     if (distance <= rangeSquared && !block.isRemoved() && blocks.getRenderer(block) != null) {
                         nearby.add(new WorldObject(distance, null, block));
@@ -279,7 +301,8 @@ final class DynamicSceneStream {
                 }
             }
             var object = entityKey == null ? null : new ObjectKey(entityKey, 0, interpolate);
-            stream.add(geometry.capture(client, context, submits, stream.remaining, skin), position, yaw, object);
+            Vec3 eyeInSpace = local ? Vec3.ZERO : cameraState.pos.subtract(position);
+            stream.add(geometry.capture(client, context, submits, stream.remaining, skin, eyeInSpace), position, yaw, object);
         } catch (RuntimeException failure) {
             logFailure(entity.getType(), failure);
         }
@@ -298,16 +321,38 @@ final class DynamicSceneStream {
             if (state != null) {
                 var submits = new SubmitNodeStorage();
                 blocks.submit(state, new PoseStack(), submits, cameraState);
-                var object = trackPose ? new ObjectKey(null, block.getBlockPos().asLong(), false) : null;
+                boolean staticBlockMesh = (dynamicRenderStates && block instanceof SignBlockEntity)
+                        || (dynamicSpecialMaterials && block instanceof TheEndPortalBlockEntity);
+                var object = trackPose && !staticBlockMesh ? new ObjectKey(null, block.getBlockPos().asLong(), false) : null;
                 int emission = 0;
                 if (textureEmission && block instanceof net.minecraft.world.level.block.entity.EnderChestBlockEntity) emission = 1;
                 if (textureEmission && block instanceof net.minecraft.world.level.block.entity.ConduitBlockEntity conduit) emission = conduit.isActive() ? 2 : 3;
+                if (dynamicRenderStates && block instanceof SignBlockEntity sign
+                        && (sign.getFrontText().hasGlowingText() || sign.getBackText().hasGlowingText())) {
+                    emission = DYNAMIC_EMISSION_LIGHT_MAX;
+                }
                 world.add(geometry.captureBlock(client, context, submits, world.remaining, emission), Vec3.atLowerCornerOf(block.getBlockPos()),
                         0, object);
             }
         } catch (RuntimeException failure) {
             logFailure(block.getType(), failure);
         }
+    }
+
+    private static boolean isEmptySign(SignBlockEntity sign, boolean filtered) {
+        return !hasSignText(sign.getFrontText(), filtered) && !hasSignText(sign.getBackText(), filtered);
+    }
+
+    private static boolean hasSignText(SignText text, boolean filtered) {
+        if (text == null) {
+            return false;
+        }
+        for (var line : text.getMessages(filtered)) {
+            if (!line.getString().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void logFailure(Object type, RuntimeException failure) {
@@ -325,6 +370,8 @@ final class DynamicSceneStream {
         private Map<PartKey, Integer> previousParts = new HashMap<>();
         private Map<PartKey, Integer> parts = new HashMap<>();
         private Map<DynamicGeometry, Integer> previousMeshes = new HashMap<>();
+        private BitSet previousTextures = new BitSet(MAX_DYNAMIC_TEXTURES + 2);
+        private BitSet replacedTextures = new BitSet(MAX_DYNAMIC_TEXTURES + 2);
         private List<Instance> previousInstances = List.of();
         private float previousFov = -1;
         private Map<DynamicGeometry, Integer> meshes = new HashMap<>();
@@ -344,6 +391,8 @@ final class DynamicSceneStream {
 
         void reset() {
             previousMeshes.clear();
+            previousTextures.clear();
+            replacedTextures.clear();
             previousParts.clear();
             parts.clear();
             previousInstances = List.of();
@@ -358,6 +407,15 @@ final class DynamicSceneStream {
 
         boolean due(LocalTransport.Connection connection, long now, boolean force) {
             return (force || now - nextCapture >= 0) && connection.canQueueDynamic(space);
+        }
+
+        void protectTextures(LocalTransport.Connection connection, BitSet protectedTextures) {
+            // The old snapshot is still live until the replacement batch, after its meshes, leaves TCP.
+            if (connection.canQueueDynamic(space)) {
+                replacedTextures.clear();
+            }
+            protectedTextures.or(replacedTextures);
+            protectedTextures.or(previousTextures);
         }
 
         void begin(long now) {
@@ -397,7 +455,7 @@ final class DynamicSceneStream {
                 });
                 int partId = 0;
                 if (slots != null) {
-                    var layer = new PartLayer(part.texture(), part.blend(), part.topology());
+                    var layer = new PartLayer(part.texture(), part.secondaryTexture(), part.shaderKind(), part.blend(), part.topology());
                     int ordinal = slots.merge(layer, 1, Integer::sum);
                     var key = new PartKey(object, layer, ordinal);
                     Integer existing = previousParts.get(key);
@@ -435,6 +493,16 @@ final class DynamicSceneStream {
             }
             messages.add(snapshot.flip());
             if (connection.sendDynamic(space, messages)) {
+                BitSet reusable = replacedTextures;
+                replacedTextures = previousTextures;
+                previousTextures = reusable;
+                previousTextures.clear();
+                for (DynamicGeometry mesh : meshes.keySet()) {
+                    previousTextures.set(mesh.texture());
+                    if (mesh.secondaryTexture() != DYNAMIC_WHITE) {
+                        previousTextures.set(mesh.secondaryTexture());
+                    }
+                }
                 var previous = previousMeshes;
                 previousMeshes = meshes;
                 meshes = previous;
@@ -450,7 +518,7 @@ final class DynamicSceneStream {
     }
 
     private record ObjectKey(UUID entity, long block, boolean interpolate) {}
-    private record PartLayer(int texture, int blend, int topology) {}
+    private record PartLayer(int texture, int secondaryTexture, int shaderKind, int blend, int topology) {}
     private record PartKey(ObjectKey object, PartLayer layer, int ordinal) {}
     private record Instance(int meshId, int partId, Vec3 position, float sin, float cos) {}
 }

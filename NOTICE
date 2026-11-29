@@ -3,3 +3,9 @@ Project owner and maintainer: LIy-hub (https://github.com/LIy-hub)
 Copyright 2026 LIy-hub and VoxGlint contributors
 
 Third-party attributions are listed in THIRD_PARTY_NOTICES.md.
+Windows builds with optional GPU runtimes may contain components provided by
+NVIDIA Corporation, Advanced Micro Devices, Inc., and Intel Corporation.
+The corresponding notices and licenses accompany the runtime files.
+
+The loading screen credits Unreal Engine, NVIDIA DLSS, AMD FSR, and Intel
+XeSS. These names are the property of their respective trademark owners.

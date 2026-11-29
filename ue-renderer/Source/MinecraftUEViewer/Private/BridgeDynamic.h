@@ -13,11 +13,13 @@ namespace BridgeDynamic
         FVector2f UV;
         FColor Color;
         uint8 Light;
+        uint8 Overlay;
+        uint8 Glint;
     };
 
     struct FMesh
     {
-        uint32 MaterialKey = 0;
+        uint64 MaterialKey = 0;
         FBox3f Bounds{ForceInit};
         TArray<FVertex> Vertices;
         TArray<int32> Indices;
@@ -51,6 +53,7 @@ namespace BridgeDynamic
         double Start;
         double Duration;
         bool bRayTracing = false;
+        uint64 MaterialKey = 0;
 
         FInstance Sample(double Now) const;
     };
@@ -59,7 +62,7 @@ namespace BridgeDynamic
     {
         TMap<uint32, FMesh> Meshes;
         TOptional<FBatch> Pending;
-        TMap<uint32, TArray<FInstance>> Presented;
+        TMap<uint64, TArray<FInstance>> Presented;
         TMap<uint32, FRigidMotion> Rigid;
         TArray<uint32> PartOrder;
         double LastBatchAt = 0;

@@ -12,10 +12,12 @@ namespace BridgeUpscaling
         EMethod Active = EMethod::TSR;
         int32 Quality = 0;
         float RenderPercentage = 0.0f;
+        bool bCustomScale = false;
     };
 
-    FSettings Resolve(int32 Requested, int32 Quality);
-    void Apply(const FSettings& Settings);
+    FSettings Resolve(int32 Requested, int32 Quality, int32 TargetHeight = 0, int32 ViewportHeight = 0);
+    void Apply(const FSettings& Settings, bool bForceFsrQualityRefresh = false);
     EMethod ObservedMethod();
+    uint64 ObservedDimensions();
     const TCHAR* Name(EMethod Method);
 }

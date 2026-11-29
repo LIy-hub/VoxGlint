@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateRange(1024,65534)][int]$Port = 40716,
     [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
-    [Parameter(Mandatory)][string]$MinecraftJar,
+    [string]$MinecraftJar = $env:MCUE_MINECRAFT_JAR,
     [ValidateRange(800,3840)][int]$ResX = 1536,
     [ValidateRange(450,2160)][int]$ResY = 864,
     [string]$Eye = '0.5,65.85,-6.6',
@@ -23,6 +23,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\MinecraftUEViewer.uproject')).Path
 $editor = Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor.exe'
+if (!$MinecraftJar) { throw 'Pass -MinecraftJar or set MCUE_MINECRAFT_JAR.' }
 $jar = (Resolve-Path -LiteralPath $MinecraftJar).Path
 $python = Get-Command python -CommandType Application | Select-Object -First 1
 if (Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {

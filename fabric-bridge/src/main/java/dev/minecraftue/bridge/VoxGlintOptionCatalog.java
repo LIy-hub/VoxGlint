@@ -1,10 +1,12 @@
 package dev.minecraftue.bridge;
 
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.InactivityFpsLimit;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.TextureFilteringMethod;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Util;
+import org.lwjgl.glfw.GLFW;
+import org.lwjgl.glfw.GLFWVidMode;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -29,8 +31,9 @@ final class VoxGlintOptionCatalog {
 
     enum Category {
         GENERAL("概览与显示", "General & Display", "总画质、超分辨率、动态帧率与基础显示"),
+        DISTANT_TERRAIN("远景地形", "Distant Terrain", "单人存档地形、半径、画质与加载预算"),
         LIGHTING("光照与阴影", "Lighting & Shadows", "Lumen 全局光照、反射、阴影与方块点光源"),
-        SKY("天空与天气", "Sky & Weather", "三层体积云、大气雾、雨雪与地面积水反光"),
+        SKY("天空与天气", "Sky & Weather", "体积云、大气雾、雨雪积水与末地远景"),
         WATER("水体", "Water", "P1/P2/P3 水体物理光学、焦散、波浪与清澈度"),
         COLOR("色彩与后处理", "Color & Post", "曝光、洞穴保底亮度、调色、泛光与镜头效果"),
         MATERIALS("材质与表面", "Materials & Surface", "自动法线凹凸、无缝玻璃与纹理过滤"),
@@ -129,9 +132,10 @@ final class VoxGlintOptionCatalog {
         Map<String, String> effective();
         boolean expertExpanded();
         void setExpertExpanded(boolean expanded);
-        void saveQuality(BridgeQuality next, boolean clearOverrides);
+        void saveQuality(BridgeQuality next);
         void saveGraphics(Map<Setting, Integer> updates);
         void saveBridge(BridgeSettings next);
+        void saveFarTerrain(FarTerrainSettings next);
         void saveVanillaOptions();
         void notifyInfo(String zh, String en);
         void notifyError(String zh, String en, Throwable error);
@@ -215,7 +219,20 @@ final class VoxGlintOptionCatalog {
         String desc(boolean zh) { return zh ? descZh : descEn; }
         String group(boolean zh) { return zh ? groupZh : groupEn; }
 
+        String disabledReason() { return disabledReason.get(); }
+
         List<Integer> selectableValues(Host host) {
+            if (backingSettings.contains(Setting.HARDWARE_LIGHTING)) {
+                if (!isRayTracingUnavailable(host)) return cycleValues;
+                List<Integer> fallback = new ArrayList<>(cycleValues.size());
+                for (int value : cycleValues) {
+                    if (value != 1) fallback.add(value);
+                }
+                return fallback;
+            }
+            if (backingSettings.contains(Setting.WINDOW_RESIZE_REQUEST)) {
+                return availableWindowPresets(host);
+            }
             if (!backingSettings.contains(Setting.FRAME_GEN_MULTIPLIER)) return cycleValues;
             int mask = effectiveInt(host, "FrameGenModes", 0);
             List<Integer> supported = new ArrayList<>(cycleValues);
@@ -242,6 +259,7 @@ final class VoxGlintOptionCatalog {
     static List<OptionEntry> build(Host host) {
         List<OptionEntry> list = new ArrayList<>(64);
         addGeneral(list, host);
+        addDistantTerrain(list, host);
         addLighting(list, host);
         addSky(list, host);
         addWater(list, host);
@@ -251,20 +269,140 @@ final class VoxGlintOptionCatalog {
         return list;
     }
 
+    private static void addDistantTerrain(List<OptionEntry> list, Host h) {
+        Category category = Category.DISTANT_TERRAIN;
+        String streamingZh = "显示与加载", streamingEn = "Visibility & Streaming";
+        String detailZh = "远景画质", detailEn = "Distant Terrain Quality";
+        Supplier<FarTerrainSettings> settings = FarTerrainSettings::current;
+        FarTerrainSettings defaults = FarTerrainSettings.DEFAULT;
+        Supplier<String> memoryWarning = () -> settings.get().hasLargeHighDetailLayout()
+                ? txt(h, "高精度大半径启用内存限流，达到预算时会降低实际精度或半径。",
+                        "Large high-detail layouts use memory limits and may stream at lower detail or radius.")
+                : null;
+        Supplier<String> requiresCustom = () -> settings.get().quality() == FarTerrainSettings.Quality.CUSTOM
+                ? null : txt(h, "选择自定义画质后可调整", "Select Custom quality to adjust");
+        IntFunction<String> chunks = v -> v + txt(h, " 区块", " chunks");
+        list.add(cycle("distant_terrain", category, streamingZh, streamingEn,
+                "远景地形", "Distant Terrain",
+                "显示主世界存档中的远景地形。关闭后释放远景瓦片。",
+                "Shows distant terrain from the Overworld save. Turning this off releases the distant tiles.",
+                "clipmap terrain 远景 地形 存档", Impact.HIGH, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET,
+                false, Set.of(), null, List.of(0, 1), () -> settings.get().enabled() ? 1 : 0,
+                v -> h.saveFarTerrain(settings.get().withEnabled(v != 0)), v -> onOff(h, v),
+                () -> settings.get().enabled() != defaults.enabled(),
+                () -> h.saveFarTerrain(settings.get().withEnabled(defaults.enabled())), () -> null, () -> null));
+
+        list.add(cycle("distant_auto_load", category, streamingZh, streamingEn,
+                "自动加载单人存档", "Auto-load Singleplayer Saves",
+                "进入单人主世界时自动加载该存档已探索的地形。",
+                "Automatically loads explored terrain when you enter a singleplayer Overworld.",
+                "clipmap auto load 单人 存档", Impact.LOW, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET,
+                false, Set.of(), null, List.of(0, 1), () -> settings.get().autoLoad() ? 1 : 0,
+                v -> h.saveFarTerrain(settings.get().withAutoLoad(v != 0)), v -> onOff(h, v),
+                () -> settings.get().autoLoad() != defaults.autoLoad(),
+                () -> h.saveFarTerrain(settings.get().withAutoLoad(defaults.autoLoad())), () -> null, () -> null));
+
+        list.add(slider("distant_radius", category, streamingZh, streamingEn,
+                "远景半径", "Distant Terrain Radius",
+                "设置以相机为中心的远景半径。地形从有效半径的 78% 开始淡出。",
+                "Sets the distant terrain radius around the camera. Terrain begins fading at 78% of this radius.",
+                "clipmap radius distance 远景 半径 视距", Impact.HIGH, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET,
+                false, false, Set.of(), null, FarTerrainSettings.MIN_RADIUS, FarTerrainSettings.MAX_RADIUS,
+                FarTerrainSettings.RADIUS_STEP, () -> settings.get().radius(),
+                v -> h.saveFarTerrain(settings.get().withRadius(v)), chunks, () -> settings.get().radius() != defaults.radius(),
+                () -> h.saveFarTerrain(settings.get().withRadius(defaults.radius())), () -> null, memoryWarning));
+
+        list.add(cycle("distant_radius_quick", category, streamingZh, streamingEn,
+                "快捷半径", "Quick Radius",
+                "在 64、128、256、512 区块之间快捷切换。",
+                "Quickly select 64, 128, 256, or 512 chunks.",
+                "clipmap radius preset 64 128 256 512 半径 快捷", Impact.HIGH, ApplyTiming.INSTANT,
+                Persistence.KEPT_ON_PRESET, false, Set.of(), null, List.of(64, 128, 256, 512),
+                () -> settings.get().radius(), v -> h.saveFarTerrain(settings.get().withRadius(v)), chunks,
+                () -> settings.get().radius() != defaults.radius(),
+                () -> h.saveFarTerrain(settings.get().withRadius(defaults.radius())), () -> null, memoryWarning));
+
+        list.add(cycle("distant_load_budget", category, streamingZh, streamingEn,
+                "加载负载", "Streaming Budget",
+                "控制并行解析区域存档的线程数和每帧上传到显卡的地形量。",
+                "Controls parallel region decoding and how much distant geometry can upload per frame.",
+                "clipmap streaming budget low balanced fast 加载 并发 上传", Impact.MEDIUM, ApplyTiming.INSTANT,
+                Persistence.KEPT_ON_PRESET, false, Set.of(), null, List.of(0, 1, 2),
+                () -> settings.get().loadBudget().ordinal(),
+                v -> h.saveFarTerrain(settings.get().withLoadBudget(FarTerrainSettings.LoadBudget.values()[v])),
+                v -> switch (v) {
+                    case 0 -> txt(h, "低负载", "Low");
+                    case 2 -> txt(h, "快速", "Fast");
+                    default -> txt(h, "均衡", "Balanced");
+                }, () -> settings.get().loadBudget() != defaults.loadBudget(),
+                () -> h.saveFarTerrain(settings.get().withLoadBudget(defaults.loadBudget())), () -> null, () -> null));
+
+        list.add(cycle("distant_quality", category, detailZh, detailEn,
+                "远景画质", "Distant Terrain Quality",
+                "性能 0.75× / 16 格，均衡 1× / 16 格，高 1.5× / 8 格，极高 2× / 4 格。",
+                "Performance 0.75× / 16 blocks, Balanced 1× / 16, High 1.5× / 8, and Ultra 2× / 4.",
+                "clipmap quality performance balanced high ultra custom 远景 画质 自定义", Impact.HIGH,
+                ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false, Set.of(), null, List.of(0, 1, 2, 3, 4),
+                () -> settings.get().quality().ordinal(),
+                v -> h.saveFarTerrain(settings.get().withQuality(FarTerrainSettings.Quality.values()[v])),
+                v -> switch (v) {
+                    case 0 -> txt(h, "性能", "Performance");
+                    case 2 -> txt(h, "高", "High");
+                    case 3 -> txt(h, "极高", "Ultra");
+                    case 4 -> txt(h, "自定义", "Custom");
+                    default -> txt(h, "均衡", "Balanced");
+                }, () -> settings.get().quality() != defaults.quality(),
+                () -> h.saveFarTerrain(settings.get().withQuality(defaults.quality())), () -> null, memoryWarning));
+
+        list.add(slider("distant_density", category, detailZh, detailEn,
+                "自定义细节倍率", "Custom Detail Scale",
+                "调整各级细节环的覆盖范围。倍率越高，精细地形延伸越远。",
+                "Scales how far each finer level of detail extends from the camera.",
+                "clipmap density detail scale 细节 倍率", Impact.HIGH, ApplyTiming.INSTANT,
+                Persistence.KEPT_ON_PRESET, false, false, Set.of(), null,
+                FarTerrainSettings.MIN_DENSITY, FarTerrainSettings.MAX_DENSITY, 1,
+                () -> settings.get().customDensityPercent(), v -> h.saveFarTerrain(settings.get().withCustomDensityPercent(v)),
+                v -> String.format(Locale.ROOT, "%.2f×", v / 100.0),
+                () -> settings.get().customDensityPercent() != defaults.customDensityPercent(),
+                () -> h.saveFarTerrain(settings.get().withCustomDensityPercent(defaults.customDensityPercent())),
+                requiresCustom, memoryWarning));
+
+        list.add(cycle("distant_max_voxel", category, detailZh, detailEn,
+                "自定义最大体素", "Custom Maximum Voxel Size",
+                "控制最远地形的体素尺寸。较小的体素能保留更细的形状。",
+                "Sets the voxel size cap for far terrain. Smaller voxels retain finer shapes.",
+                "clipmap max voxel 体素 精度", Impact.HIGH, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET,
+                false, Set.of(), null, List.of(4, 8, 16), () -> settings.get().customMaxVoxelSize(),
+                v -> h.saveFarTerrain(settings.get().withCustomMaxVoxelSize(v)), v -> v + txt(h, " 格", " blocks"),
+                () -> settings.get().customMaxVoxelSize() != defaults.customMaxVoxelSize(),
+                () -> h.saveFarTerrain(settings.get().withCustomMaxVoxelSize(defaults.customMaxVoxelSize())),
+                requiresCustom, memoryWarning));
+    }
+
     // -------------------------------------------------------------------------
     // 1. GENERAL & DISPLAY
     // -------------------------------------------------------------------------
     private static void addGeneral(List<OptionEntry> list, Host h) {
+        if (RendererSetupScreen.available()) {
+            list.add(action("renderer_setup", Category.GENERAL, "安装与运行", "Installation",
+                    "管理 Windows 渲染器", "Manage Windows Renderer",
+                    "安装或修复当前实例的 Windows 渲染器，查看启动状态。",
+                    "Install or repair the renderer for this instance and check its startup status.",
+                    "renderer install download repair 渲染器 安装 下载 修复",
+                    Impact.NONE, ApplyTiming.INSTANT, Persistence.ACTION, false,
+                    () -> h.minecraft().gui.setScreen(new RendererSetupScreen(h.minecraft().gui.screen())),
+                    () -> null));
+        }
         String g1Zh = "画质与光追", g1En = "Quality & Ray Tracing";
         list.add(cycle("quality_preset", Category.GENERAL, g1Zh, g1En,
                 "总画质预设", "Quality Preset",
-                "一键切换整套性能与画质档位。切换时会重置性能画质类覆盖项，但会保留你的曝光、调色、水体清澈度等视觉偏好。",
-                "Switches the overall rendering preset. Resets performance/quality overrides while keeping your visual preferences (exposure, color, water clarity, etc.).",
-                "preset quality tier performance balanced high ultra 性能 均衡 高 极高 画质 预设",
+                "自动按启动时的光追支持和显存预算选择性能、均衡或高。也可手动选择五档画质。切换档位会清除画质和专家覆盖项，保留个人偏好。",
+                "Auto chooses Performance, Balanced, or High from ray-tracing support and the startup VRAM budget. You can also select a preset directly. Switching clears quality and expert overrides while keeping personal preferences.",
+                "preset quality tier auto performance balanced high ultra cinematic 2K RTX 3060 自动 性能 均衡 高 极高 电影级 画质 预设",
                 Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, Set.of(), null,
-                List.of(0, 1, 2, 3),
+                List.of(5, 0, 1, 2, 3, 4),
                 () -> presetIndex(h.quality()),
-                v -> h.saveQuality(presetFromIndex(v), true),
+                v -> h.saveQuality(presetFromIndex(v)),
                 v -> {
                     String base = qualityName(presetFromIndex(v), h.chinese());
                     if (h.graphics().hasQualityOrExpertOverrides()) {
@@ -272,47 +410,68 @@ final class VoxGlintOptionCatalog {
                     }
                     return base;
                 },
-                () -> h.graphics().hasQualityOrExpertOverrides(),
-                () -> h.saveQuality(BridgeQuality.High, true),
+                () -> h.quality() != BridgeQuality.Startup || h.graphics().hasQualityOrExpertOverrides(),
+                () -> h.saveQuality(BridgeQuality.Startup),
                 () -> null,
                 () -> reportEffectiveQuality(h)));
 
         list.add(cycle("hardware_rt", Category.GENERAL, g1Zh, g1En,
-                "硬件光线追踪", "Hardware Ray Tracing",
-                "使用 DX12 SM6 硬件光追运行 Lumen 命中点全局光照、硬件反射与 MegaLights。关闭后切至兼容的屏幕空间反射与原版补光。",
-                "Enables DX12 SM6 hardware ray tracing for Lumen Hit Lighting and MegaLights. Turning off switches to software SSR and Minecraft vertex lighting.",
-                "hwrt raytracing lumen 光追 硬件 软件 回退 兼容",
+                "渲染模式（光追 / Lumen / 光栅）", "Rendering Path (RT / Lumen / Raster)",
+                "实时切换三大渲染路径：硬件光追使用 DX12 SM6 运行 Lumen GI/反射与 MegaLights；软件光追使用 UE5 软件 Lumen（无需光追硬件，流式地形无距离场，屏幕外依赖屏幕追踪）；光栅化关闭 Lumen，使用 SSR 反射、阴影贴图与 MC 原版光照。",
+                "Switches between DX12 SM6 Hardware RT (Lumen + MegaLights), Software RT Lumen (screen-trace focused; streamed terrain has no SDF), and Raster (SSR + shadow maps + Minecraft vertex lighting).",
+                "hwrt swrt raytracing lumen raster 光追 硬件 软件 光栅 兼容 回退 渲染路径",
                 Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.HARDWARE_LIGHTING), Setting.HARDWARE_LIGHTING.effectiveKey,
-                List.of(FOLLOW, 1, 0),
+                List.of(FOLLOW, 1, 2, 0),
                 () -> h.graphics().get(Setting.HARDWARE_LIGHTING),
                 v -> h.saveGraphics(Map.of(Setting.HARDWARE_LIGHTING, v)),
-                v -> v == FOLLOW ? follow(h) : v == 1 ? txt(h, "开启（硬件光追）", "On (Hardware RT)") : txt(h, "关闭（软件兼容）", "Off (Software)"),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 1 -> txt(h, "硬件光追 (Lumen)", "Hardware RT (Lumen)");
+                    case 2 -> txt(h, "软件光追 (Lumen)", "Software RT (Lumen)");
+                    default -> txt(h, "光栅化 (SSR)", "Raster (SSR)");
+                },
                 () -> h.graphics().isOverridden(Setting.HARDWARE_LIGHTING),
                 () -> h.saveGraphics(Map.of(Setting.HARDWARE_LIGHTING, FOLLOW)),
-                () -> isRayTracingUnavailable(h) ? txt(h, "当前渲染器或显卡不支持 DX12 硬件光追", "Hardware ray tracing unavailable on current renderer/GPU") : null,
+                () -> null,
                 () -> reportHwrt(h)));
 
+        list.add(cycle("startup_disable_rt", Category.GENERAL, g1Zh, g1En,
+                "启动时彻底禁用光追（纯光栅）", "Disable Ray Tracing at Launch (Pure Raster)",
+                "开启后，下次启动渲染器将传入 -noraytracing 并关闭 r.RayTracing，彻底跳过地形光追 BLAS 加速结构构建以节省显存和 CPU（重启后仍可切软件光追 Lumen 或光栅，不可开硬件光追）。",
+                "Launches the renderer with -noraytracing and r.RayTracing=0 to skip terrain BLAS builds and save VRAM/CPU. Applies after restarting the renderer.",
+                "noraytracing raster blas pure launch 光栅 禁用光追 重启 显存 纯光栅",
+                Impact.HIGH, ApplyTiming.RESTART_UE, Persistence.KEPT_ON_PRESET, false,
+                Set.of(), null, List.of(0, 1),
+                () -> h.bridge().disableRayTracing() ? 1 : 0,
+                v -> h.saveBridge(h.bridge().withDisableRayTracing(v == 1)),
+                v -> v == 1 ? txt(h, "已启用（重启生效）", "Enabled (Restart)") : txt(h, "关闭（允许硬件光追）", "Off (Allow HWRT)"),
+                () -> h.bridge().disableRayTracing(),
+                () -> h.saveBridge(h.bridge().withDisableRayTracing(false)),
+                () -> null,
+                () -> {
+                    String raw = h.effective().get("RayTracingAvailable");
+                    if (raw == null) return null;
+                    return "1".equals(raw) ? txt(h, "当前进程支持硬件光追", "Hardware RT available")
+                            : txt(h, "当前进程不支持硬件光追", "Hardware RT unavailable");
+                }));
+
         // Built-in quick hardware profile selector (action cycle)
-        final int[] selectedBuiltin = {0};
+        final int[] selectedBuiltin = {2};
         list.add(cycle("builtin_profile_pick", Category.GENERAL, g1Zh, g1En,
                 "硬件优化模板", "Hardware Tuning Template",
-                "选择一套针对不同显卡实测打磨好的推荐方案，点击下方「应用所选模板」一键套用。",
-                "Choose a curated hardware tuning template, then click Apply Template below.",
-                "rtx 3060 profile preset template 显卡 模板 推荐 优化",
+                "按显卡等级快速匹配对应总画质档（兼容→性能、主流显卡→均衡、RTX 3060→高、中高端显卡→极高、电影级→电影级）。选择后点击下方按钮应用。",
+                "Matches a recommended preset by GPU tier (Compatibility -> Performance, Mainstream -> Balanced, RTX 3060 -> High, Enthusiast -> Ultra, Cinematic -> Cinematic). Select and apply below.",
+                "rtx 3060 4070 4090 profile preset template cinematic 显卡 模板 推荐 优化 电影级",
                 Impact.NONE, ApplyTiming.INSTANT, Persistence.ACTION, false, Set.of(), null,
-                List.of(0, 1, 2, 3),
+                List.of(0, 1, 2, 3, 4),
                 () -> selectedBuiltin[0],
                 v -> selectedBuiltin[0] = v,
                 v -> {
                     var p = VoxGlintProfiles.BUILTINS.get(Math.clamp(v, 0, VoxGlintProfiles.BUILTINS.size() - 1));
                     return h.chinese() ? p.zhName() : p.enName();
                 },
-                () -> false, () -> {}, () -> null,
-                () -> {
-                    var p = VoxGlintProfiles.BUILTINS.get(Math.clamp(selectedBuiltin[0], 0, VoxGlintProfiles.BUILTINS.size() - 1));
-                    return h.chinese() ? p.zhDesc() : p.enDesc();
-                }));
+                () -> false, () -> {}, () -> null, () -> null));
 
         list.add(action("builtin_profile_apply", Category.GENERAL, g1Zh, g1En,
                 "应用所选优化模板", "Apply Selected Template",
@@ -336,6 +495,9 @@ final class VoxGlintOptionCatalog {
         Supplier<String> engineResolutionOnly = () -> h.graphics().isOverridden(Setting.UPSCALER)
                 ? txt(h, "当前由第三方超分控制", "Controlled by the selected upscaler") : null;
         Supplier<String> manualScaleDisabled = () -> {
+            if (hasRenderResolutionTarget(h)) {
+                return txt(h, "当前由 3D 渲染分辨率目标控制", "Controlled by 3D Target Render Resolution");
+            }
             String reason = engineResolutionOnly.get();
             if (reason != null) return reason;
             return h.graphics().get(Setting.DYNAMIC_RES) == 1
@@ -357,26 +519,68 @@ final class VoxGlintOptionCatalog {
                 },
                 () -> h.graphics().isOverridden(Setting.UPSCALER),
                 () -> h.saveGraphics(Map.of(Setting.UPSCALER, FOLLOW)),
-                () -> null, () -> h.effective().get("RenderedUpscaler")));
+                () -> null, () -> "1".equals(h.effective().get("UpscalerFallback"))
+                        ? txt(h, "所选超分不可用，正在使用 TSR", "Selected upscaler unavailable. Using TSR.")
+                        : h.effective().get("RenderedUpscaler")));
+
+        list.add(cycle("render_resolution", Category.GENERAL, g2Zh, g2En,
+                "3D 渲染分辨率目标", "3D Target Render Resolution",
+                "按目标纵向分辨率（720p–2160p）锁定 3D 内部渲染高度，自动保持当前窗口/带鱼屏宽高比，调整窗口尺寸时自动重算，且不影响 Minecraft UI 清晰度。TSR 支持最高 150% 超采样，DLSS/FSR/XeSS 按算法范围自动钳制至原生 100%。",
+                "Locks internal 3D render height (720p-2160p) while preserving window aspect ratio and crisp Minecraft UI. Automatically recomputes on window resize; TSR supports up to 150% supersampling while DLSS/FSR/XeSS clamp up to 100%.",
+                "render resolution target 720p 900p 1080p 1440p 2k 4k 2160p scale 分辨率 渲染分辨率 清晰度",
+                Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.RENDER_RESOLUTION), Setting.RENDER_RESOLUTION.effectiveKey,
+                List.of(FOLLOW, 720, 900, 1080, 1440, 2160),
+                () -> {
+                    int v = h.graphics().get(Setting.RENDER_RESOLUTION);
+                    return v <= 0 ? FOLLOW : v;
+                },
+                v -> h.saveGraphics(Map.of(Setting.RENDER_RESOLUTION, v)),
+                v -> switch (v) {
+                    case FOLLOW, 0 -> txt(h, "按比例 / 超分档位", "By Scale / Upscaler Mode");
+                    case 720 -> "720p";
+                    case 900 -> "900p";
+                    case 1080 -> "1080p";
+                    case 1440 -> "1440p (2K)";
+                    case 2160 -> "2160p (4K)";
+                    default -> v + "p";
+                },
+                () -> hasRenderResolutionTarget(h),
+                () -> h.saveGraphics(Map.of(Setting.RENDER_RESOLUTION, FOLLOW)),
+                () -> !h.graphics().isOverridden(Setting.UPSCALER) && h.graphics().get(Setting.DYNAMIC_RES) == 1
+                        ? txt(h, "动态分辨率已接管渲染比例", "Controlled by Dynamic Resolution") : null,
+                () -> reportRenderScale(h)));
 
         list.add(cycle("temporal_upscaler_quality", Category.GENERAL, g2Zh, g2En,
                 "第三方超分质量", "Third-Party Upscaling Quality",
-                "按所选算法的质量、均衡或性能档设定渲染比例。",
-                "Uses the selected upscaler's Quality, Balanced or Performance scale.",
-                "upscaler quality dlss fsr xess 超分 质量",
+                "按所选算法的原生抗锯齿 (DLAA/Native AA)、质量、均衡、性能或超级性能档设定渲染比例。",
+                "Uses the selected upscaler's Quality, Balanced, Performance, Ultra Performance or Native AA / DLAA scale.",
+                "upscaler quality dlaa native aa ultra performance dlss fsr xess 超分 质量 超级性能 原生抗锯齿",
                 Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
-                Set.of(Setting.UPSCALER_QUALITY), Setting.UPSCALER_QUALITY.effectiveKey, List.of(FOLLOW, 1, 2),
-                () -> h.graphics().get(Setting.UPSCALER_QUALITY),
+                Set.of(Setting.UPSCALER_QUALITY), Setting.UPSCALER_QUALITY.effectiveKey, List.of(FOLLOW, 1, 2, 3, 4),
+                () -> {
+                    int v = h.graphics().get(Setting.UPSCALER_QUALITY);
+                    return v == 0 ? FOLLOW : v;
+                },
                 v -> h.saveGraphics(Map.of(Setting.UPSCALER_QUALITY, v)),
                 v -> switch (v) {
-                    case 1 -> txt(h, "均衡", "Balanced");
-                    case 2 -> txt(h, "性能", "Performance");
-                    default -> txt(h, "质量", "Quality");
+                    case 1 -> txt(h, "均衡 (Balanced)", "Balanced");
+                    case 2 -> txt(h, "性能 (Performance)", "Performance");
+                    case 3 -> txt(h, "超级性能 (Ultra Perf)", "Ultra Performance");
+                    case 4 -> txt(h, "原生抗锯齿 (Native AA)", "Native AA / DLAA");
+                    default -> txt(h, "质量 (Quality)", "Quality");
                 },
-                () -> h.graphics().isOverridden(Setting.UPSCALER_QUALITY),
+                () -> h.graphics().isOverridden(Setting.UPSCALER_QUALITY) && h.graphics().get(Setting.UPSCALER_QUALITY) != 0,
                 () -> h.saveGraphics(Map.of(Setting.UPSCALER_QUALITY, FOLLOW)),
-                () -> h.graphics().isOverridden(Setting.UPSCALER) ? null
-                        : txt(h, "先选择第三方超分算法", "Select a third-party upscaler first"),
+                () -> {
+                    if (!h.graphics().isOverridden(Setting.UPSCALER)) {
+                        return txt(h, "先选择第三方超分算法", "Select a third-party upscaler first");
+                    }
+                    if (hasRenderResolutionTarget(h)) {
+                        return txt(h, "当前由 3D 渲染分辨率目标控制", "Controlled by 3D Target Render Resolution");
+                    }
+                    return null;
+                },
                 () -> reportRenderScale(h)));
 
         list.add(cycle("aa_method", Category.GENERAL, g2Zh, g2En,
@@ -403,30 +607,35 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("upscale_tier", Category.GENERAL, g2Zh, g2En,
                 "超分辨率质量档", "Upscaling Quality",
-                "快速选择内部渲染比例档位。降低比例可显著提升帧率，配合 TSR 与锐化可保持清晰观感。",
-                "Quick presets for internal rendering resolution. Lower scales substantially boost GPU performance.",
-                "upscale resolution tsr scale dlss fsr 分辨率 超分 清晰度 帧率",
+                "快速选择内部渲染比例档位（33%–125%）。降低比例可显著提升帧率，超采样（>100%）可进一步消除高频闪烁。",
+                "Quick presets for internal rendering resolution (33%-125%). Lower scales boost FPS; >100% supersamples.",
+                "upscale resolution tsr scale dlss fsr supersampling 分辨率 超分 超采样 清晰度 帧率",
                 Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.RENDER_SCALE), Setting.RENDER_SCALE.effectiveKey,
-                List.of(FOLLOW, 100, 85, 75, 67, 58),
+                List.of(FOLLOW, 125, 100, 85, 75, 67, 58, 50, 33),
                 () -> {
                     int s = h.graphics().get(Setting.RENDER_SCALE);
-                    if (s == FOLLOW || s == 100 || s == 85 || s == 75 || s == 67 || s == 58) return s;
+                    if (s == FOLLOW || s == 125 || s == 100 || s == 85 || s == 75 || s == 67 || s == 58 || s == 50 || s == 33) {
+                        return s;
+                    }
                     return 75;
                 },
                 v -> h.saveGraphics(Map.of(Setting.RENDER_SCALE, v)),
                 v -> {
                     int raw = h.graphics().get(Setting.RENDER_SCALE);
-                    if (raw != FOLLOW && raw != 100 && raw != 85 && raw != 75 && raw != 67 && raw != 58) {
+                    if (raw != FOLLOW && raw != 125 && raw != 100 && raw != 85 && raw != 75 && raw != 67 && raw != 58 && raw != 50 && raw != 33) {
                         return txt(h, "自定义 (" + raw + "%)", "Custom (" + raw + "%)");
                     }
                     return switch (v) {
                         case FOLLOW -> follow(h);
+                        case 125 -> txt(h, "超采样 (125%)", "Supersampling (125%)");
                         case 100 -> txt(h, "原生 (100%)", "Native (100%)");
                         case 85 -> txt(h, "超质量 (85%)", "Ultra Quality (85%)");
                         case 75 -> txt(h, "质量 (75%)", "Quality (75%)");
                         case 67 -> txt(h, "均衡 (67%)", "Balanced (67%)");
-                        default -> txt(h, "性能 (58%)", "Performance (58%)");
+                        case 58 -> txt(h, "性能 (58%)", "Performance (58%)");
+                        case 50 -> txt(h, "高帧性能 (50%)", "High Perf (50%)");
+                        default -> txt(h, "超级性能 (33%)", "Ultra Perf (33%)");
                     };
                 },
                 () -> h.graphics().isOverridden(Setting.RENDER_SCALE),
@@ -436,13 +645,13 @@ final class VoxGlintOptionCatalog {
 
         list.add(slider("render_scale_custom", Category.GENERAL, g2Zh, g2En,
                 "自定义渲染比例", "Custom Render Scale",
-                "精细控制内部渲染分辨率百分比（50%–100%）。100% 为原生分辨率，降低可明显降低 GPU 负载。",
-                "Fine-grained internal rendering resolution percentage (50%-100%). 100% is native resolution.",
-                "screen percentage scale resolution 渲染比例 分辨率",
+                "精细控制内部渲染分辨率百分比（33%–150%）。100% 为原生分辨率，低于 100% 提升帧率，高于 100% 为超采样抗锯齿。",
+                "Fine-grained internal rendering resolution percentage (33%-150%). 100% is native; >100% supersamples.",
+                "screen percentage scale resolution supersampling 渲染比例 分辨率 超采样",
                 Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, false,
                 Set.of(Setting.RENDER_SCALE), Setting.RENDER_SCALE.effectiveKey,
-                50, 100, 1,
-                () -> h.graphics().getOrDefault(Setting.RENDER_SCALE, effectiveInt(h, "r.ScreenPercentage", 75)),
+                33, 150, 1,
+                () -> Math.clamp(h.graphics().getOrDefault(Setting.RENDER_SCALE, effectiveInt(h, "r.ScreenPercentage", 67)), 33, 150),
                 v -> h.saveGraphics(Map.of(Setting.RENDER_SCALE, v)),
                 v -> v + "%",
                 () -> h.graphics().isOverridden(Setting.RENDER_SCALE),
@@ -521,10 +730,10 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("frame_gen_multiplier", Category.GENERAL, fgZh, fgEn,
                 "帧生成倍数", "Frame Generation Multiplier",
-                "倍数按当前后端和设备上报的能力显示。默认请求 2×。",
-                "Offers multipliers reported by the current backend and GPU. Requests 2x by default.",
+                "所有画质档默认关闭帧生成。手动开启时，可选倍数取决于当前后端和设备。",
+                "Frame generation defaults to off for all presets. Available multipliers depend on the selected backend and GPU.",
                 "frame generation multiplier 插帧 倍数",
-                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.FRAME_GEN_MULTIPLIER), Setting.FRAME_GEN_MULTIPLIER.effectiveKey, List.of(FOLLOW, 0),
                 () -> h.graphics().get(Setting.FRAME_GEN_MULTIPLIER),
                 v -> h.saveGraphics(Map.of(Setting.FRAME_GEN_MULTIPLIER, v)),
@@ -535,6 +744,20 @@ final class VoxGlintOptionCatalog {
                     int value = effectiveInt(h, "FrameGenMultiplier", FOLLOW);
                     return value == FOLLOW ? null : frameMultiplierLabel(h, value);
                 }));
+
+        list.add(cycle("show_ue_fps", Category.GENERAL, fgZh, fgEn,
+                "显示 UE 帧率", "Show UE FPS",
+                "在画面右下角显示 UE 帧率。帧生成生效时显示包含生成帧的最终输出帧率。",
+                "Shows UE FPS in the bottom-right corner, including generated frames when frame generation is active.",
+                "ue fps framerate counter overlay 帧率 计数 显示 右下角",
+                Impact.NONE, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Set.of(Setting.SHOW_UE_FPS), null, List.of(0, 1),
+                () -> h.graphics().getOrDefault(Setting.SHOW_UE_FPS, 0),
+                v -> h.saveGraphics(Map.of(Setting.SHOW_UE_FPS, v)),
+                v -> onOff(h, v),
+                () -> h.graphics().getOrDefault(Setting.SHOW_UE_FPS, 0) != 0,
+                () -> h.saveGraphics(Map.of(Setting.SHOW_UE_FPS, FOLLOW)),
+                () -> null, () -> null));
 
         String g3Zh = "基础显示（与 MC 实时同步）", g3En = "Display (Synced with Minecraft)";
         var opts = h.minecraft().options;
@@ -618,21 +841,57 @@ final class VoxGlintOptionCatalog {
                     h.saveVanillaOptions();
                 },
                 () -> null, () -> null));
+
+        list.add(cycle("window_resolution", Category.GENERAL, g3Zh, g3En,
+                "窗口分辨率预设", "Window Size Preset",
+                "窗口模式下将 UE 与 Minecraft 窗口一键调整为标准分辨率（自动限制在当前显示器工作区内）。无边框全屏下始终匹配显示器原生分辨率。",
+                "Resizes the Unreal and Minecraft window to a standard preset in Windowed mode (clamped to display work area). Borderless fullscreen always uses native display resolution.",
+                "window resolution size 720p 900p 1080p 1440p 4k 窗口 分辨率 尺寸",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.ACTION, false,
+                Set.of(Setting.WINDOW_RESIZE_REQUEST), Setting.WINDOW_RESIZE_REQUEST.effectiveKey,
+                List.of(1, 2, 3, 4, 5),
+                () -> currentWindowPreset(h),
+                v -> {
+                    try {
+                        h.graphics().requestWindowPreset(v);
+                        int[] dim = WINDOW_PRESETS[Math.clamp(v - 1, 0, WINDOW_PRESETS.length - 1)];
+                        h.notifyInfo("已请求调整窗口为 " + dim[0] + "×" + dim[1],
+                                "Requested window size " + dim[0] + "×" + dim[1]);
+                    } catch (IOException e) {
+                        h.notifyError("无法请求调整窗口大小", "Could not request window resize", e);
+                    }
+                },
+                v -> {
+                    if (v >= 1 && v <= WINDOW_PRESETS.length) {
+                        return WINDOW_PRESETS[v - 1][0] + "×" + WINDOW_PRESETS[v - 1][1];
+                    }
+                    int[] cur = currentOutputSize(h);
+                    return txt(h, "自定义 (" + cur[0] + "×" + cur[1] + ")", "Custom (" + cur[0] + "×" + cur[1] + ")");
+                },
+                () -> false, () -> {},
+                () -> h.minecraft().getWindow().isFullscreen()
+                        ? txt(h, "无边框全屏自动匹配显示器原生分辨率，关闭全屏后可调整窗口尺寸",
+                                "Borderless fullscreen uses native display resolution; disable fullscreen to resize window")
+                        : null,
+                () -> {
+                    String out = h.effective().get("RenderOutput");
+                    return out != null && !out.equals("0x0") ? out.replace('x', '×') : null;
+                }));
     }
 
     // -------------------------------------------------------------------------
     // 2. LIGHTING & SHADOWS
     // -------------------------------------------------------------------------
     private static void addLighting(List<OptionEntry> list, Host h) {
-        String g1Zh = "全局光照与反射", g1En = "Global Illumination & Reflections";
+        String g1Zh = "全局光照与反射（Lumen / SSR）", g1En = "Global Illumination & Reflections";
         list.add(cycle("gi_mode", Category.LIGHTING, g1Zh, g1En,
                 "全局光照 (GI)", "Global Illumination",
-                "控制光线在方块间的间接弹射与色彩溢出。关闭后回退至 Minecraft 原版天空光与方块光补光，可大幅减轻 GPU 负担。",
-                "Controls indirect light bouncing and color bleed. Disabling falls back to Minecraft sky/block lighting for much higher FPS.",
-                "lumen gi indirect global illumination bounce 全局光照 间接光 补光",
+                "控制光线在方块间的间接弹射与色彩溢出。关闭后回退至 Minecraft 原版天空光与方块光补光，可大幅减轻 GPU 负担。支持硬件与软件光追 Lumen。",
+                "Controls indirect light bouncing and color bleed across Hardware and Software Lumen. Disabling falls back to Minecraft sky/block lighting.",
+                "lumen gi indirect global illumination bounce cinematic 全局光照 间接光 补光 光栅 电影级",
                 Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.HARDWARE_GI, Setting.GI_QUALITY), Setting.HARDWARE_GI.effectiveKey,
-                List.of(FOLLOW, 0, 1, 2, 3),
+                List.of(FOLLOW, 0, 1, 2, 3, 4),
                 () -> {
                     int hw = h.graphics().get(Setting.HARDWARE_GI);
                     if (hw == 0) return 0;
@@ -654,24 +913,67 @@ final class VoxGlintOptionCatalog {
                     case 0 -> txt(h, "关闭（MC 原版补光）", "Off (MC Vertex Fill)");
                     case 1 -> txt(h, "Lumen 低", "Lumen Low");
                     case 2 -> txt(h, "Lumen 高", "Lumen High");
-                    default -> txt(h, "Lumen 极高", "Lumen Epic");
+                    case 3 -> txt(h, "Lumen 极高", "Lumen Epic");
+                    default -> txt(h, "Lumen 电影级", "Lumen Cinematic");
                 },
                 () -> h.graphics().isOverridden(Setting.HARDWARE_GI) || h.graphics().isOverridden(Setting.GI_QUALITY),
                 () -> h.saveGraphics(Map.of(Setting.HARDWARE_GI, FOLLOW, Setting.GI_QUALITY, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "当前为软件兼容路径，需开启硬件光追", "Requires Hardware Ray Tracing") : null,
-                () -> "1".equals(h.effective().get("HardGi"))
-                        ? txt(h, "Lumen (档位 " + h.effective().getOrDefault("sg.GlobalIlluminationQuality", "-") + ")",
-                        "Lumen (Tier " + h.effective().getOrDefault("sg.GlobalIlluminationQuality", "-") + ")")
-                        : (h.effective().isEmpty() ? null : txt(h, "MC 补光", "MC Vertex Fill"))));
+                () -> isRasterPath(h) ? txt(h, "当前为光栅化模式，需切至硬件或软件光追 Lumen", "Raster mode active; requires Hardware or Software Lumen") : null,
+                () -> {
+                    if (h.effective().isEmpty()) return null;
+                    if (!"1".equals(h.effective().get("LumenGi"))) {
+                        return txt(h, "MC 原版补光", "MC Vertex Fill");
+                    }
+                    String tier = h.effective().getOrDefault("sg.GlobalIlluminationQuality", "-");
+                    return "1".equals(h.effective().get("HardGi"))
+                            ? txt(h, "Lumen 硬件 (档位 " + tier + ")", "Lumen HWRT (Tier " + tier + ")")
+                            : txt(h, "Lumen 软件 (档位 " + tier + ")", "Lumen SWRT (Tier " + tier + ")");
+                }));
+
+        list.add(cycle("lumen_gi_tracing", Category.LIGHTING, g1Zh, g1En,
+                "Lumen GI 追踪方式", "Lumen GI Tracing Mode",
+                "切换 Lumen 全局光照的射线求交模式：硬件 Surface Cache 性能最佳（洞穴内自动临时升至 Hit Lighting）；硬件 Hit Lighting 全场景逐命中点着色画质最高（电影级默认）；软件追踪 GI 仅关闭 GI 硬件光追（因流式地形无距离场，屏幕外依赖屏幕追踪）。",
+                "Selects Lumen GI tracing: Hardware Surface Cache (fastest, auto Hit Lighting in caves), Hardware Hit Lighting (highest quality everywhere, Cinematic default), or Software GI (disables GI HWRT; screen-trace focused because streamed terrain has no SDF).",
+                "lumen gi hit lighting surface cache software hardware tracing 硬件 软件 命中点 表面缓存 追踪",
+                Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_GI), Setting.HIGH_VISUAL_GI.effectiveKey,
+                List.of(FOLLOW, 0, 2, 1),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_GI),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_GI, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 0 -> txt(h, "硬件 · Surface Cache", "HW Surface Cache");
+                    case 2 -> txt(h, "硬件 · Hit Lighting", "HW Hit Lighting");
+                    default -> txt(h, "软件追踪 GI", "Software GI");
+                },
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_GI),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_GI, FOLLOW)),
+                () -> {
+                    if (isRasterPath(h)) return txt(h, "当前为光栅化模式", "Raster mode active");
+                    if (!isLumenGiActive(h)) return txt(h, "需先开启 Lumen 全局光照", "Requires Lumen GI enabled");
+                    if (isSoftwareLumenPath(h)) return txt(h, "当前渲染模式已固定为软件光追 Lumen", "Fixed to Software tracing in Software Lumen mode");
+                    return null;
+                },
+                () -> {
+                    if (h.effective().isEmpty()) return null;
+                    if (!"1".equals(h.effective().get("LumenGi"))) return off(h);
+                    if (!"1".equals(h.effective().get("HardGi"))) return txt(h, "软件追踪", "Software Tracing");
+                    if ("1".equals(h.effective().get("r.Lumen.HardwareRayTracing.LightingMode"))) {
+                        return "1".equals(h.effective().get("CaveHitLighting")) && h.graphics().get(Setting.HIGH_VISUAL_GI) != 2 && presetIndex(h.quality()) != 4
+                                ? txt(h, "Surface Cache（洞穴临时 Hit Lighting）", "Surface Cache (Cave Hit Lighting)")
+                                : txt(h, "硬件 Hit Lighting", "HW Hit Lighting");
+                    }
+                    return txt(h, "硬件 Surface Cache", "HW Surface Cache");
+                }));
 
         list.add(cycle("refl_mode", Category.LIGHTING, g1Zh, g1En,
                 "反射质量", "Reflection Quality",
-                "控制水面、金属、湿润地面与冰块的反射清晰度。屏幕空间反射开销低但看不到屏幕外物体；Lumen 光追反射可完整映出四周景物。",
-                "Controls reflections on water, metals, wet blocks, and ice. Lumen RT reflects off-screen geometry; SSR is cheaper.",
-                "reflection ssr lumen mirror water 反射 倒影 水面 镜面",
+                "控制水面、金属、湿润地面与冰块的反射清晰度。屏幕空间反射开销低但看不到屏幕外物体；Lumen 反射支持硬件光追与软件追踪，选「极高 / 电影级」默认走全分辨率（可被下方降采样项覆盖）。",
+                "Controls reflections on water, metals, wet blocks, and ice. Lumen supports both hardware and software tracing; Epic/Cinematic default to full resolution unless overridden below.",
+                "reflection ssr lumen mirror water cinematic 反射 倒影 水面 镜面 电影级",
                 Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.HARDWARE_REFLECTIONS, Setting.REFLECTION_QUALITY), Setting.HARDWARE_REFLECTIONS.effectiveKey,
-                List.of(FOLLOW, 0, 1, 2, 3),
+                List.of(FOLLOW, 0, 1, 2, 3, 4),
                 () -> {
                     int hw = h.graphics().get(Setting.HARDWARE_REFLECTIONS);
                     if (hw == 0) return 0;
@@ -691,17 +993,52 @@ final class VoxGlintOptionCatalog {
                 v -> switch (v) {
                     case FOLLOW -> follow(h);
                     case 0 -> txt(h, "屏幕空间反射 (SSR)", "Screen-Space (SSR)");
-                    case 1 -> txt(h, "光追反射 · 中（半分辨率）", "RT Medium (Half-Res)");
-                    case 2 -> txt(h, "光追反射 · 高（半分辨率）", "RT High (Half-Res)");
-                    default -> txt(h, "光追反射 · 极高（全分辨率）", "RT Epic (Full-Res)");
+                    case 1 -> txt(h, "Lumen 反射 · 中（半分辨率）", "Lumen Medium (Half-Res)");
+                    case 2 -> txt(h, "Lumen 反射 · 高（半分辨率）", "Lumen High (Half-Res)");
+                    case 3 -> txt(h, "Lumen 反射 · 极高（全分辨率）", "Lumen Epic (Full-Res)");
+                    default -> txt(h, "Lumen 反射 · 电影级（全分辨率）", "Lumen Cinematic (Full-Res)");
                 },
                 () -> h.graphics().isOverridden(Setting.HARDWARE_REFLECTIONS) || h.graphics().isOverridden(Setting.REFLECTION_QUALITY),
                 () -> h.saveGraphics(Map.of(Setting.HARDWARE_REFLECTIONS, FOLLOW, Setting.REFLECTION_QUALITY, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "当前为软件兼容路径，已自动使用 SSR", "Software path active (using SSR)") : null,
-                () -> "1".equals(h.effective().get("HardReflections"))
-                        ? txt(h, "Lumen 光追 (档位 " + h.effective().getOrDefault("sg.ReflectionQuality", "-") + ")",
-                        "Lumen RT (Tier " + h.effective().getOrDefault("sg.ReflectionQuality", "-") + ")")
-                        : (h.effective().isEmpty() ? null : txt(h, "屏幕空间反射", "SSR"))));
+                () -> isRasterPath(h) ? txt(h, "当前为光栅化模式，已自动使用 SSR", "Raster mode active (using SSR)") : null,
+                () -> {
+                    if (h.effective().isEmpty()) return null;
+                    boolean lumenRefl = "1".equals(h.effective().get("LumenReflections")) || "1".equals(h.effective().get("HardReflections"));
+                    if (!lumenRefl) return txt(h, "屏幕空间反射 (SSR)", "SSR");
+                    String tier = h.effective().getOrDefault("sg.ReflectionQuality", "-");
+                    return "1".equals(h.effective().get("HardReflections"))
+                            ? txt(h, "Lumen 硬件 (档位 " + tier + ")", "Lumen HWRT (Tier " + tier + ")")
+                            : txt(h, "Lumen 软件 (档位 " + tier + ")", "Lumen SWRT (Tier " + tier + ")");
+                }));
+
+        list.add(cycle("lumen_refl_tracing", Category.LIGHTING, g1Zh, g1En,
+                "Lumen 反射追踪方式", "Lumen Reflection Tracing",
+                "在硬件光追模式下，可单独决定 Lumen 反射走硬件光线追踪还是软件屏幕追踪（均衡档默认采用硬件 GI + 软件反射混合模式以提升帧率）。",
+                "Chooses hardware ray tracing or software tracing independently for Lumen reflections (Balanced uses HW GI + SW reflections by default).",
+                "lumen reflection hardware software tracing 反射 硬件 软件 追踪",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.REFLECTION_HARDWARE_TRACING), Setting.REFLECTION_HARDWARE_TRACING.effectiveKey,
+                List.of(FOLLOW, 1, 0),
+                () -> h.graphics().get(Setting.REFLECTION_HARDWARE_TRACING),
+                v -> h.saveGraphics(Map.of(Setting.REFLECTION_HARDWARE_TRACING, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 1 -> txt(h, "硬件光追反射", "Hardware RT");
+                    default -> txt(h, "软件追踪反射", "Software Tracing");
+                },
+                () -> h.graphics().isOverridden(Setting.REFLECTION_HARDWARE_TRACING),
+                () -> h.saveGraphics(Map.of(Setting.REFLECTION_HARDWARE_TRACING, FOLLOW)),
+                () -> {
+                    if (isRasterPath(h)) return txt(h, "当前为光栅化模式（使用 SSR）", "Raster mode active (using SSR)");
+                    if (!isLumenReflectionsActive(h)) return txt(h, "需先开启 Lumen 反射", "Requires Lumen reflections enabled");
+                    if (isSoftwareLumenPath(h)) return txt(h, "当前渲染模式已固定为软件追踪", "Fixed to Software tracing in Software Lumen mode");
+                    return null;
+                },
+                () -> {
+                    String raw = h.effective().get("r.Lumen.Reflections.HardwareRayTracing");
+                    if (raw == null) return null;
+                    return "0".equals(raw) ? txt(h, "软件追踪", "Software Tracing") : txt(h, "硬件光追", "Hardware RT");
+                }));
 
         list.add(cycle("translucency_refl", Category.LIGHTING, g1Zh, g1En,
                 "半透明前层反射", "Translucency Reflections",
@@ -716,62 +1053,200 @@ final class VoxGlintOptionCatalog {
                 v -> v == FOLLOW ? follow(h) : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.TRANSLUCENCY_REFLECTIONS),
                 () -> h.saveGraphics(Map.of(Setting.TRANSLUCENCY_REFLECTIONS, FOLLOW)),
-                () -> !isHardwareReflectionsActive(h) ? txt(h, "需开启 Lumen 硬件反射", "Requires Lumen hardware reflections") : null,
+                () -> !isLumenReflectionsActive(h) ? txt(h, "需开启 Lumen 反射", "Requires Lumen reflections") : null,
                 () -> reportRawOnOff(h, "TranslucencyReflections")));
 
-        String g2Zh = "太阳与月亮阴影", g2En = "Sun & Moon Shadows";
+        String g2Zh = "太阳与月亮阴影（CSM / VSM / 光追）", g2En = "Sun & Moon Shadows (CSM / VSM / RT)";
+        list.add(cycle("shadow_backend", Category.LIGHTING, g2Zh, g2En,
+                "阴影贴图方案 (CSM / VSM)", "Shadow Map Backend (CSM / VSM)",
+                "实时切换传统级联阴影贴图 (CSM) 与 UE5 虚拟阴影贴图 (VSM)。性能/均衡/高默认使用 CSM；极高默认 VSM 调优缓存；电影级默认 VSM 原生完整版（不截断局部灯阴影距离）。",
+                "Switches live between Cascaded Shadow Maps (Performance/Balanced/High), Tuned VSM (Ultra), and Native VSM (Cinematic, uncapped local shadow range).",
+                "csm vsm virtual cascade shadow map backend 阴影 级联 虚拟阴影 方案 切换",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_SHADOWS), Setting.HIGH_VISUAL_SHADOWS.effectiveKey,
+                List.of(FOLLOW, 0, 1, 2),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_SHADOWS),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_SHADOWS, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 0 -> txt(h, "CSM（级联阴影贴图）", "CSM (Cascaded)");
+                    case 1 -> txt(h, "VSM · 调优缓存", "VSM (Tuned Cache)");
+                    default -> txt(h, "VSM · 原生完整", "VSM (Native)");
+                },
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_SHADOWS),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_SHADOWS, FOLLOW)),
+                () -> null,
+                () -> {
+                    String vsm = h.effective().get("r.Shadow.Virtual.Enable");
+                    if (vsm == null) return null;
+                    if ("0".equals(vsm)) return "CSM";
+                    return "1".equals(h.effective().get("mcue.HighVisual.RigidTerrainShadowCache"))
+                            ? txt(h, "VSM（调优缓存）", "VSM (Tuned)")
+                            : txt(h, "VSM（原生）", "VSM (Native)");
+                }));
+
+        list.add(cycle("dir_shadow_method", Category.LIGHTING, g2Zh, g2En,
+                "日月硬件光追阴影", "Sun & Moon Ray-Traced Shadows",
+                "关闭时太阳/月亮使用上方选择的 CSM 或 VSM 阴影贴图；开启后改用硬件光线追踪计算方向光锐利阴影（开销较高）。",
+                "Uses the CSM/VSM backend above when off, or DX12 hardware ray-traced directional shadows when on.",
+                "vsm csm raytraced shadow sun moon 虚拟阴影 光追阴影 方向光",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.DIRECTIONAL_SHADOWS), Setting.DIRECTIONAL_SHADOWS.effectiveKey,
+                List.of(FOLLOW, 0, 1),
+                () -> h.graphics().get(Setting.DIRECTIONAL_SHADOWS),
+                v -> h.saveGraphics(Map.of(Setting.DIRECTIONAL_SHADOWS, v)),
+                v -> v == FOLLOW ? follow(h) : v == 1 ? txt(h, "硬件光追阴影", "Ray-Traced Shadows") : txt(h, "阴影贴图 (CSM/VSM)", "Shadow Maps (CSM/VSM)"),
+                () -> h.graphics().isOverridden(Setting.DIRECTIONAL_SHADOWS),
+                () -> h.saveGraphics(Map.of(Setting.DIRECTIONAL_SHADOWS, FOLLOW)),
+                () -> !isHardwareRtActive(h) ? txt(h, "需开启硬件光线追踪", "Requires Hardware Ray Tracing") : null,
+                () -> {
+                    String raw = h.effective().get("DirectionalRayShadows");
+                    if (raw == null) return null;
+                    return "1".equals(raw) ? txt(h, "硬件光追阴影", "Ray-Traced") : txt(h, "阴影贴图", "Shadow Maps");
+                }));
+
         list.add(cycle("shadow_quality", Category.LIGHTING, g2Zh, g2En,
                 "阴影质量", "Shadow Quality",
-                "控制太阳和月亮阴影的清晰度、柔和过渡和可见距离。",
-                "Controls sun and moon shadow sharpness, softness, and range.",
-                "shadow vsm sun moon 阴影 影子 清晰度",
+                "控制 UE 阴影扩展性档位（sg.ShadowQuality），影响阴影过滤精度、VSM 物理页池与远景质量。电影级对应 UE @Cine（8192 页池与全分 MegaLights）。",
+                "Controls UE sg.ShadowQuality scalability tier (1-4). Cinematic unlocks UE @Cine (8192 VSM pages and full-res MegaLights).",
+                "shadow vsm csm sun moon cinematic 阴影 影子 清晰度 电影级",
                 Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.SHADOW_QUALITY), Setting.SHADOW_QUALITY.effectiveKey,
-                List.of(FOLLOW, 1, 2, 3),
+                List.of(FOLLOW, 1, 2, 3, 4),
                 () -> h.graphics().get(Setting.SHADOW_QUALITY),
                 v -> h.saveGraphics(Map.of(Setting.SHADOW_QUALITY, v)),
                 v -> switch (v) {
                     case FOLLOW -> follow(h);
                     case 1 -> txt(h, "低", "Low");
                     case 2 -> txt(h, "中", "Medium");
-                    default -> txt(h, "高", "High");
+                    case 3 -> txt(h, "高", "High");
+                    default -> txt(h, "电影级", "Cinematic");
                 },
                 () -> h.graphics().isOverridden(Setting.SHADOW_QUALITY),
                 () -> h.saveGraphics(Map.of(Setting.SHADOW_QUALITY, FOLLOW)),
                 () -> null,
                 () -> h.effective().get("sg.ShadowQuality")));
 
-        list.add(cycle("dir_shadow_method", Category.LIGHTING, g2Zh, g2En,
-                "日月阴影算法", "Sun & Moon Shadow Method",
-                "虚拟阴影贴图 (VSM) 综合性价比最高；硬件光追阴影边缘极其精准无漏光，但 GPU 开销更大。",
-                "Virtual Shadow Maps (VSM) offer best balance. Hardware ray-traced shadows are crispest at higher GPU cost.",
-                "vsm raytraced shadow sun moon 虚拟阴影 光追阴影",
-                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
-                Set.of(Setting.DIRECTIONAL_SHADOWS), Setting.DIRECTIONAL_SHADOWS.effectiveKey,
-                List.of(FOLLOW, 0, 1),
-                () -> h.graphics().get(Setting.DIRECTIONAL_SHADOWS),
-                v -> h.saveGraphics(Map.of(Setting.DIRECTIONAL_SHADOWS, v)),
-                v -> v == FOLLOW ? follow(h) : v == 1 ? txt(h, "硬件光追阴影", "Ray-Traced Shadows") : txt(h, "虚拟阴影 (VSM)", "Virtual Shadow Maps"),
-                () -> h.graphics().isOverridden(Setting.DIRECTIONAL_SHADOWS),
-                () -> h.saveGraphics(Map.of(Setting.DIRECTIONAL_SHADOWS, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "需开启硬件光追", "Requires Hardware Ray Tracing") : null,
+        list.add(slider("csm_distance", Category.LIGHTING, g2Zh, g2En,
+                "CSM 阴影距离", "CSM Shadow Distance",
+                "控制级联阴影贴图 (CSM) 覆盖的最远距离（48–160 格；性能 64 / 均衡 80 / 高 96）。距离越小近景阴影像素密度越高、边缘越锐利。",
+                "Maximum distance covered by Cascaded Shadow Maps (48-160 blocks; 64/80/96 across Performance/Balanced/High).",
+                "csm distance range blocks shadow 级联 阴影 距离",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, false,
+                Set.of(Setting.HIGH_VISUAL_CSM_DISTANCE), Setting.HIGH_VISUAL_CSM_DISTANCE.effectiveKey,
+                48, 160, 8,
+                () -> h.graphics().getOrDefault(Setting.HIGH_VISUAL_CSM_DISTANCE, effectiveInt(h, "HighVisualCsmDistanceBlocks", 96)),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_CSM_DISTANCE, v)),
+                v -> h.graphics().isOverridden(Setting.HIGH_VISUAL_CSM_DISTANCE)
+                        ? v + (h.chinese() ? " 格" : " blocks") : follow(h),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_CSM_DISTANCE),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_CSM_DISTANCE, FOLLOW)),
+                () -> !isCsmActive(h) ? txt(h, "当前使用 VSM，切至 CSM 后生效", "Requires CSM shadow backend") : null,
                 () -> {
-                    String raw = h.effective().get("DirectionalRayShadows");
+                    String raw = h.effective().get("HighVisualCsmDistanceBlocks");
+                    if (raw == null || "0".equals(raw)) return null;
+                    return raw + (h.chinese() ? " 格" : " blocks");
+                }));
+
+        list.add(cycle("csm_cascades", Category.LIGHTING, g2Zh, g2En,
+                "CSM 级联数量", "CSM Cascade Count",
+                "控制太阳/月亮 CSM 阴影分层的级联数（3 或 4）。性能/均衡默认 3 级，高及以上默认 4 级。",
+                "Number of directional CSM shadow cascades (3 or 4).",
+                "csm cascades count shadow 级联 数量 阴影",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_CSM_CASCADES), Setting.HIGH_VISUAL_CSM_CASCADES.effectiveKey,
+                List.of(FOLLOW, 3, 4),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_CSM_CASCADES),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_CSM_CASCADES, v)),
+                v -> v == FOLLOW ? follow(h) : v + (h.chinese() ? " 级" : " cascades"),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_CSM_CASCADES),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_CSM_CASCADES, FOLLOW)),
+                () -> !isCsmActive(h) ? txt(h, "当前使用 VSM，切至 CSM 后生效", "Requires CSM shadow backend") : null,
+                () -> h.effective().get("r.Shadow.CSM.MaxCascades")));
+
+        list.add(cycle("csm_resolution", Category.LIGHTING, g2Zh, g2En,
+                "CSM 贴图分辨率", "CSM Shadow Resolution",
+                "每级 CSM 阴影贴图的单边分辨率（1024 / 1536 / 2048）。性能/均衡默认 1024，高默认 1536，调高可明显减少阴影边缘锯齿。",
+                "Per-cascade shadow map resolution for CSM (1024 / 1536 / 2048).",
+                "csm resolution texel shadow 级联 阴影 分辨率 锯齿",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_CSM_RESOLUTION), Setting.HIGH_VISUAL_CSM_RESOLUTION.effectiveKey,
+                List.of(FOLLOW, 1024, 1536, 2048),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_CSM_RESOLUTION),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_CSM_RESOLUTION, v)),
+                v -> v == FOLLOW ? follow(h) : v + "×" + v,
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_CSM_RESOLUTION),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_CSM_RESOLUTION, FOLLOW)),
+                () -> !isCsmActive(h) ? txt(h, "当前使用 VSM，切至 CSM 后生效", "Requires CSM shadow backend") : null,
+                () -> {
+                    String raw = h.effective().get("r.Shadow.MaxCSMResolution");
+                    return raw == null ? null : raw + "×" + raw;
+                }));
+
+        list.add(cycle("csm_page_cull", Category.LIGHTING, g2Zh, g2En,
+                "CSM 地形分页裁剪", "CSM Terrain Page Culling",
+                "在 CSM 阴影通道中剔除视锥外地形分页以降低阴影绘制调用（默认开启）。",
+                "Culls off-frustum terrain pages during CSM shadow passes to reduce draw cost (on by default).",
+                "csm cull pages terrain shadow 级联 裁剪 阴影 优化",
+                Impact.LOW, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_SHADOW_PAGE_CULL), Setting.HIGH_VISUAL_SHADOW_PAGE_CULL.effectiveKey,
+                List.of(FOLLOW, 1, 0),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_SHADOW_PAGE_CULL),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_SHADOW_PAGE_CULL, v)),
+                v -> v == FOLLOW ? txt(h, "默认（开）", "Default (On)") : onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_SHADOW_PAGE_CULL),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_SHADOW_PAGE_CULL, FOLLOW)),
+                () -> !isCsmActive(h) ? txt(h, "当前使用 VSM，切至 CSM 后生效", "Requires CSM shadow backend") : null,
+                () -> reportRawOnOff(h, "mcue.Shadows.CsmCullTerrainPages")));
+
+        list.add(slider("vsm_shadow_rays", Category.LIGHTING, g2Zh, g2En,
+                "VSM 方向光采样射线 (SMRT)", "VSM Directional Shadow Rays (SMRT)",
+                "使用虚拟阴影贴图 (VSM) 时每像素追踪的软阴影射线数（1–16；极高默认 8，电影级默认 16）。提高可减少软阴影半影噪点。",
+                "SMRT rays per pixel for sun/moon Virtual Shadow Maps (1-16; Ultra 8, Cinematic 16).",
+                "smrt shadow rays vsm noise 射线 阴影采样 虚拟阴影",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, false,
+                Set.of(Setting.SHADOW_RAYS), Setting.SHADOW_RAYS.effectiveKey,
+                1, 16, 1,
+                () -> h.graphics().getOrDefault(Setting.SHADOW_RAYS, effectiveInt(h, "r.Shadow.Virtual.SMRT.RayCountDirectional", 8)),
+                v -> h.saveGraphics(Map.of(Setting.SHADOW_RAYS, v)),
+                v -> h.graphics().isOverridden(Setting.SHADOW_RAYS) ? Integer.toString(v) : follow(h),
+                () -> h.graphics().isOverridden(Setting.SHADOW_RAYS),
+                () -> h.saveGraphics(Map.of(Setting.SHADOW_RAYS, FOLLOW)),
+                () -> !isVsmActive(h) ? txt(h, "当前使用 CSM，切至 VSM 后生效", "Requires VSM shadow backend") : null,
+                () -> h.effective().get("r.Shadow.Virtual.SMRT.RayCountDirectional")));
+
+        list.add(slider("local_shadow_range", Category.LIGHTING, g2Zh, g2En,
+                "局部光源阴影距离", "Local Light Shadow Range",
+                "限制火把、灯笼等方块局部光源投射阴影的最大距离（8–80 格；性能 12 / 均衡 16 / 高 24 / 极高 48）。VSM 原生模式（电影级）不截断距离。",
+                "Maximum distance in blocks for point/block lights to cast shadows (8-80; 12/16/24/48 across tiers). Uncapped in Native VSM (Cinematic).",
+                "local point light shadow range distance 局部 光源 阴影 距离",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, false,
+                Set.of(Setting.HIGH_VISUAL_LOCAL_SHADOW_RANGE), Setting.HIGH_VISUAL_LOCAL_SHADOW_RANGE.effectiveKey,
+                8, 80, 4,
+                () -> h.graphics().getOrDefault(Setting.HIGH_VISUAL_LOCAL_SHADOW_RANGE, Math.max(8, effectiveInt(h, "HighVisualLocalShadowRange", 24))),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_LOCAL_SHADOW_RANGE, v)),
+                v -> h.graphics().isOverridden(Setting.HIGH_VISUAL_LOCAL_SHADOW_RANGE)
+                        ? v + (h.chinese() ? " 格" : " blocks") : follow(h),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_LOCAL_SHADOW_RANGE),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_LOCAL_SHADOW_RANGE, FOLLOW)),
+                () -> isNativeVsmActive(h) ? txt(h, "VSM 原生模式下不限制局部光源阴影距离", "Uncapped in Native VSM mode") : null,
+                () -> {
+                    String raw = h.effective().get("HighVisualLocalShadowRange");
                     if (raw == null) return null;
-                    return "1".equals(raw) ? txt(h, "硬件光追阴影", "Ray-Traced") : "VSM";
+                    return "0".equals(raw) ? txt(h, "无限制", "Uncapped") : raw + (h.chinese() ? " 格" : " blocks");
                 }));
 
         list.add(cycle("contact_shadows", Category.LIGHTING, g2Zh, g2En,
                 "近景接触阴影", "Contact Shadows",
-                "为草丛、台阶、栅栏与细小方块边缘补足近距离屏幕空间阴影，显著增强地面立体层次。",
-                "Adds crisp screen-space micro-shadows for grass, steps, fences, and small block details.",
+                "为草丛、台阶、栅栏与细小方块边缘补足近距离屏幕空间阴影，显著增强地面立体层次（性能档默认关闭，其余档位开启）。",
+                "Adds crisp screen-space micro-shadows for grass, steps, fences, and small block details (off on Performance, on for Balanced and above).",
                 "contact shadow micro detail 接触阴影 细节 立体",
                 Impact.LOW, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.CONTACT_SHADOWS), Setting.CONTACT_SHADOWS.effectiveKey,
                 List.of(FOLLOW, 1, 0),
                 () -> h.graphics().get(Setting.CONTACT_SHADOWS),
                 v -> h.saveGraphics(Map.of(Setting.CONTACT_SHADOWS, v)),
-                v -> v == FOLLOW ? txt(h, "默认（开）", "Default (On)") : onOff(h, v),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.CONTACT_SHADOWS),
                 () -> h.saveGraphics(Map.of(Setting.CONTACT_SHADOWS, FOLLOW)),
                 () -> null,
@@ -783,9 +1258,9 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("sun_shadow_smooth", Category.LIGHTING, g2Zh, g2En,
                 "日影移动平滑度", "Sun Shadow Movement",
-                "节能步进会缓存地形阴影以提升帧率；完全连续则每帧实时更新日影角度，日出日落丝滑无跳格。",
-                "Stepped caches VSM pages for speed; Continuous moves sun shadows smoothly every frame.",
-                "sun angle step smooth vsm cache 日影 平滑 跳动",
+                "节能步进会量化太阳角度以缓存阴影页并减少抖动；完全连续则每帧实时更新日影角度，日出日落丝滑无跳格。",
+                "Stepped quantizes sun angle to stabilize/cache shadows; Continuous moves sun shadows smoothly every frame.",
+                "sun angle step smooth vsm csm cache 日影 平滑 跳动",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.SUN_SHADOW_SMOOTH), Setting.SUN_SHADOW_SMOOTH.effectiveKey,
                 List.of(FOLLOW, 0, 1),
@@ -799,6 +1274,237 @@ final class VoxGlintOptionCatalog {
                     String raw = h.effective().get("SunShadowSmooth");
                     return raw == null ? null : ("1".equals(raw) ? txt(h, "完全连续", "Continuous") : txt(h, "节能步进", "Cached Step"));
                 }));
+
+        String gLumenZh = "Lumen 与反射详细配置", gLumenEn = "Lumen & Reflection Details";
+        list.add(cycle("lumen_probe_downsample", Category.LIGHTING, gLumenZh, gLumenEn,
+                "ScreenProbe 降采样因子", "ScreenProbe Downsample Factor",
+                "控制 Lumen 屏幕探针间距（均衡 48 / 高 32 / 极高 16 / 电影级 8）。越小探针越密集、小缝隙间接光越准，但 GPU 负载急剧上升。",
+                "Controls Lumen screen probe spacing (Balanced 48, High 32, Ultra 16, Cinematic 8). Lower values improve fine indirect lighting detail at higher GPU cost.",
+                "lumen screen probe gather downsample gi 探针 降采样 间接光",
+                Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_PROBE_DOWNSAMPLE), Setting.HIGH_VISUAL_PROBE_DOWNSAMPLE.effectiveKey,
+                List.of(FOLLOW, 8, 16, 24, 32, 48, 64),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_PROBE_DOWNSAMPLE),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_PROBE_DOWNSAMPLE, v)),
+                v -> v == FOLLOW ? follow(h) : v + " px",
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_PROBE_DOWNSAMPLE),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_PROBE_DOWNSAMPLE, FOLLOW)),
+                () -> !isLumenGiActive(h) ? txt(h, "需开启 Lumen 全局光照", "Requires Lumen GI enabled") : null,
+                () -> h.effective().get("r.Lumen.ScreenProbeGather.DownsampleFactor")));
+
+        list.add(cycle("lumen_probe_integrate_downsample", Category.LIGHTING, gLumenZh, gLumenEn,
+                "ScreenProbe 积分降采样", "ScreenProbe Integrate Downsample",
+                "控制 Lumen 探针积分与近场 AO 的分辨率倍率（1=全分辨率，极高/电影级默认；2=半分辨率，均衡/高默认）。",
+                "Integration and short-range AO resolution divisor for ScreenProbeGather (1=full-res on Ultra/Cinematic, 2=half-res on Balanced/High).",
+                "lumen screen probe integrate ao downsample 积分 降采样",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_PROBE_INTEGRATE_DOWNSAMPLE), Setting.HIGH_VISUAL_PROBE_INTEGRATE_DOWNSAMPLE.effectiveKey,
+                List.of(FOLLOW, 1, 2),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_PROBE_INTEGRATE_DOWNSAMPLE),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_PROBE_INTEGRATE_DOWNSAMPLE, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 1 -> txt(h, "1×（全分辨率）", "1x (Full-Res)");
+                    default -> txt(h, "2×（半分辨率）", "2x (Half-Res)");
+                },
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_PROBE_INTEGRATE_DOWNSAMPLE),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_PROBE_INTEGRATE_DOWNSAMPLE, FOLLOW)),
+                () -> !isLumenGiActive(h) ? txt(h, "需开启 Lumen 全局光照", "Requires Lumen GI enabled") : null,
+                () -> h.effective().get("r.Lumen.ScreenProbeGather.IntegrateDownsampleFactor")));
+
+        list.add(cycle("lumen_probe_trace_res", Category.LIGHTING, gLumenZh, gLumenEn,
+                "ScreenProbe 追踪分辨率", "ScreenProbe Tracing Resolution",
+                "每个屏幕探针的八面体方向追踪分辨率（均衡 4×4 / 高与极高 8×8 / 电影级 16×16）。",
+                "Octahedron tracing resolution per screen probe (Balanced 4x4, High/Ultra 8x8, Cinematic 16x16).",
+                "lumen probe tracing octahedron resolution 八面体 追踪 分辨率",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_PROBE_TRACE_RESOLUTION), Setting.HIGH_VISUAL_PROBE_TRACE_RESOLUTION.effectiveKey,
+                List.of(FOLLOW, 4, 8, 16),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_PROBE_TRACE_RESOLUTION),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_PROBE_TRACE_RESOLUTION, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 4 -> txt(h, "4×4（高速）", "4x4 (Fast)");
+                    case 8 -> txt(h, "8×8（精细）", "8x8 (Detailed)");
+                    default -> txt(h, "16×16（电影级）", "16x16 (Cinematic)");
+                },
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_PROBE_TRACE_RESOLUTION),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_PROBE_TRACE_RESOLUTION, FOLLOW)),
+                () -> !isLumenGiActive(h) ? txt(h, "需开启 Lumen 全局光照", "Requires Lumen GI enabled") : null,
+                () -> h.effective().get("r.Lumen.ScreenProbeGather.TracingOctahedronResolution")));
+
+        list.add(slider("lumen_radiance_budget", Category.LIGHTING, gLumenZh, gLumenEn,
+                "Radiance Cache 探针预算", "Radiance Cache Probe Budget",
+                "每帧更新世界空间辐射度缓存 (Radiance Cache) 的探针追踪预算（16–350；均衡 32 / 高 56 / 极高 150 / 电影级 350）。",
+                "Per-frame world-space Radiance Cache probe trace budget (16-350; Balanced 32, High 56, Ultra 150, Cinematic 350).",
+                "lumen radiance cache budget probes 辐射度 缓存 探针 预算",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, false,
+                Set.of(Setting.HIGH_VISUAL_RADIANCE_BUDGET), Setting.HIGH_VISUAL_RADIANCE_BUDGET.effectiveKey,
+                16, 350, 8,
+                () -> h.graphics().getOrDefault(Setting.HIGH_VISUAL_RADIANCE_BUDGET, effectiveInt(h, "r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget", 56)),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_RADIANCE_BUDGET, v)),
+                v -> h.graphics().isOverridden(Setting.HIGH_VISUAL_RADIANCE_BUDGET)
+                        ? Integer.toString(v) : follow(h),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_RADIANCE_BUDGET),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_RADIANCE_BUDGET, FOLLOW)),
+                () -> !isLumenGiActive(h) ? txt(h, "需开启 Lumen 全局光照", "Requires Lumen GI enabled") : null,
+                () -> h.effective().get("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget")));
+
+        list.add(cycle("lumen_radiance_probe_res", Category.LIGHTING, gLumenZh, gLumenEn,
+                "Radiance Cache 探针分辨率", "Radiance Cache Probe Resolution",
+                "每个 Radiance Cache 探针的纹理分辨率（均衡/高默认 16×16，极高/电影级默认 32×32）。",
+                "Resolution of each Radiance Cache probe (16x16 on Balanced/High, 32x32 on Ultra/Cinematic).",
+                "lumen radiance cache probe resolution 辐射度 探针 分辨率",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_RADIANCE_PROBE_RESOLUTION), Setting.HIGH_VISUAL_RADIANCE_PROBE_RESOLUTION.effectiveKey,
+                List.of(FOLLOW, 16, 32),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_RADIANCE_PROBE_RESOLUTION),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_RADIANCE_PROBE_RESOLUTION, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 16 -> "16×16";
+                    default -> "32×32";
+                },
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_RADIANCE_PROBE_RESOLUTION),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_RADIANCE_PROBE_RESOLUTION, FOLLOW)),
+                () -> !isLumenGiActive(h) ? txt(h, "需开启 Lumen 全局光照", "Requires Lumen GI enabled") : null,
+                () -> h.effective().get("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution")));
+
+        list.add(cycle("lumen_refl_downsample", Category.LIGHTING, gLumenZh, gLumenEn,
+                "Lumen 反射降采样", "Lumen Reflection Downsample",
+                "直接控制 Lumen 反射的分辨率倍率（极高/电影级默认 1× 全分辨率，均衡/高默认 2× 半分辨率）。",
+                "Direct resolution divisor for Lumen reflections (1x full-res on Ultra/Cinematic, 2x half-res on Balanced/High).",
+                "lumen reflection downsample half full res 反射 降采样 全分辨率 半分辨率",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_REFLECTION_DOWNSAMPLE), Setting.HIGH_VISUAL_REFLECTION_DOWNSAMPLE.effectiveKey,
+                List.of(FOLLOW, 1, 2),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_REFLECTION_DOWNSAMPLE),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_REFLECTION_DOWNSAMPLE, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 1 -> txt(h, "1×（全分辨率）", "1x (Full-Res)");
+                    default -> txt(h, "2×（半分辨率）", "2x (Half-Res)");
+                },
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_REFLECTION_DOWNSAMPLE),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_REFLECTION_DOWNSAMPLE, FOLLOW)),
+                () -> !isLumenReflectionsActive(h) ? txt(h, "需开启 Lumen 反射", "Requires Lumen reflections") : null,
+                () -> h.effective().get("r.Lumen.Reflections.DownsampleFactor")));
+
+        list.add(cycle("lumen_refl_hit_fallback", Category.LIGHTING, gLumenZh, gLumenEn,
+                "硬件反射命中点着色回退", "Reflection Hit Lighting Fallback",
+                "当硬件光追反射射线命中无 Surface Cache 缓存的表面时，直接评估完整材质光照（高及以上默认开启）。",
+                "Evaluates material hit lighting when hardware reflection rays miss cached surface lighting (on for High and above).",
+                "lumen reflection hit lighting fallback 反射 命中点 回退 着色",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_REFLECTION_HIT_FALLBACK), Setting.HIGH_VISUAL_REFLECTION_HIT_FALLBACK.effectiveKey,
+                List.of(FOLLOW, 1, 0),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_REFLECTION_HIT_FALLBACK),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_REFLECTION_HIT_FALLBACK, v)),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_REFLECTION_HIT_FALLBACK),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_REFLECTION_HIT_FALLBACK, FOLLOW)),
+                () -> !isHardwareReflectionsActive(h) ? txt(h, "需开启 Lumen 硬件光追反射", "Requires Lumen hardware reflections") : null,
+                () -> reportRawOnOff(h, "r.Lumen.Reflections.HardwareRayTracing.HitLighting")));
+
+        list.add(slider("exp_refl_bounces", Category.LIGHTING, gLumenZh, gLumenEn,
+                "硬件反射最大反弹次数", "Reflection Max Bounces",
+                "Lumen 硬件命中点反射的递归反弹上限（1–8；高 1 / 极高 2 / 电影级 4）。",
+                "Max bounces for Lumen hardware reflections (1-8; High 1, Ultra 2, Cinematic 4).",
+                "reflection bounces lumen rt 反射 反弹",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, false,
+                Set.of(Setting.REFLECTION_BOUNCES), Setting.REFLECTION_BOUNCES.effectiveKey,
+                1, 8, 1,
+                () -> h.graphics().getOrDefault(Setting.REFLECTION_BOUNCES, effectiveInt(h, "r.Lumen.Reflections.MaxBounces", 1)),
+                v -> h.saveGraphics(Map.of(Setting.REFLECTION_BOUNCES, v)),
+                v -> h.graphics().isOverridden(Setting.REFLECTION_BOUNCES) ? Integer.toString(v) : follow(h),
+                () -> h.graphics().isOverridden(Setting.REFLECTION_BOUNCES),
+                () -> h.saveGraphics(Map.of(Setting.REFLECTION_BOUNCES, FOLLOW)),
+                () -> !isHardwareReflectionsActive(h) ? txt(h, "需开启 Lumen 硬件光追反射", "Requires Lumen hardware reflections") : null,
+                () -> h.effective().get("r.Lumen.Reflections.MaxBounces")));
+
+        list.add(slider("exp_refl_roughness", Category.LIGHTING, gLumenZh, gLumenEn,
+                "反射粗糙度追踪上限", "Reflection Max Roughness",
+                "仅粗糙度低于此阈值的表面才会发射 Lumen 反射射线（0%–100%；均衡 20% / 高 30% / 极高 45% / 电影级 75%）。",
+                "Traces Lumen reflection rays on surfaces up to this roughness threshold (Balanced 20%, High 30%, Ultra 45%, Cinematic 75%).",
+                "roughness trace lumen reflection 粗糙度 反射",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, false,
+                Set.of(Setting.REFLECTION_ROUGHNESS), Setting.REFLECTION_ROUGHNESS.effectiveKey,
+                0, 100, 5,
+                () -> h.graphics().getOrDefault(Setting.REFLECTION_ROUGHNESS, 30),
+                v -> h.saveGraphics(Map.of(Setting.REFLECTION_ROUGHNESS, v)),
+                v -> h.graphics().isOverridden(Setting.REFLECTION_ROUGHNESS) ? v + "%" : follow(h),
+                () -> h.graphics().isOverridden(Setting.REFLECTION_ROUGHNESS),
+                () -> h.saveGraphics(Map.of(Setting.REFLECTION_ROUGHNESS, FOLLOW)),
+                () -> !isLumenReflectionsActive(h) ? txt(h, "需开启 Lumen 反射", "Requires Lumen reflections") : null,
+                () -> reportPercentFloat(h, "r.Lumen.Reflections.MaxRoughnessToTrace")));
+
+        list.add(cycle("exp_refl_screen_traces", Category.LIGHTING, gLumenZh, gLumenEn,
+                "反射屏幕空间追踪", "Reflection Screen Traces",
+                "允许 Lumen 反射优先采样屏幕中已有颜色以提速并保留清晰的体积云倒影；关闭后完全由光线追踪与天光贴图计算。",
+                "Lets Lumen reflections start with on-screen traces for speed and crisp cloud reflections before falling back to ray tracing.",
+                "screen traces lumen reflection 屏幕追踪",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.REFLECTION_SCREEN_TRACES), Setting.REFLECTION_SCREEN_TRACES.effectiveKey,
+                List.of(FOLLOW, 1, 0),
+                () -> h.graphics().get(Setting.REFLECTION_SCREEN_TRACES),
+                v -> h.saveGraphics(Map.of(Setting.REFLECTION_SCREEN_TRACES, v)),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.REFLECTION_SCREEN_TRACES),
+                () -> h.saveGraphics(Map.of(Setting.REFLECTION_SCREEN_TRACES, FOLLOW)),
+                () -> !isLumenReflectionsActive(h) ? txt(h, "需开启 Lumen 反射", "Requires Lumen reflections") : null,
+                () -> reportRawOnOff(h, "r.Lumen.Reflections.ScreenTraces")));
+
+        list.add(cycle("lumen_refl_async", Category.LIGHTING, gLumenZh, gLumenEn,
+                "Lumen 反射异步计算", "Lumen Reflections Async Compute",
+                "在独立异步计算队列上运行 Lumen 反射（默认关闭；部分显卡开启可改善并行效率，但可能增加峰值显存带宽竞争）。",
+                "Runs Lumen reflections on the async compute queue (off by default).",
+                "lumen reflection async compute 异步 计算 反射",
+                Impact.LOW, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_REFLECTION_ASYNC), Setting.HIGH_VISUAL_REFLECTION_ASYNC.effectiveKey,
+                List.of(FOLLOW, 0, 1),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_REFLECTION_ASYNC),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_REFLECTION_ASYNC, v)),
+                v -> v == FOLLOW ? txt(h, "默认（关）", "Default (Off)") : onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_REFLECTION_ASYNC),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_REFLECTION_ASYNC, FOLLOW)),
+                () -> !isLumenReflectionsActive(h) ? txt(h, "需开启 Lumen 反射", "Requires Lumen reflections") : null,
+                () -> reportRawOnOff(h, "r.Lumen.Reflections.AsyncCompute")));
+
+        list.add(cycle("water_refl_downsample", Category.LIGHTING, gLumenZh, gLumenEn,
+                "水面单层反射降采样", "Single-Layer Water Reflection Downsample",
+                "控制单层水体反射通道的分辨率倍率（高及以上默认 1× 全分辨率；性能/均衡默认 2× 半分辨率）。",
+                "Resolution divisor for single-layer water reflections (1x on High+, 2x on Performance/Balanced).",
+                "water single layer reflection downsample 水面 反射 降采样",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_WATER_REFLECTION_DOWNSAMPLE), Setting.HIGH_VISUAL_WATER_REFLECTION_DOWNSAMPLE.effectiveKey,
+                List.of(FOLLOW, 1, 2),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_WATER_REFLECTION_DOWNSAMPLE),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_WATER_REFLECTION_DOWNSAMPLE, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 1 -> txt(h, "1×（全分辨率）", "1x (Full-Res)");
+                    default -> txt(h, "2×（半分辨率）", "2x (Half-Res)");
+                },
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_WATER_REFLECTION_DOWNSAMPLE),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_WATER_REFLECTION_DOWNSAMPLE, FOLLOW)),
+                () -> null,
+                () -> h.effective().get("r.Water.SingleLayer.Reflection.DownsampleFactor")));
+
+        list.add(cycle("water_refl_checkerboard", Category.LIGHTING, gLumenZh, gLumenEn,
+                "水面反射棋盘格降采样", "Water Reflection Checkerboard",
+                "启用单层水面反射棋盘格交错降采样以进一步降低水体反射开销（性能/均衡默认开启，高及以上关闭）。",
+                "Enables checkerboard downsampling for single-layer water reflections (on for Performance/Balanced, off for High+).",
+                "water reflection checkerboard downsample 水面 反射 棋盘格",
+                Impact.LOW, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.HIGH_VISUAL_WATER_REFLECTION_CHECKERBOARD), Setting.HIGH_VISUAL_WATER_REFLECTION_CHECKERBOARD.effectiveKey,
+                List.of(FOLLOW, 0, 1),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_WATER_REFLECTION_CHECKERBOARD),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_WATER_REFLECTION_CHECKERBOARD, v)),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_WATER_REFLECTION_CHECKERBOARD),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_WATER_REFLECTION_CHECKERBOARD, FOLLOW)),
+                () -> null,
+                () -> reportRawOnOff(h, "r.Water.SingleLayer.Reflection.DownsampleCheckerboard")));
 
         String g3Zh = "方块动态光源", g3En = "Block Point Lights";
         list.add(cycle("block_lights_tier", Category.LIGHTING, g3Zh, g3En,
@@ -847,8 +1553,22 @@ final class VoxGlintOptionCatalog {
                 v -> v == FOLLOW ? follow(h) : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.MEGA_LIGHTS),
                 () -> h.saveGraphics(Map.of(Setting.MEGA_LIGHTS, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "需开启硬件光追", "Requires Hardware Ray Tracing") : null,
+                () -> !isHardwareRtActive(h) ? txt(h, "需开启硬件光线追踪", "Requires Hardware Ray Tracing") : null,
                 () -> reportRawOnOff(h, "MegaLights")));
+
+        list.add(cycle("lighting_lod", Category.LIGHTING, g3Zh, g3En,
+                "方块光照距离分级", "Block Light LOD",
+                "分距离使用独立灯、聚合灯和 Minecraft 方块光补光。默认开启。",
+                "Uses individual lights, clustered lights, and Minecraft light fill at different distances. On by default.",
+                "lighting lod clustered lights distance lighting 方块光照 光照分级 远景 聚合灯",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Set.of(Setting.LIGHTING_LOD), Setting.LIGHTING_LOD.effectiveKey, List.of(0, 1),
+                () -> h.graphics().getOrDefault(Setting.LIGHTING_LOD, BridgeGraphicsSettings.DEFAULT_LIGHTING_LOD),
+                v -> h.saveGraphics(Map.of(Setting.LIGHTING_LOD, v)),
+                v -> onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.LIGHTING_LOD),
+                () -> h.saveGraphics(Map.of(Setting.LIGHTING_LOD, FOLLOW)),
+                () -> null, () -> reportRawOnOff(h, Setting.LIGHTING_LOD.effectiveKey)));
 
         list.add(slider("block_light_intensity", Category.LIGHTING, g3Zh, g3En,
                 "方块光照与自发光亮度", "Block Light & Emissive Strength",
@@ -889,10 +1609,42 @@ final class VoxGlintOptionCatalog {
     // -------------------------------------------------------------------------
     private static void addSky(List<OptionEntry> list, Host h) {
         String g1Zh = "体积云", g1En = "Volumetric Clouds";
+        list.add(externalSkyToggle(h, Setting.CLOUD_BACKEND, g1Zh, g1En,
+                "UDS 体积云", "UDS Volumetric Clouds",
+                "开启后请求使用 Ultra Dynamic Sky 的体积云。缺少兼容的本地资产时使用内置体积云。",
+                "Requests Ultra Dynamic Sky volumetric clouds. Falls back to built-in clouds if compatible local assets are unavailable.",
+                "uds ultra dynamic sky cloud backend 体积云 云渲染", Impact.HIGH));
+        list.add(cycle("cloud_render_mode", Category.SKY, g1Zh, g1En,
+                "实时云渲染档", "Real-Time Cloud Preset",
+                "实时性能使用 Mode 0（88 / 8 采样，均衡/高默认）；实时画质使用 Mode 2（112 / 11 采样，极高默认）；电影全分辨率使用 Mode 3（168 / 16 采样，电影级默认，支持半透明与高空穿云）。",
+                "Realtime_Performance uses Mode 0 (88/8, Balanced/High); Realtime_Quality uses Mode 2 (112/11, Ultra); Cinematic uses Mode 3 full-res tracing (168/16, Cinematic).",
+                "cloud realtime reconstruction mode performance quality cinematic 体积云 实时云 画质 重建 电影级",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
+                Set.of(Setting.CLOUD_RENDER_MODE), Setting.CLOUD_RENDER_MODE.effectiveKey,
+                List.of(FOLLOW, 0, 1, 2),
+                () -> h.graphics().get(Setting.CLOUD_RENDER_MODE),
+                v -> h.saveGraphics(Map.of(Setting.CLOUD_RENDER_MODE, v)),
+                v -> switch (v) {
+                    case FOLLOW -> follow(h);
+                    case 1 -> txt(h, "实时画质 (Mode 2)", "Realtime_Quality (Mode 2)");
+                    case 2 -> txt(h, "电影全分 (Mode 3)", "Cinematic Full-Res (Mode 3)");
+                    default -> txt(h, "实时性能 (Mode 0)", "Realtime_Performance (Mode 0)");
+                },
+                () -> h.graphics().isOverridden(Setting.CLOUD_RENDER_MODE),
+                () -> h.saveGraphics(Map.of(Setting.CLOUD_RENDER_MODE, FOLLOW)),
+                () -> isCloudsDisabled(h) ? txt(h, "体积云已关闭", "Volumetric clouds disabled") : null,
+                () -> {
+                    String raw = h.effective().get(Setting.CLOUD_RENDER_MODE.effectiveKey);
+                    if ("3".equals(raw)) return txt(h, "电影全分 (Mode 3)", "Cinematic (Mode 3)");
+                    if ("2".equals(raw)) return txt(h, "实时画质 (Mode 2)", "Realtime_Quality (Mode 2)");
+                    if ("0".equals(raw)) return txt(h, "实时性能 (Mode 0)", "Realtime_Performance (Mode 0)");
+                    return raw;
+                }));
+
         list.add(cycle("cloud_quality", Category.SKY, g1Zh, g1En,
-                "体积云质量", "Volumetric Cloud Quality",
-                "控制主世界实时体积云的渲染精度。关闭后改由天空穹顶绘制轻量化云层，可显著省出 GPU 性能。",
-                "Controls Overworld volumetric cloud ray-marching density. Turning off uses lightweight sky-dome clouds.",
+                "体积云采样比例", "Volumetric Cloud Sample Scale",
+                "按当前实时云渲染档的采样上限缩放光线步进次数。关闭后由天空穹顶绘制轻量云层。",
+                "Scales the ray-march sample caps of the current real-time preset. Turning it off uses lightweight sky-dome clouds.",
                 "cloud volumetric sky 体积云 云 云层 性能",
                 Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.CLOUD_SCALE), Setting.CLOUD_SCALE.effectiveKey,
@@ -920,8 +1672,8 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("cloud_layers", Category.SKY, g1Zh, g1En,
                 "云层结构", "Cloud Layer Structure",
-                "自由选择单层低空积云、双层云幕，或包含高空丝状卷云的完整三层大气云系。",
-                "Choose between single-layer cumulus, dual-layer cloud decks, or full 3-layer clouds with high-altitude cirrus.",
+                "晴天可显示低空积云与高空卷云，也可选择单层积云或启用原有的中层云幕。降雨时随游戏天气切换到多层雨云。",
+                "Choose low cumulus with high cirrus, cumulus alone, or the existing middle cloud deck. Rain uses the layered weather clouds.",
                 "cirrus cumulus mid layer cloud 卷云 积云 三层云 云层",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.CLOUD_LAYERS), Setting.CLOUD_LAYERS.effectiveKey,
@@ -932,19 +1684,22 @@ final class VoxGlintOptionCatalog {
                     case FOLLOW -> follow(h);
                     case 1 -> txt(h, "单层积云", "Single Cumulus");
                     case 2 -> txt(h, "双层（积云 + 中层云）", "Dual (Cumulus + Mid)");
-                    default -> txt(h, "完整三层（含高空卷云）", "Full 3-Layer (+ Cirrus)");
+                    default -> txt(h, "积云与卷云", "Cumulus + Cirrus");
                 },
                 () -> h.graphics().isOverridden(Setting.CLOUD_LAYERS),
                 () -> h.saveGraphics(Map.of(Setting.CLOUD_LAYERS, FOLLOW)),
                 () -> isCloudsDisabled(h) ? txt(h, "体积云已关闭", "Volumetric clouds disabled") : null,
                 () -> {
                     String raw = h.effective().get("CloudLayers");
-                    return raw == null ? null : (h.chinese() ? raw + " 层" : raw + " layers");
+                    if ("1".equals(raw)) return txt(h, "单层积云", "Single Cumulus");
+                    if ("2".equals(raw)) return txt(h, "双层（积云 + 中层云）", "Dual (Cumulus + Mid)");
+                    if ("3".equals(raw)) return txt(h, "积云与卷云", "Cumulus + Cirrus");
+                    return raw;
                 }));
 
         list.add(cycle("cloud_shadows", Category.SKY, g1Zh, g1En,
                 "云层地面阴影", "Cloud Shadows on Terrain",
-                "让天空中漂浮的云朵向大地与水面投射缓缓移动的云影，极大增强辽阔感。",
+                "让体积云向地形和水面投射阴影。",
                 "Projects moving volumetric cloud shadows onto terrain, water, and atmosphere.",
                 "cloud shadow sky 云影 阴影",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
@@ -977,31 +1732,33 @@ final class VoxGlintOptionCatalog {
         String g2Zh = "大气与雾效", g2En = "Atmosphere & Fog";
         list.add(cycle("volumetric_fog", Category.SKY, g2Zh, g2En,
                 "体积雾与丁达尔光", "Volumetric Fog & God Rays",
-                "在主世界空气中模拟阳光穿透林间与云隙的立体光柱与近景雾气。自动映射为最优体素精度。",
-                "Renders 3D sunlight shafts and atmospheric depth fog in the Overworld.",
-                "volumetric fog god rays tyndall 体积雾 丁达尔 光柱 耶稣光",
+                "在主世界空气中模拟阳光穿透林间与云隙的立体光柱与近景雾气（性能关 / 均衡 16px / 高与极高 8px / 电影级 4px）。",
+                "Renders 3D sunlight shafts and atmospheric depth fog in the Overworld (Performance off, Balanced 16px, High/Ultra 8px, Cinematic 4px).",
+                "volumetric fog god rays tyndall cinematic 体积雾 丁达尔 光柱 耶稣光 电影级",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.FOG_GRID), Setting.FOG_GRID.effectiveKey,
-                List.of(FOLLOW, 0, 24, 16, 12, 8),
+                List.of(FOLLOW, 0, 24, 16, 12, 8, 4),
                 () -> {
                     int g = h.graphics().get(Setting.FOG_GRID);
-                    if (g == FOLLOW || g == 0 || g == 24 || g == 16 || g == 12 || g == 8) return g;
-                    return g > 20 ? 24 : (g > 14 ? 16 : (g > 10 ? 12 : 8));
+                    if (g == FOLLOW || g == 0 || g == 24 || g == 16 || g == 12 || g == 8 || g == 4) return g;
+                    return g > 20 ? 24 : (g > 14 ? 16 : (g > 10 ? 12 : (g > 6 ? 8 : 4)));
                 },
                 v -> h.saveGraphics(Map.of(Setting.FOG_GRID, v)),
                 v -> switch (v) {
                     case FOLLOW -> follow(h);
                     case 0 -> off(h);
                     case 24 -> txt(h, "低（省性能）", "Low");
-                    case 16 -> txt(h, "中", "Medium");
-                    case 12 -> txt(h, "高", "High");
-                    default -> txt(h, "极高（最精细）", "Ultra");
+                    case 16 -> txt(h, "中 (16 px)", "Medium (16 px)");
+                    case 12 -> txt(h, "高 (12 px)", "High (12 px)");
+                    case 8 -> txt(h, "极高 (8 px)", "Ultra (8 px)");
+                    default -> txt(h, "电影级 (4 px)", "Cinematic (4 px)");
                 },
                 () -> h.graphics().isOverridden(Setting.FOG_GRID),
                 () -> h.saveGraphics(Map.of(Setting.FOG_GRID, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "体积雾在硬件光照模式下启用", "Volumetric fog requires hardware lighting") : null,
+                () -> isRasterPath(h) ? txt(h, "体积雾在硬件或软件 Lumen 模式下启用", "Volumetric fog requires Hardware RT or Software Lumen") : null,
                 () -> {
-                    if ("0".equals(h.effective().get("r.VolumetricFog")) || "0".equals(h.effective().get("HWRT"))) {
+                    if ("0".equals(h.effective().get("r.VolumetricFog"))
+                            || ("0".equals(h.effective().get("HWRT")) && !"1".equals(h.effective().get("LumenGi")))) {
                         return off(h);
                     }
                     String g = h.effective().get("r.VolumetricFog.GridPixelSize");
@@ -1025,6 +1782,11 @@ final class VoxGlintOptionCatalog {
                 () -> reportPercentInt(h, "FogDensity")));
 
         String g3Zh = "天气与地面响应", g3En = "Weather & Surface Response";
+        list.add(externalSkyToggle(h, Setting.WEATHER_BACKEND, g3Zh, g3En,
+                "UDW 天气效果", "UDW Weather Effects",
+                "开启后请求使用 Ultra Dynamic Weather 的天气效果。缺少本地资产或可用适配类时使用内置天气效果。",
+                "Requests Ultra Dynamic Weather effects. Falls back to built-in weather if local assets or a working adapter are unavailable.",
+                "udw ultra dynamic weather weather backend rain snow lightning 天气 雨雪 雷电", Impact.MEDIUM));
         list.add(cycle("rain_wetness", Category.SKY, g3Zh, g3En,
                 "雨后地面打湿与积水", "Rain Wetness & Puddles",
                 "控制下雨时露天地面变暗变湿与形成镜面水洼反光的效果。如果觉得雨地太光滑反光，可切为「仅表面微湿」或关闭。",
@@ -1085,6 +1847,59 @@ final class VoxGlintOptionCatalog {
                 () -> h.saveGraphics(Map.of(Setting.PRECIP_DENSITY, FOLLOW)),
                 () -> null,
                 () -> reportPercentInt(h, "PrecipDensity")));
+
+        list.add(endToggle(h, Setting.END_SKY_FLASH, BridgeGraphicsSettings.DEFAULT_END_SKY_FLASH, Impact.LOW,
+                "末地闪光", "End Flash",
+                "将 Minecraft 末地闪光渲染为短暂的黑洞爆发。默认开启，可随时关闭。",
+                "Renders Minecraft End flashes as brief black-hole bursts. On by default and can be turned off anytime.",
+                "end sky flash supernova brightness 末地 闪光 超新星 光敏"));
+        list.add(endToggle(h, Setting.END_SHELL, 0, Impact.HIGH,
+                "球壳远景", "Spherical Terrain LOD",
+                "在末地显示弯曲的远景岛屿。默认关闭。",
+                "Draws distant End islands on a curved shell. Off by default.",
+                "end shell lod terrain 末地 球壳 远景 岛屿"));
+        list.add(endToggle(h, Setting.END_AUTO_SHELL_RADIUS, 1, Impact.LOW,
+                "自适应球壳半径", "Adaptive Shell Radius",
+                "按有效视距平滑调整球壳半径和黑洞距离。关闭后使用固定半径。",
+                "Smoothly adjusts the shell radius and black hole distance with render distance. Off uses a fixed radius.",
+                "end shell radius view distance 末地 曲率 半径 视距 黑洞"));
+        list.add(endToggle(h, Setting.END_RIM_DARKENING, 1, Impact.NONE,
+                "外圈渐暗", "Rim Darkening",
+                "让最远的岛屿随淡出逐渐变暗。关闭后仍有外圈虚化。",
+                "Darkens the outer islands as they fade. Turning it off keeps the dithered fade.",
+                "end shell fade darkening 末地 边缘 外圈 虚化 淡出"));
+        list.add(endToggle(h, Setting.END_LENS, 0, Impact.LOW,
+                "远景地形透镜", "Distant Terrain Lensing",
+                "让黑洞附近的末地远景地形发生屏幕空间偏折。天空和黑洞使用自身的透镜效果。",
+                "Adds screen-space distortion to distant End terrain near the black hole. The sky and black hole use their own lensing.",
+                "end lens black hole distortion 末地 引力 透镜 黑洞 扭曲"));
+    }
+
+    private static OptionEntry externalSkyToggle(Host h, Setting setting, String groupZh, String groupEn,
+                                                 String nameZh, String nameEn, String descZh, String descEn,
+                                                 String keywords, Impact impact) {
+        return cycle(setting.key, Category.SKY, groupZh, groupEn, nameZh, nameEn, descZh, descEn, keywords,
+                impact, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Set.of(setting), setting.effectiveKey, List.of(0, 1),
+                () -> h.graphics().get(setting),
+                v -> h.saveGraphics(Map.of(setting, v)),
+                v -> v == FOLLOW ? txt(h, "默认关闭", "Off by default") : onOff(h, v),
+                () -> h.graphics().isOverridden(setting),
+                () -> h.saveGraphics(Map.of(setting, FOLLOW)),
+                () -> null, () -> null);
+    }
+
+    private static OptionEntry endToggle(Host h, Setting setting, int defaultValue, Impact impact,
+                                         String nameZh, String nameEn, String descZh, String descEn, String keywords) {
+        return cycle(setting.key, Category.SKY, "末地", "The End", nameZh, nameEn, descZh, descEn, keywords,
+                impact, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Set.of(setting), setting.effectiveKey, List.of(0, 1),
+                () -> h.graphics().getOrDefault(setting, defaultValue),
+                v -> h.saveGraphics(Map.of(setting, v)),
+                v -> onOff(h, v),
+                () -> h.graphics().isOverridden(setting),
+                () -> h.saveGraphics(Map.of(setting, FOLLOW)),
+                () -> null, () -> reportRawOnOff(h, setting.effectiveKey));
     }
 
     // -------------------------------------------------------------------------
@@ -1134,25 +1949,25 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("water_p2", Category.WATER, g1Zh, g1En,
                 "水下物理光学与半浸水线 (P2)", "Underwater Optics & Waterline (P2)",
-                "逐像素计算真实水中光程、RGB 吸收/散射与半浸入水面时的真实水线分割。",
-                "Per-pixel underwater optical depth, RGB extinction/scattering, and half-submerged waterline.",
+                "逐像素计算真实水中光程、RGB 吸收/散射与半浸入水面时的真实水线分割（性能档默认关闭，均衡及以上开启）。",
+                "Per-pixel underwater optical depth, RGB extinction/scattering, and half-submerged waterline (off on Performance, on for Balanced+).",
                 "water p2 underwater optics waterline 水下 光学 水线",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.WATER_P2), Setting.WATER_P2.effectiveKey,
                 List.of(FOLLOW, 1, 0),
                 () -> h.graphics().get(Setting.WATER_P2),
                 v -> h.saveGraphics(Map.of(Setting.WATER_P2, v)),
-                v -> v == FOLLOW ? txt(h, "默认（开）", "Default (On)") : onOff(h, v),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.WATER_P2),
                 () -> h.saveGraphics(Map.of(Setting.WATER_P2, FOLLOW)),
                 () -> null,
                 () -> reportRawOnOff(h, "mc.Water.P2")));
 
         list.add(cycle("water_p3", Category.WATER, g1Zh, g1En,
-                "水面交互涟漪与瀑布水雾 (P3)", "Ripples & Waterfall Mist (P3)",
-                "模拟玩家、生物、船尾迹、雨滴和瀑布在浅水激起的实时涟漪，以及瀑布落点雾气与飞溅水花。",
-                "Simulates real-time water ripples from players, boats, rain, and waterfalls with mist and splashes.",
-                "water p3 ripple boat waterfall mist splash 涟漪 船 尾迹 瀑布 水雾",
+                "水面交互涟漪 (P3)", "Interactive Water Ripples (P3)",
+                "模拟玩家、生物、船尾迹、雨滴和瀑布在浅水激起的实时涟漪（高及以上默认开启；电影级升级至 1024² 高精度模拟）。",
+                "Simulates real-time shallow-water ripples from players, mobs, boat wakes, rain, and waterfalls (on for High+, 1024² on Cinematic).",
+                "water p3 ripple boat waterfall 涟漪 船 尾迹 瀑布",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.WATER_P3), Setting.WATER_P3.effectiveKey,
                 List.of(FOLLOW, 1, 0),
@@ -1190,7 +2005,7 @@ final class VoxGlintOptionCatalog {
                 List.of(FOLLOW, 1, 0),
                 () -> h.graphics().get(Setting.WATER_VOLUME),
                 v -> h.saveGraphics(Map.of(Setting.WATER_VOLUME, v)),
-                v -> v == FOLLOW ? txt(h, "默认（开）", "Default (On)") : onOff(h, v),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.WATER_VOLUME),
                 () -> h.saveGraphics(Map.of(Setting.WATER_VOLUME, FOLLOW)),
                 () -> h.graphics().get(Setting.WATER_P2) == 0 ? txt(h, "需先开启「水下物理光学 (P2)」", "Requires Water Optics (P2)") : null,
@@ -1206,7 +2021,7 @@ final class VoxGlintOptionCatalog {
                 List.of(FOLLOW, 1, 0),
                 () -> h.graphics().get(Setting.WATER_CAUSTICS),
                 v -> h.saveGraphics(Map.of(Setting.WATER_CAUSTICS, v)),
-                v -> v == FOLLOW ? txt(h, "默认（开）", "Default (On)") : onOff(h, v),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.WATER_CAUSTICS),
                 () -> h.saveGraphics(Map.of(Setting.WATER_CAUSTICS, FOLLOW)),
                 () -> h.graphics().get(Setting.WATER_P2) == 0 ? txt(h, "需先开启「水下物理光学 (P2)」", "Requires Water Optics (P2)") : null,
@@ -1222,13 +2037,45 @@ final class VoxGlintOptionCatalog {
                 List.of(FOLLOW, 1, 0),
                 () -> h.graphics().get(Setting.WATER_PARTICLES),
                 v -> h.saveGraphics(Map.of(Setting.WATER_PARTICLES, v)),
-                v -> v == FOLLOW ? txt(h, "默认（开）", "Default (On)") : onOff(h, v),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.WATER_PARTICLES),
                 () -> h.saveGraphics(Map.of(Setting.WATER_PARTICLES, FOLLOW)),
                 () -> null,
                 () -> reportRawOnOff(h, "mc.Water.P2.Plankton")));
 
         String g2Zh = "水体外观偏好（切档保留）", g2En = "Water Appearance (Kept Across Presets)";
+        list.add(cycle("water_surface_particles", Category.WATER, g2Zh, g2En,
+                "瀑布雾气与水花", "Waterfall Mist & Splashes",
+                "显示瀑布落点的雾气和飞溅，以及入水和雨滴打在水面时的水花。",
+                "Shows mist and spray at waterfall impacts, splashes on water entry, and rain crowns.",
+                "water mist fog spray splash rain crown 瀑布 水雾 雾气球 水花 飞溅",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Set.of(Setting.WATER_SURFACE_PARTICLES), Setting.WATER_SURFACE_PARTICLES.effectiveKey,
+                List.of(FOLLOW, 1, 0),
+                () -> h.graphics().get(Setting.WATER_SURFACE_PARTICLES),
+                v -> h.saveGraphics(Map.of(Setting.WATER_SURFACE_PARTICLES, v)),
+                v -> v == FOLLOW ? txt(h, "默认（关）", "Default (Off)") : onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.WATER_SURFACE_PARTICLES),
+                () -> h.saveGraphics(Map.of(Setting.WATER_SURFACE_PARTICLES, FOLLOW)),
+                () -> isWaterP3Disabled(h) ? txt(h, "需先开启「水面交互涟漪 (P3)」", "Requires Interactive Water Ripples (P3)") : null,
+                () -> reportRawOnOff(h, Setting.WATER_SURFACE_PARTICLES.effectiveKey)));
+
+        list.add(cycle("water_foam", Category.WATER, g2Zh, g2En,
+                "水面泡沫", "Water Surface Foam",
+                "显示岸边、浪尖、船尾迹和瀑布的白沫。",
+                "Shows foam at shores, wave crests, boat wakes, and waterfalls.",
+                "water foam whitecaps 泡沫 白沫 浪花",
+                Impact.LOW, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Set.of(Setting.WATER_FOAM), Setting.WATER_FOAM.effectiveKey,
+                List.of(FOLLOW, 1, 0),
+                () -> h.graphics().get(Setting.WATER_FOAM),
+                v -> h.saveGraphics(Map.of(Setting.WATER_FOAM, v)),
+                v -> v == FOLLOW ? txt(h, "默认（关）", "Default (Off)") : onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.WATER_FOAM),
+                () -> h.saveGraphics(Map.of(Setting.WATER_FOAM, FOLLOW)),
+                () -> null,
+                () -> reportRawOnOff(h, Setting.WATER_FOAM.effectiveKey)));
+
         list.add(slider("water_clarity", Category.WATER, g2Zh, g2En,
                 "水体清澈度（透光）", "Water Clarity (Transparency)",
                 "向右拉让更多光线穿透水体，水底更清澈通透（100% 为默认物理吸收，200%+ 为热带清泉效果）。",
@@ -1376,16 +2223,15 @@ final class VoxGlintOptionCatalog {
 
         list.add(slider("cave_brightness", Category.COLOR, g1Zh, g1En,
                 "夜晚与洞穴保底亮度", "Night & Cave Minimum Light",
-                "独立控制无光源矿洞与深夜的最低环境光可见度，不破坏白天画面对比度（0% 纯黑写实，100% 标准，200% 方便挖矿探险）。",
-                "Boosts minimum ambient legibility in unlit caves and nights without washing out daylight (0%-200%).",
+                "为无光洞穴和深夜提供可选的保底亮度。默认 0%，完全无光处保持纯黑。",
+                "Optional fill light for unlit caves and nights. Defaults to 0% for pitch-black darkness.",
                 "cave night dark ambient floor mining 洞穴 夜晚 矿洞 太黑 保底亮度",
                 Impact.NONE, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false, true,
                 Set.of(Setting.CAVE_BRIGHTNESS), Setting.CAVE_BRIGHTNESS.effectiveKey,
                 0, 200, 10,
-                () -> h.graphics().getOrDefault(Setting.CAVE_BRIGHTNESS, 100),
+                () -> h.graphics().getOrDefault(Setting.CAVE_BRIGHTNESS, 0),
                 v -> h.saveGraphics(Map.of(Setting.CAVE_BRIGHTNESS, v)),
-                v -> v == 0 ? txt(h, "0%（纯黑写实）", "0% (Pitch Dark)")
-                        : (v == 100 ? txt(h, "100%（标准）", "100% (Default)") : v + "%"),
+                v -> v == 0 ? txt(h, "0%（纯黑写实）", "0% (Pitch Dark)") : v + "%",
                 () -> h.graphics().isOverridden(Setting.CAVE_BRIGHTNESS),
                 () -> h.saveGraphics(Map.of(Setting.CAVE_BRIGHTNESS, FOLLOW)),
                 () -> null,
@@ -1546,8 +2392,8 @@ final class VoxGlintOptionCatalog {
                 },
                 () -> h.bridge().gradientNormals() != BridgeSettings.Toggle.STARTUP
                         || !h.bridge().relief().equals(TerrainReliefSettings.DEFAULT),
-                () -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
-                        BridgeSettings.Toggle.STARTUP, TerrainReliefSettings.DEFAULT, h.bridge().connectedGlass())),
+                () -> h.saveBridge(h.bridge().withGradientNormalsAndRelief(
+                        BridgeSettings.Toggle.STARTUP, TerrainReliefSettings.DEFAULT)),
                 () -> null, () -> null));
 
         list.add(slider("relief_strength", Category.MATERIALS, g1Zh, g1En,
@@ -1558,14 +2404,13 @@ final class VoxGlintOptionCatalog {
                 Impact.NONE, ApplyTiming.RELOAD_PACKS, Persistence.KEPT_ON_PRESET, false, false, Set.of(), null,
                 0, TerrainReliefSettings.MAX_STRENGTH_PERCENT, 5,
                 () -> h.bridge().relief().strengthPercent(),
-                v -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
+                v -> h.saveBridge(h.bridge().withGradientNormalsAndRelief(
                         v > 0 ? BridgeSettings.Toggle.ON : BridgeSettings.Toggle.OFF,
-                        h.bridge().relief().withStrength(v), h.bridge().connectedGlass())),
+                        h.bridge().relief().withStrength(v))),
                 v -> v + "%",
                 () -> h.bridge().relief().strengthPercent() != TerrainReliefSettings.DEFAULT.strengthPercent(),
-                () -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief().withStrength(TerrainReliefSettings.DEFAULT.strengthPercent()),
-                        h.bridge().connectedGlass())),
+                () -> h.saveBridge(h.bridge().withRelief(
+                        h.bridge().relief().withStrength(TerrainReliefSettings.DEFAULT.strengthPercent()))),
                 () -> !isReliefEnabled(h) ? txt(h, "先在上方启用「自动贴图凹凸」", "Enable Auto Relief above first") : null,
                 () -> null));
 
@@ -1577,13 +2422,11 @@ final class VoxGlintOptionCatalog {
                 Impact.NONE, ApplyTiming.RELOAD_PACKS, Persistence.KEPT_ON_PRESET, false, false, Set.of(), null,
                 0, TerrainReliefSettings.MAX_THRESHOLD_TENTHS_PERCENT, 1,
                 () -> h.bridge().relief().thresholdTenthsPercent(),
-                v -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief().withThreshold(v), h.bridge().connectedGlass())),
+                v -> h.saveBridge(h.bridge().withRelief(h.bridge().relief().withThreshold(v))),
                 v -> String.format(Locale.ROOT, "%.1f%%", v / 10.0),
                 () -> h.bridge().relief().thresholdTenthsPercent() != TerrainReliefSettings.DEFAULT.thresholdTenthsPercent(),
-                () -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief().withThreshold(TerrainReliefSettings.DEFAULT.thresholdTenthsPercent()),
-                        h.bridge().connectedGlass())),
+                () -> h.saveBridge(h.bridge().withRelief(
+                        h.bridge().relief().withThreshold(TerrainReliefSettings.DEFAULT.thresholdTenthsPercent()))),
                 () -> !isReliefEnabled(h) ? txt(h, "先在上方启用「自动贴图凹凸」", "Enable Auto Relief above first") : null,
                 () -> null));
 
@@ -1595,13 +2438,11 @@ final class VoxGlintOptionCatalog {
                 Impact.NONE, ApplyTiming.RELOAD_PACKS, Persistence.KEPT_ON_PRESET, false, false, Set.of(), null,
                 TerrainReliefSettings.MIN_TILT_DEGREES, TerrainReliefSettings.MAX_TILT_DEGREES, 1,
                 () -> h.bridge().relief().maxTiltDegrees(),
-                v -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief().withMaxTilt(v), h.bridge().connectedGlass())),
+                v -> h.saveBridge(h.bridge().withRelief(h.bridge().relief().withMaxTilt(v))),
                 v -> v + "°",
                 () -> h.bridge().relief().maxTiltDegrees() != TerrainReliefSettings.DEFAULT.maxTiltDegrees(),
-                () -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief().withMaxTilt(TerrainReliefSettings.DEFAULT.maxTiltDegrees()),
-                        h.bridge().connectedGlass())),
+                () -> h.saveBridge(h.bridge().withRelief(
+                        h.bridge().relief().withMaxTilt(TerrainReliefSettings.DEFAULT.maxTiltDegrees()))),
                 () -> !isReliefEnabled(h) ? txt(h, "先在上方启用「自动贴图凹凸」", "Enable Auto Relief above first") : null,
                 () -> null));
 
@@ -1614,12 +2455,24 @@ final class VoxGlintOptionCatalog {
                 Impact.NONE, ApplyTiming.RELOAD_WORLD, Persistence.KEPT_ON_PRESET, false, Set.of(), null,
                 List.of(1, 0),
                 () -> h.bridge().connectedGlass() ? 1 : 0,
-                v -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief(), v == 1)),
+                v -> h.saveBridge(h.bridge().withConnectedGlass(v == 1)),
                 v -> onOff(h, v),
                 () -> !h.bridge().connectedGlass(),
-                () -> h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief(), true)),
+                () -> h.saveBridge(h.bridge().withConnectedGlass(true)),
+                () -> null, () -> null));
+
+        list.add(cycle("cull_inner_leaves", Category.MATERIALS, g2Zh, g2En,
+                "树叶内部面剔除与免阴影", "Inner Leaf Culling & Shadow Skip",
+                "剔除树冠深层与奇数层内部树叶面，并让保留的内部树叶面不再投射阴影（仍正常接收外壳阴影），在不透明树叶光追模式下同步移出光追结构。可显著减少森林图元与树冠叠影伪影。默认关闭。",
+                "Thins interior leaf-to-leaf faces and skips shadow casting (and opaque RT BLAS) on retained inner canopy faces while keeping outer shell shadows. Off by default.",
+                "leaves foliage cull shadow tree canopy overdraw 树叶 剔除 阴影 树冠 内部 性能",
+                Impact.MEDIUM, ApplyTiming.RELOAD_WORLD, Persistence.KEPT_ON_PRESET, false, Set.of(), null,
+                List.of(0, 1),
+                () -> h.bridge().cullInnerLeaves() ? 1 : 0,
+                v -> h.saveBridge(h.bridge().withCullInnerLeaves(v == 1)),
+                v -> onOff(h, v),
+                () -> h.bridge().cullInnerLeaves(),
+                () -> h.saveBridge(h.bridge().withCullInnerLeaves(false)),
                 () -> null, () -> null));
 
         var opts = h.minecraft().options;
@@ -1638,37 +2491,35 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("vanilla_filtering", Category.MATERIALS, g2Zh, g2En,
                 "纹理过滤模式", "Texture Filtering",
-                "同步 UE 地形贴图采样过滤模式。启用「各向异性」可在沿长路斜视时保持清晰砖缝。",
-                "Controls terrain atlas filtering. Anisotropic keeps oblique road/brick seams sharp.",
-                "anisotropic filtering rgss texture 纹理过滤 各向异性 砖缝",
-                Impact.LOW, ApplyTiming.INSTANT, Persistence.VANILLA_SYNC, false, Set.of(), null,
+                "控制 UE 地形贴图采样过滤模式。默认开启「各向异性过滤」，可在斜视或远观树叶、长路与砖缝时保持清晰。",
+                "Controls UE terrain atlas filtering. Anisotropic is enabled by default to keep oblique foliage and brick seams sharp.",
+                "anisotropic filtering rgss texture 纹理过滤 各向异性 砖缝 树叶",
+                Impact.LOW, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false, Set.of(), null,
                 List.of(0, 1, 2),
-                () -> opts.textureFiltering().get().ordinal(),
-                v -> {
-                    TextureFilteringMethod[] vals = TextureFilteringMethod.values();
-                    opts.textureFiltering().set(vals[Math.clamp(v, 0, vals.length - 1)]);
-                    h.saveVanillaOptions();
-                },
+                () -> h.bridge().terrainFiltering().wireValue,
+                v -> h.saveBridge(h.bridge().withTerrainFiltering(BridgeSettings.TerrainFiltering.fromWire(v))),
                 v -> switch (v) {
                     case 1 -> "RGSS";
                     case 2 -> txt(h, "各向异性过滤", "Anisotropic");
                     default -> off(h);
                 },
-                () -> false, () -> { opts.textureFiltering().set(TextureFilteringMethod.NONE); h.saveVanillaOptions(); },
+                () -> h.bridge().terrainFiltering() != BridgeSettings.DEFAULT_TERRAIN_FILTERING,
+                () -> h.saveBridge(h.bridge().withTerrainFiltering(BridgeSettings.DEFAULT_TERRAIN_FILTERING)),
                 () -> null, () -> null));
 
         list.add(cycle("vanilla_aniso", Category.MATERIALS, g2Zh, g2En,
                 "各向异性等级", "Anisotropic Level",
-                "UE 支持 2×、4×、8× 各向异性地形采样过滤。",
-                "Unreal terrain anisotropic sampling factor (2x, 4x, or 8x).",
+                "UE 支持 2×、4×、8× 各向异性地形采样过滤（默认 8×）。",
+                "Unreal terrain anisotropic sampling factor (2x, 4x, or 8x; default 8x).",
                 "anisotropic 2x 4x 8x 各向异性 等级",
-                Impact.LOW, ApplyTiming.INSTANT, Persistence.VANILLA_SYNC, false, Set.of(), null,
+                Impact.LOW, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false, Set.of(), null,
                 List.of(1, 2, 3),
-                () -> Math.clamp(opts.maxAnisotropyBit().get(), 1, 3),
-                v -> { opts.maxAnisotropyBit().set(v); h.saveVanillaOptions(); },
+                () -> Integer.numberOfTrailingZeros(h.bridge().terrainAnisotropy()),
+                v -> h.saveBridge(h.bridge().withTerrainAnisotropy(1 << Math.clamp(v, 1, 3))),
                 v -> (1 << v) + "×",
-                () -> false, () -> { opts.maxAnisotropyBit().set(3); h.saveVanillaOptions(); },
-                () -> opts.textureFiltering().get() != TextureFilteringMethod.ANISOTROPIC
+                () -> h.bridge().terrainAnisotropy() != BridgeSettings.DEFAULT_TERRAIN_ANISOTROPY,
+                () -> h.saveBridge(h.bridge().withTerrainAnisotropy(BridgeSettings.DEFAULT_TERRAIN_ANISOTROPY)),
+                () -> h.bridge().terrainFiltering() != BridgeSettings.TerrainFiltering.ANISOTROPIC
                         ? txt(h, "需先将「纹理过滤模式」设为各向异性", "Set Texture Filtering to Anisotropic first") : null,
                 () -> null));
     }
@@ -1789,33 +2640,33 @@ final class VoxGlintOptionCatalog {
                 () -> null, () -> reportRawOnOff(h, "mcue.Photo.Denoiser")));
 
         String g2Zh = "界面与性能监控", g2En = "Overlay & HUD";
-        list.add(cycle("debug_overlay", Category.PHOTO_ADVANCED, g2Zh, g2En,
-                "右上角 UE 性能浮窗", "UE Performance Overlay",
-                "实时开关 UE 窗口右上角的帧率、区段与视距监控浮窗，并记住下次启动状态。释放鼠标后仍可按 F8 临时切换。",
-                "Immediately toggles Unreal's top-right FPS/section overlay and persists it for next launch. F8 still works.",
-                "fps overlay debug panel f8 性能 浮窗 监控 帧率显示",
-                Impact.NONE, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
-                Set.of(Setting.DEBUG_OVERLAY), null,
-                List.of(1, 0),
-                () -> {
-                    int ov = h.graphics().get(Setting.DEBUG_OVERLAY);
-                    if (ov != FOLLOW) return ov;
-                    return h.bridge().debugPanel() == BridgeSettings.Toggle.OFF ? 0 : 1;
-                },
-                v -> {
-                    h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(),
-                            v == 1 ? BridgeSettings.Toggle.ON : BridgeSettings.Toggle.OFF,
-                            h.bridge().gradientNormals(), h.bridge().relief(), h.bridge().connectedGlass()));
-                    h.saveGraphics(Map.of(Setting.DEBUG_OVERLAY, v));
-                },
-                v -> onOff(h, v),
-                () -> h.bridge().debugPanel() != BridgeSettings.Toggle.STARTUP,
-                () -> {
-                    h.saveBridge(new BridgeSettings(h.bridge().hudMaxFps(), BridgeSettings.Toggle.STARTUP,
-                            h.bridge().gradientNormals(), h.bridge().relief(), h.bridge().connectedGlass()));
-                    h.saveGraphics(Map.of(Setting.DEBUG_OVERLAY, 1));
-                },
-                () -> null, () -> null));
+        if (FabricLoader.getInstance().isDevelopmentEnvironment()) {
+            list.add(cycle("debug_overlay", Category.PHOTO_ADVANCED, g2Zh, g2En,
+                    "右上角 UE 性能浮窗", "UE Performance Overlay",
+                    "设置开发版 UE 浮窗的显示状态。按 F8 可临时切换。",
+                    "Sets the performance overlay visibility in development builds. Press F8 to toggle it temporarily.",
+                    "fps overlay debug panel f8 性能 浮窗 监控 帧率显示",
+                    Impact.NONE, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                    Set.of(Setting.DEBUG_OVERLAY), null,
+                    List.of(1, 0),
+                    () -> {
+                        int ov = h.graphics().get(Setting.DEBUG_OVERLAY);
+                        if (ov != FOLLOW) return ov;
+                        return h.bridge().debugPanel() == BridgeSettings.Toggle.OFF ? 0 : 1;
+                    },
+                    v -> {
+                        h.saveBridge(h.bridge().withDebugPanel(
+                                v == 1 ? BridgeSettings.Toggle.ON : BridgeSettings.Toggle.OFF));
+                        h.saveGraphics(Map.of(Setting.DEBUG_OVERLAY, v));
+                    },
+                    v -> onOff(h, v),
+                    () -> h.bridge().debugPanel() != BridgeSettings.Toggle.STARTUP,
+                    () -> {
+                        h.saveBridge(h.bridge().withDebugPanel(BridgeSettings.Toggle.STARTUP));
+                        h.saveGraphics(Map.of(Setting.DEBUG_OVERLAY, 1));
+                    },
+                    () -> null, () -> null));
+        }
 
         list.add(slider("hud_max_fps", Category.PHOTO_ADVANCED, g2Zh, g2En,
                 "HUD 共享纹理刷新上限", "HUD Refresh Cap",
@@ -1825,12 +2676,10 @@ final class VoxGlintOptionCatalog {
                 Impact.LOW, ApplyTiming.RESTART_UE, Persistence.KEPT_ON_PRESET, false, false, Set.of(), null,
                 9, 250, 5,
                 () -> h.bridge().hudMaxFps() == 0 ? 9 : h.bridge().hudMaxFps(),
-                v -> h.saveBridge(new BridgeSettings(v <= 9 ? 0 : v, h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief(), h.bridge().connectedGlass())),
+                v -> h.saveBridge(h.bridge().withHudMaxFps(v <= 9 ? 0 : v)),
                 v -> v <= 9 ? txt(h, "跟随画质档", "Auto (Follow Preset)") : v + " FPS",
                 () -> h.bridge().hudMaxFps() != 0,
-                () -> h.saveBridge(new BridgeSettings(0, h.bridge().debugPanel(),
-                        h.bridge().gradientNormals(), h.bridge().relief(), h.bridge().connectedGlass())),
+                () -> h.saveBridge(h.bridge().withHudMaxFps(0)),
                 () -> null, () -> null));
 
         String g3Zh = "配置档案管理", g3En = "Configuration Profiles";
@@ -1889,10 +2738,10 @@ final class VoxGlintOptionCatalog {
 
         String g4Zh = "专家 / 引擎微调（高级用户）", g4En = "Expert / Engine Tuning";
         list.add(new OptionEntry("expert_fold", Category.PHOTO_ADVANCED, g4Zh, g4En,
-                "引擎底层参数微调（13 项）", "Engine Low-Level Tuning (13 items)",
-                "包含 TSR 历史倍率、SMRT 阴影射线、反射反弹/粗糙度、BLAS 光追区块粒度与精确光源预算等引擎内部参数。普通玩家无需修改。",
-                "Exposes internal UE5 parameters: TSR history, SMRT rays, reflection bounces/roughness, BLAS region size, and light budgets.",
-                "expert advanced cvar blas smrt history bounces roughness 专家 高级 底层 引擎",
+                "引擎底层参数微调（11 项）", "Engine Low-Level Tuning (11 items)",
+                "包含 TSR 历史倍率、不透明树叶光追几何、线程延迟、BLAS 光追区块粒度与精确光源预算等引擎内部参数（Lumen 与 CSM/VSM 详细参数已整合至「光照与阴影」页）。",
+                "Exposes internal UE5 parameters: TSR history, opaque ray foliage, frame thread lag, BLAS region size, and light budgets (Lumen and CSM/VSM details are in Lighting & Shadows).",
+                "expert advanced cvar blas history foliage thread lag 专家 高级 底层 引擎",
                 Impact.NONE, ApplyTiming.INSTANT, Persistence.ACTION, ControlKind.FOLD_TOGGLE,
                 false, false, Set.of(), null, 0, 1, 1, List.of(),
                 () -> h.expertExpanded() ? 1 : 0,
@@ -1922,68 +2771,37 @@ final class VoxGlintOptionCatalog {
                 () -> h.saveGraphics(Map.of(Setting.HISTORY_SCALE, FOLLOW)),
                 () -> null, () -> reportPercentInt(h, "r.TSR.History.ScreenPercentage")));
 
-        list.add(slider("exp_shadow_rays", Category.PHOTO_ADVANCED, gZh, gEn,
-                "方向光 VSM 阴影采样射线", "Directional Shadow Rays (SMRT)",
-                "使用虚拟阴影贴图时每像素追踪的软阴影射线数（1–8）。提高可减少软阴影噪点。",
-                "SMRT rays per pixel for sun/moon virtual shadow maps (1-8).",
-                "smrt shadow rays vsm noise 射线 阴影采样",
-                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true, false,
-                Set.of(Setting.SHADOW_RAYS), Setting.SHADOW_RAYS.effectiveKey,
-                1, 8, 1,
-                () -> h.graphics().getOrDefault(Setting.SHADOW_RAYS, effectiveInt(h, "r.Shadow.Virtual.SMRT.RayCountDirectional", 4)),
-                v -> h.saveGraphics(Map.of(Setting.SHADOW_RAYS, v)),
-                v -> h.graphics().isOverridden(Setting.SHADOW_RAYS) ? Integer.toString(v) : follow(h),
-                () -> h.graphics().isOverridden(Setting.SHADOW_RAYS),
-                () -> h.saveGraphics(Map.of(Setting.SHADOW_RAYS, FOLLOW)),
-                () -> null, () -> h.effective().get("r.Shadow.Virtual.SMRT.RayCountDirectional")));
-
-        list.add(slider("exp_refl_bounces", Category.PHOTO_ADVANCED, gZh, gEn,
-                "硬件反射最大反弹次数", "Reflection Max Bounces",
-                "Lumen 硬件命中点反射的递归反弹上限（1–8）。设为 1 可为中端光追卡节省明显开销。",
-                "Max bounces for Lumen hardware Hit Lighting reflections (1-8). 1 saves significant GPU cost.",
-                "reflection bounces lumen rt 反射 反弹",
-                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true, false,
-                Set.of(Setting.REFLECTION_BOUNCES), Setting.REFLECTION_BOUNCES.effectiveKey,
-                1, 8, 1,
-                () -> h.graphics().getOrDefault(Setting.REFLECTION_BOUNCES, 2),
-                v -> h.saveGraphics(Map.of(Setting.REFLECTION_BOUNCES, v)),
-                v -> h.graphics().isOverridden(Setting.REFLECTION_BOUNCES) ? Integer.toString(v) : follow(h),
-                () -> h.graphics().isOverridden(Setting.REFLECTION_BOUNCES),
-                () -> h.saveGraphics(Map.of(Setting.REFLECTION_BOUNCES, FOLLOW)),
-                () -> !isHardwareReflectionsActive(h) ? txt(h, "需开启 Lumen 硬件反射", "Requires Lumen hardware reflections") : null,
-                () -> h.effective().get("r.Lumen.Reflections.MaxBounces")));
-
-        list.add(slider("exp_refl_roughness", Category.PHOTO_ADVANCED, gZh, gEn,
-                "反射粗糙度追踪上限", "Reflection Max Roughness",
-                "仅粗糙度低于此阈值的表面才会发射 Lumen 硬件反射射线（0%–100%）。",
-                "Traces Lumen hardware reflection rays on surfaces up to this roughness threshold (0%-100%).",
-                "roughness trace lumen reflection 粗糙度 反射",
-                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true, false,
-                Set.of(Setting.REFLECTION_ROUGHNESS), Setting.REFLECTION_ROUGHNESS.effectiveKey,
-                0, 100, 5,
-                () -> h.graphics().getOrDefault(Setting.REFLECTION_ROUGHNESS, 40),
-                v -> h.saveGraphics(Map.of(Setting.REFLECTION_ROUGHNESS, v)),
-                v -> h.graphics().isOverridden(Setting.REFLECTION_ROUGHNESS) ? v + "%" : follow(h),
-                () -> h.graphics().isOverridden(Setting.REFLECTION_ROUGHNESS),
-                () -> h.saveGraphics(Map.of(Setting.REFLECTION_ROUGHNESS, FOLLOW)),
-                () -> !isHardwareReflectionsActive(h) ? txt(h, "需开启 Lumen 硬件反射", "Requires Lumen hardware reflections") : null,
-                () -> reportPercentFloat(h, "r.Lumen.Reflections.MaxRoughnessToTrace")));
-
-        list.add(cycle("exp_refl_screen_traces", Category.PHOTO_ADVANCED, gZh, gEn,
-                "反射屏幕空间追踪", "Reflection Screen Traces",
-                "允许 Lumen 硬件反射优先采样屏幕中已有颜色以提速；关闭后更多由硬件光追直接命中计算。",
-                "Lets Lumen hardware reflections start with on-screen traces before hardware rays.",
-                "screen traces lumen reflection 屏幕追踪",
-                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true,
-                Set.of(Setting.REFLECTION_SCREEN_TRACES), Setting.REFLECTION_SCREEN_TRACES.effectiveKey,
+        list.add(cycle("exp_opaque_ray_foliage", Category.PHOTO_ADVANCED, gZh, gEn,
+                "不透明树叶光追几何", "Opaque Ray-Tracing Foliage",
+                "在硬件光追 BLAS 中将树叶按不透明三角形处理，避免大量 Any-Hit 镂空测试以大幅提速（非 Hit Lighting 时默认开启）。",
+                "Marks terrain foliage segments as opaque in RT BLAS to avoid expensive any-hit shaders (on by default except full Hit Lighting).",
+                "opaque foliage raytracing blas anyhit leaves 树叶 不透明 光追 性能",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true,
+                Set.of(Setting.HIGH_VISUAL_OPAQUE_FOLIAGE), Setting.HIGH_VISUAL_OPAQUE_FOLIAGE.effectiveKey,
                 List.of(FOLLOW, 1, 0),
-                () -> h.graphics().get(Setting.REFLECTION_SCREEN_TRACES),
-                v -> h.saveGraphics(Map.of(Setting.REFLECTION_SCREEN_TRACES, v)),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_OPAQUE_FOLIAGE),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_OPAQUE_FOLIAGE, v)),
                 v -> v == FOLLOW ? follow(h) : onOff(h, v),
-                () -> h.graphics().isOverridden(Setting.REFLECTION_SCREEN_TRACES),
-                () -> h.saveGraphics(Map.of(Setting.REFLECTION_SCREEN_TRACES, FOLLOW)),
-                () -> !isHardwareReflectionsActive(h) ? txt(h, "需开启 Lumen 硬件反射", "Requires Lumen hardware reflections") : null,
-                () -> reportRawOnOff(h, "r.Lumen.Reflections.ScreenTraces")));
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_OPAQUE_FOLIAGE),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_OPAQUE_FOLIAGE, FOLLOW)),
+                () -> !isHardwareRtActive(h) ? txt(h, "需开启硬件光线追踪", "Requires Hardware Ray Tracing") : null,
+                () -> reportRawOnOff(h, "mcue.HighVisual.OpaqueRayFoliage")));
+
+        list.add(cycle("exp_one_frame_thread_lag", Category.PHOTO_ADVANCED, gZh, gEn,
+                "渲染线程单帧缓冲 (OneFrameThreadLag)", "One Frame Thread Lag",
+                "控制 r.OneFrameThreadLag（默认关闭以降低鼠标操作延迟；CPU 受限时开启可略微提高帧率平滑度）。",
+                "Controls r.OneFrameThreadLag (off by default for lower input latency; turning on can smooth CPU-bound frames).",
+                "one frame thread lag latency sync 延迟 渲染线程 同步",
+                Impact.LOW, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true,
+                Set.of(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG), Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG.effectiveKey,
+                List.of(FOLLOW, 0, 1),
+                () -> h.graphics().get(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG),
+                v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG, v)),
+                v -> v == FOLLOW ? txt(h, "默认（关 · 低延迟）", "Default (Off)") : onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG),
+                () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG, FOLLOW)),
+                () -> null,
+                () -> reportRawOnOff(h, "r.OneFrameThreadLag")));
 
         list.add(cycle("exp_region_edge", Category.PHOTO_ADVANCED, gZh, gEn,
                 "光追区块粒度 (Region / BLAS)", "RT Region Size (BLAS)",
@@ -2017,7 +2835,7 @@ final class VoxGlintOptionCatalog {
                 v -> v <= 0 ? txt(h, "跟随已加载地形", "Loaded Terrain") : v + (h.chinese() ? " 区块" : " chunks"),
                 () -> h.graphics().isOverridden(Setting.TERRAIN_RANGE),
                 () -> h.saveGraphics(Map.of(Setting.TERRAIN_RANGE, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "需开启硬件光追", "Requires Hardware Ray Tracing") : null,
+                () -> !isHardwareRtActive(h) ? txt(h, "需开启硬件光线追踪", "Requires Hardware Ray Tracing") : null,
                 () -> {
                     String raw = h.effective().get("mcue.RayTracing.TerrainRange");
                     return raw == null ? null : ("0".equals(raw) ? txt(h, "全部已加载", "All Loaded") : raw + (h.chinese() ? " 区块" : " chunks"));
@@ -2025,40 +2843,40 @@ final class VoxGlintOptionCatalog {
 
         list.add(slider("exp_dynamic_range", Category.PHOTO_ADVANCED, gZh, gEn,
                 "动态对象光追距离", "Dynamic RT Distance",
-                "限制生物、箱子、掉落物等动态实体加入光追场景的距离（格）。0 停用。",
-                "Max distance in blocks for entities, chests, and items to enter ray tracing. 0 disables.",
+                "限制生物、箱子、掉落物等动态实体加入光追场景的距离（0–48 格；均衡 16 / 高 32 / 极高 36 / 电影级 48）。0 停用。",
+                "Max distance in blocks for entities, chests, and items to enter ray tracing (0-48). 0 disables.",
                 "dynamic entity raytracing distance 动态对象 实体 光追距离",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true, false,
                 Set.of(Setting.DYNAMIC_RANGE), Setting.DYNAMIC_RANGE.effectiveKey,
-                0, 36, 2,
-                () -> h.graphics().getOrDefault(Setting.DYNAMIC_RANGE, 32),
+                0, 48, 2,
+                () -> h.graphics().getOrDefault(Setting.DYNAMIC_RANGE, effectiveInt(h, "DynamicRange", 32)),
                 v -> h.saveGraphics(Map.of(Setting.DYNAMIC_RANGE, v)),
                 v -> h.graphics().isOverridden(Setting.DYNAMIC_RANGE) ? (v == 0 ? off(h) : v + (h.chinese() ? " 格" : " blocks")) : follow(h),
                 () -> h.graphics().isOverridden(Setting.DYNAMIC_RANGE),
                 () -> h.saveGraphics(Map.of(Setting.DYNAMIC_RANGE, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "需开启硬件光追", "Requires Hardware Ray Tracing") : null,
+                () -> !isHardwareRtActive(h) ? txt(h, "需开启硬件光线追踪", "Requires Hardware Ray Tracing") : null,
                 () -> h.effective().get("DynamicRange")));
 
         list.add(slider("exp_dynamic_budget", Category.PHOTO_ADVANCED, gZh, gEn,
                 "动态对象光追部件预算", "Dynamic RT Part Budget",
-                "同时提交到硬件光追场景的最大动态部件数（0–256，默认 96）。",
-                "Maximum dynamic object parts submitted to ray tracing simultaneously (0-256, default 96).",
+                "同时提交到硬件光追场景的最大动态部件数（0–256；均衡 32 / 高 96 / 极高 160 / 电影级 256）。",
+                "Maximum dynamic object parts submitted to ray tracing simultaneously (0-256).",
                 "dynamic budget parts rt 部件 预算",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true, false,
                 Set.of(Setting.DYNAMIC_BUDGET), Setting.DYNAMIC_BUDGET.effectiveKey,
                 0, 256, 8,
-                () -> h.graphics().getOrDefault(Setting.DYNAMIC_BUDGET, 96),
+                () -> h.graphics().getOrDefault(Setting.DYNAMIC_BUDGET, effectiveInt(h, "DynamicBudget", 96)),
                 v -> h.saveGraphics(Map.of(Setting.DYNAMIC_BUDGET, v)),
                 v -> h.graphics().isOverridden(Setting.DYNAMIC_BUDGET) ? Integer.toString(v) : follow(h),
                 () -> h.graphics().isOverridden(Setting.DYNAMIC_BUDGET),
                 () -> h.saveGraphics(Map.of(Setting.DYNAMIC_BUDGET, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "需开启硬件光追", "Requires Hardware Ray Tracing") : null,
+                () -> !isHardwareRtActive(h) ? txt(h, "需开启硬件光线追踪", "Requires Hardware Ray Tracing") : null,
                 () -> h.effective().get("DynamicBudget")));
 
         list.add(cycle("exp_mega_samples", Category.PHOTO_ADVANCED, gZh, gEn,
                 "MegaLights 每像素采样数", "MegaLights Samples / Pixel",
-                "MegaLights 生效时每像素追踪的直接光照样本数（1 / 2 / 4）。",
-                "Direct lighting samples per pixel when MegaLights is active (1 / 2 / 4).",
+                "MegaLights 在每个降采样像素上取多少个直接光照样本。均衡 2，高/极高/电影级 4。可选 1、2 或 4。",
+                "Direct lighting samples per downsampled pixel (Balanced 2, High/Ultra/Cinematic 4). Available values are 1, 2 and 4.",
                 "megalights samples spp 采样",
                 Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true,
                 Set.of(Setting.MEGA_LIGHT_SAMPLES), Setting.MEGA_LIGHT_SAMPLES.effectiveKey,
@@ -2080,7 +2898,7 @@ final class VoxGlintOptionCatalog {
                 Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true, false,
                 Set.of(Setting.MEGA_LIGHT_BUDGET), Setting.MEGA_LIGHT_BUDGET.effectiveKey,
                 0, 2048, 64,
-                () -> h.graphics().getOrDefault(Setting.MEGA_LIGHT_BUDGET, effectiveInt(h, "mcue.PointLights.Max", 1024)),
+                () -> h.graphics().getOrDefault(Setting.MEGA_LIGHT_BUDGET, effectiveInt(h, "mcue.PointLights.Max", 2048)),
                 v -> h.saveGraphics(Map.of(Setting.MEGA_LIGHT_BUDGET, v)),
                 v -> h.graphics().isOverridden(Setting.MEGA_LIGHT_BUDGET) ? Integer.toString(v) : follow(h),
                 () -> h.graphics().isOverridden(Setting.MEGA_LIGHT_BUDGET),
@@ -2091,7 +2909,7 @@ final class VoxGlintOptionCatalog {
 
         list.add(slider("exp_fallback_budget", Category.PHOTO_ADVANCED, gZh, gEn,
                 "点光源精确上限（延迟回退）", "Exact Point Light Cap (Deferred)",
-                "软件/延迟路径下的最大动态点光源数量（0–128）。",
+                "软件/光栅延迟路径下的最大动态点光源数量（0–128）。",
                 "Exact max dynamic block lights on the deferred fallback path (0-128).",
                 "point light budget deferred fallback 延迟 点光源 预算",
                 Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true, false,
@@ -2108,18 +2926,18 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("exp_fog_grid_exact", Category.PHOTO_ADVANCED, gZh, gEn,
                 "体积雾精确体素格宽", "Exact Volumetric Fog Grid",
-                "直接指定 r.VolumetricFog.GridPixelSize（格宽越小越精细，0 关闭）。",
-                "Direct control over r.VolumetricFog.GridPixelSize (smaller = finer, 0 = off).",
+                "直接指定 r.VolumetricFog.GridPixelSize（格宽越小越精细，电影级默认 4 px，0 关闭）。",
+                "Direct control over r.VolumetricFog.GridPixelSize (smaller = finer, Cinematic 4 px, 0 = off).",
                 "fog grid pixel size froxel 体积雾 格宽",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true,
                 Set.of(Setting.FOG_GRID), Setting.FOG_GRID.effectiveKey,
-                List.of(FOLLOW, 0, 8, 12, 16, 24, 32),
+                List.of(FOLLOW, 0, 4, 8, 12, 16, 24, 32),
                 () -> h.graphics().get(Setting.FOG_GRID),
                 v -> h.saveGraphics(Map.of(Setting.FOG_GRID, v)),
                 v -> v == FOLLOW ? follow(h) : (v == 0 ? off(h) : v + " px"),
                 () -> h.graphics().isOverridden(Setting.FOG_GRID),
                 () -> h.saveGraphics(Map.of(Setting.FOG_GRID, FOLLOW)),
-                () -> isSoftwarePath(h) ? txt(h, "需开启硬件光照", "Requires hardware lighting") : null,
+                () -> isRasterPath(h) ? txt(h, "需开启硬件或软件 Lumen", "Requires Hardware RT or Software Lumen") : null,
                 () -> h.effective().get("r.VolumetricFog.GridPixelSize")));
     }
 
@@ -2130,8 +2948,10 @@ final class VoxGlintOptionCatalog {
         return switch (quality) {
             case Performance -> 0;
             case Balanced -> 1;
-            case High, Startup, Baseline -> 2;
+            case High -> 2;
             case Ultra -> 3;
+            case Cinematic -> 4;
+            case Startup -> 5;
         };
     }
 
@@ -2140,6 +2960,8 @@ final class VoxGlintOptionCatalog {
             case 0 -> BridgeQuality.Performance;
             case 1 -> BridgeQuality.Balanced;
             case 3 -> BridgeQuality.Ultra;
+            case 4 -> BridgeQuality.Cinematic;
+            case 5 -> BridgeQuality.Startup;
             default -> BridgeQuality.High;
         };
     }
@@ -2150,8 +2972,8 @@ final class VoxGlintOptionCatalog {
             case Balanced -> zh ? "均衡" : "Balanced";
             case High -> zh ? "高" : "High";
             case Ultra -> zh ? "极高" : "Ultra";
-            case Baseline -> zh ? "默认高" : "High";
-            case Startup -> zh ? "启动档" : "Startup";
+            case Cinematic -> zh ? "电影级" : "Cinematic";
+            case Startup -> zh ? "自动" : "Auto";
         };
     }
 
@@ -2290,14 +3112,10 @@ final class VoxGlintOptionCatalog {
     private static void applyReliefPreset(Host h, int preset) {
         BridgeSettings b = h.bridge();
         switch (preset) {
-            case 0 -> h.saveBridge(new BridgeSettings(b.hudMaxFps(), b.debugPanel(),
-                    BridgeSettings.Toggle.OFF, b.relief(), b.connectedGlass()));
-            case 1 -> h.saveBridge(new BridgeSettings(b.hudMaxFps(), b.debugPanel(),
-                    BridgeSettings.Toggle.ON, new TerrainReliefSettings(60, 30, 18), b.connectedGlass()));
-            case 2 -> h.saveBridge(new BridgeSettings(b.hudMaxFps(), b.debugPanel(),
-                    BridgeSettings.Toggle.ON, TerrainReliefSettings.DEFAULT, b.connectedGlass()));
-            default -> h.saveBridge(new BridgeSettings(b.hudMaxFps(), b.debugPanel(),
-                    BridgeSettings.Toggle.ON, new TerrainReliefSettings(150, 15, 35), b.connectedGlass()));
+            case 0 -> h.saveBridge(b.withGradientNormalsAndRelief(BridgeSettings.Toggle.OFF, b.relief()));
+            case 1 -> h.saveBridge(b.withGradientNormalsAndRelief(BridgeSettings.Toggle.ON, new TerrainReliefSettings(60, 30, 18)));
+            case 2 -> h.saveBridge(b.withGradientNormalsAndRelief(BridgeSettings.Toggle.ON, TerrainReliefSettings.DEFAULT));
+            default -> h.saveBridge(b.withGradientNormalsAndRelief(BridgeSettings.Toggle.ON, new TerrainReliefSettings(150, 15, 35)));
         }
     }
 
@@ -2312,27 +3130,87 @@ final class VoxGlintOptionCatalog {
         return "0".equals(h.effective().get("RayTracingAvailable"));
     }
 
-    private static boolean isSoftwarePath(Host h) {
-        if (h.graphics().get(Setting.HARDWARE_LIGHTING) == 0) return true;
-        if (isRayTracingUnavailable(h)) return true;
-        return !h.effective().isEmpty() && "0".equals(h.effective().get("HWRT"));
+    private static boolean isSoftwareLumenPath(Host h) {
+        String active = h.effective().get("SoftwareLumen");
+        return active == null ? h.graphics().get(Setting.HARDWARE_LIGHTING) == 2 : "1".equals(active);
+    }
+
+    private static boolean isRasterPath(Host h) {
+        String hardware = h.effective().get("HWRT");
+        if (hardware != null) {
+            return "0".equals(hardware) && !isSoftwareLumenPath(h);
+        }
+        int requested = h.graphics().get(Setting.HARDWARE_LIGHTING);
+        return requested == 0 || (requested == FOLLOW && h.quality() == BridgeQuality.Performance);
+    }
+
+    private static boolean isHardwareRtActive(Host h) {
+        return !isRasterPath(h) && !isSoftwareLumenPath(h);
+    }
+
+    private static boolean isLumenGiActive(Host h) {
+        if (isRasterPath(h)) return false;
+        if (h.graphics().get(Setting.HARDWARE_GI) == 0) return false;
+        return h.effective().isEmpty() || "1".equals(h.effective().get("LumenGi"));
+    }
+
+    private static boolean isLumenReflectionsActive(Host h) {
+        if (isRasterPath(h)) return false;
+        if (h.graphics().get(Setting.HARDWARE_REFLECTIONS) == 0) return false;
+        return h.effective().isEmpty()
+                || "1".equals(h.effective().get("LumenReflections"))
+                || "1".equals(h.effective().get("HardReflections"));
     }
 
     private static boolean isHardwareReflectionsActive(Host h) {
-        if (isSoftwarePath(h)) return false;
-        if (h.graphics().get(Setting.HARDWARE_REFLECTIONS) == 0) return false;
-        return h.effective().isEmpty() || "1".equals(h.effective().get("HardReflections"));
+        if (!isHardwareRtActive(h) || !isLumenReflectionsActive(h)) return false;
+        int requested = h.graphics().get(Setting.REFLECTION_HARDWARE_TRACING);
+        if (requested == 0) return false;
+        if (h.effective().isEmpty()) {
+            return requested == 1 || presetIndex(h.quality()) >= 2;
+        }
+        return "1".equals(h.effective().get("HardReflections"));
+    }
+
+    private static int activeShadowBackend(Host h) {
+        int requested = h.graphics().get(Setting.HIGH_VISUAL_SHADOWS);
+        if (requested != FOLLOW) return requested;
+        if (!h.effective().isEmpty()) {
+            String vsm = h.effective().get("r.Shadow.Virtual.Enable");
+            if ("0".equals(vsm)) return 0;
+            if ("1".equals(vsm)) {
+                return "1".equals(h.effective().get("mcue.HighVisual.RigidTerrainShadowCache")) ? 1 : 2;
+            }
+        }
+        int tier = presetIndex(h.quality());
+        return tier == 3 ? 1 : (tier == 4 ? 2 : 0);
+    }
+
+    private static boolean isCsmActive(Host h) {
+        return activeShadowBackend(h) == 0;
+    }
+
+    private static boolean isVsmActive(Host h) {
+        return activeShadowBackend(h) != 0;
+    }
+
+    private static boolean isNativeVsmActive(Host h) {
+        return activeShadowBackend(h) == 2;
     }
 
     private static boolean isCloudsDisabled(Host h) {
-        if (h.graphics().get(Setting.CLOUD_SCALE) == 0) return true;
-        return !h.effective().isEmpty() && "0".equals(h.effective().get("r.VolumetricCloud"));
+        int scale = h.graphics().get(Setting.CLOUD_SCALE);
+        if (scale == 0) return true;
+        if (scale > 0) return false;
+        if (h.effective().isEmpty()) return presetIndex(h.quality()) == 0;
+        return "0".equals(h.effective().get("r.VolumetricCloud"));
     }
 
     private static boolean isWaterP3Disabled(Host h) {
         if (h.graphics().get(Setting.WATER_P3) == 0) return true;
         if (h.graphics().get(Setting.WATER_P3) == 1) return false;
-        return !h.effective().isEmpty() && "0".equals(h.effective().get("WaterP3"));
+        if (h.effective().isEmpty()) return presetIndex(h.quality()) <= 1;
+        return "0".equals(h.effective().get("WaterP3"));
     }
 
     private static int effectiveInt(Host h, String key, int fallback) {
@@ -2354,14 +3232,26 @@ final class VoxGlintOptionCatalog {
 
     private static String reportEffectiveQuality(Host h) {
         if (h.effective().isEmpty()) return null;
-        return reportHwrt(h);
+        BridgeQuality active = BridgeQuality.parse(h.effective().getOrDefault("QualityPreset", ""), null);
+        String path = reportHwrt(h);
+        return active == null ? path : qualityName(active, h.chinese()) + " · " + path;
     }
 
     private static String reportHwrt(Host h) {
         if (h.effective().isEmpty()) return null;
-        return "1".equals(h.effective().get("HWRT"))
-                ? txt(h, "硬件光追（Lumen Hit Lighting）", "Hardware RT (Lumen)")
-                : txt(h, "软件兼容（SSR + MC 补光）", "Software Fallback (SSR)");
+        if ("1".equals(h.effective().get("HWRT"))) {
+            if ("1".equals(h.effective().get("r.Lumen.HardwareRayTracing.LightingMode"))) {
+                return txt(h, "硬件光追（Lumen Hit Lighting）", "Hardware RT (Lumen Hit Lighting)");
+            }
+            if (!"1".equals(h.effective().get("HardGi")) && "1".equals(h.effective().get("LumenGi"))) {
+                return txt(h, "硬件光追（混合软件 GI）", "Hardware RT (Hybrid SW GI)");
+            }
+            return txt(h, "硬件光追（Lumen Surface Cache）", "Hardware RT (Lumen Surface Cache)");
+        }
+        if ("1".equals(h.effective().get("SoftwareLumen"))) {
+            return txt(h, "软件光追（Lumen）", "Software RT (Lumen)");
+        }
+        return txt(h, "光栅化（SSR + MC 补光）", "Raster (SSR + MC Fill)");
     }
 
     private static String reportAa(Host h) {
@@ -2376,19 +3266,94 @@ final class VoxGlintOptionCatalog {
         };
     }
 
-    private static String reportRenderScale(Host h) {
-        String raw = h.effective().get("r.ScreenPercentage");
-        if (raw == null) return null;
-        if ("0".equals(raw)) return txt(h, "自动", "Auto");
+    private static final int[][] WINDOW_PRESETS = {
+            {1280, 720},
+            {1600, 900},
+            {1920, 1080},
+            {2560, 1440},
+            {3840, 2160}
+    };
+
+    private static boolean hasRenderResolutionTarget(Host h) {
+        return h.graphics().get(Setting.RENDER_RESOLUTION) > 0;
+    }
+
+    private static List<Integer> availableWindowPresets(Host h) {
+        int maxW = Integer.MAX_VALUE;
+        int maxH = Integer.MAX_VALUE;
         try {
-            int pct = (int) Math.round(Double.parseDouble(raw));
+            long monitor = GLFW.glfwGetPrimaryMonitor();
+            if (monitor != 0L) {
+                GLFWVidMode mode = GLFW.glfwGetVideoMode(monitor);
+                if (mode != null && mode.width() > 0 && mode.height() > 0) {
+                    maxW = mode.width();
+                    maxH = mode.height();
+                }
+            }
+        } catch (Throwable ignored) {}
+        List<Integer> list = new ArrayList<>(WINDOW_PRESETS.length);
+        for (int i = 0; i < WINDOW_PRESETS.length; i++) {
+            if (i == 0 || (WINDOW_PRESETS[i][0] <= maxW && WINDOW_PRESETS[i][1] <= maxH)) {
+                list.add(i + 1);
+            }
+        }
+        return list;
+    }
+
+    private static int[] currentOutputSize(Host h) {
+        String outRaw = h.effective().get("RenderOutput");
+        if (outRaw != null && !outRaw.equals("0x0")) {
+            int sep = outRaw.indexOf('x');
+            if (sep > 0) {
+                try {
+                    int w = Integer.parseInt(outRaw.substring(0, sep));
+                    int height = Integer.parseInt(outRaw.substring(sep + 1));
+                    if (w > 0 && height > 0) {
+                        return new int[] {w, height};
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return new int[] {h.minecraft().getWindow().getWidth(), h.minecraft().getWindow().getHeight()};
+    }
+
+    private static int currentWindowPreset(Host h) {
+        int[] cur = currentOutputSize(h);
+        for (int i = 0; i < WINDOW_PRESETS.length; i++) {
+            if (Math.abs(cur[0] - WINDOW_PRESETS[i][0]) <= 2 && Math.abs(cur[1] - WINDOW_PRESETS[i][1]) <= 2) {
+                return i + 1;
+            }
+        }
+        return 0;
+    }
+
+    private static String reportRenderScale(Host h) {
+        String inRaw = h.effective().get("RenderInput");
+        String outRaw = h.effective().get("RenderOutput");
+        String scaleRaw = h.effective().get("r.ScreenPercentage");
+        if (inRaw != null && outRaw != null && !inRaw.equals("0x0") && !outRaw.equals("0x0")) {
+            String inFmt = inRaw.replace('x', '×');
+            String outFmt = outRaw.replace('x', '×');
+            String pctPart = "";
+            if (scaleRaw != null && !"0".equals(scaleRaw)) {
+                try {
+                    int pct = (int) Math.round(Double.parseDouble(scaleRaw));
+                    pctPart = " (" + pct + "%)";
+                } catch (NumberFormatException ignored) {}
+            }
+            return inFmt + " → " + outFmt + pctPart;
+        }
+        if (scaleRaw == null) return null;
+        if ("0".equals(scaleRaw)) return txt(h, "自动", "Auto");
+        try {
+            int pct = (int) Math.round(Double.parseDouble(scaleRaw));
             int outW = h.minecraft().getWindow().getWidth();
             int outH = h.minecraft().getWindow().getHeight();
             int inW = Math.max(1, Math.round(outW * pct / 100.0f));
             int inH = Math.max(1, Math.round(outH * pct / 100.0f));
             return pct + "% (" + inW + "×" + inH + ")";
         } catch (NumberFormatException ignored) {
-            return raw + "%";
+            return scaleRaw + "%";
         }
     }
 
@@ -2417,7 +3382,7 @@ final class VoxGlintOptionCatalog {
 
     private static String frameMultiplierLabel(Host host, int mode) {
         return switch (mode) {
-            case FOLLOW -> txt(host, "默认（2×）", "Default (2x)");
+            case FOLLOW -> txt(host, "默认（关闭）", "Default (Off)");
             case 0 -> off(host);
             case 7 -> txt(host, "动态", "Dynamic");
             case 8 -> txt(host, "自动", "Auto");
@@ -2468,7 +3433,11 @@ final class VoxGlintOptionCatalog {
         EnumSet<Setting> set = EnumSet.noneOf(Setting.class);
         for (OptionEntry entry : all) {
             if (entry.category == category) {
-                set.addAll(entry.backingSettings);
+                for (Setting s : entry.backingSettings) {
+                    if (s != Setting.WINDOW_RESIZE_REQUEST && s != Setting.PHOTO_TRIGGER) {
+                        set.add(s);
+                    }
+                }
             }
         }
         return set;
@@ -2485,9 +3454,13 @@ final class VoxGlintOptionCatalog {
         }
         String rt = "";
         if (!eff.isEmpty()) {
-            rt = "1".equals(eff.get("HWRT"))
-                    ? (chinese ? " · 光追" : " · RT")
-                    : (chinese ? " · 兼容" : " · SW");
+            if ("1".equals(eff.get("HWRT"))) {
+                rt = chinese ? " · 硬件光追" : " · HWRT";
+            } else if ("1".equals(eff.get("SoftwareLumen"))) {
+                rt = chinese ? " · 软件 Lumen" : " · SW Lumen";
+            } else {
+                rt = chinese ? " · 光栅" : " · Raster";
+            }
         }
         return Component.literal(base + " (" + tier + rt + ")…");
     }

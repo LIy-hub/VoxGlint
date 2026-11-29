@@ -1,6 +1,7 @@
 #include "BridgeViewportClient.h"
 
 #include "BridgeFrameGeneration.h"
+#include "BridgePerformanceHud.h"
 #include "BridgePhotoCapture.h"
 #include "BridgeQuality.h"
 #include "BridgeViewer.h"
@@ -107,9 +108,14 @@ void UBridgeViewportClient::Init(FWorldContext& WorldContext, UGameInstance* Own
 {
     BridgeFrameGeneration::PrepareGameViewport();
     Super::Init(WorldContext, OwningGameInstance, bCreateNewAudioDevice);
+    PerformanceHud = FSceneViewExtensions::NewExtension<FBridgePerformanceHud>();
+    PerformanceHud->BindBeforeEnginePostInit();
+#if !UE_BUILD_SHIPPING
     bDebugPanelVisible = !FParse::Param(FCommandLine::Get(), TEXT("BridgeHideDebugPanel"));
     AppliedDebugOverlayRevision = BridgeQuality::DebugOverlayRevision();
+#endif
     AppliedPhotoTrigger = BridgeQuality::PhotoTriggerCounter();
+    AppliedWindowResizeRequest = BridgeQuality::WindowResizeRequestValue();
 #if PLATFORM_WINDOWS
     if (FSlateApplication::IsInitialized() && !FSlateApplication::Get().IsRenderingOffScreen())
     {
@@ -294,6 +300,9 @@ bool UBridgeViewportClient::IsConsoleActive() const
 
 bool UBridgeViewportClient::ToggleBridgeConsole()
 {
+#if UE_BUILD_SHIPPING
+    return false;
+#else
     if (!ViewportConsole)
     {
         return false;
@@ -303,6 +312,7 @@ bool UBridgeViewportClient::ToggleBridgeConsole()
     bAutoCaptureOnFocus = true;
     ViewportConsole->FakeGotoState(IsConsoleActive() ? NAME_None : FName(TEXT("Typing")));
     return true;
+#endif
 }
 
 void UBridgeViewportClient::RequestPhoto()
@@ -370,6 +380,13 @@ bool UBridgeViewportClient::ReleaseIfRequested()
     return true;
 }
 
+void UBridgeViewportClient::ToggleDebugPanel()
+{
+#if !UE_BUILD_SHIPPING
+    bDebugPanelVisible = !bDebugPanelVisible;
+#endif
+}
+
 bool UBridgeViewportClient::InputKey(const FInputKeyEventArgs& EventArgs)
 {
     if (IsConsoleActive())
@@ -379,14 +396,16 @@ bool UBridgeViewportClient::InputKey(const FInputKeyEventArgs& EventArgs)
     using namespace BridgeWire;
     ABridgeViewer* Target = Viewer.Get();
     const bool bPressed = EventArgs.Event == IE_Pressed || EventArgs.Event == IE_DoubleClick;
-    if (Target && !bCaptured && EventArgs.Key == EKeys::F8)
+#if !UE_BUILD_SHIPPING
+    if (Target && EventArgs.Key == EKeys::F8)
     {
         if (EventArgs.Event == IE_Pressed)
         {
-            bDebugPanelVisible = !bDebugPanelVisible;
+            ToggleDebugPanel();
         }
         return true;
     }
+#endif
     const int32 Button = MouseButton(EventArgs.Key);
     if (!bCaptured && Target && EventArgs.Viewport && Button != INDEX_NONE && bPressed && !EventArgs.bIsTouchEvent)
     {
@@ -573,21 +592,31 @@ void UBridgeViewportClient::LostFocus(FViewport* InViewport)
 void UBridgeViewportClient::Tick(float DeltaTime)
 {
     Super::Tick(DeltaTime);
+#if !UE_BUILD_SHIPPING
     const uint32 OverlayRev = BridgeQuality::DebugOverlayRevision();
     if (OverlayRev != AppliedDebugOverlayRevision)
     {
         AppliedDebugOverlayRevision = OverlayRev;
         const int32 Override = BridgeQuality::DebugOverlayOverride();
-        if (Override != INDEX_NONE)
-        {
-            bDebugPanelVisible = Override != 0;
-        }
+        bDebugPanelVisible = Override != INDEX_NONE ? Override != 0 :
+            !FParse::Param(FCommandLine::Get(), TEXT("BridgeHideDebugPanel"));
     }
+#endif
     const int32 PhotoTrig = BridgeQuality::PhotoTriggerCounter();
     if (PhotoTrig > AppliedPhotoTrigger)
     {
         AppliedPhotoTrigger = PhotoTrig;
         ScheduledPhotoAt = FPlatformTime::Seconds() + 0.35;
+    }
+    const int32 ResizeReq = BridgeQuality::WindowResizeRequestValue();
+    if (ResizeReq > AppliedWindowResizeRequest)
+    {
+        AppliedWindowResizeRequest = ResizeReq;
+        const FIntPoint TargetSize = BridgeQuality::WindowPresetSize(ResizeReq % 10);
+        if (TargetSize.X > 0 && TargetSize.Y > 0)
+        {
+            ResizeMinecraftWindow(TargetSize);
+        }
     }
     if (ScheduledPhotoAt > 0.0 && FPlatformTime::Seconds() >= ScheduledPhotoAt)
     {
@@ -704,9 +733,14 @@ void UBridgeViewportClient::DrawMinecraftUi(UCanvas* Canvas)
 {
     UiRect = FIntRect(0, 0, 0, 0);
     ABridgeViewer* Target = Viewer.Get();
+    if (PerformanceHud)
+    {
+        PerformanceHud->Update(bDebugPanelVisible && Target && Target->IsDrawingTerrain());
+    }
     const UTexture2D* Ui = Target ? Target->GetUiTexture() : nullptr;
     const bool bGpuUi = Target && Target->HasGpuUi();
-    if ((bGpuUi || (Ui && Ui->GetResource())) && Viewport && Canvas && Canvas->SceneView && Canvas->SizeX > 0 && Canvas->SizeY > 0)
+    if (Target && Target->CanDrawHud() && (bGpuUi || (Ui && Ui->GetResource())) &&
+        Viewport && Canvas && Canvas->SceneView && Canvas->SizeX > 0 && Canvas->SizeY > 0)
     {
         // UE has already set the origin and dimensions to the letterboxed player view.
         UiViewportSize = Viewport->GetSizeXY();
@@ -757,12 +791,41 @@ uint16 UBridgeViewportClient::DrawDebugPanel(UCanvas* Canvas, const ABridgeViewe
     }
 
     const ABridgeViewer::FDebugStats& Stats = Target.GetDebugStats();
-    const FString Lines[] = {
-        Stats.FrameMs > 0 ? FString::Printf(TEXT("UE %.0f FPS  |  %.1f ms"), 1000.0 / Stats.FrameMs, Stats.FrameMs)
-                          : TEXT("UE -- FPS  |  -- ms"),
-        FString::Printf(TEXT("Sections: %u loaded, %u queued | Regions: %u"), Stats.LoadedSections, Stats.PendingSections, Stats.LoadedRegions),
-        FString::Printf(TEXT("View: %u chunks  |  %u columns"), uint32(Target.GetViewDistance()), uint32(Stats.ReceivedColumns))
-    };
+    TArray<FString, TInlineAllocator<11>> Lines;
+    Lines.Add(Stats.FrameMs > 0 ? FString::Printf(TEXT("UE %.0f FPS  |  %.1f ms"), 1000.0 / Stats.FrameMs, Stats.FrameMs)
+                               : TEXT("UE -- FPS  |  -- ms"));
+    if (Stats.PresentedFPS > 0.0f)
+    {
+        Lines.Add(FString::Printf(TEXT("Output %.0f FPS (incl. FG)"), Stats.PresentedFPS));
+    }
+    if (PerformanceHud)
+    {
+        constexpr double BytesPerGiB = 1024.0 * 1024.0 * 1024.0;
+        const FBridgePerformanceHud::FSample& Perf = PerformanceHud->GetSample();
+        if (Stats.PresentedFPS > 0 && BridgeFrameGeneration::IsFsrActive() && Perf.GpuStages && Perf.GpuStages->Fsr)
+        {
+            const FBridgePerformanceHud::FFsrStages& Fsr = Perf.GpuStages->Fsr.GetValue();
+            Lines.Add(FString::Printf(TEXT("FG prep  GPU %.2f | Render CPU %.2f ms"), Fsr.GpuPrepareMs, Fsr.RenderSetupMs));
+        }
+        Lines.Add(FString::Printf(TEXT("CPU  Game %.1f | Render %.1f | RHI %.1f ms"),
+            Perf.GameMs, Perf.RenderMs, Perf.RhiMs));
+        Lines.Add(FString::Printf(TEXT("CPU (UE) %.0f%% | RAM %.1f GiB | Present %.1f ms"),
+            Perf.ProcessCpuPercent, Perf.ProcessWorkingSet / BytesPerGiB, Perf.PresentMs));
+        Lines.Add(Perf.VramBudget > 0
+            ? FString::Printf(TEXT("GPU %.1f ms | VRAM %.1f / %.1f GiB budget"), Perf.GpuMs,
+                Perf.VramUsed / BytesPerGiB, Perf.VramBudget / BytesPerGiB)
+            : FString::Printf(TEXT("GPU %.1f ms"), Perf.GpuMs));
+        if (const auto& GpuStages = Perf.GpuStages)
+        {
+            Lines.Add(FString::Printf(TEXT("GPU  Setup %.1f | Base %.1f ms"), GpuStages->SetupMs, GpuStages->BaseMs));
+            Lines.Add(FString::Printf(TEXT("GPU  Light/FX %.1f | Post %.1f ms"), GpuStages->LightingMs, GpuStages->PostMs));
+        }
+        Lines.Add(FString::Printf(TEXT("Draws %d | Primitives %d"), Perf.Draws, Perf.Primitives));
+    }
+    Lines.Add(FString::Printf(TEXT("Sections: %u loaded, %u queued | Regions: %u"),
+        Stats.LoadedSections, Stats.PendingSections, Stats.LoadedRegions));
+    Lines.Add(FString::Printf(TEXT("View: %u chunks  |  %u columns"),
+        uint32(Target.GetViewDistance()), uint32(Stats.ReceivedColumns)));
     constexpr double Margin = 6.0;
     constexpr double Padding = 5.0;
     double TextWidth = 0;
@@ -775,7 +838,7 @@ uint16 UBridgeViewportClient::DrawDebugPanel(UCanvas* Canvas, const ABridgeViewe
         LineHeight = FMath::Max(LineHeight, Height + 2);
     }
     const double Width = TextWidth + 2 * Padding;
-    const double Height = UE_ARRAY_COUNT(Lines) * LineHeight + 2 * Padding;
+    const double Height = Lines.Num() * LineHeight + 2 * Padding;
     const double MaxScale = FMath::Min(Canvas->SizeX / (Width + 2 * Margin), Canvas->SizeY / (Height + 2 * Margin));
     const double Scale = FMath::Min(FMath::Clamp(Canvas->SizeY / 540.0, 1.0, 2.5), MaxScale);
     const FVector2D Origin(Canvas->SizeX - (Width + Margin) * Scale, Margin * Scale);
@@ -816,6 +879,39 @@ void UBridgeViewportClient::ApplyInitialMinecraftWindow(FIntPoint Position, FInt
     }
     SceneViewport->ResizeFrame(Size.X, Size.Y, EWindowMode::Windowed);
     GameWindow->MoveWindowTo(FVector2D(Position));
+}
+
+void UBridgeViewportClient::ResizeMinecraftWindow(FIntPoint Size)
+{
+    FSceneViewport* SceneViewport = GetGameViewport();
+    const TSharedPtr<SWindow> GameWindow = GetWindow();
+    if (!SceneViewport || !GameWindow || Size.X <= 0 || Size.Y <= 0)
+    {
+        return;
+    }
+    if (GameWindow->GetWindowMode() != EWindowMode::Windowed)
+    {
+        return;
+    }
+    if (GameWindow->IsWindowMaximized())
+    {
+        GameWindow->Restore();
+    }
+    FIntPoint Target = Size;
+    if (FSlateApplication::IsInitialized() && !FSlateApplication::Get().IsRenderingOffScreen())
+    {
+        const FSlateRect WorkArea = FSlateApplication::Get().GetWorkArea(GameWindow->GetRectInScreen());
+        const int32 WorkW = FMath::FloorToInt(WorkArea.Right - WorkArea.Left);
+        const int32 WorkH = FMath::FloorToInt(WorkArea.Bottom - WorkArea.Top);
+        if (WorkW >= 640 && WorkH >= 360)
+        {
+            Target.X = FMath::Min(Target.X, WorkW);
+            Target.Y = FMath::Min(Target.Y, WorkH);
+        }
+    }
+    SceneViewport->ResizeFrame(Target.X, Target.Y, EWindowMode::Windowed);
+    LastPointer.Reset();
+    UE_LOG(LogTemp, Display, TEXT("Minecraft window resized to %dx%d."), Target.X, Target.Y);
 }
 
 void UBridgeViewportClient::SetMinecraftFullscreen(bool bFullscreen)
@@ -866,6 +962,7 @@ void UBridgeViewportClient::ResetMinecraftPresentation()
 
 void UBridgeViewportClient::BeginDestroy()
 {
+    PerformanceHud.Reset();
     Photo.Reset();
     WindowsInput.Reset();
     if (FileDropLayer)

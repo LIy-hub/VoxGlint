@@ -14,6 +14,10 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:${loader_version}"
 }
 
+loom {
+    accessWidenerPath = file('src/main/resources/minecraft_ue_bridge.accesswidener')
+}
+
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(25)
 }
@@ -22,6 +26,9 @@ tasks.named('runClient', JavaExec) {
     jvmArgs '--enable-native-access=ALL-UNNAMED'
     if (providers.gradleProperty('singleWindow').isPresent()) {
         systemProperty 'minecraftue.singleWindow', 'true'
+    }
+    if (providers.gradleProperty('offscreen').isPresent()) {
+        systemProperty 'minecraftue.offscreen', 'true'
     }
     if (providers.gradleProperty('externalRenderer').isPresent()) {
         systemProperty 'minecraftue.renderer.autostart', 'false'
@@ -92,6 +99,32 @@ tasks.register('verifySettings', JavaExec) {
     args temporaryDir.absolutePath
 }
 
+tasks.register('verifyRendererInstall', JavaExec) {
+    group = 'verification'
+    description = 'Check renderer archive verification, installation, and repair in an isolated game directory.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.RendererInstallContract'
+    args temporaryDir.absolutePath
+    def archive = providers.gradleProperty('bridgeRendererArchive')
+    def gameDirectory = providers.gradleProperty('bridgeGameDirectory')
+    if (archive.isPresent() != gameDirectory.isPresent()) {
+        throw new GradleException('Set bridgeRendererArchive and bridgeGameDirectory together')
+    }
+    if (archive.isPresent()) {
+        args file(archive.get()).absolutePath, file(gameDirectory.get()).absolutePath
+    }
+}
+
+tasks.register('verifyBridgeHandshake', JavaExec) {
+    group = 'verification'
+    description = 'Check the packaged protocol version and the shared Java/Unreal handshake contract.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.BridgeHandshakeContract'
+    args rootProject.file('../ue-renderer/Source/MinecraftUEViewer/Private/BridgeWire.h').absolutePath
+}
+
 tasks.register('verifySectionGlass', JavaExec) {
     group = 'verification'
     description = 'Check resource-pack filters, Minecraft voxel thickness, and sparse section transport.'
@@ -122,22 +155,36 @@ tasks.register('verifyNativeWeatherWorld', JavaExec) {
     maxHeapSize = '2g'
 }
 
-tasks.named('check') {
-    dependsOn tasks.named('verifySectionGlass'), tasks.named('verifyWeatherTransport')
-    dependsOn tasks.named('verifyTerrainAtlas'), tasks.named('verifySectionLighting'),
-            tasks.named('verifyHudProgress'), tasks.named('verifyTerrainSharedMemory'),
-            tasks.named('verifySettings')
+tasks.register('verifyDynamicOverlays', JavaExec) {
+    group = 'verification'
+    description = 'Check dynamic mesh normal reconstruction, coplanar overlay offsets, foil preservation, and text state flags.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.DynamicOverlayContract'
 }
 
-tasks.named('jar') {
-    from(files('../LICENSE', '../NOTICE', '../THIRD_PARTY_NOTICES.md')) {
-        into('META-INF')
+tasks.named('check') {
+    dependsOn tasks.named('verifySectionGlass'), tasks.named('verifyWeatherTransport'), tasks.named('verifyDynamicOverlays')
+    dependsOn tasks.named('verifyTerrainAtlas'), tasks.named('verifySectionLighting'),
+            tasks.named('verifyHudProgress'), tasks.named('verifyTerrainSharedMemory'),
+            tasks.named('verifySettings'), tasks.named('verifyRendererInstall'), tasks.named('verifyBridgeHandshake')
+}
+
+tasks.named('jar', Jar) {
+    metaInf {
+        from '../LICENSE', '../NOTICE', '../THIRD_PARTY_NOTICES.md'
+    }
+    manifest {
+        attributes('Implementation-Title': 'VoxGlint',
+                'Implementation-Version': project.version,
+                'VoxGlint-Protocol': bridge_protocol)
     }
 }
 
 processResources {
     inputs.property 'version', project.version
-    filesMatching('fabric.mod.json') {
-        expand version: project.version
+    inputs.property 'bridgeProtocol', bridge_protocol
+    filesMatching(['fabric.mod.json', 'assets/minecraft_ue_bridge/renderer-release.properties']) {
+        expand version: project.version, bridgeProtocol: bridge_protocol
     }
 }

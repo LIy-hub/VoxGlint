@@ -24,7 +24,7 @@ final class SurfaceEmission {
 
     static final class Tile {
         final int width, height;
-        final boolean compactFlame;
+        final boolean wholeFace;
         boolean animated;
         int sampleMode;
         AtlasRect bounds;
@@ -38,10 +38,10 @@ final class SurfaceEmission {
             this(sourceWidth, sourceHeight, false);
         }
 
-        Tile(int sourceWidth, int sourceHeight, boolean compactFlame) {
+        Tile(int sourceWidth, int sourceHeight, boolean wholeFace) {
             this.sourceWidth = sourceWidth;
             this.sourceHeight = sourceHeight;
-            this.compactFlame = compactFlame;
+            this.wholeFace = wholeFace;
             width = Math.min(sourceWidth, MAX_EDGE);
             height = Math.min(sourceHeight, MAX_EDGE);
         }
@@ -79,7 +79,7 @@ final class SurfaceEmission {
 
         @Override public boolean equals(Object other) {
             return other instanceof Tile tile && width == tile.width && height == tile.height &&
-                    compactFlame == tile.compactFlame && animated == tile.animated && sampleMode == tile.sampleMode &&
+                    wholeFace == tile.wholeFace && animated == tile.animated && sampleMode == tile.sampleMode &&
                     eligible.equals(tile.eligible) && Arrays.equals(rgb, tile.rgb);
         }
         @Override public int hashCode() { return 31 * (31 * width + height) + Arrays.hashCode(rgb); }
@@ -124,27 +124,23 @@ final class SurfaceEmission {
         }
     }
 
-    static void compactFlame(List<Patch> patches) {
-        Vec3 energy = Vec3.ZERO, tip = Vec3.ZERO, normal = Vec3.ZERO;
-        double topWeight = 0, radius = 0;
-        for (var patch : patches) {
-            if (patch.width > 0.26 || patch.height > 0.26) return;
-            energy = energy.add(patch.energy);
-            if (patch.normal.y < 0.8) continue;
-            double weight = patch.power();
-            tip = tip.add(patch.center.scale(weight));
-            normal = normal.add(patch.normal.scale(weight));
-            topWeight += weight;
-            radius = Math.max(radius, 0.5 * Math.max(patch.width, patch.height));
+    static void compactSmallEmitter(List<Patch> patches, Vec3 fixedCenter, double radius) {
+        if (patches.isEmpty()) return; // Explicitly dark material.
+        Vec3 energy = Vec3.ZERO, centroid = Vec3.ZERO;
+        double total = 0;
+        Patch live = null;
+        for (Patch p : patches) {
+            energy = energy.add(p.energy);
+            double weight = p.power();
+            if (p.sample != null && (live == null || weight > live.power())) live = p;
+            centroid = centroid.add(p.center.scale(weight));
+            total += weight;
         }
-        if (topWeight == 0) return;
-        Vec3 up = normal.normalize();
-        Vec3 tangent = up.cross(new Vec3(0, 0, 1)).normalize();
-        if (tangent.lengthSqr() < 0.9) return;
-        // An isotropic point emits into 4π sr; each diffuse patch has π sr of projected solid angle.
-        var point = new Patch(tip.scale(1 / topWeight), up, tangent, 0, radius, energy.scale(0.25));
+        // An initially black animation still has a UV footprint and a stable anchor.
+        Vec3 center = fixedCenter != null ? fixedCenter : total > 0 ? centroid.scale(1 / total) : live.center;
         patches.clear();
-        patches.add(point);
+        patches.add(new Patch(center, new Vec3(0, 1, 0), new Vec3(1, 0, 0), 0, radius, energy,
+                live == null ? null : live.sample));
     }
 
     private static final class Face {
@@ -209,7 +205,9 @@ final class SurfaceEmission {
 
         List<Patch> patches() {
             if (normal.lengthSqr() < 0.9 || axis.lengthSqr() < 0.9) return List.of();
-            if (tile.animated) {
+            if (tile.wholeFace) {
+                split(0, 0, w, h, 2);
+            } else if (tile.animated) {
                 // Fixed regions survive a moving highlight or an initially black animation frame.
                 int hw = (w+1)/2, hh = (h+1)/2;
                 for (int y = 0; y < h; y += hh) for (int x = 0; x < w; x += hw)
@@ -253,7 +251,10 @@ final class SurfaceEmission {
             }
             double centerS = ws / mass, centerT = wt / mass;
             double coverage = (double) lit / (dx * dy);
-            if (lit < dx * dy) {
+            if (tile.wholeFace) {
+                centerS = (left + right) * 0.5;
+                centerT = (top + bottom) * 0.5;
+            } else if (lit < dx * dy) {
                 // A crack can wrap around dark crust. Anchor its proxy on supported, emitting texels.
                 double best = Double.POSITIVE_INFINITY;
                 double chosenS = centerS, chosenT = centerT;

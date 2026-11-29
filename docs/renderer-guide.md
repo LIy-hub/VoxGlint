@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [贡献指南](../CONTRIBUTING.md) · [v28 桥接协议](../protocol/README.md)
 
-本文对应 VoxGlint v0.28.2。PowerShell 示例从仓库根目录执行，`$ue` 表示 Unreal Engine 5.8 的安装根目录。
+Windows 安装、窗口交接与画质设置以[项目首页](../README.md)的 0.30.0 说明为准。本指南保留 v0.28.2 的操作与调试记录，构建一节适用于本源码快照。PowerShell 示例从仓库根目录执行，`$ue` 表示 Unreal Engine 5.8 的安装根目录。
 
 [安装并启动](#安装并启动-windows-版) · [构建与开发启动](#构建与开发启动) · [操作与摄影](#在-ue-里操作) · [验证](#验证)
 
@@ -227,13 +227,13 @@ $ue = Read-Host 'Unreal Engine 5.8 安装目录'
 .\fabric-bridge\gradlew.bat -p .\fabric-bridge build
 ```
 
-渲染器脚本会从本机 UE 准备构建所需资源，再生成 Win64 Shipping 包。默认输出到 `dist/minecraftue-renderer`。若该目录已存在，传 `-OutputDirectory` 指定一个新目录。Mod JAR 输出到 `fabric-bridge/build/libs`。首次执行 Gradle Wrapper 需要联网，依赖齐全后可加 `--offline`。
+Win64 Shipping 脚本使用源码树附带的项目资源，并在首次构建前用本机 UE 5.8.4 补齐云层和 Niagara 模板包。默认输出到 `dist/minecraftue-renderer`。若该目录已存在，传 `-OutputDirectory` 指定一个新目录。Mod JAR 输出到 `fabric-bridge/build/libs`。首次执行 Gradle Wrapper 需要联网，依赖齐全后可加 `--offline`。
 
-默认生成带月相的简化月面。要用可选的 NASA CGI Moon Kit 月面纹理，在装有 NumPy 和 Pillow 的 Python 环境运行 `python ./tools/lunar_moon/prepare_lunar_data.py '<TIFF 文件目录>' '<生成结果目录>'`，再给 `Package-Renderer.ps1` 或 `Prepare-RendererAssets.ps1` 传入 `-LunarInputDirectory`，其值为脚本的输出目录。[月面数据来源与署名](../THIRD_PARTY_NOTICES.md#月面数据)
+本地修改月纹理时，先用装有 NumPy 和 Pillow 的 Python 运行 `python ./tools/lunar_moon/prepare_lunar_data.py '<TIFF 文件目录>' '<生成结果目录>'`，再执行 `.\Prepare-RendererAssets.ps1 -EngineRoot $ue -LunarInputDirectory '<生成结果目录>'`。普通构建使用附带的月纹理。
 
 ### 可选超分与帧生成插件
 
-基础构建使用 Unreal Engine 的 TSR。要启用厂商超分和帧生成，从各厂商自行获取兼容 UE 5.8 Win64 的官方插件。将下面的插件目录放到 `ue-renderer/Plugins/Upscalers/` 后重新构建。每个插件以对应的 `.uplugin` 识别。
+基础构建使用 Unreal Engine 的 TSR。要启用厂商超分和帧生成，从各厂商自行获取下面的 UE 5.8 Win64 官方插件，在 `ue-renderer/Plugins/Upscalers/` 内保留各自的插件目录，并对打包脚本传入 `-IncludeVendorUpscalers`。
 
 | 厂商包 | 插件目录 |
 | --- | --- |
@@ -245,7 +245,7 @@ $ue = Read-Host 'Unreal Engine 5.8 安装目录'
 
 ### 编辑器联调
 
-`Start-Bridge.ps1` 会准备本机渲染器资源，并由 Gradle 下载 Fabric 客户端开发所需的依赖。依赖和游戏资源已在本机缓存后可加 `-Offline`。需要单独生成云层、Niagara 和月面等资源时，运行 `./Prepare-RendererAssets.ps1 -EngineRoot $ue`。
+编辑器联调使用随源码附带的项目资源，启动前自动生成本机缺少的模板包。Gradle 负责准备 Fabric 开发依赖。缓存已有时可加 `-Offline`。如需修复支持重建的材质或 Niagara 资源，可运行 `./Prepare-RendererAssets.ps1 -EngineRoot $ue`。
 
 ```powershell
 $ue = Read-Host 'Unreal Engine 5.8 安装目录'

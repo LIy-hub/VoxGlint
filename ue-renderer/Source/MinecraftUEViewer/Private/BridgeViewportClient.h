@@ -6,6 +6,7 @@
 #include "BridgeViewportClient.generated.h"
 
 class ABridgeViewer;
+class FBridgePerformanceHud;
 class FBridgePhotoCapture;
 class FBridgeWindowsInput;
 
@@ -22,6 +23,7 @@ public:
     bool CaptureFromKeyboard();
     bool IsConsoleActive() const;
     bool ToggleBridgeConsole();
+    void ToggleDebugPanel();
     void RequestPhoto();
     bool IsRenderingPhoto() const;
     void CancelPhoto(const TCHAR* Reason);
@@ -30,6 +32,7 @@ public:
     bool ForwardDroppedFiles(const TArray<FString>& Files);
     void DrawMinecraftUi(UCanvas* Canvas);
     void ApplyInitialMinecraftWindow(FIntPoint Position, FIntPoint Size);
+    void ResizeMinecraftWindow(FIntPoint Size);
     void SetMinecraftFullscreen(bool bFullscreen);
     FIntPoint GetBridgeViewportSize() const;
     uint64 PollMinecraftPresentation();
@@ -67,6 +70,7 @@ private:
         bool bScreen;
     };
     TWeakObjectPtr<ABridgeViewer> Viewer;
+    TSharedPtr<FBridgePerformanceHud, ESPMode::ThreadSafe> PerformanceHud;
     TSharedPtr<FBridgePhotoCapture> Photo;
     TSharedPtr<FBridgeWindowsInput> WindowsInput;
     TSharedPtr<SWidget> FileDropLayer;
@@ -85,9 +89,12 @@ private:
     bool bGameplayMouse = false;
     bool bPhotoRequested = false;
     bool bResumeControlAfterPhoto = false;
-    bool bDebugPanelVisible = true;
+    bool bDebugPanelVisible = false;
+#if !UE_BUILD_SHIPPING
     uint32 AppliedDebugOverlayRevision = 0;
+#endif
     int32 AppliedPhotoTrigger = 0;
+    int32 AppliedWindowResizeRequest = 0;
     double ScheduledPhotoAt = 0.0;
     float PendingMouseX = 0.0f;
     bool bHasPendingMouseX = false;

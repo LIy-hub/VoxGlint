@@ -1,7 +1,17 @@
 #include "McTerrainRegionComponent.h"
 #include "BridgeQuality.h"
 
+#include "Algo/AnyOf.h"
+#include "CommonRenderResources.h"
 #include "Engine/Engine.h"
+#include "GlobalShader.h"
+#include "PipelineStateCache.h"
+#include "PostProcess/PostProcessMaterialInputs.h"
+#include "RenderGraphUtils.h"
+#include "SceneViewExtension.h"
+#include "ScreenPass.h"
+
+#include "HAL/IConsoleManager.h"
 #include "McTerrainVertexFactory.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
@@ -27,8 +37,12 @@ namespace
     using namespace McTerrain;
 
     // Keep the shared index buffer's ray-traceable primitives contiguous.
-    constexpr ELayer IndexLayerOrder[] = {Solid, Cutout, CutoutNoShadow, Foliage, Translucent, Vegetation, Water};
+    constexpr ELayer IndexLayerOrder[] = {Solid, Cutout, CutoutNoShadow, Foliage, Translucent, Vegetation, FoliageInner, Water, SmallEmitter};
     static_assert(UE_ARRAY_COUNT(IndexLayerOrder) == LayerCount);
+
+    TAutoConsoleVariable<int32> CVarCsmCullTerrainPages(TEXT("mcue.Shadows.CsmCullTerrainPages"), 0,
+        TEXT("Cull terrain pages outside CSM caster volumes when gathering shadow depth batches."),
+        ECVF_RenderThreadSafe);
 
     const FString& RayStatisticsPath()
     {
@@ -54,7 +68,8 @@ namespace
     struct FSectionRange : FQuadRange
     {
         int32 FirstIndex = 0;
-        FVector Center = FVector::ZeroVector;
+        FBox LocalBounds{ForceInit};
+        bool bHasDarkVertices = false;
     };
 
     constexpr int32 VerticesPerQuad = 4;
@@ -193,9 +208,28 @@ namespace
         return true;
     }
 
+    bool LayerInRayTracing(int32 Layer, bool bOpaqueRayFoliage)
+    {
+        return Layer != Water && Layer != SmallEmitter && !(bOpaqueRayFoliage && Layer == FoliageInner);
+    }
+
     bool LayerCastsShadow(int32 Layer)
     {
         return Layer == Solid || Layer == Cutout || Layer == Foliage;
+    }
+
+    bool LayerSupportsCaveGlow(int32 Layer)
+    {
+        return Layer == Solid || Layer == Cutout || Layer == CutoutNoShadow || Layer == Foliage ||
+            Layer == FoliageInner || Layer == Vegetation;
+    }
+
+    bool HasDarkVertices(const FLayerData& Data, int32 Layer)
+    {
+        return LayerSupportsCaveGlow(Layer) && Algo::AnyOf(Data.UVs, [](const FTerrainUVs& UV)
+        {
+            return UV.SkyLight < 2 * 4369 && ((UV.BlockLight >> 7) & 15) < 2;
+        });
     }
 
     void IncludeMaskedFaces(FShadowAtlasCoverage& Coverage, const TArray<FTerrainUVs>& UVs)
@@ -368,10 +402,14 @@ namespace
             }
         }
 
+        FRHIShaderResourceView* GetPositionsSRV() const { return PositionSRV.GetReference(); }
+        FRHIShaderResourceView* GetUvsSRV() const { return UVSRV.GetReference(); }
+
         const int32 Capacity;
         int32 HighWater = 0;
         int32 FirstIndex = 0;
         int32 NumQuads = 0;
+        FBox ShadowLocalBounds{ForceInit};
         TMap<int32, FSectionRange> Sections;
         FVertexBuffer Positions;
         FMcTerrainVertexFactory VertexFactory;
@@ -402,6 +440,11 @@ namespace
 class FMcTerrainRegionRenderData
 {
 public:
+    explicit FMcTerrainRegionRenderData(bool bUseOpaqueRayFoliage)
+        : bOpaqueRayFoliage(bUseOpaqueRayFoliage)
+    {
+    }
+
     ~FMcTerrainRegionRenderData()
     {
         check(IsInRenderingThread());
@@ -416,6 +459,7 @@ public:
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftTerrainUpload);
         bool bLayoutChanged = false;
+        bool bShadowBoundsChanged = false;
         bool bRayLayoutChanged = false;
         bool bPositionsChanged = false;
         for (const FRegionUpload& Update : Updates)
@@ -432,16 +476,22 @@ public:
                     FSectionRange& Range = Page->Sections.FindChecked(Update.Slot);
                     if (Range.Count == Count)
                     {
-                        Range.Center = Update.Data->Bounds.GetCenter();
+                        bShadowBoundsChanged |= LayerCastsShadow(Layer) &&
+                            (Range.LocalBounds.Min != Update.Data->Bounds.Min || Range.LocalBounds.Max != Update.Data->Bounds.Max);
+                        Range.LocalBounds = Update.Data->Bounds;
+                        if ((Changed & UVChanged) != 0)
+                        {
+                            Range.bHasDarkVertices = HasDarkVertices(Data, Layer);
+                        }
                         Page->Upload(RHICmdList, Range.Start, Data, Changed);
-                        bPositionsChanged |= Layer != Water && (Changed & PositionChanged) != 0;
+                        bPositionsChanged |= IsLayerInRayTracing(Layer) && (Changed & PositionChanged) != 0;
                         continue;
                     }
                     Page->FreeRange(Range);
                     Page->Sections.Remove(Update.Slot);
                     Page = nullptr;
                     bLayoutChanged = true;
-                    bRayLayoutChanged |= Layer != Water;
+                    bRayLayoutChanged |= IsLayerInRayTracing(Layer);
                 }
                 if (Count > 0)
                 {
@@ -463,10 +513,10 @@ public:
                         Page = Pages[Layer].Emplace_GetRef(MakeUnique<FVertexPage>(RHICmdList, FeatureLevel, Capacity, Layer == Water)).Get();
                         Start = Page->Allocate(Count);
                     }
-                    Page->Sections.Add(Update.Slot, FSectionRange{{Start, Count}, 0, Update.Data->Bounds.GetCenter()});
+                    Page->Sections.Add(Update.Slot, FSectionRange{{Start, Count}, 0, Update.Data->Bounds, HasDarkVertices(Data, Layer)});
                     Page->Upload(RHICmdList, Start, Data, AllStreams);
                     bLayoutChanged = true;
-                    bRayLayoutChanged |= Layer != Water;
+                    bRayLayoutChanged |= IsLayerInRayTracing(Layer);
                 }
             }
             if (!Update.Data->Bounds.IsValid)
@@ -477,6 +527,10 @@ public:
         if (bLayoutChanged)
         {
             RebuildIndexRanges(RHICmdList);
+        }
+        if (bLayoutChanged || bShadowBoundsChanged)
+        {
+            RefreshPageShadowBounds();
         }
         bool bRebuilt = false;
         double BuildMs = 0;
@@ -501,16 +555,48 @@ public:
 
     TArray<TUniquePtr<FVertexPage>> Pages[LayerCount];
     FIndexBuffer IndexBuffer;
+    bool IsLayerInRayTracing(int32 Layer) const
+    {
+        return LayerInRayTracing(Layer, bOpaqueRayFoliage);
+    }
+
 #if RHI_RAYTRACING
     FRayTracingGeometry Geometry;
     bool bInitializedGeometry = false;
+
+    void SetOpaqueRayFoliage(FRHICommandListBase& RHICmdList, bool bUseOpaqueRayFoliage)
+    {
+        if (bOpaqueRayFoliage == bUseOpaqueRayFoliage) return;
+        bOpaqueRayFoliage = bUseOpaqueRayFoliage;
+        if (bInitializedGeometry && (!Pages[Foliage].IsEmpty() || !Pages[FoliageInner].IsEmpty()))
+        {
+            RebuildRayTracingGeometry(RHICmdList);
+        }
+    }
 #endif
 
 private:
+    bool bOpaqueRayFoliage;
+
     struct FSlot
     {
         FVertexPage* Pages[LayerCount]{};
     };
+
+    void RefreshPageShadowBounds()
+    {
+        for (ELayer Layer : {Solid, Cutout, Foliage})
+        {
+            for (const TUniquePtr<FVertexPage>& Page : Pages[Layer])
+            {
+                Page->ShadowLocalBounds.Init();
+                for (const auto& Section : Page->Sections)
+                {
+                    Page->ShadowLocalBounds += Section.Value.LocalBounds;
+                }
+            }
+        }
+    }
 
     void RebuildIndexRanges(FRHICommandListBase& RHICmdList)
     {
@@ -591,7 +677,7 @@ private:
         Initializer.bAllowUpdate = false;
         for (ELayer Layer : IndexLayerOrder)
         {
-            if (Layer == Water) continue;
+            if (!IsLayerInRayTracing(Layer)) continue;
             for (const TUniquePtr<FVertexPage>& Page : Pages[Layer])
             {
                 FRayTracingGeometrySegment& Segment = Initializer.Segments.AddDefaulted_GetRef();
@@ -600,7 +686,9 @@ private:
                 Segment.MaxVertices = Page->HighWater * VerticesPerQuad;
                 Segment.FirstPrimitive = Page->FirstIndex / 3;
                 Segment.NumPrimitives = Page->NumQuads * TrianglesPerQuad;
-                // Mixed shadow flags need the material hit group, even for an opaque surface.
+                // Foliage casts shadows on every section. Other layers keep their own
+                // alpha and shadow hit-group behavior.
+                Segment.bForceOpaque = bOpaqueRayFoliage && Layer == Foliage;
                 Initializer.TotalPrimitiveCount += Segment.NumPrimitives;
             }
         }
@@ -624,14 +712,27 @@ namespace
     {
     public:
         FMcTerrainSceneProxy(const UMcTerrainRegionComponent& Component,
-            TSharedPtr<FMcTerrainRegionRenderData, ESPMode::ThreadSafe> InData)
+            TSharedPtr<FMcTerrainRegionRenderData, ESPMode::ThreadSafe> InData, bool bUseRigidShadowCache)
             : FPrimitiveSceneProxy(&Component), Data(MoveTemp(InData)),
               MaterialRelevance(Component.GetMaterialRelevance(GetScene().GetShaderPlatform()))
         {
+            const EShaderPlatform ShaderPlatform = GetScene().GetShaderPlatform();
+            bool bAnimatedShadowCaster = false;
             for (int32 Layer = 0; Layer < LayerCount; ++Layer)
             {
                 UMaterialInterface* Material = Component.GetMaterial(Layer);
-                Materials[Layer] = (Material ? Material : UMaterial::GetDefaultMaterial(MD_Surface))->GetRenderProxy();
+                if (!Material) Material = UMaterial::GetDefaultMaterial(MD_Surface);
+                Materials[Layer] = Material->GetRenderProxy();
+                if (bUseRigidShadowCache && LayerCastsShadow(Layer))
+                {
+                    bAnimatedShadowCaster |= Material->IsUsingWorldPositionOffset_Concurrent(ShaderPlatform);
+                }
+            }
+            if (bUseRigidShadowCache && !bAnimatedShadowCaster)
+            {
+                // The non-casting water batch uses WPO. Keep the region's shadow pages
+                // cacheable and still invalidate on terrain and masked-atlas updates.
+                ShadowCacheInvalidationBehavior = EShadowCacheInvalidationBehavior::Rigid;
             }
             // All raster batches share the transform and bounds of this registered region.
             EnableGPUSceneSupportFlags();
@@ -654,6 +755,8 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
         virtual FPrimitiveViewRelevance GetViewRelevance(const FSceneView* View) const override
         {
             FPrimitiveViewRelevance Result;
+            // The bridge hides loaded regions in orbit without evicting their sections.
+            // A distant LOD provider can take over here while near-region visibility is off.
             Result.bDrawRelevance = IsShown(View);
             Result.bShadowRelevance = IsShadowCast(View);
             Result.bDynamicRelevance = true;
@@ -676,17 +779,32 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
             {
                 return;
             }
+            const bool bPageCulling = CVarCsmCullTerrainPages.GetValueOnRenderThread() != 0;
             for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
             {
                 if (!(VisibilityMap & (1u << ViewIndex)))
                 {
                     continue;
                 }
+                const FSceneView& View = *Views[ViewIndex];
+                const FConvexVolume* ShadowFrustum = bPageCulling ? View.GetDynamicMeshElementsShadowCullFrustum() : nullptr;
+                const FMatrix& RegionToWorld = GetLocalToWorld();
+                const FVector DisplacementExtent(ShadowFrustum ? GetAbsMaxDisplacement() : 0.0f);
                 TArray<TPair<const FVertexPage*, const FSectionRange*>, TInlineAllocator<32>> TranslucentSections;
                 for (int32 Layer = 0; Layer < LayerCount; ++Layer)
                 {
+                    if (ShadowFrustum && !LayerCastsShadow(Layer)) continue;
                     for (const TUniquePtr<FVertexPage>& Page : Data->Pages[Layer])
                     {
+                        if (ShadowFrustum && Page->ShadowLocalBounds.IsValid)
+                        {
+                            const FBox WorldBounds = Page->ShadowLocalBounds.TransformBy(RegionToWorld);
+                            if (!ShadowFrustum->IntersectBox(WorldBounds.GetCenter(), View.GetPreShadowTranslation(),
+                                WorldBounds.GetExtent() + DisplacementExtent))
+                            {
+                                continue;
+                            }
+                        }
                         if (Layer == Translucent)
                         {
                             for (const auto& Pair : Page->Sections)
@@ -700,10 +818,11 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
                         Collector.AddMesh(ViewIndex, Batch);
                     }
                 }
-                const FVector Origin = GetLocalToWorld().InverseTransformPosition(Views[ViewIndex]->ViewMatrices.GetViewOrigin());
+                const FVector Origin = RegionToWorld.InverseTransformPosition(View.ViewMatrices.GetViewOrigin());
                 TranslucentSections.Sort([&](const auto& A, const auto& B)
                 {
-                    return FVector::DistSquared(A.Value->Center, Origin) > FVector::DistSquared(B.Value->Center, Origin);
+                    return FVector::DistSquared(A.Value->LocalBounds.GetCenter(), Origin) >
+                        FVector::DistSquared(B.Value->LocalBounds.GetCenter(), Origin);
                 });
                 for (const auto& Pair : TranslucentSections)
                 {
@@ -758,7 +877,7 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
             Instance.InstanceTransforms.Add(GetLocalToWorld());
             for (ELayer Layer : IndexLayerOrder)
             {
-                if (Layer == Water) continue;
+                if (!Data->IsLayerInRayTracing(Layer)) continue;
                 for (const TUniquePtr<FVertexPage>& Page : Data->Pages[Layer])
                 {
                     const int32 Segment = Instance.Materials.Num();
@@ -824,6 +943,9 @@ UMcTerrainRegionComponent::UMcTerrainRegionComponent()
     SetMobility(EComponentMobility::Movable);
     SetCollisionEnabled(ECollisionEnabled::NoCollision);
     SetCastShadow(true);
+    // Voxel meshes omit faces between solid blocks. Their remaining faces can
+    // be the only shadow casters for a ray approaching from inside the rock.
+    bCastShadowAsTwoSided = true;
     bAffectDistanceFieldLighting = false;
     bUseAsOccluder = true;
     PrimaryComponentTick.bCanEverTick = false;
@@ -831,7 +953,30 @@ UMcTerrainRegionComponent::UMcTerrainRegionComponent()
 
 FPrimitiveSceneProxy* UMcTerrainRegionComponent::CreateSceneProxy()
 {
-    return RenderData ? new FMcTerrainSceneProxy(*this, RenderData) : nullptr;
+    return RenderData ? new FMcTerrainSceneProxy(*this, RenderData, bRigidShadowCache) : nullptr;
+}
+
+void UMcTerrainRegionComponent::ApplyQualitySettings(bool bUseOpaqueRayFoliage, bool bUseRigidShadowCache)
+{
+    if (bOpaqueRayFoliage != bUseOpaqueRayFoliage)
+    {
+        bOpaqueRayFoliage = bUseOpaqueRayFoliage;
+#if RHI_RAYTRACING
+        if (RenderData)
+        {
+            ENQUEUE_RENDER_COMMAND(ConfigureMinecraftTerrainRayFoliage)(
+                [Data = RenderData, bUseOpaqueRayFoliage](FRHICommandListImmediate& RHICmdList)
+                {
+                    Data->SetOpaqueRayFoliage(RHICmdList, bUseOpaqueRayFoliage);
+                });
+        }
+#endif
+    }
+    if (bRigidShadowCache != bUseRigidShadowCache)
+    {
+        bRigidShadowCache = bUseRigidShadowCache;
+        if (IsRegistered()) MarkRenderStateDirty();
+    }
 }
 
 void UMcTerrainRegionComponent::OnComponentDestroyed(bool bDestroyingHierarchy)
@@ -889,7 +1034,54 @@ FBoxSphereBounds UMcTerrainRegionComponent::CalcBounds(const FTransform& LocalTo
         : FBoxSphereBounds(LocalToWorld.GetTranslation(), FVector::ZeroVector, 0);
 }
 
-void UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>&& Updates)
+bool UMcTerrainRegionComponent::ClipTerrainSegment(int32 Slot, const FVector& WorldStart, const FVector& WorldEnd,
+    double& Nearest) const
+{
+    const FBox* SectionBox = SectionBounds.Find(Slot);
+    if (!SectionBox)
+    {
+        return true;
+    }
+    const FVector Start = GetComponentTransform().InverseTransformPosition(WorldStart);
+    const FVector End = GetComponentTransform().InverseTransformPosition(WorldEnd);
+    const FBox Sweep(Start.ComponentMin(End), Start.ComponentMax(End));
+    if (!SectionBox->Intersect(Sweep))
+    {
+        return true;
+    }
+    const auto* Snapshot = Comparisons.Find(Slot);
+    if (!Snapshot)
+    {
+        // Without the retained positions, the eye is the only known-safe point.
+        return false;
+    }
+    const FBox3f LocalSweep(FVector3f(Sweep.Min), FVector3f(Sweep.Max));
+    const auto ClipTriangle = [&](const FVector3f& A, const FVector3f& B, const FVector3f& C)
+    {
+        FVector Hit, Normal;
+        if (FMath::SegmentTriangleIntersection(Start, End, FVector(A), FVector(B), FVector(C), Hit, Normal))
+        {
+            Nearest = FMath::Min(Nearest, FVector::Distance(Start, Hit));
+        }
+    };
+    for (const int32 Layer : {Solid, Cutout, CutoutNoShadow, Foliage, FoliageInner, Translucent, SmallEmitter})
+    {
+        const auto& Positions = (*Snapshot)->Layers[Layer].Positions;
+        for (int32 I = 0; I < Positions.Num(); I += 4)
+        {
+            const FVector3f* Quad = &Positions[I];
+            if (FBox3f(Quad, 4).Intersect(LocalSweep))
+            {
+                ClipTriangle(Quad[0], Quad[1], Quad[2]);
+                ClipTriangle(Quad[0], Quad[2], Quad[3]);
+            }
+        }
+    }
+    return true;
+}
+
+bool UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>&& Updates,
+    TArray<McTerrain::FRegionRenderUpload>& RenderUploads)
 {
     TArray<FRegionUpload> Uploads;
     Uploads.Reserve(Updates.Num());
@@ -968,7 +1160,7 @@ void UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>
     }
     if (Uploads.IsEmpty())
     {
-        return;
+        return false;
     }
     RegionBounds.Init();
     for (const auto& Pair : SectionBounds)
@@ -977,19 +1169,313 @@ void UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>
     }
     if (!RenderData)
     {
-        RenderData = MakeShareable(new FMcTerrainRegionRenderData(), [](FMcTerrainRegionRenderData* Data)
+        RenderData = MakeShareable(new FMcTerrainRegionRenderData(bOpaqueRayFoliage), [](FMcTerrainRegionRenderData* Data)
         {
             ENQUEUE_RENDER_COMMAND(DeleteMinecraftTerrainRegion)([Data](FRHICommandListBase&) { delete Data; });
         });
     }
     const ERHIFeatureLevel::Type FeatureLevel = GetWorld()->GetFeatureLevel();
-    ENQUEUE_RENDER_COMMAND(UploadMinecraftTerrainRegion)(
+    RenderUploads.Add(
         [Data = RenderData, Uploads = MoveTemp(Uploads), FeatureLevel, bInvalidateShadow](FRHICommandListImmediate& RHICmdList)
         {
             Data->Apply(RHICmdList, FeatureLevel, Uploads, bInvalidateShadow);
         });
-    if (IsRegistered() && bInvalidateShadow)
+    return bInvalidateShadow;
+}
+
+namespace
+{
+    bool SupportsCaveGlow(EShaderPlatform Platform)
     {
-        MarkRenderTransformDirty();
+        return IsFeatureLevelSupported(Platform, ERHIFeatureLevel::SM5) && IsUsingGBuffers(Platform);
     }
+
+    class FCaveGlowMaskVS final : public FGlobalShader
+    {
+        DECLARE_GLOBAL_SHADER(FCaveGlowMaskVS);
+        SHADER_USE_PARAMETER_STRUCT(FCaveGlowMaskVS, FGlobalShader);
+        BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+            SHADER_PARAMETER(FMatrix44f, RegionViewProjection)
+            SHADER_PARAMETER(FVector3f, RegionOrigin)
+            SHADER_PARAMETER_SRV(Buffer<float>, RegionPositions)
+            SHADER_PARAMETER_SRV(Buffer<float2>, RegionUvs)
+        END_SHADER_PARAMETER_STRUCT()
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+        {
+            return SupportsCaveGlow(Parameters.Platform);
+        }
+    };
+
+    class FCaveGlowMaskPS final : public FGlobalShader
+    {
+        DECLARE_GLOBAL_SHADER(FCaveGlowMaskPS);
+        SHADER_USE_PARAMETER_STRUCT(FCaveGlowMaskPS, FGlobalShader);
+        BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, OpaqueDepth)
+            RENDER_TARGET_BINDING_SLOTS()
+        END_SHADER_PARAMETER_STRUCT()
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+        {
+            return SupportsCaveGlow(Parameters.Platform);
+        }
+    };
+
+    class FCaveGlowCompositePS final : public FGlobalShader
+    {
+        DECLARE_GLOBAL_SHADER(FCaveGlowCompositePS);
+        SHADER_USE_PARAMETER_STRUCT(FCaveGlowCompositePS, FGlobalShader);
+        BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+            SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+            SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, LitScene)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, CaveMask)
+            SHADER_PARAMETER(FIntPoint, ColorMin)
+            SHADER_PARAMETER(FIntPoint, ColorSize)
+            SHADER_PARAMETER(FIntPoint, MaskMin)
+            SHADER_PARAMETER(FIntPoint, MaskSize)
+            SHADER_PARAMETER(float, GlowStrength)
+            RENDER_TARGET_BINDING_SLOTS()
+        END_SHADER_PARAMETER_STRUCT()
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+        {
+            return SupportsCaveGlow(Parameters.Platform);
+        }
+    };
+
+    IMPLEMENT_GLOBAL_SHADER(FCaveGlowMaskVS, "/MinecraftUEViewer/Private/McCaveGlow.usf", "MaskVS", SF_Vertex);
+    IMPLEMENT_GLOBAL_SHADER(FCaveGlowMaskPS, "/MinecraftUEViewer/Private/McCaveGlow.usf", "MaskPS", SF_Pixel);
+    IMPLEMENT_GLOBAL_SHADER(FCaveGlowCompositePS, "/MinecraftUEViewer/Private/McCaveGlow.usf", "CompositePS", SF_Pixel);
+
+    struct FCaveGlowRegion
+    {
+        TSharedPtr<FMcTerrainRegionRenderData, ESPMode::ThreadSafe> Data;
+        FVector Origin;
+        FBoxSphereBounds Bounds;
+    };
+
+    struct FCaveGlowDraw
+    {
+        FBufferRHIRef Indices;
+        FShaderResourceViewRHIRef Positions;
+        FShaderResourceViewRHIRef Uvs;
+        FVector3f TranslatedOrigin;
+        uint32 VertexCount;
+        uint32 FirstIndex;
+        uint32 NumTriangles;
+    };
+}
+
+class FBridgeCaveGlow::FView final : public FWorldSceneViewExtension
+{
+public:
+    FView(const FAutoRegister& AutoReg, UWorld* World) : FWorldSceneViewExtension(AutoReg, World) {}
+
+    void SetFrame(float Strength, TArray<FCaveGlowRegion>&& Regions)
+    {
+        const bool bWasActive = bGameActive;
+        bGameActive = Strength > 0.0f && !Regions.IsEmpty();
+        if (bGameActive || bWasActive)
+        {
+            ENQUEUE_RENDER_COMMAND(MinecraftCaveGlowRegions)(
+                [Self = StaticCastSharedRef<FView>(AsShared()), Strength, Regions = MoveTemp(Regions)](FRHICommandListImmediate&) mutable
+                {
+                    Self->RenderStrength = Strength;
+                    Self->RenderRegions = MoveTemp(Regions);
+                });
+        }
+    }
+
+    virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override
+    {
+        return bGameActive && FWorldSceneViewExtension::IsActiveThisFrame_Internal(Context);
+    }
+
+    virtual int32 GetPriority() const override { return 2; }
+    virtual void SetupViewFamily(FSceneViewFamily&) override {}
+    virtual void SetupView(FSceneViewFamily&, FSceneView&) override {}
+    virtual void BeginRenderViewFamily(FSceneViewFamily&) override {}
+
+    virtual void PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneViewFamily&) override
+    {
+        Masks.Reset();
+    }
+
+    virtual void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
+        FPostProcessingPassDelegateArray& Callbacks, bool) override
+    {
+        if (RenderStrength <= 0.0f || RenderRegions.IsEmpty() || !View.bIsGameView || View.bIsSceneCapture ||
+            View.bIsReflectionCapture || View.bIsPlanarReflection || View.bIsOfflineRender ||
+            View.Family->EngineShowFlags.PathTracing || View.Family->EngineShowFlags.VisualizeBuffer ||
+            View.Family->EngineShowFlags.RayTracingDebug || !SupportsCaveGlow(View.GetShaderPlatform()))
+        {
+            return;
+        }
+        if (Pass == EPostProcessingPass::BeforeDOF)
+        {
+            Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FView::DrawMask));
+        }
+        else if (Pass == EPostProcessingPass::MotionBlur)
+        {
+            // Temporal scene-color history has already been extracted at this point.
+            Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FView::Composite));
+        }
+    }
+
+private:
+    FScreenPassTexture DrawMask(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
+    {
+        const FScreenPassTexture Scene = Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
+        const auto Textures = Inputs.SceneTextures.SceneTextures;
+        if (!Scene.IsValid() || !Textures)
+        {
+            return Scene;
+        }
+        FRDGTextureRef Depth = Textures->GetParameters()->SceneDepthTexture;
+        if (!Depth || Depth->Desc.NumSamples != 1 || Depth->Desc.Extent != Scene.Texture->Desc.Extent)
+        {
+            return Scene;
+        }
+
+        TArray<FCaveGlowDraw> Draws;
+        for (const FCaveGlowRegion& Region : RenderRegions)
+        {
+            if (!Region.Data->IndexBuffer.IndexBufferRHI ||
+                !View.ViewFrustum.IntersectBox(Region.Bounds.Origin, Region.Bounds.BoxExtent))
+            {
+                continue;
+            }
+            const FVector3f TranslatedOrigin(Region.Origin + View.ViewMatrices.GetPreViewTranslation());
+            for (ELayer Layer : {Solid, Cutout, CutoutNoShadow, Foliage, FoliageInner, Vegetation})
+            {
+                for (const TUniquePtr<FVertexPage>& Page : Region.Data->Pages[Layer])
+                {
+                    for (const auto& Section : Page->Sections)
+                    {
+                        const FSectionRange& Range = Section.Value;
+                        if (Range.bHasDarkVertices && View.ViewFrustum.IntersectBox(
+                            Region.Origin + Range.LocalBounds.GetCenter(), Range.LocalBounds.GetExtent()))
+                        {
+                            Draws.Add({Region.Data->IndexBuffer.IndexBufferRHI, Page->GetPositionsSRV(), Page->GetUvsSRV(),
+                                TranslatedOrigin, uint32(Page->HighWater * VerticesPerQuad), uint32(Range.FirstIndex),
+                                uint32(Range.Count * TrianglesPerQuad)});
+                        }
+                    }
+                }
+            }
+        }
+        if (Draws.IsEmpty())
+        {
+            return Scene;
+        }
+
+        const FIntRect Rect = Scene.ViewRect;
+        FRDGTextureRef Mask = Graph.CreateTexture(FRDGTextureDesc::Create2D(Depth->Desc.Extent, PF_G8,
+            FClearValueBinding::Black, TexCreate_RenderTargetable | TexCreate_ShaderResource), TEXT("Minecraft.CaveGlowMask"));
+        auto* Parameters = Graph.AllocParameters<FCaveGlowMaskPS::FParameters>();
+        Parameters->OpaqueDepth = Depth;
+        Parameters->RenderTargets[0] = FRenderTargetBinding(Mask, ERenderTargetLoadAction::EClear);
+        const FGlobalShaderMap* Shaders = GetGlobalShaderMap(View.GetShaderPlatform());
+        const TShaderMapRef<FCaveGlowMaskVS> VS(Shaders);
+        const TShaderMapRef<FCaveGlowMaskPS> PS(Shaders);
+
+        Graph.AddPass(RDG_EVENT_NAME("Minecraft.CaveGlowMask"), Parameters, ERDGPassFlags::Raster,
+            [Parameters, VS, PS, ClipMatrix = FMatrix44f(View.ViewMatrices.GetTranslatedWorldToClip()), Rect, Draws = MoveTemp(Draws)](FRHICommandList& RHICmdList)
+            {
+                FGraphicsPipelineStateInitializer Pipeline;
+                RHICmdList.ApplyCachedRenderTargets(Pipeline);
+                Pipeline.BlendState = TStaticBlendState<CW_RED, BO_Max, BF_One, BF_One>::GetRHI();
+                Pipeline.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
+                Pipeline.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
+                Pipeline.PrimitiveType = PT_TriangleList;
+                Pipeline.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
+                Pipeline.BoundShaderState.VertexShaderRHI = VS.GetVertexShader();
+                Pipeline.BoundShaderState.PixelShaderRHI = PS.GetPixelShader();
+                SetGraphicsPipelineState(RHICmdList, Pipeline, 0);
+                RHICmdList.SetViewport(Rect.Min.X, Rect.Min.Y, 0.0f, Rect.Max.X, Rect.Max.Y, 1.0f);
+                SetShaderParameters(RHICmdList, PS, PS.GetPixelShader(), *Parameters);
+
+                FCaveGlowMaskVS::FParameters Vertex;
+                Vertex.RegionViewProjection = ClipMatrix;
+                for (const FCaveGlowDraw& Draw : Draws)
+                {
+                    Vertex.RegionOrigin = Draw.TranslatedOrigin;
+                    Vertex.RegionPositions = Draw.Positions;
+                    Vertex.RegionUvs = Draw.Uvs;
+                    SetShaderParameters(RHICmdList, VS, VS.GetVertexShader(), Vertex);
+                    RHICmdList.DrawIndexedPrimitive(Draw.Indices, 0, 0, Draw.VertexCount, Draw.FirstIndex, Draw.NumTriangles, 1);
+                }
+            });
+        Masks.Add(&View, FScreenPassTexture(Mask, Rect));
+        return Scene;
+    }
+
+    FScreenPassTexture Composite(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
+    {
+        const FScreenPassTexture* Mask = Masks.Find(&View);
+        const auto Textures = Inputs.SceneTextures.SceneTextures;
+        if (!Mask || !Textures || !Textures->GetParameters()->GBufferATexture ||
+            !Textures->GetParameters()->GBufferBTexture || !Textures->GetParameters()->GBufferCTexture)
+        {
+            return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
+        }
+
+        const FScreenPassTexture Scene = FScreenPassTexture::CopyFromSlice(Graph, Inputs.GetInput(EPostProcessMaterialInput::SceneColor));
+        FScreenPassRenderTarget Output = Inputs.OverrideOutput;
+        if (!Output.IsValid())
+        {
+            Output = FScreenPassRenderTarget::CreateFromInput(Graph, Scene, ERenderTargetLoadAction::ENoAction,
+                TEXT("Minecraft.CaveGlow"));
+        }
+        auto* Parameters = Graph.AllocParameters<FCaveGlowCompositePS::FParameters>();
+        Parameters->View = View.ViewUniformBuffer;
+        Parameters->SceneTextures = Textures;
+        Parameters->LitScene = Scene.Texture;
+        Parameters->CaveMask = Mask->Texture;
+        Parameters->ColorMin = Scene.ViewRect.Min;
+        Parameters->ColorSize = Scene.ViewRect.Size();
+        Parameters->MaskMin = Mask->ViewRect.Min;
+        Parameters->MaskSize = Mask->ViewRect.Size();
+        Parameters->GlowStrength = RenderStrength;
+        Parameters->RenderTargets[0] = Output.GetRenderTargetBinding();
+        AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.CaveGlow"), View, FScreenPassTextureViewport(Output),
+            FScreenPassTextureViewport(Scene), TShaderMapRef<FCaveGlowCompositePS>(GetGlobalShaderMap(View.GetShaderPlatform())),
+            Parameters);
+        return MoveTemp(Output);
+    }
+
+    bool bGameActive = false;
+    float RenderStrength = 0.0f;
+    TArray<FCaveGlowRegion> RenderRegions;
+    TMap<const FSceneView*, FScreenPassTexture> Masks;
+};
+
+FBridgeCaveGlow::FBridgeCaveGlow(UWorld* World)
+    : View(FSceneViewExtensions::NewExtension<FView>(World))
+{
+}
+
+FBridgeCaveGlow::~FBridgeCaveGlow()
+{
+    View->SetFrame(0.0f, {});
+}
+
+void FBridgeCaveGlow::Update(float Strength, const TMap<FIntPoint, TObjectPtr<UMcTerrainRegionComponent>>& Regions)
+{
+    TArray<FCaveGlowRegion> Visible;
+    if (Strength > 0.0f)
+    {
+        Visible.Reserve(Regions.Num());
+        for (const auto& Pair : Regions)
+        {
+            const UMcTerrainRegionComponent& Component = *Pair.Value;
+            if (Component.IsVisible() && Component.RenderData)
+            {
+                Visible.Add({Component.RenderData, Component.GetComponentLocation(), Component.Bounds});
+            }
+        }
+    }
+    View->SetFrame(Strength, MoveTemp(Visible));
 }

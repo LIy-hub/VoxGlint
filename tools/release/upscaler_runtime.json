@@ -1,0 +1,140 @@
+[
+  {
+    "name": "DLSS",
+    "plugins": [
+      {
+        "name": "DLSS",
+        "version": "8.9.0-NGX310.9.16",
+        "binaries": [
+          {
+            "path": "Binaries/ThirdParty/Win64/nvngx_dlss.dll",
+            "sha256": "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/nvngx_dlssd.dll",
+            "sha256": "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee"
+          }
+        ]
+      },
+      {
+        "name": "StreamlineCore",
+        "version": "8.9.0-SL2.14.16",
+        "binaries": [
+          {
+            "path": "Binaries/ThirdParty/Win64/nvngx_deepdvc.dll",
+            "sha256": "306556a9e64b90e9f94a6645c9425980a74a6ee47ae895bc10e3937edfa77419"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/nvngx_dlssg.dll",
+            "sha256": "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/sl.common.dll",
+            "sha256": "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/sl.deepdvc.dll",
+            "sha256": "2d493dccfefdc0580deb85afc65e70ae36adf77c6dd3c745c60623d9b8ac54f9"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/sl.dlss_g.dll",
+            "sha256": "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/sl.interposer.dll",
+            "sha256": "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/sl.pcl.dll",
+            "sha256": "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/sl.reflex.dll",
+            "sha256": "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122"
+          }
+        ]
+      },
+      {
+        "name": "StreamlineDLSSG",
+        "version": "8.9.0-SL2.14.16",
+        "binaries": []
+      },
+      {
+        "name": "StreamlineNGXCommon",
+        "version": "8.9.0",
+        "binaries": []
+      },
+      {
+        "name": "StreamlineReflex",
+        "version": "8.9.0-SL2.14.16",
+        "binaries": []
+      }
+    ],
+    "notices": [
+      "licenses/nvidia/NVIDIA-RTX-SDK-LICENSE.txt",
+      "licenses/nvidia/Streamline-v2.14.16-license.txt"
+    ]
+  },
+  {
+    "name": "FSR",
+    "plugins": [
+      {
+        "name": "FSR",
+        "version": "4.1.2",
+        "binaries": [
+          {
+            "path": "Binaries/Win64/amd_fidelityfx_framegeneration_dx12.dll",
+            "source": "Source/fidelityfx-sdk/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll",
+            "sha256": "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6"
+          },
+          {
+            "path": "Binaries/Win64/amd_fidelityfx_loader_dx12.dll",
+            "source": "Source/fidelityfx-sdk/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll",
+            "sha256": "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb"
+          },
+          {
+            "path": "Binaries/Win64/amd_fidelityfx_upscaler_dx12.dll",
+            "source": "Source/fidelityfx-sdk/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll",
+            "sha256": "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace"
+          }
+        ]
+      }
+    ],
+    "notices": [
+      "licenses/amd/FidelityFX-SDK-license.md",
+      "licenses/amd/FSR-Unreal-Plugin-MIT.txt"
+    ]
+  },
+  {
+    "name": "XeSS",
+    "plugins": [
+      {
+        "name": "XeSS",
+        "version": "3.2.1",
+        "binaries": [
+          {
+            "path": "Binaries/ThirdParty/Win64/libxell.dll",
+            "sha256": "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/libxess.dll",
+            "sha256": "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/libxess_dx11.dll",
+            "sha256": "c7cfe86f0c9d94e4fb3696d3cd5035e2bbb6a8b1b0572f8b7395a4cdfd0c625e"
+          },
+          {
+            "path": "Binaries/ThirdParty/Win64/libxess_fg.dll",
+            "sha256": "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27"
+          }
+        ]
+      }
+    ],
+    "notices": [
+      "licenses/intel/LICENSE.txt",
+      "licenses/intel/xess-sdk-license.txt",
+      "licenses/intel/xess-sdk-third-party-programs.txt"
+    ]
+  }
+]

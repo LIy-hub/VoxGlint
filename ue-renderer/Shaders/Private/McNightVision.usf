@@ -1,0 +1,39 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+Texture2D<float4> SceneColor;
+int2 SceneColorMin;
+int2 SceneColorSize;
+float Strength;
+float Underwater;
+
+float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    uint Width, Height;
+    SceneColor.GetDimensions(Width, Height);
+    float2 ColorSv = UVAndScreenPos.xy * float2(Width, Height);
+    int2 ColorPixel = clamp(int2(ColorSv), SceneColorMin, SceneColorMin + SceneColorSize - 1);
+    float4 Scene = SceneColor.Load(int3(ColorPixel, 0));
+
+    // The post-upscale color and the deferred buffers can have different view rects.
+    float2 ViewUV = saturate((ColorSv - SceneColorMin) / SceneColorSize);
+    int2 GBufferMin = int2(View.ViewRectMinAndSize.xy);
+    int2 GBufferSize = int2(View.ViewRectMinAndSize.zw);
+    int2 Pixel = GBufferMin + clamp(int2(ViewUV * GBufferSize), 0, GBufferSize - 1);
+    float2 BufferUV = (float2(Pixel) + 0.5) * View.BufferSizeAndInvSize.zw;
+    FGBufferData Surface = GetGBufferData(BufferUV);
+    if (LookupDeviceZ(BufferUV) <= 0.0 || Surface.ShadingModelID == SHADINGMODELID_UNLIT ||
+        Surface.ShadingModelID == SHADINGMODELID_SINGLELAYERWATER)
+    {
+        return Scene;
+    }
+
+    // Axis shading keeps adjacent faces readable even when both vanilla light channels are zero.
+    float3 N2 = Surface.WorldNormal * Surface.WorldNormal;
+    float Shade = dot(N2, float3(0.80, 0.64, Surface.WorldNormal.z >= 0.0 ? 1.0 : 0.52));
+    float3 WaterTint = lerp(1.0.xxx, float3(0.57, 0.82, 0.94), Underwater);
+    float3 Floor = Surface.BaseColor * Shade * WaterTint;
+    Scene.rgb += saturate(Strength) * max(Floor - Scene.rgb, 0.0);
+    return Scene;
+}

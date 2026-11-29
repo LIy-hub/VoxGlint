@@ -40,7 +40,7 @@ abstract class GameRendererMixin {
     private void minecraftUe$snapshotEnvironment(DeltaTracker delta, float partialTick, float cameraPartialTick,
                                                 CallbackInfo ci) {
         GameRenderer renderer = (GameRenderer) (Object) this;
-        WorldBridge.INSTANCE.captureEnvironment(minecraft.level, renderer.mainCamera(),
+        WorldBridge.INSTANCE.captureEnvironment(minecraft, renderer.mainCamera(),
                 renderer.gameRenderState().levelRenderState.cameraRenderState, partialTick);
     }
 

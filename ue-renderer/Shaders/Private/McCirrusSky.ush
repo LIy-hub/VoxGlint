@@ -1,0 +1,261 @@
+#ifndef MC_CIRRUS_SKY_USH
+#define MC_CIRRUS_SKY_USH
+
+#include "/MinecraftUEViewer/Private/McNightCloudLighting.ush"
+
+float2 McCirrusGradient(float2 cell)
+{
+    uint2 v = asuint(int2(cell));
+    uint h = v.x * 2246822519u ^ v.y * 3266489917u;
+    h ^= h >> 16;
+    h *= 668265263u;
+    h ^= h >> 13;
+    h *= 374761393u;
+    h ^= h >> 16;
+    float2 g = (float2(h & 65535u, h >> 16) / 32767.5) - 1.0;
+    return g * rsqrt(max(dot(g, g), 0.0001));
+}
+
+float McCirrusPerlin(float2 p)
+{
+    float2 cell = floor(p);
+    float2 f = p - cell;
+    float2 u = f * f * f * (f * (6.0 * f - 15.0) + 10.0);
+    float n00 = dot(McCirrusGradient(cell), f);
+    float n10 = dot(McCirrusGradient(cell + float2(1.0, 0.0)), f - float2(1.0, 0.0));
+    float n01 = dot(McCirrusGradient(cell + float2(0.0, 1.0)), f - float2(0.0, 1.0));
+    float n11 = dot(McCirrusGradient(cell + 1.0), f - 1.0);
+    return lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y);
+}
+
+float2 McCirrusPerlinGradient(float2 p)
+{
+    float2 cell = floor(p);
+    float2 f = p - cell;
+    float2 u = f * f * f * (f * (6.0 * f - 15.0) + 10.0);
+    float2 du = 30.0 * f * f * (f - 1.0) * (f - 1.0);
+    float2 g00 = McCirrusGradient(cell);
+    float2 g10 = McCirrusGradient(cell + float2(1.0, 0.0));
+    float2 g01 = McCirrusGradient(cell + float2(0.0, 1.0));
+    float2 g11 = McCirrusGradient(cell + 1.0);
+    float n00 = dot(g00, f);
+    float n10 = dot(g10, f - float2(1.0, 0.0));
+    float n01 = dot(g01, f - float2(0.0, 1.0));
+    float n11 = dot(g11, f - 1.0);
+    float2 gradient = lerp(lerp(g00, g10, u.x), lerp(g01, g11, u.x), u.y);
+    return gradient + du * float2(lerp(n10 - n00, n11 - n01, u.y),
+                                  lerp(n01, n11, u.x) - lerp(n00, n10, u.x));
+}
+
+float McCirrusFilteredPerlin(float2 p)
+{
+    float footprint = max(length(ddx(p)), length(ddy(p)));
+    [branch] if (footprint >= 1.12)
+        return 0.0;
+    return McCirrusPerlin(p) * (1.0 - smoothstep(0.46, 1.12, footprint));
+}
+
+float McCirrusWeatherMask(float field, float bias)
+{
+    float k = max(0.0, field + bias);
+    const float knee = 0.21;
+    // Quadratic onset and asymptotic shoulder keep the patches from flat-topping.
+    return (k * k) / (k * k + knee * knee);
+}
+
+float McCirrusDensity(float2 localKm, float nightDetail)
+{
+    float2 world = localKm + float2(26.5, -17.7);
+    // Separate slow fields decide where the cloud exists and how much ice it carries.
+    float coverage = McCirrusWeatherMask(McCirrusPerlin((world + float2(-10.0, -4.0)) * float2(0.084, 0.109) + 21.5), 0.23);
+    float moisture = McCirrusWeatherMask(McCirrusPerlin((world + float2(-10.0, 1.0)) * float2(0.137, 0.093) - 9.7), 0.24);
+
+    float2 wind = float2(dot(world, float2(0.9968, -0.0800)), dot(world, float2(0.0800, 0.9968)));
+    // Curl from the gradient of a coarse stream function gives smoothly varying wind.
+    float2 curlUV = wind * float2(0.085, 0.105) + 6.2;
+    float2 curl = 0.0;
+    [branch] if (nightDetail < 1.0)
+    {
+        const float e = 0.10;
+        curl = float2(
+            McCirrusPerlin(curlUV + float2(0.0, e)) - McCirrusPerlin(curlUV - float2(0.0, e)),
+            McCirrusPerlin(curlUV - float2(e, 0.0)) - McCirrusPerlin(curlUV + float2(e, 0.0)));
+    }
+    [branch] if (nightDetail > 0.0)
+    {
+        float2 gradient = McCirrusPerlinGradient(curlUV);
+        curl = lerp(curl, 0.20 * float2(gradient.y, -gradient.x), nightDetail);
+    }
+    wind += curl * 2.72;
+
+    // Six gradient-noise octaves. Finer scales stretch progressively farther along wind.
+    float layer0 = McCirrusFilteredPerlin(wind * float2(0.220, 0.160) + 4.7);
+    float layer1 = McCirrusFilteredPerlin(wind * float2(0.555, 0.311) + 31.8);
+    float2 shear = wind + float2(0.50 * layer0 + 0.20 * layer1, 0.13 * layer0);
+    float layer2 = McCirrusFilteredPerlin(shear * float2(1.46, 0.51) - 16.3);
+    float layer3 = McCirrusFilteredPerlin(shear * float2(3.96, 0.87) + 9.1);
+    shear.x += 0.13 * layer2;
+    float layer4 = McCirrusFilteredPerlin(shear * float2(10.5, 1.62) + 40.0);
+    float layer5 = McCirrusFilteredPerlin(shear * float2(26.8, 3.20) + 7.2);
+
+    float body = 1.8 * (0.39 * layer0 + 0.30 * layer1 + 0.20 * layer2 + 0.11 * layer3);
+    float shape = 0.50 + 0.50 * body / (1.0 + abs(body));
+    // Use the last two octaves only to erode the edges, leaving quiet transparent cores.
+    float edgeSignal = 0.63 * layer4 + 0.37 * layer5;
+    float feather = lerp(0.52, 1.0, smoothstep(-0.26, 0.29, edgeSignal));
+    feather = lerp(feather, 1.0, smoothstep(0.53, 0.78, shape));
+    feather *= 1.0 - 0.16 * smoothstep(0.06, 0.32, -edgeSignal - 0.28 * layer3);
+    return coverage * moisture * shape * feather;
+}
+
+float McCirrusCaptureDensity(float2 localKm)
+{
+    float2 world = localKm + float2(26.5, -17.7);
+    float coverage = McCirrusWeatherMask(McCirrusPerlin((world + float2(-10.0, -4.0)) * float2(0.084, 0.109) + 21.5), 0.23);
+    float moisture = McCirrusWeatherMask(McCirrusPerlin((world + float2(-10.0, 1.0)) * float2(0.137, 0.093) - 9.7), 0.24);
+    float2 wind = float2(dot(world, float2(0.9968, -0.0800)), dot(world, float2(0.0800, 0.9968)));
+    float layer0 = McCirrusFilteredPerlin(wind * float2(0.220, 0.160) + 4.7);
+    float layer1 = McCirrusFilteredPerlin(wind * float2(0.555, 0.311) + 31.8);
+    float body = 1.8 * (0.39 * layer0 + 0.30 * layer1);
+    return coverage * moisture * (0.50 + 0.50 * body / (1.0 + abs(body))) * 0.78;
+}
+
+// World position of the single 9 km shell intersection, in centimeters, plus cloud opacity.
+float4 McCirrusShellSample(
+    float3 cameraWorldCm, float3 cameraVector, float3 planetGroundOriginKm, float planetRadiusKm,
+    float cirrusAmount, float nightDetail, bool Capture)
+{
+    // CirrusAmount is uniform for the material instance, so derivatives remain valid in the enabled path.
+    [branch] if (cirrusAmount <= 0.0)
+    {
+        return float4(cameraWorldCm, 0.0);
+    }
+
+    const float shellAltitudeKm = 9.0;
+    float3 ray = normalize(-cameraVector);
+    float3 toCenter = float3(0.0, 0.0, planetRadiusKm);
+    float3 localCamera = cameraWorldCm * 1.0e-5 - planetGroundOriginKm;
+    float3 planetToCamera = localCamera + toCenter;
+    float cameraRadius = length(planetToCamera);
+    float shellRadius = planetRadiusKm + shellAltitudeKm;
+    float b = dot(ray, planetToCamera);
+    float shellTerm = (cameraRadius - shellRadius) * (cameraRadius + shellRadius);
+    float shellDiscriminant = b * b - shellTerm;
+    float root = sqrt(max(0.0, shellDiscriminant));
+    float nearShell = -b - root;
+    float farShell = -b + root;
+    float hitKm = nearShell > 0.0 ? nearShell : farShell;
+    float3 localHit = localCamera + ray * max(0.0, hitKm);
+
+    // Keep derivatives available across the sky, including quads straddling the horizon.
+    float density = Capture ? McCirrusCaptureDensity(localHit.xy) : McCirrusDensity(localHit.xy, nightDetail);
+    float groundTerm = (cameraRadius - planetRadiusKm) * (cameraRadius + planetRadiusKm);
+    float groundDiscriminant = b * b - groundTerm;
+    float nearGround = -b - sqrt(max(0.0, groundDiscriminant));
+    bool blockedByGround = groundDiscriminant >= 0.0 && nearGround > 0.0 && nearGround < hitKm;
+    bool hitShell = shellDiscriminant >= 0.0 && hitKm > 0.0 && !blockedByGround;
+
+    float cameraUpCos = b / cameraRadius;
+    float horizonDepression = sqrt(max(0.0, groundTerm)) / cameraRadius;
+    float horizonFade = cameraRadius < shellRadius ? smoothstep(0.0, 0.105, cameraUpCos + horizonDepression) : 1.0;
+    float3 normal = normalize(localHit + toCenter);
+    float viewCos = dot(normal, ray);
+    float pathScale = rsqrt(viewCos * viewCos + 0.16 * 0.16);
+    const float equivalentThicknessMeters = 140.0;
+    const float maxExtinction = 0.00175;
+    float concentration = pow(density, 1.28);
+    float extinction = maxExtinction * concentration / (1.0 + 0.45 * concentration);
+    float opticalDepth = equivalentThicknessMeters * extinction * pathScale * max(0.0, cirrusAmount);
+    float opacity = hitShell ? (1.0 - exp(-opticalDepth)) * horizonFade : 0.0;
+    return float4((localHit + planetGroundOriginKm) * 1.0e5, opacity);
+}
+
+float4 McCirrusShellSample(float3 cameraWorldCm, float3 cameraVector, float3 planetGroundOriginKm,
+                          float planetRadiusKm, float cirrusAmount, float nightDetail)
+{
+    return McCirrusShellSample(cameraWorldCm, cameraVector, planetGroundOriginKm, planetRadiusKm,
+                              cirrusAmount, nightDetail, false);
+}
+
+float McCirrusPhase(float cosTheta, float g)
+{
+    float d = 1.0 + g * g - 2.0 * g * cosTheta;
+    return (1.0 - g * g) / (12.56637061 * d * sqrt(d));
+}
+
+float McCirrusDayPhase(float angle)
+{
+    return 0.44 * McCirrusPhase(angle, 0.55) + 0.43 * McCirrusPhase(angle, 0.15) +
+           0.13 * McCirrusPhase(angle, -0.24);
+}
+
+float3 McCirrusHalo22(float cosine, float footprint)
+{
+    // Pixels close to each minimum deviation angle collect the refracted light.
+    const float3 center = float3(0.92848583, 0.92718385, 0.92520972);
+    float width = max(0.0032, footprint);
+    float3 distance = (cosine - center) / width;
+    // Normalize the narrow azimuthal lobe over solid angle.
+    return exp2(-distance * distance * 1.442695) * (0.08979356 / width);
+}
+
+float3 McCirrusOverSky(FMaterialPixelParameters parameters, float3 background, float3 cameraCm,
+                      float3 viewDir, float3 groundKm, float radiusKm, float amount,
+                      float3 sunDir, float4 moonDirAndGate, float haloStrength,
+                      float3 sh0, float3 shX, float3 shY, float3 shZ, float shStrength, float shCeiling)
+{
+    // Fade from the original daylight curl to its analytical derivative during twilight.
+    float nightDetail = 1.0 - smoothstep(-0.18, -0.06, sunDir.z);
+    float4 hit = McCirrusShellSample(cameraCm, -viewDir, groundKm, radiusKm, amount, nightDetail);
+    float mu = dot(viewDir, moonDirAndGate.xyz);
+    float footprint = 0.0;
+#if PIXELSHADER
+    [branch] if (moonDirAndGate.w > 0.0 && haloStrength > 0.0)
+        footprint = fwidth(mu);
+#endif
+    [branch] if (hit.w <= 0.0)
+        return background;
+
+    float3 hitTranslated = hit.xyz - cameraCm + ResolvedView.TranslatedWorldCameraOrigin;
+    float4 aerial = MaterialExpressionSkyAtmosphereAerialPerspective(parameters, hitTranslated);
+    float3 source = MaterialExpressionSkyAtmosphereDistantLightScatteredLuminance(parameters) * 0.50;
+    [branch] if (any(ResolvedView.AtmosphereLightIlluminanceOuterSpace[0].rgb > 0.0))
+    {
+        float3 sun = MaterialExpressionSkyAtmosphereLightIlluminance(parameters, hitTranslated, 0);
+        source += sun * McCirrusDayPhase(dot(viewDir, normalize(sunDir)));
+    }
+    [branch] if (shStrength > 0.0)
+    {
+        float3 anchorCm = groundKm * 1.0e5 + float3(0, 0, 2.0e5);
+        source += shStrength * McCloudSH(hit.xyz - anchorCm, sh0, shX, shY, shZ, shCeiling);
+    }
+    [branch] if (moonDirAndGate.w > 0.0)
+    {
+        float3 moon = MaterialExpressionSkyAtmosphereLightIlluminance(parameters, hitTranslated, 1);
+        source += moon * (McCirrusPhase(mu, 0.38) * 0.55);
+        [branch] if (haloStrength > 0.0)
+            source += moon * McCirrusHalo22(mu, footprint) * (haloStrength * (1.0 - hit.w));
+    }
+
+    // Native foreground aerial perspective, with all deeper layers attenuated once.
+    return (1.0 - hit.w) * background + hit.w * (aerial.rgb + aerial.a * source);
+}
+
+float3 McCirrusOverCapture(FMaterialPixelParameters parameters, float3 background, float3 cameraCm,
+                          float3 viewDir, float3 groundKm, float radiusKm, float amount,
+                          float4 moon)
+{
+    float4 hit = McCirrusShellSample(cameraCm, -viewDir, groundKm, radiusKm, amount, 1.0, true);
+    [branch] if (hit.w <= 0.0)
+        return background;
+    float3 source = MaterialExpressionSkyAtmosphereDistantLightScatteredLuminance(parameters) * 0.50;
+    [branch] if (moon.w > 0.0)
+    {
+        float3 translatedHit = hit.xyz - cameraCm + ResolvedView.TranslatedWorldCameraOrigin;
+        float3 illuminance = MaterialExpressionSkyAtmosphereLightIlluminance(parameters, translatedHit, 1);
+        source += illuminance * (McCirrusPhase(dot(viewDir, moon.xyz), 0.38) * 0.55);
+    }
+    return lerp(background, source, hit.w);
+}
+
+#endif

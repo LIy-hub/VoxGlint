@@ -197,6 +197,7 @@ struct ABridgeViewer::FGpuUi
     FPlatformMemory::FSharedMemoryRegion* Mailbox = nullptr;
     FSlot Slots[BridgeWire::UiSlots];
     FIntPoint Size = FIntPoint::ZeroValue;
+    uint32 Generation = 0;
     int32 HudFpsOverride = 0;
     bool bVulkan = false;
     int32 DisplayedSlot = INDEX_NONE;
@@ -213,7 +214,7 @@ struct ABridgeViewer::FGpuUi
 
 bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
 {
-    if (!bWindowReceived || !bSingleWindow || Size != 33)
+    if (!bWindowReceived || !bSingleWindow || Size != BridgeWire::GpuUiOfferBytes)
     {
         return false;
     }
@@ -223,12 +224,18 @@ bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
     LUID Adapter{Reader.U32(), Reader.I32()};
     const uint32 Nodes = Reader.U32();
     const uint8 Backend = Reader.Byte();
+    const uint32 Generation = Reader.U32();
     if (!Id.IsValid() || !BridgeWire::IsUiSize(Dimensions.X, Dimensions.Y) || Backend > 1)
     {
         return false;
     }
+    if (Generation == 0 || !MatchesHudViewport(Generation, Dimensions))
+    {
+        // The producer will abandon the offer when it receives the current viewport.
+        // A negative status would permanently disable interop for the connection.
+        return true;
+    }
 
-    ResetGpuUi();
     const FString Name = TEXT("MCUE-HUD-") + Id.ToString(EGuidFormats::DigitsWithHyphens).ToUpper();
     TSharedPtr<FGpuUi> Offer = MakeShared<FGpuUi>();
     Offer->Mailbox = FPlatformMemory::MapNamedSharedMemoryRegion(Id.ToString(EGuidFormats::DigitsWithHyphensInBraces), false,
@@ -237,6 +244,8 @@ bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
     {
         return true;
     }
+    ResetGpuUi();
+    Offer->Generation = Generation;
     const bool bOffered = Offer->Create(Name, Dimensions, Adapter, Nodes);
     Offer->bVulkan = Backend == 1;
     if (bOffered && Offer->bVulkan)
@@ -333,7 +342,7 @@ void ABridgeViewer::PollGpuUi()
     }
     Pool.DisplayedSlot = Latest;
     Pool.DisplayedSequence = LatestSequence;
-    if (Latest != INDEX_NONE)
+    if (Latest != INDEX_NONE && MatchesViewportGeneration(Pool.Generation))
     {
         bUiOpaque = Pool.At<int32>(SlotsOffset + Latest * SlotBytes + OpaqueOffset).load(std::memory_order_relaxed) != 0;
     }
@@ -343,7 +352,7 @@ void ABridgeViewer::PollGpuUi()
 bool ABridgeViewer::HasGpuUi() const
 {
 #if PLATFORM_WINDOWS
-    return GpuUi && GpuUi->DisplayedSlot != INDEX_NONE;
+    return GpuUi && GpuUi->DisplayedSlot != INDEX_NONE && MatchesViewportGeneration(GpuUi->Generation);
 #else
     return false;
 #endif

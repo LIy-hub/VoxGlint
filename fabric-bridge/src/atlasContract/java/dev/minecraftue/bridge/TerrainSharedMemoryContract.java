@@ -15,31 +15,33 @@ public final class TerrainSharedMemoryContract {
         try (var arena = new TerrainSharedMemory(123)) {
             List<ByteBuffer> descriptors = new ArrayList<>();
             for (int count = 0; count < 96; count++) {
-                var descriptor = arena.publish(3, false, mesh, lights);
+                var descriptor = arena.publish(3, false, 0, mesh, lights);
                 verify(descriptor, ++token, bulkStart + count * TerrainSharedMemory.PAGE_BYTES, 44, 18, false);
                 descriptors.add(descriptor);
             }
-            require(arena.publish(3, false, mesh, lights) == null, "bulk lease count");
+            require(arena.publish(3, false, 0, mesh, lights) == null, "bulk lease count");
             for (int count = 0; count < 32; count++) {
-                var descriptor = arena.publish(3, true, mesh, lights);
+                var descriptor = arena.publish(3, true, 0, mesh, lights);
                 verify(descriptor, ++token, nearStart + count * TerrainSharedMemory.PAGE_BYTES, 44, 18, true);
             }
-            require(arena.publish(3, true, mesh, lights) == null, "priority lease count");
+            require(arena.publish(3, true, 0, mesh, lights) == null, "priority lease count");
 
             int maxMeshBytes = BridgeWire.MAX_SECTION_FRAME_BYTES - 1;
             int maxLightBytes = BridgeWire.MAX_SECTION_LIGHTS_BYTES;
             var largeMesh = BridgeWire.frame(BridgeWire.SECTION_MESH, maxMeshBytes).position(5 + maxMeshBytes).flip();
             var largeLights = BridgeWire.frame(BridgeWire.SECTION_LIGHTS, maxLightBytes).position(5 + maxLightBytes).flip();
-            var large = arena.publish(3, false, largeMesh, largeLights);
+            var large = arena.publish(3, false, 0, largeMesh, largeLights);
             verify(large, ++token, largeStart, maxMeshBytes, maxLightBytes, false);
             require(token == TerrainSharedMemory.MAX_LEASES, "total lease count");
-            require(arena.publish(3, true, largeMesh, largeLights) == null, "large lane while held");
+            require(arena.publish(3, true, 0, largeMesh, largeLights) == null, "large lane while held");
 
             require(arena.release(7) && !arena.release(7), "out-of-order and duplicate release");
-            var reused = arena.publish(3, false, mesh, lights);
+            var reused = arena.publish(3, false, 0, mesh, lights);
             verify(reused, ++token, descriptors.get(6).getInt(17), 44, 18, false);
             require(arena.release(token - 1), "large lease release");
-            verify(arena.publish(3, true, largeMesh, largeLights), ++token, largeStart, maxMeshBytes, maxLightBytes, true);
+            long batch = 0x1234_5678_9ABC_DEF0L;
+            verify(arena.publish(3, true, batch, largeMesh, largeLights),
+                    ++token, largeStart, maxMeshBytes, maxLightBytes, true, batch);
             require(mesh.position() == 0 && lights.position() == 0, "caller retains input views");
         }
         System.out.printf("v27 terrain arena contract passed (max mesh %d bytes, max combined %d bytes, mapping %d bytes)%n",
@@ -47,11 +49,18 @@ public final class TerrainSharedMemoryContract {
     }
 
     private static void verify(ByteBuffer descriptor, long token, int offset, int mesh, int lights, boolean urgent) {
-        require(descriptor != null && descriptor.remaining() == 30, "descriptor length");
+        verify(descriptor, token, offset, mesh, lights, urgent, 0);
+    }
+
+    private static void verify(ByteBuffer descriptor, long token, int offset, int mesh, int lights, boolean urgent, long batch) {
+        int bytes = 1 + (batch == 0 ? BridgeWire.TERRAIN_SHM_BYTES : BridgeWire.TERRAIN_SHM_BATCHED_BYTES);
+        require(descriptor != null && descriptor.remaining() == Integer.BYTES + bytes, "descriptor length");
         ByteBuffer read = descriptor.duplicate();
-        require(read.getInt() == 26 && read.get() == BridgeWire.TERRAIN_SHM && read.getInt() == 3, "descriptor header");
+        require(read.getInt() == bytes && read.get() == BridgeWire.TERRAIN_SHM && read.getInt() == 3, "descriptor header");
         require(read.getLong() == token && read.getInt() == offset, "descriptor lease");
         require(read.getInt() == mesh && read.getInt() == lights && read.get() == (urgent ? 1 : 0), "descriptor body");
+        if (batch != 0) require(read.getLong() == batch, "descriptor batch");
+        require(!read.hasRemaining(), "descriptor trailing bytes");
     }
 
     private static void require(boolean condition, String description) {

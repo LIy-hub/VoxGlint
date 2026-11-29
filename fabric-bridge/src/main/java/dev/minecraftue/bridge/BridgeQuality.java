@@ -8,23 +8,22 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 enum BridgeQuality {
-    Startup, Baseline, Performance, Balanced, High, Ultra;
+    Startup, Performance, Balanced, High, Ultra, Cinematic;
+
+    String id() {
+        return name();
+    }
 
     private static final Logger LOGGER = LogUtils.getLogger();
 
     static BridgeQuality read() {
-        Path path = BridgeSettings.instanceFile(BridgeSettings.QUALITY_FILE);
+        return read(BridgeSettings.instanceFile(BridgeSettings.QUALITY_FILE));
+    }
+
+    static BridgeQuality read(Path path) {
         try {
-            if (Files.exists(path) && Files.size(path) <= 128) {
-                String value = Files.readString(path).replace("\uFEFF", "").strip();
-                if (value.length() == 1 && value.charAt(0) >= '0' && value.charAt(0) <= '3') {
-                    return values()[value.charAt(0) - '0' + Performance.ordinal()];
-                }
-                for (BridgeQuality quality : values()) {
-                    if (quality.name().equalsIgnoreCase(value)) {
-                        return quality;
-                    }
-                }
+            if (Files.isRegularFile(path) && Files.size(path) <= 128) {
+                return parse(BridgeSettings.readText(path), Startup);
             }
         } catch (IOException e) {
             LOGGER.warn("Could not read Minecraft UE quality setting", e);
@@ -32,12 +31,28 @@ enum BridgeQuality {
         return Startup;
     }
 
+    static BridgeQuality parse(String raw, BridgeQuality fallback) {
+        return switch (raw.strip().toLowerCase(java.util.Locale.ROOT)) {
+            case "auto", "startup" -> Startup;
+            case "0", "performance" -> Performance;
+            case "1", "balanced" -> Balanced;
+            // A numeric 4 selected 2K_HighVisual_40Plus through 0.29.x.
+            case "2", "4", "high", "baseline", "2k_highvisual_40plus" -> High;
+            case "3", "ultra" -> Ultra;
+            case "cinematic" -> Cinematic;
+            default -> fallback;
+        };
+    }
+
     void save() throws IOException {
-        Path path = BridgeSettings.instanceFile(BridgeSettings.QUALITY_FILE);
+        save(BridgeSettings.instanceFile(BridgeSettings.QUALITY_FILE));
+    }
+
+    void save(Path path) throws IOException {
         if (this == Startup) {
             Files.deleteIfExists(path);
         } else {
-            BridgeSettings.write(path, name() + "\n");
+            BridgeSettings.write(path, id() + "\n");
         }
     }
 }

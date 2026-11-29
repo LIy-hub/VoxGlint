@@ -1,7 +1,8 @@
-param(
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
+﻿param(
+    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else {
+        Join-Path $env:ProgramFiles 'Epic Games\UE_5.8'
+    }),
     [switch]$Build,
-    [switch]$Offline,
     [string]$MinecraftArgs,
     [switch]$BridgeTrace,
     [switch]$BridgeTerrainLighting,
@@ -11,7 +12,7 @@ param(
     [switch]$BridgeReleaseShortcut,
     [switch]$BridgeHideDebugPanel,
     [switch]$BridgeCpuHud,
-    [ValidateSet('Baseline', 'Performance', 'Balanced', 'High', 'Ultra', '0', '1', '2', '3')][string]$BridgeQuality = 'Baseline',
+    [ValidateSet('Baseline', 'Performance', 'Balanced', 'High', 'Ultra', 'Cinematic', '2K_HighVisual_40Plus', '0', '1', '2', '3', '4')][string]$BridgeQuality = 'High',
     [ValidateRange(10, 250)][int]$BridgeHudMaxFps = 165,
     [ValidateSet('Off', 'OnReady', 'OnRequest')][string]$PerformanceCapture = 'Off'
 )
@@ -32,6 +33,7 @@ if ($Build) {
     & (Join-Path $EngineRoot 'Engine\Build\BatchFiles\Build.bat') MinecraftUEViewerEditor Win64 Development "-Project=$project" -WaitMutex -NoHotReload -NoHotReloadFromIDE
     if ($LASTEXITCODE -ne 0) { throw 'UE 编译失败。' }
 }
+
 & (Join-Path $PSScriptRoot 'Prepare-RendererAssets.ps1') -EngineRoot $EngineRoot -SkipEditorBuild:$Build
 
 foreach ($variable in 'JAVA_HOME', 'GRADLE_USER_HOME') {
@@ -41,18 +43,19 @@ foreach ($variable in 'JAVA_HOME', 'GRADLE_USER_HOME') {
     }
 }
 
-$viewerArgs = '"{0}" -game -windowed -NoSplash -NoLoadingScreen -NoLiveCoding -BridgeWaitForMinecraft' -f $project
+$viewerArgs = '"{0}" -game -windowed -NoSplash -NoLoadingScreen -NoLiveCoding -BridgeWaitForMinecraft -BridgePort={1}' -f $project, $bridgePort
 $instanceDir = Join-Path $PSScriptRoot 'fabric-bridge\run'
 $viewerArgs += ' -BridgeQuality={0} -BridgeQualityFile="{1}" -BridgeAtlasCacheRoot="{2}"' -f $BridgeQuality,
     (Join-Path $instanceDir 'minecraftue-quality.txt'), (Join-Path $instanceDir 'minecraftue-atlas-cache')
 if ($BridgeTrace) { $viewerArgs += ' -BridgeTrace' }
 if ($BridgeTerrainLighting -or $BridgeHardwareRayTracing) { $viewerArgs += ' -dx12 -sm6' }
-if ($BridgeNoHardwareRayTracing) { $viewerArgs += ' -noraytracing' }
+if ($BridgeNoHardwareRayTracing) { $viewerArgs += ' -noraytracing -ini:Engine:[/Script/Engine.RendererSettings]:r.RayTracing=0' }
 if ($BridgeReleaseShortcut) { $viewerArgs += ' -BridgeReleaseShortcut' }
 if ($BridgeCpuHud) { $viewerArgs += ' -BridgeCpuHud' }
 $instanceSettings = Join-Path $instanceDir 'minecraftue-settings.properties'
 $hudLimit = if ($PSBoundParameters.ContainsKey('BridgeHudMaxFps')) { $BridgeHudMaxFps } else { 0 }
 $hidePanel = $BridgeHideDebugPanel.IsPresent
+$disableRayTracing = $false
 if (Test-Path -LiteralPath $instanceSettings -PathType Leaf) {
     foreach ($line in [IO.File]::ReadLines($instanceSettings)) {
         if ($line -match '^\s*hudMaxFps\s*=\s*([0-9]{1,3})\s*$') {
@@ -62,7 +65,13 @@ if (Test-Path -LiteralPath $instanceSettings -PathType Leaf) {
         if ($line -match '^\s*debugPanel\s*=\s*(on|off)\s*$') {
             $hidePanel = $Matches[1] -eq 'off'
         }
+        if ($line -match '^\s*disableRayTracing\s*=\s*true\s*$') {
+            $disableRayTracing = $true
+        }
     }
+}
+if ($disableRayTracing -and -not $BridgeNoHardwareRayTracing) {
+    $viewerArgs += ' -noraytracing -ini:Engine:[/Script/Engine.RendererSettings]:r.RayTracing=0'
 }
 if ($hidePanel) { $viewerArgs += ' -BridgeHideDebugPanel' }
 if ($hudLimit -gt 0) { $viewerArgs += " -BridgeHudMaxFps=$hudLimit" }
@@ -89,8 +98,7 @@ try {
     }
     Push-Location (Join-Path $PSScriptRoot 'fabric-bridge')
     try {
-        $gradleArgs = @('-PsingleWindow', '-PexternalRenderer', 'runClient')
-        if ($Offline) { $gradleArgs += '--offline' }
+        $gradleArgs = @('--offline', '-PsingleWindow', '-PexternalRenderer', 'runClient')
         if ($BridgeGradientNormals) { $gradleArgs += '-PgradientNormals' }
         if ($MinecraftArgs) { $gradleArgs += "--args=$MinecraftArgs" }
         & .\gradlew.bat @gradleArgs

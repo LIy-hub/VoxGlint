@@ -31,6 +31,7 @@ final class LocalTransport {
 
     private final Thread worker;
     private volatile boolean running = true;
+    private volatile boolean startupFailed;
     private volatile Connection current;
     private final AtomicBoolean closeRequested = new AtomicBoolean();
 
@@ -43,17 +44,25 @@ final class LocalTransport {
 
     Connection current() {
         Connection connection = current;
-        return connection != null && connection.valid ? connection : null;
+        return running && connection != null && connection.valid ? connection : null;
+    }
+
+    boolean startupFailed() {
+        return startupFailed || RendererProcess.INSTANCE.startupFailure() != null;
     }
 
     void close() {
+        close(false);
+    }
+
+    void close(boolean waitForRenderer) {
         running = false;
-        RendererProcess.INSTANCE.close();
         Connection active = current;
         if (active != null) {
             active.selector.wakeup();
         }
         LockSupport.unpark(worker);
+        RendererProcess.INSTANCE.close(waitForRenderer);
     }
 
     private void run() {
@@ -63,6 +72,7 @@ final class LocalTransport {
         if (managed) {
             int port = renderer.start();
             if (port == 0) {
+                startupFailed = running;
                 return;
             }
             endpoint = new InetSocketAddress("127.0.0.1", port);
@@ -93,8 +103,13 @@ final class LocalTransport {
                         }
                     }
                 }
-            } catch (ProtocolMismatch e) {
-                LOGGER.error("Minecraft UE Bridge {}", e.getMessage());
+            } catch (BridgeWire.ProtocolMismatch e) {
+                if (running) {
+                    renderer.rejectProtocol(e);
+                    if (managed) {
+                        renderer.close();
+                    }
+                }
                 return;
             } catch (IOException e) {
                 if (running) {
@@ -102,6 +117,7 @@ final class LocalTransport {
                 }
             } catch (RuntimeException e) {
                 if (running) {
+                    startupFailed = true;
                     LOGGER.error("Minecraft UE Bridge could not initialize the session shared memory", e);
                     if (managed) {
                         renderer.close();
@@ -115,12 +131,6 @@ final class LocalTransport {
         }
     }
 
-    private static final class ProtocolMismatch extends IOException {
-        private ProtocolMismatch(int rendererVersion) {
-            super("renderer protocol " + rendererVersion + " differs from Mod protocol " + BridgeWire.VERSION);
-        }
-    }
-
     private static void startConnect(SocketChannel socket, InetSocketAddress endpoint) throws IOException {
         socket.configureBlocking(false);
         socket.setOption(StandardSocketOptions.TCP_NODELAY, true);
@@ -129,7 +139,7 @@ final class LocalTransport {
 
     private void pump(Connection connection, SelectionKey streamKey, InetSocketAddress endpoint) throws IOException {
         SocketChannel socket = (SocketChannel) streamKey.channel();
-        ByteBuffer outgoing = ByteBuffer.allocate(5 + 16 + 5 + BridgeWire.CONTROL_SHM_BYTES);
+        ByteBuffer outgoing = ByteBuffer.allocate(5 + BridgeWire.RESET_PAYLOAD_BYTES + 5 + BridgeWire.CONTROL_SHM_BYTES);
         var controlId = connection.controlShm.id();
         var terrainId = connection.terrainShm.id();
         outgoing.put(BridgeWire.reset(connection.nonce))
@@ -241,14 +251,7 @@ final class LocalTransport {
             }
             int type = Byte.toUnsignedInt(incoming.get());
             if (!connection.ready) {
-                if (type != BridgeWire.RESET || size != 17 || incoming.getInt() != BridgeWire.MAGIC) {
-                    return false;
-                }
-                int version = incoming.getInt();
-                if (version != BridgeWire.VERSION) {
-                    throw new ProtocolMismatch(version);
-                }
-                if (incoming.getLong() != connection.nonce) {
+                if (type != BridgeWire.RESET || !BridgeWire.acceptsReset(incoming, size, connection.nonce)) {
                     return false;
                 }
                 connection.ready = true;
@@ -290,10 +293,12 @@ final class LocalTransport {
             int atlasScene = incoming.getInt();
             int atlasStatus = Byte.toUnsignedInt(incoming.get());
             int releaseCount = Byte.toUnsignedInt(incoming.get());
+            int viewportGeneration = incoming.getInt();
             if (atlasStatus > BridgeWire.ATLAS_CACHE_PREPARING || eventCount > BridgeWire.MAX_INPUT_EVENTS
                     || releaseCount > BridgeWire.MAX_TERRAIN_RELEASES
                     || size != BridgeWire.INPUT_BASE_SIZE + eventCount * BridgeWire.INPUT_EVENT_SIZE + releaseCount * Long.BYTES
                     || (releasedSlots >>> BridgeWire.UI_SLOTS) != 0
+                    || ((viewport == 0) != (viewportGeneration == 0))
                     || (viewport != 0 && !UiCapture.supportsSize(viewport >>> 16, viewport & 0xffff))
                     || !(Math.abs(mouseX) <= BridgeWire.MAX_MOUSE_DELTA && Math.abs(mouseY) <= BridgeWire.MAX_MOUSE_DELTA)
                     || ((lookSerial == 0) != (mouseX == 0 && mouseY == 0))
@@ -315,7 +320,10 @@ final class LocalTransport {
                     return false;
                 }
             }
-            connection.viewport = viewport;
+            Viewport previousViewport = connection.viewport;
+            if (viewport != previousViewport.packedSize() || viewportGeneration != previousViewport.generation()) {
+                connection.viewport = new Viewport(viewport, viewportGeneration);
+            }
             connection.presentingWindow = presentingWindow;
             connection.readyScene = readyScene;
             connection.atlasReply = (Integer.toUnsignedLong(atlasScene) << 8) | atlasStatus;
@@ -368,6 +376,12 @@ final class LocalTransport {
     }
 
     record DroppedFiles(int scene, List<Path> paths) {}
+
+    record Viewport(int packedSize, int generation) {
+        boolean matches(int width, int height) {
+            return generation != 0 && width == packedSize >>> 16 && height == (packedSize & 0xffff);
+        }
+    }
 
     private static final class FrameTransfer {
         private final List<ByteBuffer> frames;
@@ -422,7 +436,7 @@ final class LocalTransport {
         private long terrainQueued; // Published by the client thread.
         private volatile long terrainSent; // Advanced after a complete socket write.
         private volatile boolean valid = true;
-        volatile int viewport;
+        volatile Viewport viewport = new Viewport(0, 0);
         volatile long presentingWindow;
         volatile int readyScene;
         volatile long atlasReply;
@@ -447,7 +461,7 @@ final class LocalTransport {
             return sendTerrain(List.of(frame));
         }
 
-        private boolean sendTerrain(List<ByteBuffer> frames) {
+        boolean sendTerrain(List<ByteBuffer> frames) {
             int bytes = frames.stream().mapToInt(ByteBuffer::remaining).sum();
             terrainBytes.addAndGet(bytes);
             if (!valid || !terrain.offer(new FrameTransfer(frames))) {
@@ -461,11 +475,11 @@ final class LocalTransport {
             return valid;
         }
 
-        long sendSection(int scene, boolean urgent, ByteBuffer mesh, ByteBuffer lights, List<ByteBuffer> glass) {
+        long sendSection(int scene, boolean urgent, long batch, ByteBuffer mesh, ByteBuffer lights, List<ByteBuffer> glass) {
             if (!canQueueSection(urgent)) {
                 return 0;
             }
-            ByteBuffer descriptor = terrainShm.publish(scene, urgent, mesh, lights);
+            ByteBuffer descriptor = terrainShm.publish(scene, urgent, batch, mesh, lights);
             if (descriptor == null) {
                 return 0;
             }

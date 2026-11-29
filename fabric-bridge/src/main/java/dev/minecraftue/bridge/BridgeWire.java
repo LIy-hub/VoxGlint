@@ -1,10 +1,11 @@
 package dev.minecraftue.bridge;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 
 final class BridgeWire {
     static final int MAGIC = 0x4D435545;
-    static final int VERSION = 28;
+    static final int VERSION = 30;
     static final int PORT = 39182;
     static final int MAX_HEIGHT = 1024;
     static final int MAX_VIEW_DISTANCE = 32;
@@ -38,7 +39,7 @@ final class BridgeWire {
     static final int FACE_INDEX_MASK = 0x07;
     static final int FACE_EMISSION_MASK = 0x38;
     static final int FACE_VEGETATION = 0x80;
-    static final int ENVIRONMENT_STATE_BYTES = 52;
+    static final int ENVIRONMENT_STATE_BYTES = 72;
     static final int CHUNK_PRECIPITATION_BYTES = 12 + 256 * Short.BYTES;
     static final int LIGHTNING_STRIKE_BYTES = 40;
     static final int SECTION_LIGHTS_HEADER_BYTES = 18;
@@ -58,6 +59,7 @@ final class BridgeWire {
     static final int CLEAR_CRACK = 255;
 
     static final int RESET = 1;
+    static final int RESET_PAYLOAD_BYTES = 16;
     static final int SECTION_MESH = 2;
     static final int DROP_CHUNK = 3;
     static final int ATLAS_ROWS = 6;
@@ -65,6 +67,8 @@ final class BridgeWire {
     static final int INPUT_AVAILABILITY = 9;
     static final int UI = 10;
     static final int WORLD = 11;
+    static final int MAX_WORLD_SAVE_PATH_BYTES = 4096;
+    static final int MAX_WORLD_DIMENSION_BYTES = 256;
     static final int WINDOW = 12;
     static final int CLOSE = 13;
     static final int WINDOW_MODE = 14;
@@ -92,6 +96,13 @@ final class BridgeWire {
     static final int TERRAIN_SHM = 38;
     static final int CHUNK_WATER_BUBBLES = 39;
     static final int SECTION_GLASS = 40;
+    static final int DYNAMIC_TEXTURE_EVICT = 41;
+    static final int BEACON_BEAM = 42;
+    static final int TERRAIN_EDIT_BATCH = 43;
+    static final int CLIPMAP_SETTINGS = 44;
+    static final int CLIPMAP_SETTINGS_BYTES = 8;
+    static final int BEACON_BEAM_HEADER_BYTES = 18;
+    static final int BEACON_SEGMENT_BYTES = 6;
     static final int ATLAS_CACHE_REJECTED = 1;
     static final int ATLAS_CACHE_READY = 2;
     static final int ATLAS_CACHE_PREPARING = 3;
@@ -100,12 +111,14 @@ final class BridgeWire {
     static final int DYNAMIC_LOCAL_PLAYER = 2;
     static final int DYNAMIC_PARTICLES = 3;
     static final int DYNAMIC_TEXTURE_TRANSFER = 4;
-    static final int DYNAMIC_TRANSFER_COUNT = 5;
+    static final int BEACON_TRANSFER = 5;
+    static final int DYNAMIC_TRANSFER_COUNT = 6;
     static final int DYNAMIC_TEXTURE_HEADER_BYTES = 16;
     static final int DYNAMIC_MESH_HEADER_BYTES = 19;
+    static final int DYNAMIC_MESH_SPECIAL_EXT_BYTES = 5;
     static final int DYNAMIC_BATCH_HEADER_BYTES = 11;
     static final int DYNAMIC_INSTANCE_BYTES = 52;
-    static final int DYNAMIC_VERTEX_BYTES = 28;
+    static final int DYNAMIC_VERTEX_BYTES = 30;
     static final int MAX_DYNAMIC_TEXTURES = 512;
     static final int MAX_DYNAMIC_TEXTURE_PIXELS = 4096 * 1024;
     static final int MAX_DYNAMIC_SCENE_PIXELS = 16 * 1024 * 1024;
@@ -121,11 +134,25 @@ final class BridgeWire {
     static final int BLEND_PREMULTIPLIED = 3;
     static final int BLEND_ADD = 4;
     static final int PARTICLE_NO_DEPTH_TEST = 8;
+    static final int DYNAMIC_EMISSION_SHIFT = 1;
+    static final int DYNAMIC_EMISSION_FULLBRIGHT = 5;
+    static final int DYNAMIC_EMISSION_LIGHT_MAX = 6;
+    static final int DYNAMIC_NO_SHADOW = 1 << 4;
+    static final int DYNAMIC_TEXT_SURFACE = 1 << 5;
+    static final int DYNAMIC_SORT_LAYER_SHIFT = 6;
+    static final int DYNAMIC_SHADER_STANDARD = 0;
+    static final int DYNAMIC_SHADER_END_PORTAL = 1;
+    static final int DYNAMIC_SHADER_END_GATEWAY = 2;
+    static final int DYNAMIC_SHADER_ADDITIVE = 3;
+    static final int DYNAMIC_SHADER_UNLIT = 4;
     static final int MAX_DYNAMIC_INSTANCES = 512;
     static final int DYNAMIC_WHITE = 0;
     static final int DYNAMIC_BLOCK_ATLAS = 1;
     static final int CONTROL_SHM_BYTES = 32;
     static final int TERRAIN_SHM_BYTES = 25;
+    static final int TERRAIN_SHM_BATCHED_BYTES = TERRAIN_SHM_BYTES + Long.BYTES;
+    static final int TERRAIN_EDIT_BATCH_HEADER_BYTES = Integer.BYTES + Long.BYTES + Short.BYTES;
+    static final int TERRAIN_EDIT_COLUMN_BYTES = 2 * Integer.BYTES + Long.BYTES;
     static final int MAX_SECTION_LIGHTS = 16 * 16 * 16;
     static final int MAX_SECTION_LIGHTS_BYTES = SECTION_LIGHTS_HEADER_BYTES + MAX_SECTION_LIGHTS * SECTION_LIGHT_BYTES;
     static final int MAX_MATERIAL_LIGHTS_BYTES = MAX_SECTION_LIGHTS_BYTES +
@@ -137,8 +164,10 @@ final class BridgeWire {
     static final int PLAYER_VIEW_NONE = 0;
     static final int PLAYER_VIEW_FIRST_PERSON = 1;
     static final int PLAYER_VIEW_WORLD = 2;
-    static final int INPUT_BASE_SIZE = 65;
+    static final int INPUT_BASE_SIZE = 69;
     static final int MAX_TERRAIN_RELEASES = 32;
+    static final int UI_NOTICE_BYTES = 30;
+    static final int GPU_UI_OFFER_BYTES = 37;
     static final int UI_SLOTS = 3;
     static final int UI_SLOT_BYTES = MAX_UI_PIXELS * 4;
     static final int INPUT_EVENT_SIZE = 6;
@@ -166,6 +195,54 @@ final class BridgeWire {
     }
 
     static ByteBuffer reset(long nonce) {
-        return frame(RESET, 16).putInt(MAGIC).putInt(VERSION).putLong(nonce).flip();
+        return frame(RESET, RESET_PAYLOAD_BYTES).putInt(MAGIC).putInt(VERSION).putLong(nonce).flip();
+    }
+
+    static boolean acceptsReset(ByteBuffer input, int size, long nonce) throws ProtocolMismatch {
+        if (size != RESET_PAYLOAD_BYTES + 1 || input.getInt() != MAGIC) {
+            return false;
+        }
+        int version = input.getInt();
+        if (input.getLong() != nonce) {
+            return false;
+        }
+        requireProtocol(version);
+        return true;
+    }
+
+    static int readRendererPort(String status, long pid) throws IOException {
+        String[] fields = status.strip().split("\\s+");
+        try {
+            if (fields.length < 2 || Long.parseLong(fields[0]) != pid) {
+                throw new IOException("Renderer returned an invalid startup PID");
+            }
+            requireProtocol(Integer.parseUnsignedInt(fields[1]));
+            if (fields.length != 3) {
+                throw new IOException("Renderer returned an invalid startup response");
+            }
+            int port = Integer.parseInt(fields[2]);
+            if (port < 1 || port > 65535) {
+                throw new IOException("Renderer returned an invalid loopback port");
+            }
+            return port;
+        } catch (NumberFormatException e) {
+            throw new IOException("Renderer returned an invalid startup response", e);
+        }
+    }
+
+    private static void requireProtocol(int rendererProtocol) throws ProtocolMismatch {
+        if (rendererProtocol != VERSION) {
+            throw new ProtocolMismatch(rendererProtocol);
+        }
+    }
+
+    static final class ProtocolMismatch extends IOException {
+        final String rendererProtocol;
+
+        private ProtocolMismatch(int rendererProtocol) {
+            super("Renderer protocol " + Integer.toUnsignedString(rendererProtocol)
+                    + " differs from Mod protocol " + VERSION);
+            this.rendererProtocol = Integer.toUnsignedString(rendererProtocol);
+        }
     }
 }

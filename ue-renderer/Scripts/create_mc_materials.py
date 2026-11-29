@@ -13,14 +13,26 @@ import unreal
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 from create_terrain_materials import TERRAIN_SAMPLE, assets, custom_inputs, library, link, tools
-from create_stock_cloud_layers import build_cloud
-from lunar_moon_shading import LUNAR_LIGHTING, LUNAR_SKY_RENDER
+from create_stock_cloud_layers import (
+    CUMULUS_SHADER, VOLUME_CLOUD_INCLUDE, build_cloud, build_stock_cloud_volume, cloud_input,
+)
+from lunar_moon_shading import LUNAR_SKY_RENDER
 
 WATER_INCLUDE = "/MinecraftUEViewer/Private/McWaterP1.ush"
 WATER_INTERFACE_INCLUDE = "/MinecraftUEViewer/Private/McWaterInterface.ush"
 WATER_P3_INCLUDE = "/MinecraftUEViewer/Private/McWaterP3.ush"
 WATER_FALLBACK = "/Game/Bridge/T_WaterArrayFallback"
 WET_TERRAIN_INCLUDE = "/MinecraftUEViewer/Private/McWetTerrain.ush"
+TERRAIN_SKY_LIGHT_INCLUDE = "/MinecraftUEViewer/Private/McTerrainSkyLight.ush"
+LIGHTING_LOD_INCLUDE = "/MinecraftUEViewer/Private/McLightingLod.ush"
+NIGHT_CLOUD_INCLUDE = "/MinecraftUEViewer/Private/McNightCloudLighting.ush"
+CIRRUS_INCLUDE = "/MinecraftUEViewer/Private/McCirrusSky.ush"
+SPACE_SKY_INCLUDE = "/MinecraftUEViewer/Private/McSpaceSky.ush"
+END_BLACK_HOLE_INCLUDE = "/MinecraftUEViewer/Private/McEndBlackHole.ush"
+SOLAR_DISK_INCLUDE = "/MinecraftUEViewer/Private/McSolarDisk.ush"
+LUNAR_DISK_INCLUDE = "/MinecraftUEViewer/Private/McLunarDisk.ush"
+SOLAR_DISK_PATH = "/Game/SolarSky/MF_SolarDisk"
+EARTH_FOLDER = "/Game/Bridge/EarthOrbit"
 
 SAMPLE = (
     "#if RAYHITGROUPSHADER\nreturn Texture2DSampleLevel(Atlas, AtlasSampler, UV, 0);\n#else\n"
@@ -159,73 +171,260 @@ return flatN;
 """
 
 # ---------------------------------------------------------------------------
-SKYDOME_NIGHT_AND_FALLBACK = LUNAR_LIGHTING + r"""
-float3 viewDir = normalize(WorldPos - CamPos);
+SKYDOME_NIGHT_AND_FALLBACK = r"""
+float3 viewDir = normalize(-CameraVector);
 float overcast = saturate(Overcast);
-// Scale the enlarged visual disk by its apparent area. Directional light and shadow softness are independent.
-float sunDiskScale = min(1.0, 0.58 / SunDiameter);
-float3 sky = AtmoLuminance + SunDisk * (sunDiskScale * sunDiskScale) * (1.0 - 0.82 * overcast);
-
-#if PIXELSHADER
-float3 lunarViewDx = ddx(viewDir);
-float3 lunarViewDy = ddy(viewDir);
-float lunarPixelAngle = max(length(lunarViewDx), length(lunarViewDy));
-#else
-float lunarPixelAngle = 0.0003;
+bool reflectionCapture = !McNightCloudMainView();
+float3 solarDisk = SunDisk * SunDiskLuminanceScale;
+#if MCUE_CIRRUS_SKY && !MCUE_FULL_ORBIT
+[branch] if (reflectionCapture && CirrusControls.w > 0.5)
+{
+    float3 legacySky = AtmoLuminance + solarDisk;
+    [branch] if (CirrusControls.y > 0.0)
+        legacySky = McCirrusOverSky(Parameters, legacySky, CameraPosition, viewDir, PlanetGroundOriginKm,
+            PlanetRadiusKm, CirrusControls.y, SunDir.xyz, 0, 0, 0, 0, 0, 0, 0, CloudSHCeiling);
+    return legacySky;
+}
 #endif
-
+float weatherAtten = 1.0 - 0.82 * overcast;
+#if MCUE_CIRRUS_SKY
+weatherAtten = lerp(weatherAtten, 1.0, reflectionCapture ? 0.0 : CirrusControls.z);
+#endif
+float3 sky = AtmoLuminance + solarDisk * weatherAtten;
+#if MCUE_FULL_ORBIT
+[branch] if (reflectionCapture)
+    return sky;
+#endif
 float up = viewDir.z;
 float sunAlt = SunDir.z;
-
-// Night visibility ramps in smoothly across astronomical twilight
-float nightFade = smoothstep(0.08, -0.14, sunAlt);
 float horizonMask = smoothstep(-0.02, 0.14, up);
-float clearSky = (1.0 - overcast * 0.92) * horizonMask;
 
-if (nightFade > 0.002 && up > -0.02) {
-    float nightGain = max(0.1, NightSkyScale);
-    // Subtle dark-navy zenith airglow so clear nights and SkyLight captures keep subtle shadow legibility
-    float3 nightAirglow = lerp(float3(0.0052, 0.0074, 0.0138), float3(0.0022, 0.0036, 0.0078), saturate(up * 1.6)) * nightGain;
-    sky += nightAirglow * nightFade * (1.0 - overcast * 0.55);
+#if MCUE_SPACE_SKY
+#if MCUE_FULL_ORBIT
+const float spaceFactor = 1.0;
+const float spaceNightUnlock = 1.0;
+#else
+const float spaceFactor = reflectionCapture ? 0.0 : SpaceParams.x;
+const float spaceNightUnlock = reflectionCapture ? 0.0 : SpaceParams.y;
+#endif
+const float radiusKm = PlanetCenterRelKm.w;
+const float topKm = radiusKm + ResolvedView.SkyAtmosphereTopRadiusKm - ResolvedView.SkyAtmosphereBottomRadiusKm;
+const float3 eyeKm = -PlanetCenterRelKm.xyz;
+FMcSpaceSurface surfaceHit = (FMcSpaceSurface)0;
+[branch] if (spaceFactor > 0.001)
+{
+    surfaceHit = McIntersectSpaceSurface(PlanetCenterRelKm.xyz, viewDir, radiusKm);
+    float visible = 1.0 - surfaceHit.Coverage;
+    float3 sun = solarDisk * lerp(weatherAtten, 1.0, spaceNightUnlock);
+    [branch] if (visible > 0.0 && SpaceOptics.x > 0.0 && spaceNightUnlock > 0.0)
+        sun += McSpaceSunCorona(eyeKm, viewDir, radiusKm, topKm, SunDiameter,
+            SpaceOptics.x * spaceFactor * spaceNightUnlock, SpaceOptics.y, Clock);
+    float planetInterior = surfaceHit.Coverage * smoothstep(0.05, 0.48, surfaceHit.ViewCos);
+    sky = McSpaceAtmosphereRadiance(AtmoLuminance, spaceFactor, planetInterior) + sun * visible;
+}
+#endif
 
-    // 1) Crisp multi-magnitude procedural starfield (two angular resolutions)
-    float3 starColor = float3(0.0, 0.0, 0.0);
-    [unroll] for (int layer = 0; layer < 2; ++layer) {
-        float gridScale = (layer == 0) ? 145.0 : 285.0;
-        float3 p = viewDir * gridScale;
-        float3 cell = floor(p);
-        float3 f = frac(p) - 0.5;
-        float h1 = frac(sin(dot(cell, float3(127.1, 311.7, 74.7))) * 43758.5453);
-        float h2 = frac(sin(dot(cell, float3(269.5, 183.3, 246.1))) * 43758.5453);
-        float h3 = frac(sin(dot(cell, float3(113.5, 271.9, 124.6))) * 43758.5453);
-        float3 jitter = (float3(h1, h2, h3) - 0.5) * 0.62;
-        float d = length(f - jitter);
-        float prob = (layer == 0) ? 0.955 : 0.975;
-        if (h1 > prob) {
-            float mag = pow((h1 - prob) / (1.0 - prob), 2.2);
-            float radius = lerp(0.075, 0.17, mag);
-            float core = exp(-pow(d / radius, 2.0));
-            float twinkle = 0.80 + 0.20 * sin(Clock * (2.2 + 3.5 * h2) + h3 * 62.8);
-            // Blackbody tint: blue-white, pure white, warm amber
-            float3 tint = lerp(float3(0.72, 0.84, 1.0), float3(1.0, 0.86, 0.68), h3);
-            starColor += tint * core * (0.075 + 0.68 * mag) * twinkle;
+// The sun altitude comes from the material instance and is uniform across the view.
+// The night paths use explicit texture LODs or analytic gradients inside this branch.
+#if MCUE_SPACE_SKY
+[branch] if ((sunAlt < 0.08 || spaceNightUnlock > 0.001) &&
+             (surfaceHit.Coverage < 1.0 || spaceNightUnlock < 1.0))
+#else
+[branch] if (sunAlt < 0.08)
+#endif
+{
+    float nightFade = 1.0 - smoothstep(-0.14, 0.08, sunAlt);
+    float3 celestial = McCelestialDirection(viewDir, NightSkyRotation.xy);
+#if PIXELSHADER
+    float3 lunarViewDx;
+    float3 lunarViewDy;
+    McSkyRayFootprint(viewDir, lunarViewDx, lunarViewDy);
+    float3 celestialDx = McCelestialDirection(lunarViewDx, NightSkyRotation.xy);
+    float3 celestialDy = McCelestialDirection(lunarViewDy, NightSkyRotation.xy);
+    float lunarPixelAngle = max(length(lunarViewDx), length(lunarViewDy));
+#else
+    float3 lunarViewDx = 0.0;
+    float3 lunarViewDy = 0.0;
+    float3 celestialDx = 0.0;
+    float3 celestialDy = 0.0;
+    float lunarPixelAngle = 0.0003;
+#endif
+    float3 spaceTransmittance = 1.0;
+    float3 airglow = 0.0;
+#if MATERIAL_SKY_ATMOSPHERE && PROJECT_SUPPORT_SKY_ATMOSPHERE
+    float3 planetToEyeKm = (ResolvedView.SkyCameraTranslatedWorldOrigin -
+                            ResolvedView.SkyPlanetTranslatedWorldCenterAndViewHeight.xyz) * CM_TO_SKY_UNIT;
+    float planetRadiusKm = ResolvedView.SkyAtmosphereBottomRadiusKm;
+    float atmosphereRadiusKm = ResolvedView.SkyAtmosphereTopRadiusKm;
+    if (atmosphereRadiusKm > planetRadiusKm + 0.001)
+    {
+#if MCUE_SPACE_SKY
+        spaceTransmittance = McSkyToBackgroundTransmittance(planetToEyeKm, viewDir, planetRadiusKm, atmosphereRadiusKm);
+        [branch] if (NightAirglowIntensity > 0.0 && spaceNightUnlock < 1.0)
+#else
+        float3 airEntry = planetToEyeKm;
+        bool crossesAtmosphere = true;
+        if (length(airEntry) >= atmosphereRadiusKm)
+        {
+            float2 hit = McNightRaySphere(airEntry, viewDir, atmosphereRadiusKm);
+            crossesAtmosphere = hit.x >= 0.0 && hit.y > hit.x + 0.001;
+            airEntry += viewDir * (max(0.0, hit.x) + 0.001);
+        }
+        if (crossesAtmosphere)
+        {
+            spaceTransmittance = GetAtmosphereTransmittance(airEntry, viewDir, planetRadiusKm, atmosphereRadiusKm,
+                                                          View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler);
+        }
+        [branch] if (NightAirglowIntensity > 0.0)
+#endif
+        {
+            float midpointKm;
+            float path = McAirglowPath(planetToEyeKm, viewDir, planetRadiusKm, midpointKm);
+            float3 sampleKm = planetToEyeKm + viewDir * midpointKm;
+            float3 shellTransmittance = spaceTransmittance;
+            if (path > 0.0 && length(sampleKm) < atmosphereRadiusKm)
+            {
+                float3 shellToSpace = GetAtmosphereTransmittance(sampleKm, viewDir, planetRadiusKm, atmosphereRadiusKm,
+                                                               View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler);
+                shellTransmittance = saturate(spaceTransmittance / max(shellToSpace, 0.00001));
+            }
+            airglow = NightAirglowIntensity * path * shellTransmittance * float3(0.20, 0.64, 0.45) *
+                     (1.0 - overcast * 0.55);
         }
     }
+#endif
 
-    // 2) Subtle tilted Milky Way band (only visible on clear dark nights)
-    float3 galAxis = normalize(float3(0.42, -0.58, 0.70));
-    float galLat = dot(viewDir, galAxis);
-    float band = exp(-galLat * galLat * 16.0);
-    float3 gp = viewDir * 5.2;
-    float dust = sin(gp.x * 2.3 + cos(gp.y * 3.1)) * cos(gp.z * 2.7 - sin(gp.x * 1.9));
-    float rift = smoothstep(-0.2, 0.55, dust);
-    float3 milkyWay = float3(0.018, 0.024, 0.038) * band * (0.45 + 0.55 * rift) * smoothstep(0.04, 0.32, up);
+    // A low, direction-independent indigo base keeps clear nights above display black.
+    airglow += float3(6.0, 10.0, 31.0) * (NightAirglowIntensity * horizonMask * (1.0 - overcast * 0.65));
+#if MCUE_SPACE_SKY
+    airglow *= 1.0 - spaceNightUnlock;
+#endif
+    float3 auroraRadiance = 0.0;
+#if PIXELSHADER && MATERIAL_SKY_ATMOSPHERE && PROJECT_SUPPORT_SKY_ATMOSPHERE
+    bool realtimeCapture = ResolvedView.RealTimeReflectionCapture != 0.0;
+    bool auroraForView = realtimeCapture
+        ? NightAuroraSkyLightCapture > 0.5 : ResolvedView.RenderingReflectionCaptureMask == 0.0;
+#if MCUE_SPACE_SKY
+    auroraForView = auroraForView && spaceNightUnlock < 1.0;
+#endif
+    [branch] if (NightAuroraIntensity > 0.001 && sunAlt < -0.0348995 && up > 0.0 && auroraForView &&
+                 atmosphereRadiusKm - planetRadiusKm < NightAuroraGeometry.x)
+    {
+        FMcAuroraParameters aurora;
+        aurora.Geometry = NightAuroraGeometry;
+        aurora.Motion = NightAuroraMotion;
+        aurora.Light = float4(NightAuroraIntensity, NightAuroraPalette, NightAuroraFilamentStrength, NightAuroraHorizonSin);
+        aurora.ColorShift = float2(NightAuroraColorShiftStrength, NightAuroraColorShiftSpeed);
+        aurora.Twilight = NightAuroraTwilight;
+        aurora.Moonrise = NightAuroraMoonrise;
+        aurora.Clock = NightAuroraClock;
+        [branch] if (realtimeCapture)
+        {
+            auroraRadiance = EvaluateAuroraWorldDir(NightAuroraField, NightAuroraFieldSampler,
+                planetToEyeKm, viewDir, planetRadiusKm, aurora, spaceTransmittance, 5u, lunarPixelAngle) *
+                NightAuroraSkyLightScale;
+        }
+        else
+        {
+            FMcAuroraSegment segment;
+            [branch] if (McAuroraTraceSegment(planetToEyeKm, viewDir, planetRadiusKm, aurora, segment))
+            {
+                float jitter = 0.5;
+                if (View.BlueNoiseDimensions.z > 1)
+                    jitter = ViewScalarBlueNoise(uint2(Parameters.SvPosition.xy), ResolvedView.StateFrameIndex);
+                uint steps = McAuroraSteps(NightSkyQualityTier);
+                auroraRadiance = McAuroraIntegrate(NightAuroraField, NightAuroraFieldSampler, viewDir,
+                    aurora, segment, steps, jitter, lunarPixelAngle) * spaceTransmittance;
+            }
+        }
+    }
+#endif
+    float3 background = 0.0;
+    [branch] if (max(spaceTransmittance.r, max(spaceTransmittance.g, spaceTransmittance.b)) > 0.0001)
+    {
+#if MCUE_SPACE_SKY
+        [branch] if (spaceNightUnlock < 1.0)
+        {
+#endif
+        float3 galaxyLight = 0.0;
+        [branch] if (NightMilkyWayIntensity > 0.0)
+        {
+            galaxyLight = McGalaxyRadiance(NightGalaxyMap, NightGalaxyMapSampler, celestial, celestialDx, celestialDy,
+                                           NightDustContrast, NightGalaxyVeilMipBias, NightGalaxyVeilMix,
+                                           NightGalaxyVeilFlowStrength, Clock, reflectionCapture,
+                                           NightGemStars > 0.5 && !reflectionCapture) * NightMilkyWayIntensity;
+        }
 
-    float3 starsBehindMoon = (starColor + milkyWay) * nightGain * nightFade * clearSky;
-    sky += starsBehindMoon;
+        float3 dim = 0.0;
+        float3 hero = 0.0;
+        bool drawDim = NightDimStarIntensity > 0.0;
+        bool drawHero = NightHeroStarIntensity > 0.0;
+        [branch] if (drawDim || drawHero)
+        {
+            float halo = NightSkyQualityTier > 0.5 ? saturate(NightHeroStarHalo) : 0.0;
+            bool gemStars = NightGemStars > 0.5 && !reflectionCapture;
+            float gemStrength = gemStars ? lerp(0.45, 0.25, smoothstep(0.08, 0.88, up)) : 0.0;
+            float scintillation = reflectionCapture || gemStars ? 0.0 : NightStarScintillation *
+                                  lerp(1.0, 0.15, smoothstep(0.13, 0.72, up));
+            McAccumulateStars(NightGalaxyMap, NightGalaxyMapSampler, celestial, lunarPixelAngle, 108.0,
+                              NightStarClusterStrength, 0.020,
+                              saturate(NightHeroStarDensity * 0.0036), NightHeroStarRadiusDeg,
+                              NightHeroStarSaturation, halo, drawDim, drawHero, Clock, scintillation, gemStrength, dim, hero);
+            [branch] if (drawDim && NightSkyQualityTier > 0.5)
+            {
+                float fineGrid = NightSkyQualityTier > 1.5 ? 252.0 : 211.0;
+                McAccumulateStars(NightGalaxyMap, NightGalaxyMapSampler, celestial, lunarPixelAngle, fineGrid,
+                                  NightStarClusterStrength, 0.007, 0.0,
+                                  NightHeroStarRadiusDeg, 0.0, 0.0, true, false, Clock, 0.0, 0.0, dim, hero);
+            }
+        }
+        galaxyLight *= 1.0 - McAuroraMilkyWayMask(auroraRadiance);
+        background = (galaxyLight + dim * NightDimStarIntensity + hero * NightHeroStarIntensity) *
+#if MCUE_SPACE_SKY
+                     lerp(smoothstep(-0.022, 0.215, up), 1.0, spaceFactor) *
+                     lerp(1.0 - overcast * 0.72, 1.0, spaceNightUnlock);
+        }
+        [branch] if (spaceNightUnlock > 0.0 && NightMilkyWayIntensity > 0.0)
+        {
+            // Solar glare hides the survey's unresolved stellar texels close to the photosphere.
+            float solarGlare = 1.0 - smoothstep(0.9962, 0.99981, dot(viewDir, SunDir.xyz));
+            float3 survey = McOrbitalGalaxyRadiance(NightGalaxyMap, NightGalaxyMapSampler, celestial,
+                celestialDx, celestialDy) * (NightMilkyWayIntensity * solarGlare);
+            float horizon = lerp(smoothstep(-0.022, 0.215, up), 1.0, spaceFactor);
+            background = lerp(background, survey * horizon * lerp(1.0 - overcast * 0.72, 1.0, spaceNightUnlock),
+                spaceNightUnlock);
+        }
+#else
+                     smoothstep(-0.022, 0.215, up) * (1.0 - overcast * 0.72);
+#endif
+    }
 """ + LUNAR_SKY_RENDER + r"""
+    float3 deep = lerp(background, moonRadiance, moonCoverage) + moonHalo;
+    // The lunar silhouette occludes stars. Aurora emits in front of the entire lunar disk.
+#if MCUE_SPACE_SKY
+    sky += (airglow + deep * spaceTransmittance * (1.0 - surfaceHit.Coverage)) * max(nightFade, spaceNightUnlock);
+    sky += auroraRadiance * (1.0 - spaceNightUnlock);
+#else
+    sky += (airglow + deep * spaceTransmittance) * nightFade + auroraRadiance;
+#endif
 }
 
+#if MCUE_SPACE_SKY
+float3 earthDx = 0.0;
+float3 earthDy = 0.0;
+#if PIXELSHADER
+earthDx = ddx_coarse(viewDir);
+earthDy = ddy_coarse(viewDir);
+#endif
+[branch] if (surfaceHit.Coverage > 0.0)
+{
+    sky += spaceFactor * surfaceHit.Coverage * McShadeSpaceSurface(EarthAlbedo, EarthAlbedoSampler,
+        EarthData, EarthDataSampler, PlanetCenterRelKm.xyz, viewDir, earthDx, earthDy,
+        surfaceHit, radiusKm, topKm, PlanetScrollRad.xy, Clock, SunDir.xyz);
+}
+#endif
+
+#if !MCUE_FULL_ORBIT
 // Performance-tier lightweight sky-plane cloud fallback when VolumetricCloud is disabled
 if (QualityTier < 0.5 && up > 0.02) {
     float2 skyProj = viewDir.xy / (up + 0.14) * 0.22 + WindVec.xy * Clock * 0.025;
@@ -236,27 +435,50 @@ if (QualityTier < 0.5 && up > 0.02) {
     float sunsetWarm = exp(-abs(sunAlt) * 6.0) * smoothstep(-0.1, 0.85, dot(viewDir, normalize(SunDir.xyz)));
     float3 dayCol = lerp(float3(1.05, 1.08, 1.15), float3(0.55, 0.60, 0.66), overcast);
     float3 warmCol = float3(1.65, 0.72, 0.36) * sunsetWarm * (1.0 - overcast * 0.7);
-    sky = lerp(sky, (dayCol + warmCol) * max(0.2, CloudFallbackLum), cov * fade * 0.72);
+    float3 planeRadiance = (dayCol + warmCol) * max(0.2, CloudFallbackLum);
+    [branch] if (CloudSHStrength > 0.0 && !reflectionCapture)
+    {
+        float3 diffuse = McCloudSH(viewDir * 1.0e4, CloudSH0, CloudSHX, CloudSHY, CloudSHZ, CloudSHCeiling);
+        planeRadiance = lerp(planeRadiance, diffuse, saturate(CloudSHStrength * 2.5));
+    }
+    #if MCUE_SPACE_SKY
+    fade *= SpaceCloudFade;
+    #endif
+    sky = lerp(sky, planeRadiance, cov * fade * 0.72);
 }
 
 // Thunder sky flash boost
+#if MCUE_SPACE_SKY
+horizonMask *= 1.0 - spaceNightUnlock;
+#endif
 sky += float3(0.55, 0.72, 1.0) * saturate(SkyFlash) * max(0.0, SkyFlashLum) * horizonMask;
 
+#if MCUE_CIRRUS_SKY
+[branch] if (CirrusControls.x > 0.0 && !reflectionCapture)
+    sky = McCirrusOverSky(Parameters, sky, CameraPosition, viewDir, PlanetGroundOriginKm, PlanetRadiusKm,
+        CirrusControls.x, SunDir.xyz, CirrusMoon, NightMoonHalo22Intensity,
+        CloudSH0, CloudSHX, CloudSHY, CloudSHZ, NightCirrusSHStrength, CloudSHCeiling);
+[branch] if (ResolvedView.RealTimeReflectionCapture != 0.0 && NightCirrusCapture > 0.5 &&
+             CirrusControls.x > 0.0 && sunAlt < -0.0348995)
+    sky = McCirrusOverCapture(Parameters, sky, CameraPosition, viewDir, PlanetGroundOriginKm, PlanetRadiusKm,
+        CirrusControls.x * smoothstep(0.0348995, 0.15643447, -sunAlt), CirrusMoon);
+#endif
+#endif
 return max(float3(0.0, 0.0, 0.0), sky);
 """
 
 
 class MaterialGraph:
-    def __init__(self, name, shading, blend, *, recreate=True):
-        path = f"/Game/Bridge/{name}"
+    def __init__(self, name, shading, blend, *, recreate=True, folder="/Game/Bridge"):
+        path = f"{folder}/{name}"
         if recreate and assets.does_asset_exist(path):
             assets.delete_asset(path)
         self.material = assets.load_asset(path) if assets.does_asset_exist(path) else tools.create_asset(
-            name, "/Game/Bridge", unreal.Material, unreal.MaterialFactoryNew()
+            name, folder, unreal.Material, unreal.MaterialFactoryNew()
         )
         if not self.material:
             raise RuntimeError(f"Could not create {path}")
-        if name == "M_McSolid" and not recreate:
+        if name in ("M_McSolid", "M_McSkyDome", "M_CirrusSky", "M_McEndSkyDome") and not recreate:
             # Repeat until the editor has removed every old expression before rebuilding the retained package.
             count = library.get_num_material_expressions(self.material)
             while count:
@@ -280,13 +502,22 @@ class MaterialGraph:
         if not library.connect_material_property(expression, "", getattr(unreal.MaterialProperty, f"MP_{pin}")):
             raise RuntimeError(f"Could not connect {self.material.get_name()}.{pin}")
 
-    def custom(self, name, code, channels, x, y, *, include_paths=(), **inputs):
+    def custom(self, name, code, channels, x, y, *, include_paths=(), extra_outputs=(), **inputs):
         output_type = getattr(unreal.CustomMaterialOutputType, f"CMOT_FLOAT{channels}")
         expression = self.node(
             "Custom", x, y, description=name, code=code, output_type=output_type, inputs=custom_inputs(*inputs)
         )
         if include_paths:
             expression.set_editor_property("include_file_paths", list(include_paths))
+        if extra_outputs:
+            outputs = []
+            for label, size in extra_outputs:
+                output = unreal.CustomOutput()
+                output.set_editor_properties(dict(
+                    output_name=label, output_type=getattr(unreal.CustomMaterialOutputType, f"CMOT_FLOAT{size}"),
+                ))
+                outputs.append(output)
+            expression.set_editor_property("additional_outputs", outputs)
         for key, source in inputs.items():
             if isinstance(source, tuple):
                 link(source[0], expression, key, source[1])
@@ -321,8 +552,10 @@ class MaterialGraph:
     def vector_param(self, name, default, x, y):
         return self.node("VectorParameter", x, y, parameter_name=name, default_value=default)
 
-    def save(self):
-        library.recompile_material(self.material)
+    def save(self, *, check_compile=False):
+        errors = library.recompile_material(self.material)
+        if check_compile and errors:
+            raise RuntimeError(f"{self.material.get_name()} failed to compile:\n" + "\n".join(errors))
         if not assets.save_loaded_asset(self.material, False):
             raise RuntimeError(f"Could not save {self.material.get_name()}")
         count = library.get_num_material_expressions(self.material)
@@ -347,6 +580,39 @@ def water_optical_scale(graph, x, y):
         if not assets.save_loaded_asset(collection, False):
             raise RuntimeError(f"Could not save {path}")
     return graph.node("CollectionParameter", x, y, collection=collection, parameter_name=parameter_name)
+
+
+def lighting_lod_parameters(graph):
+    path = "/Game/Bridge/MPC_McLightingLod"
+    collection = assets.load_asset(path) if assets.does_asset_exist(path) else None
+    names = ("LightingLodEyeHigh", "LightingLodEyeLow", "LightingLodSettings",
+             "LightingLodCacheMin", "LightingLodCacheWrap", "LightingLodPeaks")
+    if not collection:
+        collection = tools.create_asset("MPC_McLightingLod", "/Game/Bridge", unreal.MaterialParameterCollection,
+                                        unreal.MaterialParameterCollectionFactoryNew())
+        if not collection:
+            raise RuntimeError(f"Could not create {path}")
+        parameters = []
+        for name in names:
+            parameter = unreal.CollectionVectorParameter()
+            parameter.set_editor_property("parameter_name", name)
+            parameter.set_editor_property("default_value", unreal.LinearColor(0.0, 0.0, 0.0, 0.0))
+            parameters.append(parameter)
+        collection.set_editor_property("vector_parameters", parameters)
+        if not assets.save_loaded_asset(collection, False):
+            raise RuntimeError(f"Could not save {path}")
+    return [graph.node("CollectionParameter", -870, 1280 + index * 90, collection=collection,
+                       parameter_name=name) for index, name in enumerate(names)]
+
+
+def lighting_ray_switch(graph, normal, ray_traced, x, y):
+    switch = graph.node("RayTracingQualitySwitch", x, y)
+    for pin, source in (("Normal", normal), ("RayTraced", ray_traced)):
+        if isinstance(source, tuple):
+            link(source[0], switch, pin, source[1])
+        else:
+            link(source, switch, pin)
+    return switch
 
 
 def build_wet_coat(graph, uv, atlas_size, normal_atlas, normal, porosity, metallic, base, vertex, vertex_normal,
@@ -487,6 +753,7 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
         emissive_base = graph.scalar_param("EmissiveBase", 48.0, -875, 390)
         emissive_day = graph.scalar_param("EmissiveDayBoost", 0.0, -875, 290)
         ambient_floor = graph.vector_param("AmbientFloor", unreal.LinearColor(0.0, 0.0, 0.0, 0.0), -860, 1040)
+        sky_occlusion = graph.scalar_param("OverworldSkyOcclusion", 0.0, -860, 1150)
         world_pos = graph.node("WorldPosition", -1100, -1080)
         clock = graph.scalar_param("EnvClock", 0.0, -1100, -950)
         local_snow = graph.scalar_param("LocalSnow", 0.0, -860, -980)
@@ -549,12 +816,16 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
                 PuddleLevel=puddle_level, LocalRain=local_rain,
                 PrecipGrid=precip_grid, GridOrigin=grid_origin, GridValid=grid_valid
             )
-        emissive = graph.custom("Pixel emission and light fallback", r"""
+        eye_high, eye_low, lod_settings, cache_min, cache_wrap, lod_peaks = lighting_lod_parameters(graph)
+        unlit_fixture = shading == unreal.MaterialShadingModel.MSM_UNLIT
+        tint_cache = graph.texture("/Engine/EngineResources/DefaultVolumeTexture", "LightingLodVolume",
+                                   -870, 1880, linear=True)
+        emission_parts = graph.custom("Surface emission, sky and legacy light", r"""
+            Surface = 0.0;
             if (Debug > 5.5 && Debug < 6.5) return float3(Shore.r, Shore.g * 0.68, 0.02) * 24.0;
-            float encoded = LightUV.x * (65535.0 / 4096.0);
-            float flags = floor(encoded + 0.005);
+            float flags;
+            float level = McTerrainBlockLight(LightUV.x, flags);
             float mode = fmod(flags,8.0);
-            float level = saturate((encoded - flags) * (32.0 / 15.0));
             float block = flags < 8.0 ? level : 0;
             float mask = Packed.b;
             if (mode > 0.5 && mode < 1.5) mask = 0;
@@ -576,15 +847,44 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
                 }
             }
             if (flags >= 8.0) mask *= pow(level,1.25);
-            float3 blockFill = float3(1.0, 0.66, 0.37) * (Fill * pow(block, 3.0));
+            float3 blockFill = float3(1.0, 0.66, 0.37) * (Fill * (1.0 - saturate(LodSettings.x)) * pow(block, 3.0));
             float3 skyFill = Sky.rgb * (pow(LightUV.y, 4.0) * Packed.a);
             float emissiveGain = EmissiveBase + EmissiveDayBoost * (LightUV.y * LightUV.y);
-            return Pigment * (mask * emissiveGain) + Tint * (blockFill + skyFill + AmbientFloor.rgb);
+            float ambientVisibility = lerp(1.0, McTerrainSkyVisibility(LightUV.y), SkyOcclusion);
+            Surface = Pigment * (mask * emissiveGain);
+            return Tint * (blockFill + skyFill + AmbientFloor.rgb * ambientVisibility);
             """, 3, -130, 555, Packed=pbr, Texel=albedo, Pigment=tint, Tint=final_albedo, Fill=fallback, Sky=sky_fill, LightUV=light_uv,
-            EmissiveBase=emissive_base, EmissiveDayBoost=emissive_day, AmbientFloor=ambient_floor, Shore=shore, Debug=debug)
+            EmissiveBase=emissive_base, EmissiveDayBoost=emissive_day, AmbientFloor=ambient_floor,
+            SkyOcclusion=sky_occlusion, Shore=shore, Debug=debug, LodSettings=lod_settings,
+            include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,), extra_outputs=(("Surface", 3),))
+        surface = (emission_parts, "Surface")
+        clamped_surface = graph.custom("Distance limit for visible emitter peaks", """
+            return McLightingLodClamp(Parameters, Surface, EyeHigh.rgb, EyeLow.rgb, Peaks, SmallFixture);
+            """, 3, 110, 660, include_paths=(LIGHTING_LOD_INCLUDE,), Surface=surface, EyeHigh=eye_high,
+            EyeLow=eye_low, Peaks=lod_peaks, SmallFixture=graph.scalar(float(unlit_fixture), -220, 1230))
+        surface_output = lighting_ray_switch(graph, clamped_surface, surface, 370, 660)
+        block_fill = graph.custom("Primary-view Minecraft block light", """
+            if (Debug > 5.5 && Debug < 6.5) return 0.0;
+            return McLightingLodFill(Parameters, Cache, CacheSampler, LightUV.x, Albedo, EyeHigh.rgb, EyeLow.rgb,
+                Settings, CacheMin, CacheWrap, ReceivesDirect);
+            """, 3, 110, 900, include_paths=(LIGHTING_LOD_INCLUDE,), Cache=tint_cache, LightUV=light_uv,
+            Albedo=final_albedo, EyeHigh=eye_high, EyeLow=eye_low, Settings=lod_settings, CacheMin=cache_min,
+            CacheWrap=cache_wrap, ReceivesDirect=graph.scalar(float(not unlit_fixture), -220, 1350), Debug=debug)
+        fill_output = lighting_ray_switch(graph, block_fill, graph.scalar(0.0, 110, 1140), 370, 900)
+        emissive = graph.custom("Terrain emission and direct-view fill", "return Ambient + Surface + Fill;", 3,
+                                600, 650, Ambient=emission_parts, Surface=surface_output, Fill=fill_output)
 
-        occlusion = graph.mask(pbr, "a", -95, 825)
-        if wet_coat:
+        texture_ao = graph.mask(pbr, "a", -320, 825)
+        occlusion = graph.custom("LabPBR occlusion with Minecraft sky and block light", """
+            float Flags;
+            float BlockLight = McTerrainBlockLight(LightUV.x, Flags);
+            return lerp(TextureAO, McTerrainSkyOcclusion(TextureAO, LightUV.y, BlockLight), SkyOcclusion);
+            """,
+            1, -95, 825, TextureAO=texture_ao, LightUV=light_uv, SkyOcclusion=sky_occlusion,
+            include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,))
+        if shading == unreal.MaterialShadingModel.MSM_UNLIT:
+            graph.output(emissive, "EMISSIVE_COLOR")
+        elif wet_coat:
             # The raw CustomData outputs are hidden from the editor's Python enum.
             attributes = graph.node("MakeMaterialAttributes", 430, -255)
             for pin, expression in (("BaseColor", final_albedo), ("Roughness", final_rough),
@@ -628,6 +928,17 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
     graph.save()
 
 
+def lunar_surface_inputs(graph, x, y):
+    albedo = graph.texture("/Game/Bridge/LunarSky/T_McMoonAlbedo_4K", "LunarAlbedo", x, y)
+    relief_texture = assets.load_asset("/Game/Bridge/LunarSky/T_McMoonNormal_4K")
+    if not relief_texture:
+        raise RuntimeError("Missing Minecraft lunar relief texture")
+    relief = graph.node("TextureObjectParameter", x, y + 140, parameter_name="LunarRelief",
+                        texture=relief_texture, sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)
+    diameter = graph.scalar_param("MoonAngularDiameterDegrees", 2.9, x, y + 280)
+    return dict(LunarAlbedo=albedo, LunarRelief=relief, MoonDiameter=diameter)
+
+
 def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_valid, local_rain,
                 p1, debug, faces):
     def pixel(name, code, channels, x, y, *, fallback="0.0", **kwargs):
@@ -648,6 +959,7 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
                               world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS)
     water_grid = graph.texture("/Engine/EngineResources/Gray", "WaterGrid", -1520, -1560, linear=True)
     water_field = graph.texture("/Engine/EngineResources/Gray", "WaterField", -1520, -1660, linear=True)
+    water_surface = graph.texture("/Engine/EngineResources/Gray", "WaterSurface", -1520, -1695, linear=True)
     water_info = graph.vector_param("WaterGridInfo", unreal.LinearColor(0, 0, -64, 0), -1520, -1750)
     ripple = graph.texture("/Engine/EngineResources/Gray", "WaterRipple", -1520, -2440, linear=True)
     ripple_info = graph.vector_param("WaterRippleInfo", unreal.LinearColor(0, 0, 0, 0), -1520, -2550)
@@ -666,22 +978,31 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
                       EyeInWater=eye_in_water, Mode=face_mode, Debug=debug)
     exit_optics = pixel("Water-to-air direction and Fresnel including total internal reflection",
                         "return McWaterExitOptics(Parameters, ExitFace, Flat);", 4, -340, -2000, ExitFace=exit_face, Flat=flat)
-    site = pixel("Height-matched water depth, shore, fetch and exposure",
-                 "return McWaterSite(Parameters, Grid, Field, Origin, Valid, max(P1, P3), Mode.x);", 4, -960, -1750,
-                 fallback="float4(-1, 0, 0, 0)", Grid=water_grid, Field=water_field, Origin=water_info, Valid=(water_info, "A"),
-                 P1=p1, P3=p3, Mode=face_mode)
+    site = graph.custom("Continuously filtered water depth, shore, fetch and exposure", """
+        #if PIXELSHADER
+        return McWaterSite(Parameters, Grid, Field, Surface, Origin, Valid, max(P1, P3), Mode.x, Coverage);
+        #else
+        Coverage = 0.0;
+        return float4(-1, 0, 0, 0);
+        #endif
+        """, 4, -960, -1750, include_paths=(WATER_P3_INCLUDE,), extra_outputs=(("Coverage", 1),),
+        Grid=water_grid, Field=water_field, Surface=water_surface, Origin=water_info, Valid=(water_info, "A"),
+        P1=p1, P3=p3, Mode=face_mode)
+    coverage = (site, "Coverage")
     local_ripple = pixel("Local free-surface gradient, foam history and height",
-                         "return McWaterLocalRipple(Parameters, Ripple, float4(Domain, CellSize), GridInfo, Site);", 4, -695, -2450,
-                         Ripple=ripple, Domain=ripple_info, CellSize=(ripple_info, "A"), GridInfo=water_info, Site=site)
+                         "return McWaterLocalRipple(Parameters, Ripple, float4(Domain, CellSize), GridInfo, Site) * Coverage;", 4, -695, -2450,
+                         Ripple=ripple, Domain=ripple_info, CellSize=(ripple_info, "A"), GridInfo=water_info, Site=site, Coverage=coverage)
     ice = pixel("Damping and optical preset near surface ice",
                 "return McWaterIce(Parameters, Field, Origin.xyz, Site, Enabled);", 1, -950, -2630,
                 Field=water_field, Origin=water_info, Site=site, Enabled=p3)
-    waves = pixel("Local weights for the three water spectra",
-                  "return McWaterP1Waves(Site, P1, Mode) * lerp(1.0, 0.35, Ice);", 3, -700, -1630, fallback="1.0",
-                  Site=site, P1=p1, Mode=face_mode, Ice=ice)
+    waves = pixel("Near and far weights for the three water spectra",
+                  "return McWaterP1Waves(Site, Coverage, P1, Mode, Ice);", 3, -700, -1630, fallback="1.0",
+                  Site=site, Coverage=coverage, P1=p1, Mode=face_mode, Ice=ice)
+    optical_ice = graph.custom("Blend ice optics to the open-water far field",
+                               "return Ice * Coverage;", 1, -640, -2570, Ice=ice, Coverage=coverage)
     exposure = pixel("Rain exposure at the water surface", """
                      float Exposed = P1 < 0.5 ? McWaterRainExposure(Parameters, Grid, Origin, Valid, LocalRain)
-                         : McWaterP1Rain(Parameters, Grid, Origin, Valid, GlobalRain, Site, Mode.x);
+                         : McWaterP1Rain(Parameters, Grid, Origin, Valid, GlobalRain, Site, Mode.x) * Coverage;
                      if (Domain.z > 0.0 && RippleRain > 0.0 && Site.x >= 0.0)
                      {
                          float2 Local = McWaterRelativeMC(Parameters, WaterOrigin.xyz).xy - Domain.xy;
@@ -690,7 +1011,7 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
                      return Exposed;
                      """, 1, -600, -1060, Grid=precip_grid, Origin=grid_origin, Valid=grid_valid,
                      LocalRain=local_rain, GlobalRain=global_rain, P1=p1, Mode=face_mode, Site=site,
-                     Domain=ripple_info, RippleRain=ripple_rain, WaterOrigin=water_info)
+                     Domain=ripple_info, RippleRain=ripple_rain, WaterOrigin=water_info, Coverage=coverage)
     motion = pixel("Dual-phase horizontal stream flow and gravity-aligned falling water",
                    "return McWaterP1Motion(Parameters, Flow, Strength, Drop, Mode, Clock, P1);",
                    3, -400, -1550, Flow=flow, Strength=strength, Drop=drop, Mode=face_mode, Clock=clock, P1=p1)
@@ -710,18 +1031,21 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     graph.output(graph.mask(surface, "rgb", 120, -1240), "NORMAL")
     rough = graph.mask(surface, "a", 120, -1130)
     crest_data = pixel("FFT crests, persistent whitecaps and local wake foam", """
-                       float2 Crest = McWaterCrestData(Parameters, Position, Displacement, Ready, Waves);
+                       const float Near = P1 > 0.5 ? McWaterPixelNearWeight(Parameters) : 1.0;
+                       [branch] if (Near <= 0.0) return Ripple.zw;
+                       float2 Crest = Near * McWaterCrestData(Parameters, Position, Displacement, Ready, Waves);
                        return float2(max(Crest.x, Ripple.z), Crest.y + Ripple.w);
                        """, 2, -450, -920, Position=relative_pos, Displacement=displacement, Ready=ready,
-                       Waves=waves, Ripple=local_ripple)
+                       Waves=waves, Ripple=local_ripple, P1=p1)
 
     scene_depth = graph.node("SceneDepthWithoutWater", -620, -620)
     pixel_depth = graph.node("PixelDepth", -620, -510)
     vertical_depth = pixel("Vertical bed depth in centimetres",
                            "return McWaterVerticalDepth(Parameters, SceneD);", 1, -270, -620, SceneD=scene_depth)
+    foam_enabled = graph.scalar_param("WaterFoamEnabled", 0.0, -620, -785)
     foam = pixel("Shore foam and persistent whitecaps",
                  """
-                 if (Debug > 0.5) return 0.0;
+                 [branch] if (Enabled < 0.5 || Debug > 0.5) return 0.0;
                  if (P1 < 0.5) return McWaterFoam(Parameters, Lace, Micro, Depth, FoamAndHeight) * Ready;
                  float2 Impact = Drop;
                  if (Mode.x < 0.5 && Drop.y > 0.0 && Domain.z > 0.0 && Site.x >= 0.0)
@@ -734,12 +1058,12 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
                  """, 1, -90, -810,
                  Lace=graph.texture("/Game/Bridge/T_WaterFoamLace", "FoamLace", -1100, 90, linear=True),
                  Micro=graph.texture("/Game/Bridge/T_WaterFoamMicro", "FoamMicro", -1100, 220, linear=True),
-                 Depth=vertical_depth, FoamAndHeight=crest_data, Ready=ready, P1=p1, Debug=debug,
+                 Depth=vertical_depth, FoamAndHeight=crest_data, Ready=ready, P1=p1, Debug=debug, Enabled=foam_enabled,
                  Flow=flow, Strength=strength, Drop=drop, Mode=face_mode, WE=west_east, NS=north_south,
                  Waves=waves, Clock=clock, Domain=ripple_info, Site=site, WaterOrigin=water_info)
-    roughness = graph.custom("Filtered GGX and foam roughness",
-                             "return lerp(Rough, lerp(0.55, 0.75, Foam), Foam);", 1, 155, -980,
-                             Rough=rough, Foam=foam)
+    roughness = graph.custom("Filtered FFT slope variance and foam",
+                             "return lerp(Rough, lerp(0.55, 0.75, Foam), Foam);",
+                             1, 155, -980, Rough=rough, Foam=foam)
     graph.output(roughness, "ROUGHNESS")
     graph.material.set_editor_property("max_world_position_offset_displacement", 8.0)
     wpo = graph.custom("Vertical waves with strict geometric and shore clearance", """
@@ -765,7 +1089,12 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
                            "return ExitFace > 0.5 ? 1.0 : lerp(0.012, 0.84, Foam);",
                            1, 155, -770, Foam=foam, ExitFace=exit_face)
     graph.output(opacity, "OPACITY")
-    specular = graph.custom("Foam specular attenuation", "return lerp(0.255, 0.055, Foam);", 1, 155, -660, Foam=foam)
+    reflection_transmission = pixel("Air-path transmission of grazing reflections",
+                                    "return McWaterReflectionTransmission(Parameters, Mode.x, Haze);",
+                                    1, -100, -690, fallback="1.0", Mode=face_mode,
+                                    Haze=graph.scalar_param("WaterReflectionHaze", 0.0, -620, -690))
+    specular = graph.custom("Foam and air-path attenuation", "return lerp(0.255, 0.055, Foam) * Transmission;",
+                            1, 155, -660, Foam=foam, Transmission=reflection_transmission)
     graph.output(specular, "SPECULAR")
 
     graph.material.set_editor_property("refraction_method", unreal.RefractionMode.RM_PIXEL_NORMAL_OFFSET)
@@ -786,10 +1115,10 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     volume = graph.node("SingleLayerWaterMaterialOutput", 460, -560)
     scattering, absorption, phase, color_scale = library.get_material_expression_input_names(volume)
     density = pixel("Optical path through connected water before the ray exits into air",
-                    "return McWaterP1Density(Parameters, Grid, Field, Origin, Valid, SceneD, PixelD, Refraction, Mode, Drop.x, Site, P1, EyeInWater);",
+                    "return McWaterP1Density(Parameters, Grid, Field, Origin, Valid, SceneD, PixelD, Refraction, Mode, Drop.x, Site, Coverage, P1, EyeInWater);",
                     1, -260, -40, fallback="1.0", Grid=water_grid, Field=water_field, Origin=water_info, Valid=(water_info, "A"),
                     SceneD=scene_depth, PixelD=pixel_depth, Refraction=refraction, Mode=face_mode, Drop=drop,
-                    Site=site, P1=p1, EyeInWater=eye_in_water)
+                    Site=site, Coverage=coverage, P1=p1, EyeInWater=eye_in_water)
     coefficients = """
         float3 Abs, Scat;
         McWaterCoefficients(Tint.rgb, P2, Abs, Scat);
@@ -800,12 +1129,12 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     scatter = graph.custom("Biome and wave-crest scattering", coefficients +
                            "return (Scat + Crest * float3(0.0000017, 0.000011, 0.000008) + Air * float3(0.00025, 0.00028, 0.00030)) * Density;",
                            3, 155, -240, include_paths=(WATER_INCLUDE,), Tint=tint, Crest=crest, Density=density,
-                           P2=p2, Ice=ice, OpticalScale=optical_scale,
+                           P2=p2, Ice=optical_ice, OpticalScale=optical_scale,
                            Air=pixel("Air entrainment", "return P1 * McWaterP1Air(Parameters, Strength, Drop, Mode);",
                                      1, -220, -120, P1=p1, Strength=strength, Drop=drop, Mode=face_mode))
     absorb = graph.custom("Biome absorption per centimetre", coefficients + "return Abs * Density;",
                            3, 155, -110, include_paths=(WATER_INCLUDE,), Tint=tint, Density=density,
-                           P2=p2, Ice=ice, OpticalScale=optical_scale)
+                           P2=p2, Ice=optical_ice, OpticalScale=optical_scale)
     link(scatter, volume, scattering)
     link(absorb, volume, absorption)
     link(graph.custom("Scattering phase at crests", "float3 A, S; float G; McWaterOpticalPreset(Tint.rgb, A, S, G); return lerp(lerp(0.40, 0.72, Crest), G, P2);",
@@ -820,13 +1149,21 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
                               "return McWaterExitTransmission(Parameters, ExitFace, Optics, Site);",
                               3, 125, -1980, ExitFace=exit_face, Optics=exit_optics, Site=site)
     strike = graph.vector_param("WaterStrike", unreal.LinearColor(0, 0, 0, 0), -620, 270)
-    sky_reflection = pixel("Atmosphere and specular lightning reflection", """
-                      return McWaterP3Reflection(Parameters, float4(Strike, Power), SkyFlash.xy, Site, Mode.x,
-                          Roughness, Foam, Enabled, SkyFallback);
-                      """, 3, 140, 370, Site=site, Mode=face_mode, Roughness=roughness, Foam=foam, Enabled=p3,
+    water_moon = graph.vector_param("WaterNightMoon", unreal.LinearColor(0, 0, 0, 0), -1320, 600)
+    sky_reflection = pixel("Atmosphere, moon, directional night sky and lightning reflection", """
+                      return McWaterP3Reflection(Parameters, float4(Strike, Power), SkyFlash.xy, Site, Coverage, Mode.x,
+                          Roughness, Foam, Transmission, Enabled, SkyFallback, NightEnabled, Projection, ProjectionSampler,
+                          NightMoon, MoonGain, MoonDiameter, LunarAlbedo, LunarAlbedoSampler, LunarRelief, LunarReliefSampler);
+                      """, 3, 140, 370, Site=site, Coverage=coverage, Mode=face_mode, Roughness=roughness, Foam=foam,
+                      Transmission=reflection_transmission, Enabled=p3,
                       Strike=strike, Power=(strike, "A"),
                       SkyFlash=graph.vector_param("WaterSkyFlash", unreal.LinearColor(0, 0, 0, 0), -620, 380),
-                      SkyFallback=graph.scalar_param("WaterSkyFallback", 0.0, -620, 465))
+                      SkyFallback=graph.scalar_param("WaterSkyFallback", 0.0, -620, 465),
+                      NightEnabled=graph.scalar_param("WaterNightReflectionEnabled", 0.0, -620, 625),
+                      MoonGain=graph.scalar_param("WaterNightMoonGlintScale", 0.0, -620, 780),
+                      NightMoon=(water_moon, "RGBA"),
+                      Projection=graph.texture("/Engine/EngineResources/Black", "WaterNightProjection", -1320, 415, linear=True),
+                      **lunar_surface_inputs(graph, -1320, 750))
     return foam, debug_color, exit_transmission, sky_reflection
 
 
@@ -869,14 +1206,26 @@ def build_sun_caustics(*, glass=False):
             const FDFVector3 World = WSToDF(GetWorldPosition_NoMaterialOffsets(Parameters));
             const FDFVector3 Anchor = MakeDFVector3(GlassHigh, GlassLow);
             const float3 Origin = DFSubtractDemote(World, Anchor) * 0.01;
-            return WaterFactor * McGlassTransmission(Volumes, uint(Count), Origin, float4(Ray, Directional), Channel);
-        """, 1, 390, 600, include_paths=("/MinecraftUEViewer/Private/McGlassLightFunction.ush",),
+            const float SkyVisibility = Directional > 0.5 ? McDirectionalTerrainVisibility(Parameters) : 1.0;
+            return SkyVisibility * WaterFactor *
+                McGlassTransmission(Volumes, uint(Count), Origin, float4(Ray, Directional), Channel);
+        """, 1, 390, 600,
+            include_paths=("/MinecraftUEViewer/Private/McGlassLightFunction.ush", TERRAIN_SKY_LIGHT_INCLUDE),
             Volumes=graph.texture(fallback, "GlassVolumes", -600, 1040, linear=True),
             Count=graph.scalar_param("GlassNodeCount", 0.0, -600, 1140), Ray=ray, Directional=(ray, "A"),
             GlassHigh=graph.vector_param("GlassAnchorHigh", zero, -600, 1340),
             GlassLow=graph.vector_param("GlassAnchorLow", zero, -600, 1440),
             Channel=graph.vector_param("GlassChannel", unreal.LinearColor(1.0, 0.0, 0.0, 0.0), -600, 1540),
             WaterFactor=output)
+    else:
+        output = graph.custom("Minecraft sky shadow and local water caustics", """
+            const float SkyVisibility = McDirectionalTerrainVisibility(Parameters);
+            if (Strength <= 0.0) return SkyVisibility;
+            const float Distance = length(CameraRelative.xyz - ResolvedView.TranslatedWorldCameraOrigin);
+            const float CausticFade = saturate((8200.0 - Distance) / 1640.0);
+            return SkyVisibility * lerp(1.0, WaterFactor, CausticFade);
+        """, 1, 390, 600, include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,),
+            Strength=strength, CameraRelative=position, WaterFactor=output)
     graph.output(output, "EMISSIVE_COLOR")
     graph.save()
 
@@ -1053,20 +1402,407 @@ def build_water_textures():
 
 
 
-def build_skydome():
-    graph = MaterialGraph("M_McSkyDome", unreal.MaterialShadingModel.MSM_UNLIT, unreal.BlendMode.BLEND_OPAQUE,
-                          recreate=False)
+NIGHT_GALAXY_PATH = "/Game/Bridge/NightSky/T_McNightGalaxy"
+SPACE_CLOUD_FADE_OUTPUTS = {
+    unreal.MaterialProperty.MP_SUBSURFACE_COLOR: "Cloud altitude extinction",
+    unreal.MaterialProperty.MP_EMISSIVE_COLOR: "Cloud altitude emission",
+}
+
+
+def build_space_instance(parent, name, *switches):
+    folder = parent.get_path_name().split(".", 1)[0].rsplit("/", 1)[0]
+    path = f"{folder}/{name}"
+    instance = assets.load_asset(path) if assets.does_asset_exist(path) else tools.create_asset(
+        name, folder, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew()
+    )
+    if not instance:
+        raise RuntimeError(f"Could not create {path}")
+    library.set_material_instance_parent(instance, parent)
+    for switch in switches:
+        library.set_material_instance_static_switch_parameter_value(instance, switch, True)
+        if not library.get_material_instance_static_switch_parameter_value(instance, switch):
+            raise RuntimeError(f"Could not enable {switch} on {path}")
+    if not assets.save_loaded_asset(instance, False):
+        raise RuntimeError(f"Could not save {path}")
+    unreal.log(f"MCUE_SPACE_INSTANCE {path}")
+
+
+def build_space_cloud_materials(volume_only=False, *, material_paths=None, update_instances=True):
+    paths = [
+        ("/Game/CloudStudy/M_CloudStudy", "/Game/CloudStudy/M_CloudStudy", "MI_McSpaceCloudStudy"),
+        ("/Game/Bridge/M_EpicCloudLayers", "/Game/Bridge/MI_EpicCloudLayers", "MI_McSpaceEpicCloudLayers"),
+    ]
+    if not volume_only:
+        paths.append(("/Game/Bridge/M_McStockCloudVolume", "/Game/Bridge/MI_McStockCloudVolume",
+                      "MI_McSpaceStockCloudVolume"))
+    for base_path, parent_path, name in paths:
+        if material_paths is not None and base_path not in material_paths:
+            continue
+        material = assets.load_asset(base_path)
+        parent = assets.load_asset(parent_path)
+        if not material or not parent:
+            raise RuntimeError(f"Missing volume parent for {name}")
+        nodes = library.get_material_expressions(material)
+        switch = next((node for node in nodes if isinstance(node, unreal.MaterialExpressionStaticSwitchParameter)
+                       and str(node.get_editor_property("parameter_name")) == "UseSpaceCloudFade"), None)
+        if switch is None:
+            switch = library.create_material_expression(material, unreal.MaterialExpressionStaticSwitchParameter, 1080, 2230)
+            switch.set_editor_properties(dict(parameter_name="UseSpaceCloudFade", default_value=False))
+            scalar = library.create_material_expression(material, unreal.MaterialExpressionScalarParameter, 810, 2210)
+            scalar.set_editor_properties(dict(parameter_name="SpaceCloudFade", default_value=1.0))
+            one = library.create_material_expression(material, unreal.MaterialExpressionConstant, 810, 2340)
+            one.set_editor_property("r", 1.0)
+            link(scalar, switch, "True")
+            link(one, switch, "False")
+        existing = {str(node.get_editor_property("description")): node for node in nodes
+                    if isinstance(node, unreal.MaterialExpressionCustom)}
+        for index, (prop, label) in enumerate(SPACE_CLOUD_FADE_OUTPUTS.items()):
+            original = library.get_material_property_input_node(material, prop)
+            if original is None:
+                continue
+            faded = existing.get(label)
+            output = library.get_material_property_input_node_output_name(material, prop)
+            if original == faded:
+                original, output = cloud_input(material, faded, "Original")
+            if faded is None:
+                faded = library.create_material_expression(material, unreal.MaterialExpressionCustom, 1390, 2110 + 150 * index)
+            faded.set_editor_properties(dict(description=label, code="return Original * Fade;",
+                inputs=custom_inputs("Original", "Fade"), output_type=unreal.CustomMaterialOutputType.CMOT_FLOAT3))
+            link(original, faded, "Original", output)
+            link(switch, faded, "Fade")
+            if not library.connect_material_property(faded, "", prop):
+                raise RuntimeError(f"Could not connect {label} in {base_path}")
+        library.recompile_material(material)
+        if not assets.save_loaded_asset(material, False):
+            raise RuntimeError(f"Could not save {base_path}")
+        if update_instances:
+            build_space_instance(parent, name, "UseSpaceCloudFade")
+
+
+def build_night_cloud_ambient(volume_only=False, *, material_paths=None):
+    paths = ["/Game/Bridge/M_EpicCloudLayers", "/Game/CloudStudy/M_CloudStudy"]
+    if not volume_only:
+        paths.append("/Game/Bridge/M_McStockCloudVolume")
+    for path in paths:
+        if material_paths is not None and path not in material_paths:
+            continue
+        production_volume = path != "/Game/Bridge/M_McStockCloudVolume"
+        material = assets.load_asset(path)
+        if not material:
+            raise RuntimeError(f"Missing volume material {path}")
+        nodes = list(library.get_material_expressions(material))
+        custom_nodes = {str(n.get_editor_property("description")): n for n in nodes
+                        if isinstance(n, unreal.MaterialExpressionCustom)}
+        if cumulus := custom_nodes.get("Cumulus extinction"):
+            cumulus.set_editor_properties(dict(code=CUMULUS_SHADER.read_text(encoding="utf-8"),
+                                               include_file_paths=[VOLUME_CLOUD_INCLUDE]))
+
+        def named_parameter(name, default, x, y):
+            cls = unreal.MaterialExpressionVectorParameter if isinstance(default, unreal.LinearColor) else unreal.MaterialExpressionScalarParameter
+            expr = next((n for n in nodes if isinstance(n, cls) and
+                         str(n.get_editor_property("parameter_name")) == name), None)
+            if expr is None:
+                expr = library.create_material_expression(material, cls, x, y)
+                expr.set_editor_properties(dict(parameter_name=name, default_value=default))
+                nodes.append(expr)
+            return expr
+
+        def source(expr, pin):
+            return cloud_input(material, expr, pin)
+
+        def property_input(prop):
+            expr = library.get_material_property_input_node(material, prop)
+            altitude_fade = custom_nodes.get(SPACE_CLOUD_FADE_OUTPUTS.get(prop))
+            if expr and expr == altitude_fade:
+                return source(expr, "Original")
+            return (expr, library.get_material_property_input_node_output_name(material, prop)) if expr else None
+
+        def custom(desc, code, x, y, channels=3, **inputs):
+            expr = custom_nodes.get(desc) or library.create_material_expression(material, unreal.MaterialExpressionCustom, x, y)
+            expr.set_editor_properties(dict(description=desc, code=code, inputs=custom_inputs(*inputs),
+                include_file_paths=[VOLUME_CLOUD_INCLUDE if production_volume else NIGHT_CLOUD_INCLUDE],
+                output_type=getattr(unreal.CustomMaterialOutputType, f"CMOT_FLOAT{channels}")))
+            for pin, value in inputs.items():
+                node, output_name = value if isinstance(value, tuple) else (value, "")
+                link(node, expr, pin, output_name)
+            return expr
+
+        emissive = unreal.MaterialProperty.MP_EMISSIVE_COLOR
+        extinction_property = unreal.MaterialProperty.MP_SUBSURFACE_COLOR
+        extinction = property_input(extinction_property)
+        faded_extinction = custom_nodes.get("Cloud distance extinction")
+        if extinction and extinction[0] == faded_extinction:
+            extinction = source(faded_extinction, "Extinction")
+        base_color = unreal.MaterialProperty.MP_BASE_COLOR
+        old_ambient = custom_nodes.get("Diffuse night-sky light")
+        base_emission = source(old_ambient, "BaseEmission") if old_ambient else property_input(emissive)
+        old_pearl = custom_nodes.get("Moonlit cloud pearl albedo")
+        albedo = source(old_pearl, "Albedo") if old_pearl else property_input(base_color)
+        weather_albedo = custom_nodes.get("Weather transition scattering")
+        if weather_albedo:
+            albedo = source(weather_albedo, "WeatherAlbedo")
+        if not extinction or not albedo:
+            raise RuntimeError(f"Missing volume extinction or albedo in {path}")
+
+        position = next((n for n in nodes if isinstance(n, unreal.MaterialExpressionWorldPosition)), None)
+        if position is None:
+            position = library.create_material_expression(material, unreal.MaterialExpressionWorldPosition, 600, 850)
+        height = next((n for n in nodes if isinstance(n, unreal.MaterialExpressionCloudSampleAttribute)), None)
+        if height is None:
+            height = library.create_material_expression(material, unreal.MaterialExpressionCloudSampleAttribute, 600, 700)
+        band = custom_nodes.get("Epic cloud altitude bands")
+        if band:
+            weather_mix = named_parameter("WeatherVolumeMix", 1.0, 440, 660)
+            albedo = custom("Weather transition scattering", """
+[branch] if (Mix >= 1.0 || !McNightCloudMainView())
+    return WeatherAlbedo;
+float3 sigmaS = lerp(0.97 * Fair.x.xxx, WeatherAlbedo * WeatherExtinction, Mix);
+return sigmaS / max(0.000001, Extinction);
+""", 960, 1030, WeatherAlbedo=albedo, Mix=weather_mix,
+                Fair=custom_nodes["Fair cumulus at weather transition"],
+                WeatherExtinction=custom_nodes["Epic layer optical density"], Extinction=extinction)
+            cloud_height = custom("Weather lighting height", """
+return lerp(PhysicalHeight * (6.4 / 1.5), Band.x, Mix);
+""", 825, 660, Band=band, Mix=weather_mix,
+                PhysicalHeight=custom_nodes["Weather height in reference shell"])
+        else:
+            cloud_height = (height, "NormAltitudeInLayer")
+
+        ambient = named_parameter("NightCloudAmbient", 0.0, 620, 760)
+        sh = {f"SH{band}": named_parameter(f"CloudSH{band}", unreal.LinearColor(0, 0, 0, 0), 620, 920 + i * 120)
+              for i, band in enumerate(("0", "X", "Y", "Z"))}
+        strength = named_parameter("CloudSHStrength", 0.0, 620, 1410)
+        ceiling = named_parameter("CloudSHCeiling", 0.7, 620, 1520)
+        anchor = named_parameter("CloudSHAnchor", unreal.LinearColor(0, 0, 2.0e5, 0), 620, 1630)
+        args = {"BaseEmission": base_emission} if base_emission else {}
+        tint = "float3(0.28, 0.38, 1.0)" if production_volume else "float3(0.57, 0.73, 1.0)"
+        setup = "float contrast = 1.0;\n"
+        finish = "return radiance;"
+        if production_volume:
+            trace_distance = named_parameter("CloudTraceDistanceKm", 50.0, 620, 1890)
+            fade = custom("Cloud tracing fade", "return McCloudTerminalFade(McCloudViewDistanceKm(Parameters), MaxKm);",
+                          840, 1900, channels=1, MaxKm=trace_distance)
+            faded = custom("Cloud distance extinction", "return Extinction * Fade;",
+                           1110, 1860, Extinction=extinction, Fade=fade)
+            if not library.connect_material_property(faded, "", extinction_property):
+                raise RuntimeError(f"Could not connect volume distance fade in {path}")
+            args["Fade"] = fade
+            setup = "float contrast = McCloudFarContrast(McCloudViewDistanceKm(Parameters));\n"
+            finish = "return Fade * radiance;"
+        moon = named_parameter("CloudMoon", unreal.LinearColor(0, 0, 1, 0), 660, 1770)
+        lighting = custom("Diffuse night-sky light",
+            setup + "float3 radiance = " + ("BaseEmission + " if base_emission else "") +
+            "McCloudDiffuseEmission(max(0.0, Extinction), saturate(Albedo), saturate(Height.r), Ambient, "
+            "Position - Anchor, SH0, SHX, SHY, SHZ, Strength * contrast, Ceiling, " + tint + ") + "
+            "McCloudPearlEmission(max(0.0, Extinction), saturate(Height.r), -Parameters.CameraVector, "
+            "float4(Moon.xyz, Moon.w * contrast));\n" + finish,
+            1180, 700, Extinction=extinction, Albedo=albedo, Height=cloud_height, Ambient=ambient,
+            Position=(position, "XYZ"), Anchor=anchor, Strength=strength, Ceiling=ceiling,
+            Moon=(moon, "RGBA"), **sh, **args)
+        advanced = next(n for n in nodes if isinstance(n, unreal.MaterialExpressionVolumetricAdvancedMaterialOutput))
+        advanced.set_editor_property("gray_scale_material", False)
+        albedo_node, albedo_pin = albedo if isinstance(albedo, tuple) else (albedo, "")
+        if not library.connect_material_property(lighting, "", emissive) or not library.connect_material_property(albedo_node, albedo_pin, base_color):
+            raise RuntimeError(f"Could not connect night-cloud optical outputs in {path}")
+        if old_pearl:
+            library.delete_material_expression(material, old_pearl)
+        library.recompile_material(material)
+        if not assets.save_loaded_asset(material, False):
+            raise RuntimeError(f"Could not save night cloud material {path}")
+        unreal.log(f"MCUE_NIGHT_CLOUD_LIGHT {path}")
+
+
+def import_night_galaxy():
+    source = os.environ.get("MCUE_NIGHT_GALAXY_EXR")
+    if not source:
+        return
+    task = unreal.AssetImportTask()
+    task.set_editor_properties({
+        "filename": str(Path(source).resolve(strict=True)),
+        "destination_path": "/Game/Bridge/NightSky",
+        "destination_name": "T_McNightGalaxy",
+        "automated": True,
+        "replace_existing": True,
+    })
+    tools.import_asset_tasks([task])
+    texture = next((item for item in task.get_objects() if isinstance(item, unreal.Texture2D)), None)
+    if not texture:
+        raise RuntimeError(f"Could not import night galaxy texture {source}")
+    texture.set_editor_properties({
+        "compression_settings": unreal.TextureCompressionSettings.TC_HDR_COMPRESSED,
+        "compression_no_alpha": True,
+        "srgb": False,
+        "address_x": unreal.TextureAddress.TA_WRAP,
+        "address_y": unreal.TextureAddress.TA_CLAMP,
+        # The Skybox group's anisotropic filter preserves detail along latitude near the poles.
+        "filter": unreal.TextureFilter.TF_DEFAULT,
+        "lod_group": unreal.TextureGroup.TEXTUREGROUP_SKYBOX,
+        "lod_bias": 0,
+        "mip_gen_settings": unreal.TextureMipGenSettings.TMGS_SIMPLE_AVERAGE,
+        "never_stream": True,
+        "virtual_texture_streaming": False,
+    })
+    width, height = texture.blueprint_get_size_x(), texture.blueprint_get_size_y()
+    if width not in (4096, 8192) or width != 2 * height:
+        raise RuntimeError(f"Expected a 4K or 8K 2:1 night sky texture, imported {width}x{height}")
+    if not assets.save_loaded_asset(texture, False):
+        raise RuntimeError(f"Could not save {texture.get_path_name()}")
+    unreal.log(f"MCUE_NIGHT_GALAXY {texture.get_path_name()} {width}x{height} TC_HDR_COMPRESSED linear RGB")
+
+
+AURORA_FIELD_PATH = "/Game/Bridge/NightSky/T_McAuroraField"
+
+
+def import_aurora_field():
+    source = os.environ.get("MCUE_AURORA_FIELD_PNG")
+    if not source:
+        if not assets.does_asset_exist(AURORA_FIELD_PATH):
+            raise RuntimeError("Generate the aurora field with create_aurora_field.py and set MCUE_AURORA_FIELD_PNG")
+        return
+
+    task = unreal.AssetImportTask()
+    task.set_editor_properties({
+        "filename": str(Path(source).resolve(strict=True)),
+        "destination_path": "/Game/Bridge/NightSky",
+        "destination_name": "T_McAuroraField",
+        "automated": True,
+        "replace_existing": True,
+    })
+    tools.import_asset_tasks([task])
+    texture = next((item for item in task.get_objects() if isinstance(item, unreal.Texture2D)), None)
+    if not texture or (texture.blueprint_get_size_x(), texture.blueprint_get_size_y()) != (512, 512):
+        raise RuntimeError(f"Expected a 512x512 aurora RGB field, got {source}")
+    texture.set_editor_properties({
+        "compression_settings": unreal.TextureCompressionSettings.TC_VECTOR_DISPLACEMENTMAP,
+        "compression_no_alpha": True,
+        "srgb": False,
+        "address_x": unreal.TextureAddress.TA_WRAP,
+        "address_y": unreal.TextureAddress.TA_WRAP,
+        "filter": unreal.TextureFilter.TF_TRILINEAR,
+        "lod_group": unreal.TextureGroup.TEXTUREGROUP_EFFECTS,
+        "lod_bias": 0,
+        "mip_gen_settings": unreal.TextureMipGenSettings.TMGS_SIMPLE_AVERAGE,
+        "never_stream": True,
+        "virtual_texture_streaming": False,
+    })
+    if not assets.save_loaded_asset(texture, False):
+        raise RuntimeError(f"Could not save {texture.get_path_name()}")
+    unreal.log(f"MCUE_AURORA_FIELD {texture.get_path_name()} 512x512 linear RGB, wrap XY, trilinear mips")
+
+
+def prepare_earth_textures():
+    source = os.environ.get("MCUE_EARTH_TEXTURES")
+    for name, extension, srgb, compression in (
+        ("T_Earth_Albedo", "png", True, unreal.TextureCompressionSettings.TC_BC7),
+        ("T_Earth_DataPack", "tga", False, unreal.TextureCompressionSettings.TC_VECTOR_DISPLACEMENTMAP),
+    ):
+        path = f"{EARTH_FOLDER}/{name}"
+        if source:
+            filename = Path(source) / f"{name}.{extension}"
+            if not filename.is_file():
+                raise RuntimeError(f"Missing prepared Earth source art {filename}")
+            task = unreal.AssetImportTask()
+            task.set_editor_properties(dict(filename=str(filename), destination_path=EARTH_FOLDER,
+                                            destination_name=name, automated=True, replace_existing=True))
+            tools.import_asset_tasks([task])
+        texture = assets.load_asset(path)
+        if not isinstance(texture, unreal.Texture2D):
+            raise RuntimeError(f"Missing {path}; bake Earth textures and set MCUE_EARTH_TEXTURES")
+        x, y = texture.blueprint_get_size_x(), texture.blueprint_get_size_y()
+        if x not in (4096, 8192) or y * 2 != x:
+            raise RuntimeError(f"Unexpected Earth texture dimensions at {path}: {x} x {y}")
+        if source:
+            texture.set_editor_properties(dict(
+                srgb=srgb, compression_settings=compression, compression_no_alpha=srgb,
+                lod_group=unreal.TextureGroup.TEXTUREGROUP_SKYBOX,
+                mip_gen_settings=unreal.TextureMipGenSettings.TMGS_SIMPLE_AVERAGE,
+                address_x=unreal.TextureAddress.TA_WRAP, address_y=unreal.TextureAddress.TA_CLAMP,
+                filter=unreal.TextureFilter.TF_TRILINEAR, never_stream=True, virtual_texture_streaming=False,
+            ))
+            if not assets.save_loaded_asset(texture, False):
+                raise RuntimeError(f"Could not save {path}")
+        if (texture.get_editor_property("srgb") != srgb or
+                texture.get_editor_property("compression_settings") != compression or
+                texture.get_editor_property("address_x") != unreal.TextureAddress.TA_WRAP or
+                texture.get_editor_property("address_y") != unreal.TextureAddress.TA_CLAMP):
+            raise RuntimeError(f"Unexpected channel encoding or addressing at {path}")
+        unreal.log(f"MCUE_EARTH_TEXTURE {path} {x}x{y} {compression.name} sRGB={srgb}")
+
+
+def build_solar_disk():
+    function = assets.load_asset(SOLAR_DISK_PATH)
+    photo = assets.load_asset("/Game/SolarSky/T_SolarPhotosphere_4K")
+    grain = assets.load_asset("/Game/SolarSky/T_SolarGranulation")
+    if (not isinstance(function, unreal.MaterialFunction) or
+            not isinstance(photo, unreal.Texture2D) or not isinstance(grain, unreal.Texture2D)):
+        raise RuntimeError("Copy MF_SolarDisk and its two textures from dist/SolarDisk-UE5.8.4/Content/SolarSky")
+
+    def node(kind, x, y, **properties):
+        expression = library.create_material_expression_in_function(
+            function, getattr(unreal, f"MaterialExpression{kind}"), x, y)
+        expression.set_editor_properties(properties)
+        return expression
+
+    def scalar_input(name, default, y):
+        socket = node("FunctionInput", -420, y, input_name=name,
+                      input_type=unreal.FunctionInputType.FUNCTION_INPUT_SCALAR, use_preview_value_as_default=True)
+        link(node("Constant", -660, y, r=default), socket)
+        return socket
+
+    library.delete_all_material_expressions_in_function(function)
+    function.set_editor_property("description", "NASA SDO/HMI photosphere with UE atmosphere transmittance")
+    inputs = {
+        "Diameter": scalar_input("DiameterOverride", 0.5357, -160),
+        "Space": scalar_input("SpaceBlend", 0.0, 0),
+        "Clock": node("Time", -420, 180),
+        "Photo": node("TextureObject", -420, 300, texture=photo,
+                      sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_GRAYSCALE),
+        "Grain": node("TextureObject", -420, 460, texture=grain,
+                      sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_GRAYSCALE),
+    }
+    disk = node("Custom", -70, 0, description="SDO/HMI photosphere",
+                output_type=unreal.CustomMaterialOutputType.CMOT_FLOAT3, inputs=custom_inputs(*inputs),
+                include_file_paths=[SOLAR_DISK_INCLUDE], code=r"""
+        #if PIXELSHADER && MATERIAL_SKY_ATMOSPHERE && PROJECT_SUPPORT_SKY_ATMOSPHERE
+        return McSolarPhotosphere(Parameters, Photo, PhotoSampler, Grain, GrainSampler, Diameter, Space, Clock);
+        #else
+        return 0.0;
+        #endif
+        """)
+    for name, expression in inputs.items():
+        link(expression, disk, name)
+    link(disk, node("FunctionOutput", 240, 0, output_name="SolarLuminance"))
+    library.update_material_function(function)
+    if not assets.save_loaded_asset(function, False):
+        raise RuntimeError(f"Could not save {SOLAR_DISK_PATH}")
+    unreal.log(f"MCUE_SOLAR_FUNCTION {SOLAR_DISK_PATH}")
+    return function
+
+
+def build_skydome(solar, *, cirrus=False):
+    name = "M_CirrusSky" if cirrus else "M_McSkyDome"
+    folder = "/Game/CloudStudy" if cirrus else "/Game/Bridge"
+    graph = MaterialGraph(name, unreal.MaterialShadingModel.MSM_UNLIT, unreal.BlendMode.BLEND_OPAQUE,
+                          recreate=False, folder=folder)
     graph.material.set_editor_property("is_sky", True)
     graph.material.set_editor_property("two_sided", True)
 
     atmo = graph.node("SkyAtmosphereViewLuminance", -860, -320)
-    sun_disk = graph.node("SkyAtmosphereLightDiskLuminance", -860, -180)
-    sun_diameter = graph.scalar_param("SunAngularDiameterDegrees", 3.3, -1360, -180)
+    sun_diameter = graph.scalar_param("SunAngularDiameterDegrees", 0.5357, -1360, -180)
     sun_diameter_clamp = graph.node("Clamp", -1110, -180, min_default=0.1, max_default=15.0)
     link(sun_diameter, sun_diameter_clamp)
-    link(sun_diameter_clamp, sun_disk)
-    world_pos = graph.node("WorldPosition", -860, -40)
-    cam_pos = graph.node("CameraPositionWS", -860, 80)
+    solar_scale = graph.scalar_param("SunDiskLuminanceScale", 1.0, -860, -250)
+
+    def solar_disk(y, space=None):
+        call = graph.node("MaterialFunctionCall", -700, y)
+        if not call.set_material_function(solar):
+            raise RuntimeError(f"Could not connect {SOLAR_DISK_PATH} to {name}")
+        link(sun_diameter_clamp, call, "DiameterOverride")
+        if space is not None:
+            link(space, call, "SpaceBlend")
+        return call, "SolarLuminance"
+
+    camera_vector = graph.node("CameraVectorWS", -860, -40)
     sun_dir = graph.vector_param("SunDirection", unreal.LinearColor(0, 0, 1, 1), -860, 200)
     moon_dir = graph.vector_param("MoonDirection", unreal.LinearColor(0, 0, -1, 0), -860, 340)
     moon_phase = graph.scalar_param("MoonPhase", 0.0, -860, 480)
@@ -1075,39 +1811,215 @@ def build_skydome():
     clock = graph.scalar_param("EnvClock", 0.0, -860, 780)
     tier = graph.scalar_param("CloudQualityTier", 2.0, -860, 880)
     wind_vec = graph.vector_param("WindVector", unreal.LinearColor(0.022, 0.009, 0.0, 0.0), -860, 980)
-    night_sky_scale = graph.scalar_param("NightSkyScale", 24.0, -860, 1260)
     cloud_fallback_lum = graph.scalar_param("CloudFallbackLum", 120.0, -860, 1360)
     sky_flash_lum = graph.scalar_param("SkyFlashLum", 120.0, -860, 1460)
     weather_tex = graph.texture("/Engine/EngineSky/VolumetricClouds/CloudWeatherTexture", "WeatherTex", -860, 1120)
-    lunar_albedo_path = "/Game/Bridge/LunarSky/T_McMoonAlbedo_4K"
-    lunar_normal_path = "/Game/Bridge/LunarSky/T_McMoonNormal_4K"
-    lunar_maps_available = all(assets.does_asset_exist(path) for path in (lunar_albedo_path, lunar_normal_path))
-    gray = "/Engine/EngineResources/Gray"
-    lunar_albedo = graph.texture(lunar_albedo_path if lunar_maps_available else gray, "LunarAlbedo", -860, 1580)
-    if lunar_maps_available:
-        lunar_normal = graph.node("TextureObjectParameter", -860, 1720, parameter_name="LunarRelief",
-                                  texture=assets.load_asset(lunar_normal_path),
-                                  sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)
-    else:
-        lunar_normal = graph.texture(gray, "LunarRelief", -860, 1720)
-    lunar_relief_strength = graph.scalar(1.0 if lunar_maps_available else 0.0, -860, 2120)
-    moon_diameter = graph.scalar_param("MoonAngularDiameterDegrees", 2.9, -860, 1860)
     moon_luminance = graph.scalar_param("MoonLuminance", 1.0, -860, 1980)
 
-    sky_out = graph.custom(
-        "Physical sky + stars + Milky Way + 8-phase moon + performance fallback clouds",
-        SKYDOME_NIGHT_AND_FALLBACK, 3, -180, 180,
-        AtmoLuminance=atmo, SunDisk=sun_disk, SunDiameter=sun_diameter_clamp, WorldPos=world_pos, CamPos=cam_pos,
-        SunDir=sun_dir, MoonDir=moon_dir, MoonPhase=moon_phase,
-        Overcast=overcast, SkyFlash=sky_flash, Clock=clock, QualityTier=tier,
-        WindVec=wind_vec, WeatherTex=weather_tex,
-        NightSkyScale=night_sky_scale, CloudFallbackLum=cloud_fallback_lum, SkyFlashLum=sky_flash_lum,
-        LunarAlbedo=lunar_albedo, LunarRelief=lunar_normal, LunarReliefStrength=lunar_relief_strength,
-        MoonDiameter=moon_diameter,
-        MoonLuminance=moon_luminance,
+    night_scalars = {
+        "NightAirglowIntensity": 0.014,
+        "NightMilkyWayIntensity": 78.0,
+        "NightGalaxyVeilMipBias": 3.65,
+        "NightGalaxyVeilMix": 0.47,
+        "NightGalaxyVeilFlowStrength": 0.19,
+        "NightDimStarIntensity": 1.7,
+        "NightHeroStarIntensity": 38.0,
+        "NightStarScintillation": 0.055,
+        "NightDustContrast": 1.35,
+        "NightStarClusterStrength": 0.92,
+        "NightHeroStarDensity": 1.0,
+        "NightHeroStarRadiusDeg": 0.045,
+        "NightHeroStarSaturation": 1.0,
+        "NightHeroStarHalo": 0.09,
+        "NightSkyQualityTier": 2.0,
+        "NightAuroraIntensity": 0.0,
+        "NightAuroraPalette": 0.0,
+        "NightAuroraFilamentStrength": 0.63,
+        "NightAuroraHorizonSin": 0.04361939,
+        "NightAuroraColorShiftStrength": 0.86,
+        "NightAuroraColorShiftSpeed": 0.010,
+        "NightAuroraClock": 0.0,
+        "NightAuroraSkyLightCapture": 0.0,
+        "NightAuroraSkyLightScale": 0.15,
+        "NightGemStars": 1.0,
+        "NightCirrusCapture": 0.0,
+        "NightMoonShaftSeed": 0.0,
+    }
+    night_inputs = {
+        name: graph.scalar_param(name, value, -1550, 120 + index * 150)
+        for index, (name, value) in enumerate(night_scalars.items())
+    }
+    night_inputs["NightSkyRotation"] = graph.vector_param(
+        "NightSkyRotation", unreal.LinearColor(1.0, 0.0, 0.0, 0.0), -2110, 120
     )
-    graph.output(sky_out, "EMISSIVE_COLOR")
+    night_inputs["NightAuroraGeometry"] = (graph.vector_param(
+        "NightAuroraGeometry", unreal.LinearColor(65.0, 125.0, 1620.0, 25.0), -2110, 280
+    ), "RGBA")
+    night_inputs["NightAuroraMotion"] = (graph.vector_param(
+        "NightAuroraMotion", unreal.LinearColor(0.57357644, 0.81915204, 0.78, 0.0), -2110, 440
+    ), "RGBA")
+    night_inputs["NightAuroraTwilight"] = graph.vector_param(
+        "NightAuroraTwilight", unreal.LinearColor(0.0, 0.0, 0.0, 0.0), -2110, 600
+    )
+    night_inputs["NightAuroraMoonrise"] = graph.vector_param(
+        "NightAuroraMoonrise", unreal.LinearColor(0.0, 0.0, 0.0, 0.0), -2110, 760
+    )
+    night_inputs["NightAuroraField"] = graph.texture(AURORA_FIELD_PATH, "NightAuroraField", -2110, 1120, linear=True)
+    night_inputs["NightGalaxyMap"] = graph.texture(NIGHT_GALAXY_PATH, "NightGalaxyMap", -2110, 980, linear=True)
+    for i, band in enumerate(("0", "X", "Y", "Z")):
+        key = f"CloudSH{band}"
+        night_inputs[key] = graph.vector_param(key, unreal.LinearColor(0, 0, 0, 0), -2400, 1400 + 130*i)
+    night_inputs["CloudSHStrength"] = graph.scalar_param("CloudSHStrength", 0.0, -2400, 1960)
+    night_inputs["CloudSHCeiling"] = graph.scalar_param("CloudSHCeiling", 0.7, -2400, 2100)
+    include_paths = ("/MinecraftUEViewer/Private/McNightSkyCommon.ush", "/MinecraftUEViewer/Private/McAurora.ush",
+                     LUNAR_DISK_INCLUDE, NIGHT_CLOUD_INCLUDE)
+    if cirrus:
+        include_paths += (CIRRUS_INCLUDE,)
+        night_inputs.update(
+            CameraPosition=graph.node("CameraPositionWS", -2500, -480),
+            PlanetGroundOriginKm=graph.vector_param("PlanetGroundOriginKm", unreal.LinearColor(0, 0, 0, 0), -2500, -350),
+            PlanetRadiusKm=graph.scalar_param("PlanetRadiusKm", 6360.0, -2500, -210),
+            CirrusControls=(graph.vector_param("CirrusControls", unreal.LinearColor(0, 0, 0, 0), -2500, -60), "RGBA"),
+            CirrusMoon=(graph.vector_param("CirrusMoon", unreal.LinearColor(0, 0, 1, 0), -2500, 72), "RGBA"),
+            NightMoonHalo22Intensity=graph.scalar_param("NightMoonHalo22Intensity", 0.16, -2500, 225),
+            NightCirrusSHStrength=graph.scalar_param("NightCirrusSHStrength", 0.0, -2500, 360),
+        )
+
+    sky_inputs = dict(AtmoLuminance=atmo, SunDiskLuminanceScale=solar_scale, CameraVector=camera_vector,
+                      SunDir=sun_dir, MoonDir=moon_dir, MoonPhase=moon_phase, Overcast=overcast, SkyFlash=sky_flash,
+                      Clock=clock, QualityTier=tier, WindVec=wind_vec, WeatherTex=weather_tex,
+                      CloudFallbackLum=cloud_fallback_lum, SkyFlashLum=sky_flash_lum, MoonLuminance=moon_luminance,
+                      **lunar_surface_inputs(graph, -860, 1580), **night_inputs)
+    cirrus_define = f"#define MCUE_CIRRUS_SKY {int(cirrus)}\n"
+    end_defines = "\n#undef MCUE_CIRRUS_SKY\n#undef MCUE_SPACE_SKY\n#undef MCUE_FULL_ORBIT\n"
+    ground = graph.custom("Physical atmosphere, deep sky, moon and fallback clouds",
+                          cirrus_define + "#define MCUE_SPACE_SKY 0\n#define MCUE_FULL_ORBIT 0\n"
+                          + SKYDOME_NIGHT_AND_FALLBACK + end_defines,
+                          3, -180, 180, include_paths=include_paths, SunDisk=solar_disk(-180), **sky_inputs)
+    space_params = graph.vector_param("SpaceParams", unreal.LinearColor(0, 0, 0, 0), -860, 2200)
+    planet_center = graph.vector_param("PlanetCenterRelKm", unreal.LinearColor(0, 0, -6360, 6360), -860, 2370)
+    planet_scroll = graph.vector_param("PlanetScrollRad", unreal.LinearColor(0, 0, 0, 0), -860, 2540)
+    space_cloud = graph.scalar_param("SpaceCloudFade", 1.0, -860, 2710)
+    space_optics = graph.vector_param("SpaceOptics", unreal.LinearColor(1.0, 1.0, 2.8, 1.0), -860, 2880)
+    earth_albedo = graph.texture(f"{EARTH_FOLDER}/T_Earth_Albedo", "EarthAlbedo", -860, 3050)
+    earth_data = graph.texture(f"{EARTH_FOLDER}/T_Earth_DataPack", "EarthData", -860, 3220, linear=True)
+    orbit_inputs = dict(
+        **sky_inputs, SunDisk=solar_disk(2120, graph.mask(space_params, "r", -720, 2280)),
+        SunDiameter=sun_diameter_clamp, SpaceOptics=(space_optics, "RGBA"),
+        EarthAlbedo=earth_albedo, EarthData=earth_data,
+        SpaceParams=(space_params, "RGBA"), PlanetCenterRelKm=(planet_center, "RGBA"),
+        PlanetScrollRad=planet_scroll, SpaceCloudFade=space_cloud,
+    )
+    full_orbit = graph.node("StaticSwitchParameter", 90, 710, parameter_name="UseFullOrbitSky", default_value=False)
+    for full in (False, True):
+        orbit_defines = cirrus_define + (
+            "#define MCUE_SPACE_SKY (MATERIAL_SKY_ATMOSPHERE && PROJECT_SUPPORT_SKY_ATMOSPHERE)\n"
+            f"#define MCUE_FULL_ORBIT (MCUE_SPACE_SKY && {int(full)})\n"
+        )
+        orbit = graph.custom(
+            "Vacuum sky and orbital planet" if full else "Blended atmosphere and orbital planet",
+            orbit_defines + SKYDOME_NIGHT_AND_FALLBACK + end_defines, 3, -180, 1350 if full else 800,
+            include_paths=include_paths + (SPACE_SKY_INCLUDE,), **orbit_inputs,
+        )
+        link(orbit, full_orbit, "True" if full else "False")
+    switch = graph.node("StaticSwitchParameter", 120, 160, parameter_name="UseSpaceSky", default_value=False)
+    link(ground, switch, "False")
+    link(full_orbit, switch, "True")
+    graph.output(switch, "EMISSIVE_COLOR")
     graph.save()
+    build_space_instance(graph.material, "MI_McSpaceCirrusSky" if cirrus else "MI_McSpaceSkyDome", "UseSpaceSky")
+    build_space_instance(graph.material, "MI_McOrbitCirrusSky" if cirrus else "MI_McOrbitSkyDome",
+                         "UseSpaceSky", "UseFullOrbitSky")
+
+
+def build_end_skydome():
+    graph = MaterialGraph("M_McEndSkyDome", unreal.MaterialShadingModel.MSM_UNLIT,
+                          unreal.BlendMode.BLEND_OPAQUE, recreate=False)
+    graph.material.set_editor_properties({"is_sky": True, "two_sided": True})
+    end_shell_mpc = assets.load_asset("/Game/Bridge/MPC_McEndShell")
+    if not end_shell_mpc:
+        raise RuntimeError("Missing /Game/Bridge/MPC_McEndShell; run create_end_lod_material.py first.")
+    # Match BridgeEndSky's default main-island observer for the standalone material.
+    inputs = {
+        "CameraVector": graph.node("CameraVectorWS", -800, -380),
+        "Galaxy": graph.texture(NIGHT_GALAXY_PATH, "EndGalaxy", -800, -220, linear=True),
+        "Field": graph.texture(AURORA_FIELD_PATH, "EndDiskField", -800, -60, linear=True),
+        "GalacticCore": graph.vector_param("EndGalaxyCore", unreal.LinearColor(0.50019593, 0.17651318, 0.84773058, 0), -800, 760),
+        "GalacticPole": graph.vector_param("EndGalaxyPole", unreal.LinearColor(0.50964005, 0.73146807, -0.45301378, 0), -800, 910),
+        "WorldToLogical": (graph.vector_param("EndBlackHoleWorldToLogical", unreal.LinearColor(0, 0, 0, 1),
+                                               -800, 1050), "RGBA"),
+        "OrbitTable": graph.texture(AURORA_FIELD_PATH, "EndBlackHoleOrbitTable",
+                                    -800, 1230, linear=True),
+        "OrbitReady": graph.scalar_param("EndBlackHoleOrbitReady", 0.0, -450, 1230),
+        "SupernovaEnvelope": graph.node("CollectionParameter", -450, 1380, collection=end_shell_mpc,
+                                        parameter_name="EndSupernovaEnvelope"),
+        "SupernovaDynamics": graph.node("CollectionParameter", -450, 1520, collection=end_shell_mpc,
+                                        parameter_name="EndSupernovaDynamics"),
+        "SupernovaScale": graph.node("CollectionParameter", -450, 1660, collection=end_shell_mpc,
+                                     parameter_name="EndSupernovaScale"),
+    }
+    for index, (name, value) in enumerate((
+        ("CenterRs", (0.0, 0.0, 3000.0 / 52.0)),
+        ("DiskNormal", (-0.49276446, 0.69019473, 0.52991926)),
+        ("DiskAxis", (-0.81386272, -0.58105720, 0.0)),
+        ("OutflowAxis", (0.05735940, 0.63342824, -0.77167257)),
+    )):
+        inputs[name] = graph.vector_param("EndBlackHole" + name, unreal.LinearColor(*value, 0),
+                                          -800, 140 + index * 150)
+    for index, (name, default) in enumerate((
+        ("Brightness", 1.0), ("Clock", 0.0), ("Palette", 0.0), ("Steps", 56.0), ("Enabled", 1.0),
+        ("ScreenLens", 0.0),
+    )):
+        inputs[name] = graph.scalar_param("EndBlackHole" + name, default, -450, 140 + index * 150)
+    sky = graph.custom("End deep sky", """
+float3 ray = normalize(-CameraVector);
+float3 dx, dy;
+McEndSkyFootprint(ray, dx, dy);
+bool capture = McEndIsSkyCapture();
+FMcEndSkyParams sky;
+sky.GalacticCore = GalacticCore.xyz;
+sky.GalacticPole = GalacticPole.xyz;
+FMcEndBlackHoleParams p;
+p.CenterRs = CenterRs.xyz;
+p.DiskNormal = DiskNormal.xyz;
+p.DiskAxis = DiskAxis.xyz;
+p.OutflowAxis = OutflowAxis.xyz;
+p.WorldToLogical = WorldToLogical;
+p.SupernovaEnvelope = SupernovaEnvelope;
+p.SupernovaDynamics = SupernovaDynamics;
+p.SupernovaScale = SupernovaScale;
+p.Brightness = Brightness;
+p.Clock = Clock;
+p.Palette = Palette;
+p.Steps = Steps;
+p.OrbitReady = OrbitReady;
+p.ScreenLens = ScreenLens;
+float3 radiance;
+[branch] if (Enabled > 0.5)
+    radiance = McEvaluateEndBlackHoleSky(ray, dx, dy, capture, sky, p, Galaxy, GalaxySampler, Field, FieldSampler,
+                                         OrbitTable, OrbitTableSampler);
+else
+    radiance = McEndBackground(Galaxy, GalaxySampler, McEndRotateIntoShell(ray, WorldToLogical),
+        McEndRotateIntoShell(dx, WorldToLogical), McEndRotateIntoShell(dy, WorldToLogical), capture, sky);
+return radiance;
+""", 3, -60, 0, include_paths=(END_BLACK_HOLE_INCLUDE,), **inputs)
+    graph.output(sky, "EMISSIVE_COLOR")
+    graph.save(check_compile=True)
+
+
+def build_cloud_materials(volume_only=False):
+    build_cloud()
+    if not volume_only:
+        build_stock_cloud_volume()
+    build_night_cloud_ambient(volume_only)
+    build_space_cloud_materials(volume_only)
+
+
+def build_sky_materials():
+    prepare_earth_textures()
+    solar = build_solar_disk()
+    build_skydome(solar)
+    build_skydome(solar, cirrus=True)
 
 
 def build_precipitation_material():
@@ -1168,13 +2080,90 @@ def build_solid():
     build_terrain("M_McSolid", unreal.BlendMode.BLEND_OPAQUE, unreal.MaterialShadingModel.MSM_CLEAR_COAT)
 
 
+def build_small_emitter():
+    build_terrain("M_McSmallEmitter", unreal.BlendMode.BLEND_MASKED, unreal.MaterialShadingModel.MSM_UNLIT)
+
+
+def build_non_water_terrain():
+    blend = unreal.BlendMode
+    shading = unreal.MaterialShadingModel
+    build_solid()
+    build_small_emitter()
+    build_terrain("M_McCutout", blend.BLEND_MASKED, shading.MSM_DEFAULT_LIT)
+    build_terrain("M_McFoliage", blend.BLEND_MASKED, shading.MSM_TWO_SIDED_FOLIAGE)
+    build_terrain("M_McVegetation", blend.BLEND_MASKED, shading.MSM_TWO_SIDED_FOLIAGE,
+                  two_sided=False, subsurface_scale=0.52, subsurface_opacity=0.42)
+    build_terrain("M_McTranslucent", blend.BLEND_TRANSLUCENT, shading.MSM_DEFAULT_LIT)
+
+
+def build_night_post():
+    graph = MaterialGraph("M_McNightPost", unreal.MaterialShadingModel.MSM_UNLIT,
+                          unreal.BlendMode.BLEND_OPAQUE, recreate=False)
+    graph.material.set_editor_property("material_domain", unreal.MaterialDomain.MD_POST_PROCESS)
+    graph.material.set_editor_property("blendable_location", unreal.BlendableLocation.BL_SCENE_COLOR_AFTER_TONEMAPPING)
+    color = graph.node("SceneTexture", -700, 0, scene_texture_id=unreal.SceneTextureId.PPI_POST_PROCESS_INPUT0)
+    hdr = graph.node("SceneTexture", -700, 200, scene_texture_id=unreal.SceneTextureId.PPI_POST_PROCESS_INPUT2)
+    depth = graph.node("SceneTexture", -700, 400, scene_texture_id=unreal.SceneTextureId.PPI_SCENE_DEPTH)
+    weights = graph.vector_param("NightPostWeights", unreal.LinearColor(0, 0, 0, 0), -700, 600)
+    emission = graph.custom("Outdoor night sky post-process comparisons", r"""
+        float3 result = Color.rgb;
+        #if PIXELSHADER && POST_PROCESS_MATERIAL
+        float sky = smoothstep(120000.0, 250000.0, Depth.r);
+        [branch] if (sky > 0.0)
+        {
+            float luma = dot(result, McNightPostLuma);
+            if (Weights.r > 0.0) result = McNightPostShadowTint(result, luma, sky * Weights.r);
+            if (Weights.g > 0.0) result = McNightPostHighlightRolloff(result, Hdr.rgb, sky * Weights.g);
+            [branch] if (Weights.b > 0.0)
+                result += McNightPostWideBloom(Parameters, GetDefaultSceneTextureUV(Parameters, PPI_PostProcessInput0), sky * Weights.b);
+        }
+        #endif
+        return result;
+        """, 3, -90, 100, Color=(color, "Color"), Hdr=(hdr, "Color"),
+        Depth=(depth, "Color"), Weights=weights, include_paths=("/MinecraftUEViewer/Private/McNightPostProcess.ush",))
+    graph.output(emission, "EMISSIVE_COLOR")
+    graph.save()
+
+
 def main():
     p3_assets = os.environ.get("MCUE_WATER_P3_ONLY")
-    if os.environ.get("MCUE_WET_STONE_ONLY") == "1":
+    if os.environ.get("MCUE_LIGHTING_LOD_ONLY") == "1":
+        build_non_water_terrain()
+    elif os.environ.get("MCUE_END_SKY_ONLY") == "1":
+        build_end_skydome()
+    elif os.environ.get("MCUE_SPACE_ONLY") == "1":
+        build_sky_materials()
+        build_space_cloud_materials()
+    elif os.environ.get("MCUE_GATE4_ONLY") == "1":
+        build_sky_materials()
+        build_terrain("M_McWater", unreal.BlendMode.BLEND_OPAQUE, unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER)
+        build_night_post()
+    elif os.environ.get("MCUE_LUNAR_SHAFT_ONLY") == "1":
+        build_sky_materials()
+    elif os.environ.get("MCUE_NIGHT_POST_ONLY") == "1":
+        build_night_post()
+    elif os.environ.get("MCUE_SMALL_EMITTER_ONLY") == "1":
+        build_small_emitter()
+    elif os.environ.get("MCUE_WET_STONE_ONLY") == "1":
         build_solid()
+    elif os.environ.get("MCUE_AURORA_SKY_ONLY") == "1":
+        import_aurora_field()
+        build_sky_materials()
     elif os.environ.get("MCUE_SKY_ONLY") == "1":
-        build_skydome()
+        import_night_galaxy()
+        import_aurora_field()
+        build_sky_materials()
+        build_cloud_materials()
+    elif os.environ.get("MCUE_NIGHT_CLOUDS_ONLY") == "1":
+        build_cloud_materials()
+        build_sky_materials()
+    elif os.environ.get("MCUE_VOLUME_CLOUDS_ONLY") == "1":
+        build_cloud_materials(volume_only=True)
     elif os.environ.get("MCUE_GLASS_LIGHT_ONLY") == "1":
+        build_sun_caustics(glass=True)
+    elif os.environ.get("MCUE_TERRAIN_SKY_LIGHT_ONLY") == "1":
+        build_non_water_terrain()
+        build_sun_caustics()
         build_sun_caustics(glass=True)
     elif os.environ.get("MCUE_WATER_OPTICS_ONLY") == "1":
         build_terrain("M_McWater", unreal.BlendMode.BLEND_OPAQUE, unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER)
@@ -1191,7 +2180,7 @@ def main():
         build_terrain("M_McVegetation", unreal.BlendMode.BLEND_MASKED, unreal.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE,
                       two_sided=False, subsurface_scale=0.52, subsurface_opacity=0.42)
     elif "--cloud-only" in sys.argv:
-        build_cloud()
+        build_cloud_materials()
     else:
         blend = unreal.BlendMode
         shading = unreal.MaterialShadingModel
@@ -1205,15 +2194,13 @@ def main():
             build_water_particle("M_McWaterBubble", True)
             build_surface_water_particles()
         if os.environ.get("MCUE_WATER_MATERIALS_ONLY") != "1":
-            build_solid()
-            build_terrain("M_McCutout", blend.BLEND_MASKED, shading.MSM_DEFAULT_LIT)
-            build_terrain("M_McFoliage", blend.BLEND_MASKED, shading.MSM_TWO_SIDED_FOLIAGE)
-            build_terrain("M_McVegetation", blend.BLEND_MASKED, shading.MSM_TWO_SIDED_FOLIAGE,
-                          two_sided=False, subsurface_scale=0.52, subsurface_opacity=0.42)
-            build_terrain("M_McTranslucent", blend.BLEND_TRANSLUCENT, shading.MSM_DEFAULT_LIT)
+            build_non_water_terrain()
             if os.environ.get("MCUE_TERRAIN_MATERIALS_ONLY") != "1" and os.environ.get("MCUE_NON_WATER_TERRAIN_ONLY") != "1":
-                build_cloud()
-                build_skydome()
+                import_night_galaxy()
+                import_aurora_field()
+                build_cloud_materials()
+                build_sky_materials()
+                build_end_skydome()
                 build_precipitation_material()
                 build_lightning_material()
 

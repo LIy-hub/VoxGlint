@@ -2,9 +2,12 @@
 
 import argparse
 from contextlib import ExitStack
+import csv
+import json
 import math
 import re
 import socket
+import statistics
 import struct
 import time
 from pathlib import Path
@@ -415,10 +418,8 @@ def encode_env_v24(scene, sun_angle, global_rain, thunder, local_rain, local_sno
     ))
 
 
-def camera_frame(scene, protocol):
-    # Camera on east shore looking west (-X) over the lake, cabin eaves on the right, mountains & sun ahead.
-    pos = (33.5, 70.2, -5.0)
-    fx, fy, fz = -1.0, 0.045, 0.095
+def camera_frame(scene, protocol, pos=(33.5, 70.2, -5.0), direction=(-1.0, 0.045, 0.095)):
+    fx, fy, fz = direction
     flen = math.sqrt(fx * fx + fy * fy + fz * fz)
     fx, fy, fz = fx / flen, fy / flen, fz / flen
     # Compute orthogonal up with +Y pointing upward: right = normalize(forward x (0, 1, 0)) = normalize(-fz, 0, fx)
@@ -488,6 +489,418 @@ STATES = [
 ]
 
 
+GALAXY_VIEW = (-0.57, 0.71, -0.41)
+HORIZON_VIEW = (-1.0, 0.12, 0.095)
+
+
+def run_night_sky(args, stream, camera, log, capture_tagged):
+    night = dict(STATES[3][1], moon_phase=4)
+    if args.night_sky_case == "Stage3Sweep":
+        run_stage3_sweep(args, stream, camera, log, night)
+        return
+    if args.night_sky_case == "AuroraVideo":
+        run_aurora_video(args, stream, camera, log, dict(night, time=28.0))
+        return
+    send_env(stream, args.protocol, 1, night)
+    if args.night_sky_case in ("Motion", "AuroraMotion"):
+        run_night_motion(args, camera)
+        return
+    if args.night_sky_case in ("AuroraProbe", "Stage3Yaw"):
+        if args.night_sky_case == "Stage3Yaw":
+            night = dict(night, sun=3.90, moon_phase=0)
+            send_env(stream, args.protocol, 1, night)
+            details = args.quality.with_name("minecraftue-graphics.txt")
+            update_quality(details, re.sub(r"^cloudLayers=\d+", "cloudLayers=3",
+                                           details.read_text(encoding="ascii"), flags=re.M))
+        run_aurora_probe(args, stream, camera, capture_tagged, night)
+        return
+
+    moon_angle = 3.90
+    moon_view = (math.sin(moon_angle), -math.cos(moon_angle), 0.0)
+    moon_night = dict(night, sun=moon_angle)
+    full_moon = dict(moon_night, moon_phase=0)
+    halo_sun = math.radians(250.0)
+    halo_view = (math.sin(halo_sun), -math.cos(halo_sun), 0.0)
+    pearl_sun = math.radians(259.0)
+    cloud_top_view = (-0.990, 0.140, 0.0)
+    dusk_angle = math.radians(98.0)
+    dawn_angle = math.tau - dusk_angle
+    dusk = dict(night, sun=dusk_angle)
+    dawn = dict(night, sun=dawn_angle)
+    west_view = (-0.969, 0.245, 0.055)
+    east_view = (0.969, 0.245, -0.055)
+    cases = {
+        "Clear": [
+            ("NightGalaxy", "High", night, GALAXY_VIEW, 1),
+            ("NightHorizon", "High", night, HORIZON_VIEW, 1),
+            ("NightPerformance", "Performance", night, GALAXY_VIEW, 1),
+            ("Noon", "High", STATES[0][1], GALAXY_VIEW, 1),
+        ],
+        "Clouds": [
+            ("NightSingleCloud", "High", night, HORIZON_VIEW, 1),
+            ("NightDoubleCloud", "High", night, HORIZON_VIEW, 2),
+        ],
+        "Stage3Gpu": [
+            ("NoonFairCloud", "High", STATES[0][1], HORIZON_VIEW, 1),
+            ("NightCirrusAndCumulus", "High", night, HORIZON_VIEW, 3),
+            ("MoonClouds", "High", full_moon, moon_view, 3),
+            ("MoonWeatherClouds", "High", full_moon, moon_view, 2),
+            ("NightWeatherTransition", "High", dict(night, global_rain=0.18), HORIZON_VIEW, 3),
+        ],
+        "Stage3Visual": [
+            ("MoonClouds", "High", full_moon, moon_view, 3),
+            ("NewMoonClouds", "High", moon_night, moon_view, 3),
+            ("NightHorizon", "High", night, HORIZON_VIEW, 3),
+            ("HaloArc", "High", dict(full_moon, sun=halo_sun), halo_view, 3),
+            ("CloudTop", "High", dict(full_moon, sun=halo_sun), cloud_top_view, 1),
+            ("CloudTopNewMoon", "High", dict(moon_night, sun=halo_sun), cloud_top_view, 1),
+            ("PearlArc", "High", dict(full_moon, sun=pearl_sun), cloud_top_view, 1),
+        ],
+        "Layers": [("NightGalaxy", "High", night, GALAXY_VIEW, 1)],
+        "Day": [("NoonSkyDome", "High", STATES[0][1], GALAXY_VIEW, 1)],
+        "Fog": [("NightDenseFog", "High", dict(night, global_rain=0.92, local_rain=0.0),
+                 HORIZON_VIEW, 1)],
+        "Moon": [
+            ("NewMoonDisc", "High", moon_night, moon_view, 1),
+            ("CrescentDisc", "High", dict(moon_night, moon_phase=3), moon_view, 1),
+        ],
+        "AuroraBudget": [
+            (f"Night{preset}", preset, night, GALAXY_VIEW, 1)
+            for preset in ("Performance", "Balanced", "High", "Ultra")
+        ],
+        "AuroraLighting": [
+            ("SunsetAurora", "High", dusk, west_view, 1),
+            ("SunriseAurora", "High", dawn, east_view, 1),
+            ("AntiSolarNewMoon", "High", dusk, east_view, 1),
+            ("MoonriseAurora", "High", dict(dusk, moon_phase=0), east_view, 1),
+            ("MoonsetAurora", "High", dict(dawn, moon_phase=0), west_view, 1),
+            ("AntiSolarDawnNewMoon", "High", dawn, west_view, 1),
+            ("MoonAboveTint", "High", dict(dusk, sun=math.radians(114.0), moon_phase=0), east_view, 1),
+        ],
+    }
+    details = args.quality.with_name("minecraftue-graphics.txt")
+    base_details = details.read_text(encoding="ascii")
+    timings = args.quality.with_name("frame-timings.csv")
+    rows = []
+    selected = cases[args.night_sky_case]
+    if args.bench_case:
+        known = {case[0] for case in selected}
+        if unknown := set(args.bench_case) - known:
+            raise ValueError(f"Unknown cases in {args.night_sky_case}: {sorted(unknown)}")
+        selected = [case for case in selected if case[0] in args.bench_case]
+    if args.visual_case and args.night_sky_case == "Stage3Visual":
+        selected = [case for case in selected if case[0] == args.visual_case]
+    for label, preset, env, direction, layers in selected:
+        update_quality(args.quality, "Baseline")
+        update_quality(details, re.sub(r"^cloudLayers=\d+", f"cloudLayers={layers}", base_details, flags=re.M))
+        time.sleep(1.4)
+        eye = (33.5, 3090.0, -5.0) if label in ("CloudTop", "CloudTopNewMoon", "PearlArc") else (33.5, 70.2, -5.0)
+        camera.sendall(camera_frame(1, args.protocol, pos=eye, direction=direction))
+        send_env(stream, args.protocol, 1, env)
+        time.sleep(1.5)
+        revision = capture_tagged(preset, label)
+        for _ in range(args.rounds - 1):
+            log.wait(fr"BridgeQualityMetrics {preset} input=\d+x\d+ output=\d+x\d+",
+                     after=log.end(), timeout=150)
+        deadline = time.monotonic() + 5.0
+        while True:
+            with timings.open(encoding="utf-8", newline="") as source:
+                recorded = [row for row in csv.DictReader(source) if int(row["revision"]) == revision]
+            if len(recorded) >= 240 * args.rounds or time.monotonic() >= deadline:
+                break
+            time.sleep(0.06)
+        recorded = recorded[:240 * args.rounds]
+        gpu_ms = [float(row["gpu_ms"]) for row in recorded if float(row["gpu_ms"]) > 0]
+        if len(gpu_ms) != 240 * args.rounds:
+            raise RuntimeError(f"{label}: expected {240 * args.rounds} GPU timings, got {len(gpu_ms)}")
+        first = recorded[0]
+        p50 = statistics.median(gpu_ms)
+        p95 = sorted(gpu_ms)[math.ceil(len(gpu_ms) * 0.95) - 1]
+        row = dict(case=label, preset=preset, samples=len(gpu_ms),
+                   input=f"{first['input_width']}x{first['input_height']}",
+                   output=f"{first['output_width']}x{first['output_height']}",
+                   gpu_p50_ms=f"{p50:.4f}", gpu_p95_ms=f"{p95:.4f}")
+        rows.append(row)
+        print("NIGHT_GPU", row, flush=True)
+    with args.quality.with_name("night-gpu.csv").open("w", encoding="utf-8", newline="") as target:
+        writer = csv.DictWriter(target, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def run_aurora_probe(args, stream, camera, capture_tagged, night):
+    capture_tagged("High", "AuroraProbe")
+    request = args.shots / "sh-request.txt"
+
+    def sample(index, yaw, clock):
+        angle = math.radians(yaw)
+        direction = (math.cos(angle) * 0.866025404, 0.5, math.sin(angle) * 0.866025404)
+        camera.sendall(camera_frame(1, args.protocol, direction=direction))
+        time.sleep(0.5)
+        for attempt in range(25):
+            try:
+                update_quality(request, f"{index} {clock:.3f}")
+                break
+            except PermissionError:
+                if attempt == 24:
+                    raise
+                time.sleep(0.015)
+        report = args.shots / f"sh-{index:04d}.json"
+        end = time.monotonic() + 12.0
+        while time.monotonic() < end:
+            try:
+                row = json.loads(report.read_text(encoding="utf-8"))
+            except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+                time.sleep(0.04)
+                continue
+            expected = (direction[2], -direction[0], direction[1])
+            if row["request"] != index or abs(row["clock"] - clock) > 0.001 or any(
+                abs(a - b) > 0.01 for a, b in zip(expected, row["direction"])
+            ):
+                raise RuntimeError(f"SH projection used a different frame: {row}")
+            coefficients = row["coefficients"]
+            if len(coefficients) != 9 or any(len(c) != 3 or not all(math.isfinite(v) for v in c) for c in coefficients):
+                raise RuntimeError(f"Invalid L2 light field: {coefficients}")
+            row["yaw"] = yaw
+            print("AURORA_SH", row, flush=True)
+            return row
+        raise TimeoutError(f"SH readback did not finish for request {index}")
+
+    yaw_samples = [sample(i, yaw, 720.0) for i, yaw in enumerate((0, 72, 144, 216, 288))]
+    reference = yaw_samples[0]["coefficients"]
+    max_error = max(abs(v - ref) for row in yaw_samples for coefficient, ref_rgb in zip(row["coefficients"], reference)
+                    for v, ref in zip(coefficient, ref_rgb))
+    if args.night_sky_case == "Stage3Yaw":
+        # Match the cloud shader's L0/L1 consumer and use a fixed scene-space point for every view.
+        weights = (0.2820947918,) + (0.4886025119 * (2.0 / 3.0),) * 3
+        offset = (-2700.0, 6300.0, 840.0)
+        length = math.sqrt(sum(x*x for x in offset))
+        normal = [0.40 * x / length + 0.60 * up for x, up in zip(offset, (0.0, 0.0, 1.0))]
+        length = math.sqrt(sum(x*x for x in normal))
+        factors = [1.0] + [x / length for x in normal]
+        for row in yaw_samples:
+            row["cloud_diffuse"] = [
+                max(0.0, sum(row["coefficients"][band][channel] * weight * factor
+                             for band, weight, factor in zip((0, 3, 1, 2), weights, factors)))
+                for channel in range(3)
+            ]
+            angle = math.radians(row["yaw"])
+            camera.sendall(camera_frame(1, args.protocol, direction=(math.cos(angle)*0.866025404, 0.5,
+                                                                     math.sin(angle)*0.866025404)))
+            update_quality(args.quality, "Baseline")
+            time.sleep(1.4)
+            capture_tagged("High", f"CloudYaw-{row['yaw']:03d}")
+        max_cloud_error = max(abs(value - ref) for row in yaw_samples
+                              for value, ref in zip(row["cloud_diffuse"], yaw_samples[0]["cloud_diffuse"]))
+        stats = dict(max_yaw_abs_error=max_error, max_fixed_point_diffuse_error=max_cloud_error, yaw=yaw_samples)
+        (args.shots.parent / "stage3-yaw.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        if max_error != 0.0 or max_cloud_error != 0.0:
+            raise RuntimeError(f"Cloud SH changed with camera yaw: {stats}")
+        return
+    time_samples = [sample(5 + i, 0, 720.0 + i * 2.0) for i in range(9)]
+    twilight_samples = []
+    for index, sun_angle, phase in ((14, math.radians(98.0), 4), (15, math.radians(98.0), 0),
+                                    (16, math.tau - math.radians(98.0), 4)):
+        send_env(stream, args.protocol, 1, dict(night, sun=sun_angle, moon_phase=phase))
+        time.sleep(0.7)
+        twilight_samples.append(dict(sample(index, 0, 720.0), sun_angle=sun_angle, moon_phase=phase))
+
+    stats = dict(max_yaw_abs_error=max_error, yaw=yaw_samples, time=time_samples, twilight=twilight_samples)
+    (args.shots.parent / "aurora-sh.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    if max_error != 0.0:
+        raise RuntimeError(f"World light field changed with camera yaw: {max_error}")
+    if all(row["coefficients"] == reference for row in time_samples):
+        raise RuntimeError("The aurora light field did not change with the animation clock")
+    if any(row["coefficients"] == twilight_samples[0]["coefficients"] for row in twilight_samples[1:]):
+        raise RuntimeError("The aurora light field did not respond to lunar phase or solar azimuth")
+
+
+def start_movie_capture(args, log):
+    start = log.end()
+    update_quality(args.quality, "High")
+    log.wait(r"BridgeQualityMetrics High input=\d+x\d+ output=\d+x\d+", after=start, timeout=150)
+
+    screenshots = args.shots.parent / "renderer-user" / "Saved" / "Screenshots"
+    candidate_paths = sorted(screenshots.rglob("MovieFrame*.png"))
+    if not candidate_paths:
+        raise RuntimeError(f"No engine movie frames in {screenshots}. Start UE with -DumpMovie.")
+    last = candidate_paths[-1]
+    match = re.fullmatch(r"MovieFrame(\d+)\.png", last.name)
+    if not match:
+        raise RuntimeError(f"Unexpected UE movie frame name: {last.name}")
+    width = len(match[1])
+    first = int(match[1]) + 3
+    frame_pattern = last.with_name(f"MovieFrame%0{width}d.png")
+
+    def wait_frame(index):
+        path = Path(str(frame_pattern) % index)
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            try:
+                with path.open("rb") as file:
+                    file.seek(-12, 2)
+                    if file.read() == bytes.fromhex("0000000049454e44ae426082"):
+                        return
+            except (FileNotFoundError, PermissionError, OSError):
+                pass
+            time.sleep(0.006)
+        raise TimeoutError(f"Incomplete UE movie frame {path}")
+
+    return first, frame_pattern, wait_frame
+
+
+def run_aurora_video(args, stream, camera, log, night):
+    """Record an 18-second take using consecutive UE movie dump frames."""
+    fps = 30
+    frame_count = 18 * fps
+    heading = math.atan2(GALAXY_VIEW[2], GALAXY_VIEW[0])
+    elevation = math.atan2(GALAXY_VIEW[1], math.hypot(GALAXY_VIEW[0], GALAXY_VIEW[2]))
+
+    def pose(yaw, pitch):
+        direction = (math.cos(pitch) * math.cos(yaw), math.sin(pitch),
+                     math.cos(pitch) * math.sin(yaw))
+        camera.sendall(camera_frame(1, args.protocol, direction=direction))
+
+    pose(heading, elevation)
+    send_env(stream, args.protocol, 1, night)
+    first, frame_pattern, wait_frame = start_movie_capture(args, log)
+    for index in range(frame_count):
+        wait_frame(first + index)
+        if index >= 7 * fps and index % 2 == 0:
+            t = (index / fps - 7.0) / 11.0
+            sweep = t * t * (3.0 - 2.0 * t)
+            pose(heading + math.radians(64.0) * sweep, elevation - math.radians(18.0) * sweep)
+
+    manifest = {
+        "frames_per_second": fps, "frame_count": frame_count, "start_number": first,
+        "path_pattern": str(frame_pattern), "stationary_seconds": 7.0,
+        "camera_yaw_sweep_degrees": 64.0,
+    }
+    (args.shots.parent / "aurora-video.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"AURORA_VIDEO {frame_count} native frames at {fps:d} Hz", flush=True)
+
+
+def run_stage3_sweep(args, stream, camera, log, night):
+    """Keep the camera fixed through a daylight storm, twilight and a midnight storm."""
+    fps = 30
+    frame_count = 45 * fps
+    details = args.quality.with_name("minecraftue-graphics.txt")
+    update_quality(details, re.sub(r"^cloudLayers=\d+", "cloudLayers=3",
+                                   details.read_text(encoding="ascii"), flags=re.M))
+    camera.sendall(camera_frame(1, args.protocol, direction=(-0.98, 0.23, 0.06)))
+    send_env(stream, args.protocol, 1, dict(night, sun=math.radians(78.0), moon_phase=0))
+    first, pattern, wait_frame = start_movie_capture(args, log)
+    targets = []
+    for index in range(frame_count):
+        wait_frame(first + index)
+        seconds = index / fps
+        dusk = min(1.0, max(0.0, (seconds - 17.0) / 10.0))
+        sun_degrees = 78.0 + 102.0 * dusk * dusk * (3.0 - 2.0 * dusk)
+        daylight_rain = 0.68 * min(1.0, max(0.0, (seconds - 1.0) / 5.0), max(0.0, (15.5 - seconds) / 5.0))
+        midnight_rain = 0.75 * min(1.0, max(0.0, (seconds - 27.0) / 5.0), max(0.0, (42.0 - seconds) / 5.0))
+        rain = max(daylight_rain, midnight_rain)
+        send_env(stream, args.protocol, 1,
+                 dict(night, sun=math.radians(sun_degrees), global_rain=rain,
+                      local_rain=rain, moon_phase=0, time=720.0 + seconds))
+        targets.append(dict(frame=first + index, seconds=seconds, sun_degrees=sun_degrees, rain=rain))
+    manifest = dict(frames_per_second=fps, frame_count=frame_count, start_number=first,
+                    path_pattern=str(pattern), targets=targets)
+    (args.shots.parent / "stage3-sweep.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"STAGE3_SWEEP {frame_count} consecutive UE frames", flush=True)
+
+
+def run_night_motion(args, camera):
+    update_quality(args.quality, "High")
+    eye = (33.5, 70.2, -5.0)
+    yaw = math.atan2(GALAXY_VIEW[2], GALAXY_VIEW[0])
+    pitch = math.atan2(GALAXY_VIEW[1], math.hypot(GALAXY_VIEW[0], GALAXY_VIEW[2]))
+    request = args.shots / "capture-request.txt"
+
+    def pose(position, heading, elevation):
+        direction = (math.cos(elevation) * math.cos(heading), math.sin(elevation),
+                     math.cos(elevation) * math.sin(heading))
+        camera.sendall(camera_frame(1, args.protocol, pos=position, direction=direction))
+
+    def capture(name):
+        # The request reader accepts a bare file name, without a line terminator.
+        temp = request.with_suffix(".tmp")
+        temp.write_text(name, encoding="ascii")
+        # On Windows the renderer can briefly hold the previous request open.
+        for attempt in range(20):
+            try:
+                temp.replace(request)
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.01)
+        return args.shots / f"{name}.png"
+
+    def wait_image(path):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if path.exists() and path.stat().st_size > 0:
+                return
+            time.sleep(0.03)
+        raise RuntimeError(f"Missing motion frame {path.name}")
+
+    pose(eye, yaw, pitch)
+    time.sleep(6.0)
+    if args.night_sky_case == "AuroraMotion":
+        start = time.monotonic()
+        for i in range(48):
+            time.sleep(max(0.0, start + i * 0.20 - time.monotonic()))
+            wait_image(capture(f"Convergence-{i:02d}"))
+    wait_image(capture("TranslationStart"))
+    moved_eye = (eye[0], eye[1], eye[2] + 8.0)
+    for index in range(1, 91):
+        t = index / 90.0
+        pose((eye[0], eye[1], eye[2] + t * 8.0), yaw, pitch)
+        time.sleep(1.0 / 60.0)
+    time.sleep(0.5)
+    wait_image(capture("TranslationEnd"))
+
+    # ICRS RA 180°, Dec -60° maps near the Milky Way and onto the panorama's U wrap.
+    seam_yaw, seam_pitch = math.radians(143.54772), math.radians(20.27198)
+    sweeps = (
+        ("Yaw", yaw, pitch, 120.0, 0.0),
+        ("Pitch", yaw, pitch, 0.0, -58.0),
+        ("Seam", seam_yaw - math.radians(7.5), seam_pitch, 15.0, 0.0),
+    )
+    for name, heading, elevation, delta_yaw, delta_pitch in sweeps:
+        if name == "Seam":
+            pose(moved_eye, heading, elevation)
+            time.sleep(0.7)
+        start = time.monotonic()
+        next_frame = start
+        next_shot = start
+        pending = None
+        count = 0
+        while True:
+            now = time.monotonic()
+            fraction = min(1.0, (now - start) / 3.0)
+            sweep = 1.0 - abs(2.0 * fraction - 1.0)
+            pose(moved_eye, heading + math.radians(delta_yaw) * sweep,
+                 elevation + math.radians(delta_pitch) * sweep)
+            if now >= next_shot and (pending is None or pending.exists()):
+                count += 1
+                pending = capture(f"{name}-{count:02}")
+                next_shot = now + 0.20
+            if fraction >= 1.0:
+                break
+            next_frame += 1.0 / 60.0
+            time.sleep(max(0.0, next_frame - time.monotonic()))
+        if pending is not None:
+            wait_image(pending)
+        if count < 4:
+            raise RuntimeError(f"{name}: only {count} captured sweep frames")
+        time.sleep(0.7)
+        wait_image(capture(f"{name}-Settled"))
+    pose(moved_eye, seam_yaw, seam_pitch)
+    time.sleep(0.7)
+    wait_image(capture("Seam-Center"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -498,6 +911,12 @@ def main():
     parser.add_argument("--presets-only", action="store_true")
     parser.add_argument("--high-only", action="store_true")
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=3)
+    parser.add_argument("--visual-case", choices=("MoonClouds", "NewMoonClouds", "NightHorizon", "HaloArc", "CloudTop", "CloudTopNewMoon"))
+    parser.add_argument("--bench-case", action="append", help="Run only the named cases within the selected night-sky matrix.")
+    parser.add_argument("--night-sky-case",
+                        choices=("Clear", "Clouds", "Motion", "Layers", "Day", "Moon", "Fog",
+                                 "AuroraProbe", "AuroraMotion", "AuroraLighting", "AuroraBudget", "AuroraVideo",
+                                 "Stage3Gpu", "Stage3Visual", "Stage3Sweep", "Stage3Yaw"))
     args = parser.parse_args()
 
     log = Log(args.log)
@@ -564,7 +983,7 @@ def main():
                         except PermissionError:
                             continue
                         print(f"SHOT {target.name}", flush=True)
-                        return
+                        return int(shot.name.split("-", 1)[0])
                 time.sleep(0.2)
             raise TimeoutError(f"Missing screenshot for {tag}-{preset}")
 
@@ -573,13 +992,18 @@ def main():
             before_files = set(args.shots.glob("*.png"))
             update_quality(args.quality, preset)
             log.wait(fr"BridgeQualityMetrics {preset} input=\d+x\d+ output=\d+x\d+", after=start, timeout=180)
-            collect_shot(preset, tag, before_files)
+            return collect_shot(preset, tag, before_files)
 
         # First wait for initial Baseline warmup so everything is settled
         log.wait(r"BridgeQualityMetrics Baseline input=\d+x\d+ output=\d+x\d+", timeout=180)
         # Clear initial Baseline screenshot if emitted
         for existing in list(args.shots.glob("*.png")):
             existing.unlink()
+
+        if args.night_sky_case:
+            run_night_sky(args, stream, camera, log, capture_tagged)
+            print("BENCH_PASS", flush=True)
+            return
 
         if args.high_only:
             for tag, state in STATES:

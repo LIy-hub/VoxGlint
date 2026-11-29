@@ -63,7 +63,7 @@ namespace BridgeFrameGeneration
             return Value == INDEX_NONE ? FSR : FMath::Clamp(Value, int32(XeSS), int32(DLSS));
         }
 
-        bool HasGameSwapchain()
+        void* GetGameSwapchain()
         {
             const UGameEngine* GameEngine = Cast<UGameEngine>(GEngine);
             const TSharedPtr<SWindow> Window = GameEngine ? GameEngine->GameViewportWindow.Pin() : nullptr;
@@ -72,16 +72,53 @@ namespace BridgeFrameGeneration
                 if (FSlateRenderer* Renderer = FSlateApplication::Get().GetRenderer())
                 {
                     FRHIViewport* Viewport = static_cast<FRHIViewport*>(Renderer->GetViewportResource(*Window));
-                    return Viewport && Viewport->GetNativeSwapChain();
+                    return Viewport ? Viewport->GetNativeSwapChain() : nullptr;
                 }
             }
-            return false;
+            return nullptr;
         }
+
+#if MCUE_WITH_FSR
+        struct FFsrPresentRate
+        {
+            TOptional<float> Read()
+            {
+                auto* Swapchain = static_cast<IDXGISwapChain1*>(GetGameSwapchain());
+                const double Now = FPlatformTime::Seconds();
+                const double Elapsed = Now - LastSampleAt;
+                if (Swapchain && Swapchain == LastSwapchain && Elapsed < 0.5)
+                {
+                    return FPS;
+                }
+
+                uint32 Count = 0;
+                if (!Swapchain || FAILED(Swapchain->GetLastPresentCount(&Count)))
+                {
+                    *this = {};
+                    return {};
+                }
+                // Count submissions at the DXGI swapchain to average unevenly spaced real and generated frames.
+                FPS = Swapchain == LastSwapchain && Count >= LastCount
+                    ? float((Count - LastCount) / Elapsed) : 0.0f;
+                LastSwapchain = Swapchain;
+                LastSampleAt = Now;
+                LastCount = Count;
+                return FPS;
+            }
+
+            IDXGISwapChain1* LastSwapchain = nullptr;
+            double LastSampleAt = 0;
+            uint32 LastCount = 0;
+            float FPS = 0;
+        };
+
+        FFsrPresentRate FsrPresentRate;
+#endif
 
         int32 SupportedModes()
         {
             if (!GDynamicRHI || GDynamicRHI->GetInterfaceType() != ERHIInterfaceType::D3D12 ||
-                GMaxRHIFeatureLevel < ERHIFeatureLevel::SM6 || !HasGameSwapchain())
+                GMaxRHIFeatureLevel < ERHIFeatureLevel::SM6 || !GetGameSwapchain())
             {
                 return 0;
             }
@@ -219,6 +256,12 @@ namespace BridgeFrameGeneration
         const int32 Mode = (Mask & (1 << Requested)) != 0 ? Requested : (Requested != 0 && (Mask & (1 << 2)) ? 2 : 0);
         if (Mode != AppliedMultiplier && (Mode != 0 || AppliedMultiplier > 0))
         {
+#if MCUE_WITH_FSR
+            if (StartupBackend == FSR)
+            {
+                FsrPresentRate = {};
+            }
+#endif
             ApplyMultiplier(Mode);
         }
         AppliedMultiplier = Mode;
@@ -239,26 +282,30 @@ namespace BridgeFrameGeneration
         return ActiveMultiplier != 0 && StartupBackend != FSR;
     }
 
-    FString TraceStatus()
+    namespace
     {
-        static const bool bTrace = FParse::Param(FCommandLine::Get(), TEXT("BridgeFrameGenTrace"));
-        if (!bTrace)
+        struct FPresentationStats
         {
-            return {};
-        }
-        const float RenderedFPS = GAverageFPS;
-        float PresentedFPS = ActiveMultiplier == 0 ? RenderedFPS : 0.0f;
-        int32 FramesPresented = 0;
+            float FPS = 0.0f;
+            int32 FramesPresented = 0;
+        };
+
+        FPresentationStats ReadPresentationStats()
+        {
+            FPresentationStats Stats;
 #if MCUE_WITH_XESS || MCUE_WITH_FSR || MCUE_WITH_DLSSG
-        if (ActiveMultiplier > 0)
-        {
+            if (ActiveMultiplier == 0)
+            {
+                return Stats;
+            }
+
             switch (StartupBackend)
             {
 #if MCUE_WITH_XESS
             case XeSS:
             {
                 static TAtomic<float> OutputFPS{0.0f};
-                PresentedFPS = OutputFPS.Load();
+                Stats.FPS = OutputFPS.Load();
                 ENQUEUE_RENDER_COMMAND(SampleXeSSFrameGeneration)(
                     [](FRHICommandListImmediate& CommandList)
                     {
@@ -272,25 +319,63 @@ namespace BridgeFrameGeneration
 #endif
 #if MCUE_WITH_FSR
             case FSR:
-                if (auto* Module = FModuleManager::GetModulePtr<IFFXFrameInterpolationModule>(TEXT("FFXFrameInterpolation")))
+                if (const TOptional<float> Rate = FsrPresentRate.Read())
+                {
+                    Stats.FPS = Rate.GetValue();
+                }
+                else if (auto* Module = FModuleManager::GetModulePtr<IFFXFrameInterpolationModule>(TEXT("FFXFrameInterpolation")))
                 {
                     float PresentedMilliseconds = 0.0f;
-                    Module->GetImpl()->GetAverageFrameTimes(PresentedMilliseconds, PresentedFPS);
+                    if (!Module->GetImpl()->GetAverageFrameTimes(PresentedMilliseconds, Stats.FPS))
+                    {
+                        Stats.FPS = 0.0f;
+                    }
                 }
                 break;
 #endif
 #if MCUE_WITH_DLSSG
             case DLSS:
-                UStreamlineLibraryDLSSG::GetDLSSGFrameTiming(PresentedFPS, FramesPresented);
+                UStreamlineLibraryDLSSG::GetDLSSGFrameTiming(Stats.FPS, Stats.FramesPresented);
                 break;
 #endif
             default:
                 break;
             }
-        }
+            if (!FMath::IsFinite(Stats.FPS) || Stats.FPS <= 0.0f)
+            {
+                Stats.FPS = 0.0f;
+            }
 #endif
+            return Stats;
+        }
+    }
+
+    TOptional<float> GetPresentedFPS()
+    {
+        if (ActiveMultiplier == 0)
+        {
+            return {};
+        }
+        return ReadPresentationStats().FPS;
+    }
+
+    bool IsFsrActive()
+    {
+        return StartupBackend == FSR && ActiveMultiplier != 0;
+    }
+
+    FString TraceStatus()
+    {
+        static const bool bTrace = FParse::Param(FCommandLine::Get(), TEXT("BridgeFrameGenTrace"));
+        if (!bTrace)
+        {
+            return {};
+        }
+        const float RenderedFPS = GAverageFPS;
+        const FPresentationStats Stats = ReadPresentationStats();
+        const float PresentedFPS = ActiveMultiplier == 0 ? RenderedFPS : Stats.FPS;
         return FString::Printf(TEXT("FrameGenRenderedFPS=%.2f FrameGenPresentedFPS=%.2f FrameGenFramesPresented=%d\n"),
-            RenderedFPS, PresentedFPS, FramesPresented);
+            RenderedFPS, PresentedFPS, Stats.FramesPresented);
     }
 
     const TCHAR* Name(int32 Backend)

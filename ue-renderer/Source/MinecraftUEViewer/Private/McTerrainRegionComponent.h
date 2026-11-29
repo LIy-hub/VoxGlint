@@ -5,9 +5,12 @@
 #include "PackedNormal.h"
 #include "McTerrainRegionComponent.generated.h"
 
+class FRHICommandListImmediate;
+
 namespace McTerrain
 {
-    enum ELayer : int32 { Solid, Cutout, CutoutNoShadow, Foliage, Water, Translucent, Vegetation, LayerCount };
+    using FRegionRenderUpload = TUniqueFunction<void(FRHICommandListImmediate&)>;
+    enum ELayer : int32 { Solid, Cutout, CutoutNoShadow, Foliage, Water, Translucent, Vegetation, SmallEmitter, FoliageInner, LayerCount };
     static_assert(Translucent + 1 == BridgeWire::TerrainLayers);
 
     inline FIntPoint RegionOf(const FIntVector& Section, int32 Width)
@@ -81,11 +84,24 @@ namespace McTerrain
         bool bPoolSurface;
     };
 
+    struct FBlockLightingGeometry
+    {
+        struct FCell
+        {
+            FBox3f Barrier{ForceInit};
+        };
+
+        TStaticArray<FCell, 64> Cells;
+        uint64 OpenSky = 0;
+        void Include(const FVector3f (&Positions)[4], bool bBarrier, bool bOpenSky);
+    };
+
     struct FSectionData
     {
         FLayerData Layers[LayerCount];
         TArray<FWaterfallContact> Waterfalls;
         FBox Bounds{ForceInit};
+        FBlockLightingGeometry Lighting;
         int32 SeparatedOverlays = 0;
         bool bValid = false;
     };
@@ -114,15 +130,32 @@ public:
 
     bool HasSection(int32 Slot) const { return SectionBounds.Contains(Slot); }
     int32 GetSectionCount() const { return SectionBounds.Num(); }
-    void UpdateSections(TArray<McTerrain::FSectionUpdate>&& Updates);
+    bool ClipTerrainSegment(int32 Slot, const FVector& WorldStart, const FVector& WorldEnd, double& Nearest) const;
+    bool UpdateSections(TArray<McTerrain::FSectionUpdate>&& Updates, TArray<McTerrain::FRegionRenderUpload>& RenderUploads);
     void InvalidateMaskedShadows(const McTerrain::FShadowAtlasCoverage* Changed = nullptr);
+    void ApplyQualitySettings(bool bUseOpaqueRayFoliage, bool bUseRigidShadowCache);
 
 private:
+    friend class FBridgeCaveGlow;
     void ReleaseComparisons();
 
     TMap<int32, FBox> SectionBounds;
     TMap<int32, TSharedPtr<const McTerrain::FSectionData, ESPMode::ThreadSafe>> Comparisons;
     FBox RegionBounds{ForceInit};
     McTerrain::FShadowAtlasCoverage MaskedShadowUVs;
+    bool bOpaqueRayFoliage = false;
+    bool bRigidShadowCache = false;
     TSharedPtr<FMcTerrainRegionRenderData, ESPMode::ThreadSafe> RenderData;
+};
+
+class FBridgeCaveGlow
+{
+public:
+    explicit FBridgeCaveGlow(UWorld* World);
+    ~FBridgeCaveGlow();
+    void Update(float Strength, const TMap<FIntPoint, TObjectPtr<UMcTerrainRegionComponent>>& Regions);
+
+private:
+    class FView;
+    TSharedPtr<FView, ESPMode::ThreadSafe> View;
 };

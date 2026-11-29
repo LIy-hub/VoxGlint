@@ -1,0 +1,80 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+Buffer<float> RegionPositions;
+Buffer<float2> RegionUvs;
+float3 RegionOrigin;
+float4x4 RegionViewProjection;
+Texture2D<float> OpaqueDepth;
+
+struct FMaskVertex
+{
+    float4 Position : SV_POSITION;
+    float LightLevel : TEXCOORD0;
+};
+
+FMaskVertex MaskVS(uint VertexId : SV_VertexID)
+{
+    uint Base = VertexId * 3;
+    float3 Local = float3(RegionPositions[Base], RegionPositions[Base + 1], RegionPositions[Base + 2]);
+    float2 Light = RegionUvs[VertexId * 2 + 1];
+    // The lower bits of the terrain stream contain the original Minecraft block-light nibble.
+    uint Block = (uint(round(Light.x * 65535.0)) >> 7) & 15u;
+    float Sky = round(Light.y * 15.0);
+    FMaskVertex Out;
+    Out.Position = mul(float4(Local + RegionOrigin, 1.0), RegionViewProjection);
+    Out.LightLevel = max(float(Block), Sky);
+    return Out;
+}
+
+float MaskPS(FMaskVertex In) : SV_Target0
+{
+    float Depth = OpaqueDepth.Load(int3(int2(In.Position.xy), 0));
+    // Reprojection uses the original internal viewport and the same jittered view as the base pass.
+    float DepthTolerance = 3.0e-8 + abs(Depth) * 1.0e-5;
+    clip(DepthTolerance - abs(In.Position.z - Depth));
+    return Depth > 0.0 ? 1.0 - smoothstep(0.0, 2.0, In.LightLevel) : 0.0;
+}
+
+Texture2D<float4> LitScene;
+Texture2D<float> CaveMask;
+int2 ColorMin;
+int2 ColorSize;
+int2 MaskMin;
+int2 MaskSize;
+float GlowStrength;
+
+float4 CompositePS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    uint ColorWidth, ColorHeight;
+    LitScene.GetDimensions(ColorWidth, ColorHeight);
+    float2 ColorSv = UVAndScreenPos.xy * float2(ColorWidth, ColorHeight);
+    int2 ColorPixel = clamp(int2(ColorSv), ColorMin, ColorMin + ColorSize - 1);
+    float4 Scene = LitScene.Load(int3(ColorPixel, 0));
+
+    // The HDR color may be upscaled while the side mask and GBuffer remain at the raster size.
+    float2 ViewUv = saturate((ColorSv - ColorMin) / ColorSize);
+    int2 TerrainPixel = MaskMin + min(int2(ViewUv * MaskSize), MaskSize - 1);
+    float Weight = CaveMask.Load(int3(TerrainPixel, 0));
+    if (Weight <= 0.0)
+    {
+        return Scene;
+    }
+
+    float2 BufferUv = (float2(TerrainPixel) + 0.5) * View.BufferSizeAndInvSize.zw;
+    FGBufferData Surface = GetGBufferData(BufferUv, false);
+    if (Surface.ShadingModelID == SHADINGMODELID_UNLIT || Surface.ShadingModelID == SHADINGMODELID_SINGLELAYERWATER)
+    {
+        return Scene;
+    }
+
+    // BaseColor already includes the terrain compiler's vertex tint and AO.
+    const float3 Rec709 = float3(0.2126, 0.7152, 0.0722);
+    float PigmentLuma = dot(Surface.BaseColor, Rec709);
+    float3 Floor = lerp(PigmentLuma.xxx, Surface.BaseColor, 0.25) * (0.075 * Weight * GlowStrength * View.PreExposure);
+    float FloorLuma = dot(Floor, Rec709);
+    float Deficit = max(FloorLuma - dot(Scene.rgb, Rec709), 0.0);
+    Scene.rgb += Floor * (Deficit / max(FloorLuma, 1.0e-8));
+    return Scene;
+}

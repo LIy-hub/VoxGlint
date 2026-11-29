@@ -12,6 +12,8 @@ namespace
 {
     TAutoConsoleVariable<int32> CVarWaterPlankton(TEXT("mc.Water.P2.Plankton"), 1, TEXT("Underwater world-space plankton."));
     TAutoConsoleVariable<int32> CVarWaterBubbles(TEXT("mc.Water.P2.Bubbles"), 1, TEXT("Render Fabric bubble columns."));
+    TAutoConsoleVariable<int32> CVarWaterSurfaceParticles(TEXT("mc.Water.P3.SurfaceParticles"), 0,
+        TEXT("Render waterfall mist and spray, water entry splashes, and rain crowns."));
 
     constexpr int32 HeaderBytes = 16;
     constexpr int32 RunBytes = 6;
@@ -95,6 +97,7 @@ void FBridgeWaterParticles::Reset()
 
 void FBridgeWaterParticles::SpawnSurfaceSplash(const FVector& Position, bool bRain, float Scale)
 {
+    if (CVarWaterSurfaceParticles.GetValueOnGameThread() == 0) return;
     UNiagaraSystem* System = bRain ? RainCrown.Get() : EntrySplash.Get();
     if (!System || !World.IsValid() || Splashes.Num() >= 22) return;
     if (UNiagaraComponent* FX = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World.Get(), System, Position,
@@ -106,7 +109,7 @@ void FBridgeWaterParticles::SpawnSurfaceSplash(const FVector& Position, bool bRa
 
 void FBridgeWaterParticles::TickSurfaceEffects(float DeltaSeconds, bool bEnabled, TConstArrayView<FBridgeWaterfallFX> Impacts)
 {
-    bEnabled &= World.IsValid();
+    bEnabled = bEnabled && World.IsValid() && CVarWaterSurfaceParticles.GetValueOnGameThread() != 0;
     for (int32 I = Splashes.Num() - 1; I >= 0; --I)
     {
         FParticle& P = Splashes[I];
@@ -175,7 +178,7 @@ void FBridgeWaterParticles::Tick(float DeltaSeconds, const FVector& Eye, bool bW
     const bool bCut = !bInitialized || FVector::DistSquared(LastEye, Eye) > FMath::Square(800.0);
     LastEye = Eye;
     bInitialized = true;
-    const bool bActive = FBridgeWaterOptics::IsEnabled() && Tier > 0;
+    const bool bActive = FBridgeWaterOptics::IsEnabled();
     for (int32 I = Live.Num() - 1; I >= 0; --I)
     {
         FParticle& P = Live[I];

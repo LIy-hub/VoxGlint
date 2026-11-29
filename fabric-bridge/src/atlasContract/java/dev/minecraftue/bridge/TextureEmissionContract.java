@@ -98,6 +98,13 @@ final class TextureEmissionContract {
                         if (Math.min(Math.min(x, y), Math.min(EDGE-1-x, EDGE-1-y)) < 2) borderMax = Math.max(max, borderMax);
                     }
                     String name = SLOTS.get(slot);
+                    if (name.equals("glowstone") || name.equals("sea_lantern")) {
+                        for (Direction face : Direction.values()) {
+                            var quad = VanillaEmitterFixture.face(models.get(slot), null, face);
+                            require(atlas.emissionColors.get(sprite.name()).tile().patches(quad).size() == 1,
+                                    name + " emits one proxy per open face");
+                        }
+                    }
                     report.put(name, Map.of("frames", sprite.frames().length, "mode", mode, "levels", levels.cardinality(),
                             "min", levels.nextSetBit(0), "max", levels.length()-1, "movingTexels", moving, "borderMax", borderMax));
                     if (name.equals("glowstone")) require(levels.nextSetBit(0) > 0 && levels.get(255) && levels.cardinality() >= 5, "glowstone substrate and contrast");

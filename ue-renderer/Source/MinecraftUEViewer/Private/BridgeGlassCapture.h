@@ -25,7 +25,14 @@ private:
 
     const FString Directory;
     const bool bTraceHandoffs;
+#if !UE_BUILD_SHIPPING
+    struct FEyeAdaptationReadback;
+    FScreenPassTexture TraceExposure(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs);
+    TArray<TSharedPtr<FEyeAdaptationReadback, ESPMode::ThreadSafe>> ExposureReadbacks;
+    const bool bTraceExposure;
+#endif
     const bool bReportSettings;
+    const bool bCaptureLateHdr;
     FString LastRequest;
     double NextCheck = 0.0;
     int32 LastPendingHandoffs = INDEX_NONE;

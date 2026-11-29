@@ -48,7 +48,7 @@ final class TerrainSharedMemory implements AutoCloseable {
         return id;
     }
 
-    synchronized ByteBuffer publish(int scene, boolean urgent, ByteBuffer mesh, ByteBuffer lights) {
+    synchronized ByteBuffer publish(int scene, boolean urgent, long batch, ByteBuffer mesh, ByteBuffer lights) {
         if (closed) {
             return null;
         }
@@ -78,9 +78,12 @@ final class TerrainSharedMemory implements AutoCloseable {
         }
         long token = ++nextToken;
         leases.put(token, lease);
-        return BridgeWire.frame(BridgeWire.TERRAIN_SHM, BridgeWire.TERRAIN_SHM_BYTES)
+        int descriptorBytes = batch == 0 ? BridgeWire.TERRAIN_SHM_BYTES : BridgeWire.TERRAIN_SHM_BATCHED_BYTES;
+        ByteBuffer descriptor = BridgeWire.frame(BridgeWire.TERRAIN_SHM, descriptorBytes)
                 .putInt(scene).putLong(token).putInt(offset).putInt(meshBytes).putInt(lightBytes)
-                .put((byte) (urgent ? 1 : 0)).flip();
+                .put((byte) (urgent ? 1 : 0));
+        if (batch != 0) descriptor.putLong(batch);
+        return descriptor.flip();
     }
 
     synchronized boolean release(long token) {

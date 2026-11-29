@@ -1,6 +1,7 @@
 package dev.minecraftue.bridge.mixin;
 
 import dev.minecraftue.bridge.BridgePresentation;
+import dev.minecraftue.bridge.FarTerrainControls;
 import dev.minecraftue.bridge.RemoteControls;
 import dev.minecraftue.bridge.RemoteKeyboard;
 import net.minecraft.client.KeyboardHandler;
@@ -55,6 +56,9 @@ abstract class KeyboardHandlerMixin implements RemoteKeyboard {
             ci.cancel();
         } else if (window == minecraft.getWindow().handle()) {
             RemoteControls.INSTANCE.returnToMinecraft(minecraft);
+            if (FarTerrainControls.handleKey(minecraft, action, event)) {
+                ci.cancel();
+            }
         }
     }
 

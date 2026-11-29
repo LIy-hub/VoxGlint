@@ -11,6 +11,7 @@
 #include "PostProcess/PostProcessInputs.h"
 #include "PostProcess/PostProcessMaterialInputs.h"
 #include "RenderGraphUtils.h"
+#include "RenderUtils.h"
 #include "SceneViewExtension.h"
 #include "ScreenPass.h"
 
@@ -62,6 +63,75 @@ namespace
         bool bQueryNearPlane = false;
         bool bDistortion = false;
     };
+
+    struct FGameplayViewEffects
+    {
+        FVector4f Strengths = FVector4f(0.0f);
+        float FogRangeBlocks = 128.0f;
+        bool bPowderSnow = false;
+        bool bUnderwater = false;
+
+        bool HasPostTonemapEffects() const
+        {
+            return bPowderSnow || Strengths.Y > 0.0f || Strengths.Z > 0.0f || Strengths.W > 0.0f;
+        }
+
+        bool IsActive() const
+        {
+            return Strengths.X > 0.0f || HasPostTonemapEffects();
+        }
+    };
+
+    class FGameplayVisionPS final : public FGlobalShader
+    {
+    public:
+        DECLARE_GLOBAL_SHADER(FGameplayVisionPS);
+        SHADER_USE_PARAMETER_STRUCT(FGameplayVisionPS, FGlobalShader);
+
+        BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+            SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneDepth)
+            SHADER_PARAMETER(FIntPoint, SceneColorMin)
+            SHADER_PARAMETER(FIntPoint, SceneColorSize)
+            SHADER_PARAMETER(FVector4f, Effects)
+            SHADER_PARAMETER(float, FogRangeBlocks)
+            SHADER_PARAMETER(uint32, PowderSnow)
+            RENDER_TARGET_BINDING_SLOTS()
+        END_SHADER_PARAMETER_STRUCT()
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+        {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+    };
+
+    IMPLEMENT_GLOBAL_SHADER(FGameplayVisionPS, "/MinecraftUEViewer/Private/McGameplayVision.usf", "MainPS", SF_Pixel);
+
+    class FNightVisionPS final : public FGlobalShader
+    {
+    public:
+        DECLARE_GLOBAL_SHADER(FNightVisionPS);
+        SHADER_USE_PARAMETER_STRUCT(FNightVisionPS, FGlobalShader);
+
+        BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+            SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+            SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
+            SHADER_PARAMETER(FIntPoint, SceneColorMin)
+            SHADER_PARAMETER(FIntPoint, SceneColorSize)
+            SHADER_PARAMETER(float, Strength)
+            SHADER_PARAMETER(float, Underwater)
+            RENDER_TARGET_BINDING_SLOTS()
+        END_SHADER_PARAMETER_STRUCT()
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+        {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5) && IsUsingGBuffers(Parameters.Platform);
+        }
+    };
+
+    IMPLEMENT_GLOBAL_SHADER(FNightVisionPS, "/MinecraftUEViewer/Private/McNightVision.usf", "MainPS", SF_Pixel);
 
     DECLARE_GPU_STAT_NAMED(McWaterP2Segment, TEXT("MinecraftWaterP2Segment"));
     DECLARE_GPU_STAT_NAMED(McWaterP2Composite, TEXT("MinecraftWaterP2Composite"));
@@ -194,6 +264,7 @@ public:
         : FWorldSceneViewExtension(AutoReg, World) {}
 
     void SetFrame(FOpticsFrame&& Next) { GameFrame = MoveTemp(Next); }
+    void SetGameplayEffects(const FGameplayViewEffects& Effects) { GameEffects = Effects; }
     void SetLighting(FBridgeWaterSunFrame&& Sun, TConstArrayView<FBridgeWaterLocalLight> Lights)
     {
         GameFrame.Sun = MoveTemp(Sun);
@@ -203,15 +274,18 @@ public:
 
     virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override
     {
-        return (GameFrame.bActive || GameFrame.Sun.IsActive()) && FWorldSceneViewExtension::IsActiveThisFrame_Internal(Context);
+        return (GameFrame.bActive || GameFrame.Sun.IsActive() || GameEffects.IsActive()) &&
+            FWorldSceneViewExtension::IsActiveThisFrame_Internal(Context);
     }
 
     virtual void BeginRenderViewFamily(FSceneViewFamily& Family) override
     {
         ENQUEUE_RENDER_COMMAND(MinecraftWaterP2Frame)(
-            [Self = StaticCastSharedRef<FBridgeUnderwaterView>(AsShared()), Frame = GameFrame](FRHICommandListImmediate&) mutable
+            [Self = StaticCastSharedRef<FBridgeUnderwaterView>(AsShared()), Frame = GameFrame,
+                Effects = GameEffects](FRHICommandListImmediate&) mutable
             {
                 Self->RenderFrame = MoveTemp(Frame);
+                Self->RenderEffects = Effects;
             });
     }
 
@@ -241,7 +315,12 @@ public:
     virtual void PrePostProcessPass_RenderThread(FRDGBuilder& Graph, const FSceneView& View,
         const FPostProcessingInputs& Inputs) override
     {
-        if (FViewDepths* Buffers = Depths.Find(&View); Buffers && Inputs.SceneTextures)
+        if (!Inputs.SceneTextures || !View.bIsGameView || View.bIsSceneCapture)
+        {
+            return;
+        }
+        FViewDepths* Buffers = RenderEffects.HasPostTonemapEffects() ? &Depths.FindOrAdd(&View) : Depths.Find(&View);
+        if (Buffers)
         {
             Buffers->Merged = Inputs.SceneTextures->GetParameters()->SceneDepthTexture;
         }
@@ -250,9 +329,24 @@ public:
     virtual void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
         FPostProcessingPassDelegateArray& Callbacks, bool bIsPassEnabled) override
     {
-        if (Pass == EPostProcessingPass::BeforeDOF && Depths.Contains(&View))
+        // This callback runs on HDR color after temporal upscaling and history capture, even with motion blur disabled.
+        if (Pass == EPostProcessingPass::MotionBlur && RenderEffects.Strengths.X > 0.0f &&
+            View.bIsGameView && !View.bIsSceneCapture && IsUsingGBuffers(View.GetShaderPlatform()))
+        {
+            Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FBridgeUnderwaterView::CompositeNightVision));
+        }
+        const FViewDepths* Buffers = Depths.Find(&View);
+        if (!Buffers || !Buffers->Merged)
+        {
+            return;
+        }
+        if (Pass == EPostProcessingPass::BeforeDOF && Buffers->Opaque)
         {
             Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FBridgeUnderwaterView::Composite));
+        }
+        else if (Pass == EPostProcessingPass::Tonemap && RenderEffects.HasPostTonemapEffects())
+        {
+            Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FBridgeUnderwaterView::CompositeGameplayEffects));
         }
     }
 
@@ -263,13 +357,69 @@ private:
         FRDGTextureRef Merged = nullptr;
     };
 
-    FScreenPassTexture Composite(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
+    FScreenPassTexture CompositeNightVision(FRDGBuilder& Graph, const FSceneView& View,
+        const FPostProcessMaterialInputs& Inputs)
     {
-        FViewDepths Buffers;
-        if (!Depths.RemoveAndCopyValue(&View, Buffers) || !Buffers.Merged)
+        const auto SceneTextures = Inputs.SceneTextures.SceneTextures;
+        if (!SceneTextures || !SceneTextures->GetParameters()->GBufferATexture || !SceneTextures->GetParameters()->GBufferCTexture)
         {
             return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
         }
+        const FScreenPassTexture Scene = FScreenPassTexture::CopyFromSlice(Graph, Inputs.GetInput(EPostProcessMaterialInput::SceneColor));
+        FScreenPassRenderTarget Output = Inputs.OverrideOutput;
+        if (!Output.IsValid())
+        {
+            Output = FScreenPassRenderTarget::CreateFromInput(Graph, Scene, ERenderTargetLoadAction::ENoAction,
+                TEXT("Minecraft.NightVision"));
+        }
+        auto* Parameters = Graph.AllocParameters<FNightVisionPS::FParameters>();
+        Parameters->View = View.ViewUniformBuffer;
+        Parameters->SceneTextures = SceneTextures;
+        Parameters->SceneColor = Scene.Texture;
+        Parameters->SceneColorMin = Scene.ViewRect.Min;
+        Parameters->SceneColorSize = Scene.ViewRect.Size();
+        Parameters->Strength = RenderEffects.Strengths.X;
+        Parameters->Underwater = RenderEffects.bUnderwater ? 1.0f : 0.0f;
+        Parameters->RenderTargets[0] = Output.GetRenderTargetBinding();
+        AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.NightVision"), View, FScreenPassTextureViewport(Output),
+            FScreenPassTextureViewport(Scene), TShaderMapRef<FNightVisionPS>(GetGlobalShaderMap(View.GetShaderPlatform())), Parameters);
+        return MoveTemp(Output);
+    }
+
+    FScreenPassTexture CompositeGameplayEffects(FRDGBuilder& Graph, const FSceneView& View,
+        const FPostProcessMaterialInputs& Inputs)
+    {
+        // Composite after tonemapping so status effects never feed back into the auto-exposure histogram.
+        const FScreenPassTexture Scene = FScreenPassTexture::CopyFromSlice(Graph, Inputs.GetInput(EPostProcessMaterialInput::SceneColor));
+        FScreenPassRenderTarget Output = Inputs.OverrideOutput;
+        if (!Output.IsValid())
+        {
+            Output = FScreenPassRenderTarget::CreateFromInput(Graph, Scene, ERenderTargetLoadAction::ENoAction,
+                TEXT("Minecraft.GameplayVision"));
+        }
+        auto* Parameters = Graph.AllocParameters<FGameplayVisionPS::FParameters>();
+        Parameters->View = View.ViewUniformBuffer;
+        Parameters->SceneColor = Scene.Texture;
+        Parameters->SceneDepth = Depths.FindChecked(&View).Merged;
+        Parameters->SceneColorMin = Scene.ViewRect.Min;
+        Parameters->SceneColorSize = Scene.ViewRect.Size();
+        Parameters->Effects = RenderEffects.Strengths;
+        Parameters->FogRangeBlocks = RenderEffects.FogRangeBlocks;
+        Parameters->PowderSnow = RenderEffects.bPowderSnow;
+        Parameters->RenderTargets[0] = Output.GetRenderTargetBinding();
+        AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.GameplayVision"), View, FScreenPassTextureViewport(Output),
+            FScreenPassTextureViewport(Scene), TShaderMapRef<FGameplayVisionPS>(GetGlobalShaderMap(View.GetShaderPlatform())), Parameters);
+        return MoveTemp(Output);
+    }
+
+    FScreenPassTexture Composite(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
+    {
+        const FViewDepths* Depth = Depths.Find(&View);
+        if (!Depth || !Depth->Opaque || !Depth->Merged)
+        {
+            return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
+        }
+        const FViewDepths& Buffers = *Depth;
 
         const FScreenPassTexture Scene = FScreenPassTexture::CopyFromSlice(Graph, Inputs.GetInput(EPostProcessMaterialInput::SceneColor));
         const FScreenPassTextureViewport Viewport(Scene);
@@ -439,6 +589,8 @@ private:
 
     FOpticsFrame GameFrame;
     FOpticsFrame RenderFrame;
+    FGameplayViewEffects GameEffects;
+    FGameplayViewEffects RenderEffects;
     TMap<const FSceneView*, FViewDepths> Depths;
     FBridgeWaterSunRenderState SunState;
     FBridgeWaterSunTextures SunTextures;
@@ -448,6 +600,14 @@ FBridgeWaterOptics::FBridgeWaterOptics(UWorld* World)
     : Extension(FSceneViewExtensions::NewExtension<FBridgeUnderwaterView>(World)), Sun(MakeUnique<FBridgeWaterSun>()) {}
 
 FBridgeWaterOptics::~FBridgeWaterOptics() = default;
+
+void FBridgeWaterOptics::SetGameplayViewEffects(FVector4f Strengths, bool bPowderSnow, bool bUnderwater,
+    float FogRangeBlocks, float DeltaSeconds)
+{
+    NightVisionBlend = Strengths.X > 0.0f ? FMath::FInterpTo(NightVisionBlend, Strengths.X, DeltaSeconds, 9.0f) : 0.0f;
+    Strengths.X = NightVisionBlend;
+    Extension->SetGameplayEffects({Strengths, FogRangeBlocks, bPowderSnow, bUnderwater});
+}
 
 bool FBridgeWaterOptics::IsEnabled()
 {
@@ -461,7 +621,7 @@ bool FBridgeWaterOptics::IsInterfaceEnabled()
 
 void FBridgeWaterOptics::UpdateLighting(const FBridgeWaterSunInputs& Input)
 {
-    const bool bEnabled = IsEnabled() && Input.Tier > 0;
+    const bool bEnabled = IsEnabled();
     const bool bVolume = bEnabled && CVarWaterP2Volume.GetValueOnGameThread() != 0;
     FBridgeWaterSunFrame Frame = Sun->Update(Input, bVolume, bEnabled && CVarWaterP2Caustics.GetValueOnGameThread() != 0);
     bSceneCaustics = Frame.bCaustics;
@@ -528,6 +688,7 @@ void FBridgeWaterOptics::Reset()
     Sun->Reset();
     bSceneCaustics = false;
     Tint = FVector3f(0.0497f, 0.183f, 0.955f);
+    SetGameplayViewEffects(FVector4f(0.0f), false, false, 128.0f, 0.0f);
     ResetCamera();
 }
 

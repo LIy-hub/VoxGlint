@@ -53,7 +53,7 @@ final class GpuUiCapture {
     private boolean disabled;
     private final RetryPolicy retryPolicy = new RetryPolicy();
 
-    boolean capture(LocalTransport.Connection connection, RenderTarget target, boolean opaque, long now) {
+    boolean capture(LocalTransport.Connection connection, RenderTarget target, int generation, boolean opaque, long now) {
         if (disabled || !retryPolicy.ready(now)) {
             return false;
         }
@@ -63,11 +63,11 @@ final class GpuUiCapture {
             return false;
         }
         try {
-            if (pool != null && (pool.width != target.width || pool.height != target.height)) {
+            if (pool != null && pool.generation != generation) {
                 closePool();
             }
             if (pool == null) {
-                pool = new Pool(connection, target.width, target.height, now, source);
+                pool = new Pool(connection, target.width, target.height, generation, now, source);
             }
             Pool current = pool;
             INT.setRelease(current.mailbox, (long) DRAWN, ++current.drawn);
@@ -217,6 +217,7 @@ final class GpuUiCapture {
     private static final class Pool implements AutoCloseable {
         final int width;
         final int height;
+        final int generation;
         final String name;
         final Win32SharedMemory memory;
         final MemorySegment mailbox;
@@ -233,7 +234,7 @@ final class GpuUiCapture {
         int pendingSlot = -1;
         boolean pendingOpaque;
 
-        Pool(LocalTransport.Connection connection, int width, int height, long now, GpuTexture source) {
+        Pool(LocalTransport.Connection connection, int width, int height, int generation, long now, GpuTexture source) {
             Adapter adapter;
             if (source instanceof VulkanGpuTexture vkSource) {
                 vulkan = new VulkanHudInterop(vkSource);
@@ -251,6 +252,7 @@ final class GpuUiCapture {
             }
             this.width = width;
             this.height = height;
+            this.generation = generation;
             offeredAt = now;
             UUID id = UUID.randomUUID();
             String guid = id.toString().toUpperCase(Locale.ROOT);
@@ -258,11 +260,11 @@ final class GpuUiCapture {
             memory = Win32SharedMemory.create("{" + guid + "}", MAILBOX_BYTES);
             mailbox = memory.segment();
             mailbox.fill((byte) 0);
-            connection.sendUi(BridgeWire.frame(BridgeWire.GPU_UI, 33)
+            connection.sendUi(BridgeWire.frame(BridgeWire.GPU_UI, BridgeWire.GPU_UI_OFFER_BYTES)
                     .putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits())
                     .putShort((short) width).putShort((short) height)
                     .putInt(adapter.luidLow()).putInt(adapter.luidHigh()).putInt(adapter.nodes())
-                    .put((byte) (vulkan == null ? 0 : 1)).flip());
+                    .put((byte) (vulkan == null ? 0 : 1)).putInt(generation).flip());
         }
 
         void importObjects() {

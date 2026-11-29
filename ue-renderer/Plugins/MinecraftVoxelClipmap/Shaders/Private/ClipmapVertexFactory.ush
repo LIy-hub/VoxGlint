@@ -1,0 +1,168 @@
+#pragma once
+
+// Reuse LocalVF's material, GPU Scene and LWC interface. The decoded input structures
+// are shader temporaries. Only the integer inputs below are fetched from a tile.
+#define FVertexFactoryInput FClipmapDecodedInput
+#define FPositionOnlyVertexFactoryInput FClipmapDecodedPositionInput
+#define FPositionAndNormalOnlyVertexFactoryInput FClipmapDecodedPositionNormalInput
+#include "/Engine/Private/LocalVertexFactory.ush"
+#undef FVertexFactoryInput
+#undef FPositionOnlyVertexFactoryInput
+#undef FPositionAndNormalOnlyVertexFactoryInput
+
+struct FVertexFactoryInput
+{
+    uint Word0 : ATTRIBUTE0;
+    uint Word1 : ATTRIBUTE1;
+    VF_GPUSCENE_DECLARE_INPUT_BLOCK(13)
+    VF_INSTANCED_STEREO_DECLARE_INPUT_BLOCK()
+};
+
+struct FPositionOnlyVertexFactoryInput
+{
+    uint Word0 : ATTRIBUTE0;
+    VF_GPUSCENE_DECLARE_INPUT_BLOCK(1)
+    VF_INSTANCED_STEREO_DECLARE_INPUT_BLOCK()
+};
+
+// Both depth variants read the same word. The optional normal comes from its face bits.
+typedef FPositionOnlyVertexFactoryInput FPositionAndNormalOnlyVertexFactoryInput;
+
+#if VF_USE_PRIMITIVE_SCENE_DATA
+    #if SHADER_USES_PRIMITIVE_UBO
+        #define CLIPMAP_COPY_INSTANCE(Out, In) Out.DrawInstanceId = In.DrawInstanceId
+    #else
+        #define CLIPMAP_COPY_INSTANCE(Out, In) Out.InstanceIdOffset = In.InstanceIdOffset; Out.DrawInstanceId = In.DrawInstanceId
+    #endif
+#elif INSTANCED_STEREO
+    #define CLIPMAP_COPY_INSTANCE(Out, In) Out.InstanceId = In.InstanceId
+#else
+    #define CLIPMAP_COPY_INSTANCE(Out, In)
+#endif
+
+float4 ClipmapDecodePosition(uint Word)
+{
+    uint3 Whole = (Word >> uint3(0, 6, 12)) & 63u;
+    uint3 Half = (Word >> uint3(27, 28, 29)) & 1u;
+    float3 Minecraft = float3(Whole) + float3(Half) * 0.5;
+    // A full interior Minecraft water source is rendered at 8/9 of its block.
+    Minecraft.y -= (Word >> 31) * (1.0 / 9.0);
+    // Local position stays small. The GPU Scene transform supplies voxel size, tile
+    // origin and the LWC camera-relative translation. Match the live bridge's axes.
+    return float4(Minecraft.z, -Minecraft.x, Minecraft.y, 1);
+}
+
+float3 ClipmapDecodeNormal(uint Word)
+{
+    uint Face = (Word >> 18) & 7u;
+    uint Axis = Face >> 1;
+    float Sign = (Face & 1u) ? -1.0 : 1.0;
+    return float3(Axis == 2, -(int)(Axis == 0), Axis == 1) * Sign;
+}
+
+FClipmapDecodedInput ClipmapDecodeVertex(FVertexFactoryInput Input, float4 Position)
+{
+    FClipmapDecodedInput Decoded = (FClipmapDecodedInput)0;
+    CLIPMAP_COPY_INSTANCE(Decoded, Input);
+    Decoded.Position = Position;
+    float3 Normal = ClipmapDecodeNormal(Input.Word0);
+    Decoded.TangentX = abs(Normal.x) > 0.5 ? float3(0, 1, 0) : float3(1, 0, 0);
+    Decoded.TangentZ = float4(Normal, 1);
+    Decoded.Color = float4(float3((Input.Word1 >> uint3(0, 8, 16)) & 255u) / 255.0, 1.0);
+
+#if NUM_MATERIAL_TEXCOORDS_VERTEX || USE_PARTICLE_SUBUVS
+    // UV0: normalized voxel AO brightness and SkyLight. UV1: roughness and water.
+    Decoded.TexCoords0.xy = float2(float((Input.Word0 >> 21) & 3u) / 3.0, float((Input.Word0 >> 23) & 15u) / 15.0);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 1
+    Decoded.TexCoords0.zw = float2(float((Input.Word1 >> 24) & 31u) / 31.0, float((Input.Word1 >> 29) & 1u));
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
+    // UV2: emissive and skirt flags.
+    Decoded.TexCoords1.xy = float2(float(Input.Word1 >> 31), float((Input.Word0 >> 30) & 1u));
+#endif
+    return Decoded;
+}
+
+FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput Input)
+{
+    return GetVertexFactoryIntermediates(ClipmapDecodeVertex(Input, ClipmapDecodePosition(Input.Word0)));
+}
+
+half3x3 VertexFactoryGetTangentToLocal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return Intermediates.TangentToLocal;
+}
+
+float4 VertexFactoryGetWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    FDFMatrix LocalToWorld = GetInstanceData(Intermediates).LocalToWorld;
+    return TransformLocalToTranslatedWorld(Intermediates.PreSkinPosition, LocalToWorld) * Intermediates.IsVisible;
+}
+
+float4 VertexFactoryGetPreviousWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return VertexFactoryGetPreviousWorldPosition(
+        ClipmapDecodeVertex(Input, float4(Intermediates.PreSkinPosition, 1)), Intermediates);
+}
+
+float4 VertexFactoryGetRasterizedWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float4 Position)
+{
+    return Position;
+}
+
+float3 VertexFactoryGetPositionForVertexLighting(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float3 Position)
+{
+    return Position;
+}
+
+float3 VertexFactoryGetWorldNormal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return Intermediates.TangentToWorld[2];
+}
+
+FMaterialVertexParameters GetMaterialVertexParameters(FVertexFactoryInput Input,
+    FVertexFactoryIntermediates Intermediates, float3 Position, half3x3 TangentToLocal, bool bIsPreviousFrame = false)
+{
+    return GetMaterialVertexParameters(ClipmapDecodeVertex(Input, float4(Intermediates.PreSkinPosition, 1)),
+        Intermediates, Position, TangentToLocal, bIsPreviousFrame);
+}
+
+FVertexFactoryInterpolantsVSToPS VertexFactoryGetInterpolantsVSToPS(FVertexFactoryInput Input,
+    FVertexFactoryIntermediates Intermediates, FMaterialVertexParameters Parameters)
+{
+    return VertexFactoryGetInterpolantsVSToPS(
+        ClipmapDecodeVertex(Input, float4(Intermediates.PreSkinPosition, 1)), Intermediates, Parameters);
+}
+
+float4 VertexFactoryGetInstanceHitProxyId(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return VertexFactoryGetInstanceHitProxyId((FClipmapDecodedInput)0, Intermediates);
+}
+
+float4 VertexFactoryGetWorldPosition(FPositionOnlyVertexFactoryInput Input)
+{
+    return TransformLocalToTranslatedWorld(ClipmapDecodePosition(Input.Word0).xyz,
+        VF_GPUSCENE_GET_INTERMEDIATES(Input).InstanceData.LocalToWorld);
+}
+
+float3 VertexFactoryGetWorldNormal(FPositionAndNormalOnlyVertexFactoryInput Input)
+{
+    FInstanceSceneData Instance = VF_GPUSCENE_GET_INTERMEDIATES(Input).InstanceData;
+    return RotateLocalToWorld(ClipmapDecodeNormal(Input.Word0), Instance.LocalToWorld, Instance.InvNonUniformScale);
+}
+
+#if POSITION_ONLY
+uint VertexFactoryGetViewIndex(FPositionOnlyVertexFactoryInput Input)
+{
+    return VF_GPUSCENE_GET_INTERMEDIATES(Input).ViewIndex;
+}
+
+uint VertexFactoryGetInstanceIdLoadIndex(FPositionOnlyVertexFactoryInput Input)
+{
+    return VF_GPUSCENE_GET_INTERMEDIATES(Input).InstanceIdLoadIndex;
+}
+
+#endif
+
+#undef CLIPMAP_COPY_INSTANCE

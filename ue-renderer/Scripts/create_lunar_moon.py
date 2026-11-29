@@ -10,8 +10,8 @@ import unreal
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 from create_terrain_materials import assets, custom_inputs, library, link, tools
-from lunar_moon_shading import LUNAR_LIGHTING
 
+SOURCE = Path(os.environ["MCUE_LUNAR_INPUT"])
 MODEL_DIR = "/Game/LunarMoon"
 SKY_DIR = "/Game/Bridge/LunarSky"
 
@@ -21,10 +21,10 @@ def save(asset):
         raise RuntimeError(f"Cannot save {asset.get_path_name()}")
 
 
-def import_texture(source, folder, name, compression, srgb=False, resident=False):
+def import_texture(folder, name, compression, srgb=False, resident=False):
     task = unreal.AssetImportTask()
     task.set_editor_properties({
-        "filename": str(source / f"{name}.png"),
+        "filename": str(SOURCE / f"{name}.png"),
         "destination_path": folder,
         "automated": True,
         "replace_existing": True,
@@ -116,12 +116,14 @@ def build_sky_material(albedo, normal):
         "Luminance": scalar(mat, "Luminance", 0.95, -410, 1070),
         "Earthshine": scalar(mat, "Earthshine", 0.0, -410, 1190),
     }
-    code = LUNAR_LIGHTING + r"""
+    code = r"""
+LunarLighting lunar;
 float3 view = normalize(float3(-ViewLocal.y, ViewLocal.z, ViewLocal.x));
 float lit = lunar.Intensity(lunar.Radial(UV), NormalTS, view, Phase, LightLatitude, Relief, Earthshine);
 return lunar.GradeAlbedo(Color) * max(Luminance, 0.0) * lit;
 """
     shade = node(mat, "Custom", -110, 195, description="Lunar phase and topographic shading", code=code,
+                 include_file_paths=["/MinecraftUEViewer/Private/McLunarDisk.ush"],
                  output_type=unreal.CustomMaterialOutputType.CMOT_FLOAT3, inputs=custom_inputs(*inputs))
     for pin, expression in inputs.items():
         link(expression, shade, pin)
@@ -143,9 +145,9 @@ def sky_instance(mat, name, **parameters):
     return inst
 
 
-def build_mesh(source, surface):
+def build_mesh(surface):
     path = f"{MODEL_DIR}/SM_LunarMoon"
-    data = (source / "lunar_mesh.bin").read_bytes()
+    data = (SOURCE / "lunar_mesh.bin").read_bytes()
     n_vertices, n_triangles = struct.unpack_from("<II", data)
     triangle_offset = 8 + n_vertices * 32
     rows = list(struct.iter_unpack("<8f", data[8:triangle_offset]))
@@ -245,27 +247,21 @@ def build_level(mesh, preview_material):
         raise RuntimeError("Cannot save the lunar preview level")
 
 
-def import_sky_textures(source):
-    compression = unreal.TextureCompressionSettings
-    import_texture(source, SKY_DIR, "T_McMoonAlbedo_4K", compression.TC_BC7, srgb=True, resident=True)
-    import_texture(source, SKY_DIR, "T_McMoonNormal_4K", compression.TC_NORMALMAP, resident=True)
-
-
 def main():
-    source = Path(os.environ["MCUE_LUNAR_INPUT"])
     compression = unreal.TextureCompressionSettings
     if os.environ.get("MCUE_LUNAR_BUILD") == "sky":
-        import_sky_textures(source)
+        import_texture(SKY_DIR, "T_McMoonAlbedo_4K", compression.TC_BC7, srgb=True, resident=True)
+        import_texture(SKY_DIR, "T_McMoonNormal_4K", compression.TC_NORMALMAP, resident=True)
     else:
-        albedo = import_texture(source, MODEL_DIR, "T_LunarAlbedo_8K", compression.TC_BC7, srgb=True)
-        normal = import_texture(source, MODEL_DIR, "T_LunarNormal_8K", compression.TC_NORMALMAP)
-        import_texture(source, MODEL_DIR, "T_LunarElevation_16bit", compression.TC_GRAYSCALE)
+        albedo = import_texture(MODEL_DIR, "T_LunarAlbedo_8K", compression.TC_BC7, srgb=True)
+        normal = import_texture(MODEL_DIR, "T_LunarNormal_8K", compression.TC_NORMALMAP)
+        import_texture(MODEL_DIR, "T_LunarElevation_16bit", compression.TC_GRAYSCALE)
         surface = build_surface(albedo, normal)
         sky = build_sky_material(albedo, normal)
         sky_instance(sky, "MI_LunarSky")
         gibbous = sky_instance(sky, "MI_LunarSky_Gibbous", Phase=7.0, LightLatitude=14.0,
                                ReliefStrength=1.45, Luminance=0.95)
-        build_level(build_mesh(source, surface), gibbous)
+        build_level(build_mesh(surface), gibbous)
     unreal.log("LUNAR_ASSET_BUILD_COMPLETE")
 
 

@@ -53,6 +53,9 @@ float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Textu
     float2 DpDx = ddx(RelativePosition.xy) * 0.01;
     float2 DpDy = ddy(RelativePosition.xy) * 0.01;
     float Footprint = max(length(DpDx), length(DpDy));
+    // The capillary band starts at k=23 rad/m (wavelength below 28 cm).
+    // When the pixel cannot resolve it, keep its slope energy in the BRDF.
+    const float CapillaryVisibility = 1.0 - smoothstep(0.10, 0.26, Footprint);
     float2 Slope = RippleSlope;
     float Variance = 0.0;
     [unroll]
@@ -64,20 +67,30 @@ float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Textu
             if (Cascade == 1) Weight *= 0.56;
             if (Cascade == 2) Weight *= 0.28 * (1.0 - smoothstep(0.015, 0.090, Footprint));
         }
-        if (Weight <= 0.001 && (Cascade != 1 || Exposed <= 0.001)) continue;
+        [branch] if (Weight <= 0.001 && (Cascade != 1 || Exposed <= 0.001)) continue;
         float Period = McWaterPeriod[Cascade];
         float3 UV = float3(McWaterUV(Position, Period, 0), Cascade);
         float2 Gx = DpDx / Period;
         float2 Gy = DpDy / Period;
-        float4 Gradients = Derivatives.SampleGrad(GlobalTrilinearWrappedSampler, UV, Gx, Gy);
-        float4 SecondMoment = Moments.SampleGrad(GlobalTrilinearWrappedSampler, UV, Gx, Gy);
-        Slope += McWaterDisplacedSlope(Gradients) * Weight;
-        float Filtered = smoothstep(0.65, 2.4, Footprint * 128.0 / Period);
-        Variance += max(0.0, SecondMoment.x - dot(Gradients.xy, Gradients.xy)) * Filtered * Weight * Weight;
-        if (Cascade == 1)
+        float NormalVisibility = Cascade == 2 ? CapillaryVisibility : 1.0;
+        [branch] if (NormalVisibility <= 0.0)
         {
-            Slope += SecondMoment.gb * Exposed;
-            Variance += max(0.0, SecondMoment.a - dot(SecondMoment.gb, SecondMoment.gb)) * Filtered * Exposed * Exposed;
+            Variance += Moments.SampleGrad(GlobalTrilinearWrappedSampler, UV, Gx, Gy).x * Weight * Weight;
+            continue;
+        }
+        float4 Gradients = Derivatives.SampleGrad(GlobalTrilinearWrappedSampler, UV, Gx, Gy);
+        Slope += McWaterDisplacedSlope(Gradients) * (Weight * NormalVisibility);
+        float Filtered = smoothstep(0.65, 2.4, Footprint * 128.0 / Period);
+        [branch] if (Filtered > 0.0 || (Cascade == 1 && Exposed > 0.0))
+        {
+            float4 SecondMoment = Moments.SampleGrad(GlobalTrilinearWrappedSampler, UV, Gx, Gy);
+            float ResolvedEnergy = dot(Gradients.xy, Gradients.xy) * (NormalVisibility * NormalVisibility);
+            Variance += max(0.0, SecondMoment.x - ResolvedEnergy) * Filtered * Weight * Weight;
+            if (Cascade == 1)
+            {
+                Slope += SecondMoment.gb * Exposed;
+                Variance += max(0.0, SecondMoment.a - dot(SecondMoment.gb, SecondMoment.gb)) * Filtered * Exposed * Exposed;
+            }
         }
     }
     float3 WaveNormal = normalize(GeometricNormal - float3(Slope * Upward * Side, 0.0) + Motion);

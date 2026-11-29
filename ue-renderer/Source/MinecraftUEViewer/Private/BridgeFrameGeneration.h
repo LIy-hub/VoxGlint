@@ -17,6 +17,9 @@ namespace BridgeFrameGeneration
     void ConfigureStartup(int32 Backend);
     void PrepareGameViewport();
     FStatus Update(int32 RequestedBackend, int32 RequestedMultiplier);
+    // Unset when frame generation is off; zero when output timing is unavailable.
+    TOptional<float> GetPresentedFPS();
+    bool IsFsrActive();
     FString TraceStatus();
     bool WritesHudCoverage();
     const TCHAR* Name(int32 Backend);

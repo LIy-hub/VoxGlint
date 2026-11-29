@@ -1,4 +1,6 @@
 """Stack the built-in Epic cloud preset at three altitudes in one volume material."""
+from pathlib import Path
+
 import unreal
 
 from create_terrain_materials import assets, custom_inputs, library, link, tools
@@ -7,6 +9,10 @@ from create_terrain_materials import assets, custom_inputs, library, link, tools
 ENGINE = "/Engine/EngineSky/VolumetricClouds/m_SimpleVolumetricCloud"
 MASTER = "/Game/Bridge/M_EpicCloudLayers"
 INSTANCE = "/Game/Bridge/MI_EpicCloudLayers"
+STOCK_MASTER = "/Game/Bridge/M_McStockCloudVolume"
+STOCK_INSTANCE = "/Game/Bridge/MI_McStockCloudVolume"
+VOLUME_CLOUD_INCLUDE = "/MinecraftUEViewer/Private/McVolumeCloud.ush"
+CUMULUS_SHADER = Path(__file__).resolve().parents[1] / "Shaders" / "Private" / "McCloudStudy.ush"
 
 # The preset receives its own 0..1 height in each band. The other channels identify
 # the band, scale its optical density and leave clear air between neighbouring bands.
@@ -40,15 +46,137 @@ return float3(xy * 100000.0, Position.z + (Band.x * 4.4 - H * 6.4) * 100000.0);
 """
 
 
+def preset_copy(source, target):
+    if assets.does_asset_exist(target):
+        return assets.load_asset(target)
+    folder, name = target.rsplit("/", 1)
+    return tools.duplicate_asset(name, folder, unreal.load_asset(source))
+
+
+def cloud_input(material, expression, pin):
+    pins = library.get_material_expression_input_names(expression)
+    inputs = library.get_inputs_for_material_expression(material, expression)
+    for name, node in zip(pins, inputs):
+        if str(name) == pin and node:
+            return node, library.get_input_node_output_name_for_material_expression(expression, node)
+    return None
+
+
+def bind_storm_animation_clock(material):
+    nodes = library.get_material_expressions(material)
+    # The other stock Time node only feeds a disconnected layout branch.
+    storm_time = next((node for node in nodes if isinstance(node, unreal.MaterialExpressionTime)
+                       and node.get_name() == "MaterialExpressionTime_2"), None)
+    if storm_time is None:
+        raise RuntimeError(f"Missing stock storm Time expression in {material.get_name()}")
+    consumers = [(node, str(pin)) for node in nodes for pin, source in zip(
+        library.get_material_expression_input_names(node), library.get_inputs_for_material_expression(material, node))
+        if source == storm_time]
+    if not consumers:
+        return False
+
+    clock = next((node for node in nodes if isinstance(node, unreal.MaterialExpressionScalarParameter)
+                  and str(node.get_editor_property("parameter_name")) == "EnvClock"), None)
+    if clock is None:
+        clock = library.create_material_expression(material, unreal.MaterialExpressionScalarParameter, -1350, -2048)
+        clock.set_editor_property("parameter_name", "EnvClock")
+
+    replacement = clock
+    if storm_time.get_editor_property("override_period"):
+        period = storm_time.get_editor_property("period")
+        replacement = library.create_material_expression(material, unreal.MaterialExpressionCustom, -1090, -2048)
+        replacement.set_editor_properties({
+            "description": "Bridge storm animation clock",
+            "inputs": custom_inputs("Clock"),
+            "output_type": unreal.CustomMaterialOutputType.CMOT_FLOAT1,
+            "code": f"return fmod(Clock, float({period:.9g}));" if period else "return 0.0;",
+        })
+        link(clock, replacement, "Clock")
+    for node, pin in consumers:
+        link(replacement, node, "" if pin == "None" else pin)
+    return True
+
+
+def save_storm_animation_clock(material):
+    if bind_storm_animation_clock(material):
+        library.recompile_material(material)
+        if not assets.save_loaded_asset(material, False):
+            raise RuntimeError(f"Could not save the storm animation clock in {material.get_name()}")
+
+
+def update_storm_animation_clock_masters():
+    for path in (MASTER, STOCK_MASTER):
+        material = assets.load_asset(path)
+        if material is None:
+            raise RuntimeError(f"Missing cloud material {path}")
+        save_storm_animation_clock(material)
+
+
+def build_epic_erosion_lod(material, nodes, tagged, expression):
+    texture = next(n for n in nodes if isinstance(n, unreal.MaterialExpressionTextureObjectParameter)
+                   and str(n.get_editor_property("parameter_name")) == "Noise_Texture3D")
+    bias = next(n for n in nodes if isinstance(n, unreal.MaterialExpressionVectorParameter)
+                and str(n.get_editor_property("parameter_name")) == "Noise_Bias")
+    channel_outputs = {"RGB": "return", "R": "SampleR", "G": "SampleG", "B": "SampleB"}
+    extra_outputs = []
+    for name in ("SampleR", "SampleG", "SampleB"):
+        output = unreal.CustomOutput()
+        output.set_editor_properties(dict(output_name=name, output_type=unreal.CustomMaterialOutputType.CMOT_FLOAT1))
+        extra_outputs.append(output)
+
+    for bias_pin, neutral in (("Noise2", "Bias.xxx"), ("Noise3", "float3(0.5, 0.5, Bias)")):
+        title = f"Distance-filtered Epic {bias_pin}"
+        old_sample = None
+        if title in tagged:
+            uvw = cloud_input(material, tagged[title], "UVW")
+        else:
+            # Find the authored high-frequency branches by the named bias pins. Noise1 stays on the stock path.
+            for node in nodes:
+                if not isinstance(node, unreal.MaterialExpressionSubtract):
+                    continue
+                source = cloud_input(material, node, "B")
+                if source and isinstance(source[0], unreal.MaterialExpressionReroute):
+                    if cloud_input(material, source[0], "None") == (bias, bias_pin):
+                        old_sample, _ = cloud_input(material, node, "A")
+                        break
+            if not isinstance(old_sample, unreal.MaterialExpressionTextureSample):
+                raise RuntimeError(f"Could not find Epic volume sample for {bias_pin}")
+            uvw = cloud_input(material, old_sample, "UVs")
+        if not uvw:
+            raise RuntimeError(f"Could not find Epic volume coordinates for {bias_pin}")
+        filtered = expression(title, f"""
+float3 sampleValue = McCloudErosionSample(Noise, NoiseSampler, UVW, {neutral}, McCloudViewDistanceKm(Parameters));
+SampleR = sampleValue.r;
+SampleG = sampleValue.g;
+SampleB = sampleValue.b;
+return sampleValue;
+""", 3, -660, 540 if bias_pin == "Noise2" else 780, UVW=uvw, Bias=(bias, bias_pin), Noise=texture)
+        filtered.set_editor_properties(dict(include_file_paths=[VOLUME_CLOUD_INCLUDE], additional_outputs=extra_outputs))
+        if old_sample:
+            for dst in nodes:
+                pins = library.get_material_expression_input_names(dst)
+                inputs = library.get_inputs_for_material_expression(material, dst)
+                for pin, src in zip(pins, inputs):
+                    if src == old_sample:
+                        channel = library.get_input_node_output_name_for_material_expression(dst, src)
+                        link(filtered, dst, str(pin), channel_outputs[str(channel)])
+
+
+def build_stock_cloud_volume():
+    master = preset_copy(ENGINE, STOCK_MASTER)
+    instance = preset_copy(ENGINE + "_Inst", STOCK_INSTANCE)
+    if not master or not instance:
+        raise RuntimeError("Could not duplicate the Epic single-layer fallback cloud")
+    save_storm_animation_clock(master)
+    if instance.get_editor_property("parent") != master:
+        library.set_material_instance_parent(instance, master)
+        library.update_material_instance(instance)
+    if not assets.save_loaded_asset(instance, False):
+        raise RuntimeError("Could not save the Epic single-layer fallback instance")
+
+
 def build_cloud():
     unreal.AssetRegistryHelpers.get_asset_registry().scan_paths_synchronous(["/Engine/EngineSky/VolumetricClouds", "/Game/Bridge"])
-
-    def preset_copy(source, target):
-        if assets.does_asset_exist(target):
-            return assets.load_asset(target)
-        folder, name = target.rsplit("/", 1)
-        return tools.duplicate_asset(name, folder, unreal.load_asset(source))
-
     master = preset_copy(ENGINE, MASTER)
     if not master:
         raise RuntimeError(f"Could not duplicate Epic cloud material {ENGINE}")
@@ -70,7 +198,7 @@ def build_cloud():
         return n
 
     def expression(title, code, channels, x, y, **inputs):
-        n = library.create_material_expression(master, unreal.MaterialExpressionCustom, x, y)
+        n = tagged.get(title) or library.create_material_expression(master, unreal.MaterialExpressionCustom, x, y)
         n.set_editor_property("description", title)
         n.set_editor_property("inputs", custom_inputs(*inputs))
         n.set_editor_property("output_type", getattr(unreal.CustomMaterialOutputType, f"CMOT_FLOAT{channels}"))
@@ -138,6 +266,64 @@ def build_cloud():
         occupancy = expression("Epic layer empty space", "return float4(Stock.x * Band.w, Stock.yzw);",
                                4, 1000, 360, Stock=(stock,output), Band=band)
         link(occupancy, out, "ConservativeDensity")
+    # The native component changes its height only inside the weather transition. Convert
+    # that normalized height to each cloud domain before interpolating optical coefficients.
+    current = list(library.get_material_expressions(master))
+    tagged.update({str(n.get_editor_property("description")): n for n in current
+                   if isinstance(n, unreal.MaterialExpressionCustom)})
+    build_epic_erosion_lod(master, current, tagged, expression)
+
+    def parameter(name, value, y):
+        return next((n for n in current if isinstance(n, unreal.MaterialExpressionScalarParameter)
+                     and str(n.get_editor_property("parameter_name")) == name), None) or scalar(name, value, y)
+
+    cloud_attr = next(n for n in current if isinstance(n, unreal.MaterialExpressionCloudSampleAttribute))
+    world_attr = next(n for n in current if isinstance(n, unreal.MaterialExpressionWorldPosition))
+    fraction = parameter("WeatherHeightFraction", 1.0, 1650)
+    mix = parameter("WeatherVolumeMix", 1.0, 1810)
+    absolute_height = expression("Weather height in reference shell", "return H * Fraction;",
+                                 1, -3450, -180, H=(cloud_attr, "NormAltitudeInLayer"), Fraction=fraction)
+    for title in ("Epic cloud altitude bands", "Epic layer sample position"):
+        link(absolute_height, tagged[title], "H")
+
+    path = "/Game/CloudStudy/T_CloudValueLattice"
+    lattice_asset = assets.load_asset(path)
+    if not lattice_asset:
+        raise RuntimeError(f"Missing fair-weather transition lattice {path}")
+    transition_lattice = next((n for n in current if isinstance(n, unreal.MaterialExpressionTextureObject)
+                               and n.get_editor_property("texture") == lattice_asset), None)
+    if transition_lattice is None:
+        transition_lattice = library.create_material_expression(master, unreal.MaterialExpressionTextureObject, -3700, 1950)
+        transition_lattice.set_editor_properties(dict(texture=lattice_asset,
+            sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_GRAYSCALE))
+    fair_sample = expression("Fair cumulus at weather transition", r"""
+[branch] if (Mix >= 1.0 || ResolvedView.RealTimeReflectionCapture != 0.0 ||
+             ResolvedView.RenderingReflectionCaptureMask != 0.0)
+    return float2(0.0, 1.0);
+float Height = PhysicalHeight * (6.4 / 1.5);
+[branch] if (Height <= 0.0 || Height >= 1.0)
+    return float2(0.0, 1.0);
+const float3 ShapeOffset = float3(38.59, 18.91, 23.79);
+const float3 WeatherOffset = float3(60.76, 9.54, 0.0);
+""" + CUMULUS_SHADER.read_text(encoding="utf-8"), 2, -200, 800, Position=(world_attr, "XYZ"),
+                             PhysicalHeight=absolute_height, Mix=mix, Lattice=transition_lattice)
+    fair_sample.set_editor_property("include_file_paths", [VOLUME_CLOUD_INCLUDE])
+    blend_extinction = expression("Blend fair and weather extinction", r"""
+float weight = (ResolvedView.RealTimeReflectionCapture != 0.0 ||
+                ResolvedView.RenderingReflectionCaptureMask != 0.0) ? 1.0 : Mix;
+return lerp(Fair.x.xxx, Weather, weight);
+""", 3, 1220, 160, Fair=fair_sample, Weather=tagged["Epic layer optical density"], Mix=mix)
+    # On rebuild the lighting graph may already depend on the active extinction expression.
+    if not library.connect_material_property(blend_extinction, "", unreal.MaterialProperty.MP_SUBSURFACE_COLOR):
+        raise RuntimeError("Could not connect weather transition extinction")
+    advanced = next(n for n in current if isinstance(n, unreal.MaterialExpressionVolumetricAdvancedMaterialOutput))
+    occupancy = expression("Weather transition occupancy", r"""
+float fair = Mix < 1.0 && PhysicalHeight > 0.0 && PhysicalHeight < (1.5 / 6.4) ? 1.0 : 0.0;
+return float4(max(fair, Weather.x), Weather.yzw);
+""", 4, 1200, 420, Weather=tagged["Epic layer empty space"], Mix=mix, PhysicalHeight=absolute_height)
+    link(occupancy, advanced, "ConservativeDensity")
+
+    bind_storm_animation_clock(master)
     library.recompile_material(master)
     if not assets.save_loaded_asset(master, False):
         raise RuntimeError("Could not save the stacked Epic cloud material")
@@ -147,8 +333,9 @@ def build_cloud():
     instance = preset_copy(ENGINE + "_Inst", INSTANCE)
     if not instance:
         raise RuntimeError("Could not duplicate the Epic cloud preset")
-    library.set_material_instance_parent(instance, master)
-    library.update_material_instance(instance)
-    if not assets.save_loaded_asset(instance, False):
-        raise RuntimeError("Could not save the stacked Epic cloud preset")
+    if instance.get_editor_property("parent") != master:
+        library.set_material_instance_parent(instance, master)
+        library.update_material_instance(instance)
+        if not assets.save_loaded_asset(instance, False):
+            raise RuntimeError("Could not save the stacked Epic cloud preset")
     unreal.log("MCUE_EPIC_CLOUD_LAYERS_SAVED")

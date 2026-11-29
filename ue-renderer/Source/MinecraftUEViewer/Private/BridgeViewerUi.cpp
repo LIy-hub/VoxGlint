@@ -35,6 +35,7 @@ bool ABridgeViewer::ApplyWindow(BridgeWire::FReader Reader, int32 Size)
             Viewport->ApplyInitialMinecraftWindow(Position, Dimensions);
         }
     }
+    UpdateReportedViewport();
     bInputDirty = true;
     UE_LOG(LogTemp, Display, TEXT("Minecraft window: client origin=%d,%d size=%dx%d singleWindow=%d."),
         Position.X, Position.Y, Dimensions.X, Dimensions.Y, int32(bSingleWindow));
@@ -59,10 +60,41 @@ bool ABridgeViewer::ApplyWindowMode(BridgeWire::FReader Reader, int32 Size)
     return true;
 }
 
+bool ABridgeViewer::MatchesViewportGeneration(uint32 Generation) const
+{
+    if (!bSingleWindow)
+    {
+        return true;
+    }
+    if (!PresentingWindow)
+    {
+        // The first CPU HUD frame makes the viewer visible so Minecraft can hand it the window.
+        return Generation == 0;
+    }
+    const UBridgeViewportClient* Viewport = InputViewport.Get();
+    if (Generation == 0 || Generation != ViewportGeneration || !Viewport)
+    {
+        return false;
+    }
+    const FIntPoint ReportedSize(ReportedViewport >> 16, ReportedViewport & 0xffff);
+    return ReportedViewport != 0 && ReportedSize == Viewport->GetBridgeViewportSize();
+}
+
+bool ABridgeViewer::MatchesHudViewport(uint32 Generation, FIntPoint Dimensions) const
+{
+    return MatchesViewportGeneration(Generation) && (!bSingleWindow || !PresentingWindow ||
+        Dimensions == FIntPoint(ReportedViewport >> 16, ReportedViewport & 0xffff));
+}
+
+const UTexture2D* ABridgeViewer::GetUiTexture() const
+{
+    return UiTexture && MatchesViewportGeneration(UiTextureGeneration) ? UiTexture.Get() : nullptr;
+}
+
 bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
 {
     using namespace BridgeWire;
-    if (!bWindowReceived || Size != 26)
+    if (!bWindowReceived || Size != UiNoticeBytes)
     {
         return false;
     }
@@ -71,10 +103,23 @@ bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
     const int32 Slot = Reader.Byte();
     const uint8 Flags = Reader.Byte();
     const uint32 ReadbackMicros = Reader.U32();
+    const uint32 Generation = Reader.U32();
     if (!MemoryId.IsValid() || !IsUiSize(Dimensions.X, Dimensions.Y) || Slot >= UiSlots || Flags > 1 ||
         Slot == PendingUiSlot || (ReleasedUiSlots & (1 << Slot)))
     {
         return false;
+    }
+    if (UiMemory && UiMemoryId != MemoryId)
+    {
+        return false;
+    }
+    if (!MatchesHudViewport(Generation, Dimensions))
+    {
+        UE_CLOG(bTrace, LogTemp, Display, TEXT("Minecraft CPU HUD skipped generation=%u expected=%u size=%dx%d."),
+            Generation, ViewportGeneration, Dimensions.X, Dimensions.Y);
+        ReleasedUiSlots |= 1 << Slot;
+        bInputDirty = true;
+        return true;
     }
     if (!UiMemory)
     {
@@ -94,6 +139,7 @@ bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
     }
     PendingUiSlot = Slot;
     PendingUiSize = Dimensions;
+    PendingUiGeneration = Generation;
     bPendingUiOpaque = Flags == 1;
     UiReadbackMs = ReadbackMicros / 1000.0;
     return true;
@@ -104,6 +150,13 @@ void ABridgeViewer::UploadUi()
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftHudUpload);
     if (PendingUiSlot == INDEX_NONE || !UiMemory)
     {
+        return;
+    }
+    if (!MatchesHudViewport(PendingUiGeneration, PendingUiSize))
+    {
+        ReleasedUiSlots |= 1 << PendingUiSlot;
+        PendingUiSlot = INDEX_NONE;
+        bInputDirty = true;
         return;
     }
     const double StartedAt = FPlatformTime::Seconds();
@@ -194,6 +247,10 @@ void ABridgeViewer::UploadUi()
             [Upload](uint8*, const FUpdateTextureRegion2D*) {});
     }
     bUiOpaque = bPendingUiOpaque;
+    UE_CLOG(bTrace && (UiTextureGeneration != PendingUiGeneration || UiFrames == 0), LogTemp, Display,
+        TEXT("Minecraft CPU HUD uploaded generation=%u size=%dx%d opaque=%d."),
+        PendingUiGeneration, Width, HeightPx, int32(bPendingUiOpaque));
+    UiTextureGeneration = PendingUiGeneration;
     UiUploadMs = (FPlatformTime::Seconds() - StartedAt) * 1000;
     ++UiFrames;
 }

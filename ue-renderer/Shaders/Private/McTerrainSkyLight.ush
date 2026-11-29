@@ -1,0 +1,45 @@
+#pragma once
+
+float McTerrainSkyVisibility(float SkyLight)
+{
+    return smoothstep(0.0, 1.0, SkyLight);
+}
+
+float McTerrainBlockLight(float PackedLight, out float Flags)
+{
+    const float Slot = PackedLight * (65535.0 / 4096.0);
+    Flags = floor(Slot + 0.005);
+    return saturate((Slot - Flags) * (32.0 / 15.0));
+}
+
+float McTerrainSkyOcclusion(float TextureAO, float SkyLight, float BlockLight)
+{
+    // One vanilla light level restores material AO. Interpolated light
+    // between a lit and an unlit vertex blends the Lumen response continuously.
+    const float LightVisibility = smoothstep(0.0, 1.0 / 15.0, max(SkyLight, BlockLight));
+    const float AmbientOcclusion = TextureAO * LightVisibility;
+
+    // Share the existing 8-bit AO channel with the directional light function.
+    // Its two low bits carry only sky visibility. Lumen reads the nearest AO
+    // value with those bits, with at most 3/255 error.
+    const float SkyCode = round(saturate(SkyLight * 5.0) * 3.0);
+    const float AOCode = clamp(round((AmbientOcclusion * 255.0 - SkyCode) * 0.25), 0.0, 63.0);
+    return (AOCode * 4.0 + SkyCode) / 255.0;
+}
+
+float McDirectionalTerrainVisibility(FMaterialPixelParameters Parameters)
+{
+    // FLightFunctionPS defines HAIR_STRANDS_SUPPORTED and binds the scene
+    // textures. Off-screen light-function permutations have no receiver GBuffer.
+#if PIXELSHADER && defined(HAIR_STRANDS_SUPPORTED) && !FORWARD_SHADING && !SUBSTRATE_ENABLED && !ALLOW_STATIC_LIGHTING
+    const float2 UV = ScreenPositionToBufferUV(Parameters.ScreenPosition);
+    const FGBufferData GBuffer = GetGBufferData(UV, false);
+    if (GBuffer.ShadingModelID != SHADINGMODELID_UNLIT &&
+        GBuffer.ShadingModelID != SHADINGMODELID_SINGLELAYERWATER)
+    {
+        const uint SkyCode = uint(round(GBuffer.GBufferAO * 255.0)) & 3u;
+        return smoothstep(0.0, 3.0, float(SkyCode));
+    }
+#endif
+    return 1.0;
+}

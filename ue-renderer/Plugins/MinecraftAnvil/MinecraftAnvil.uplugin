@@ -1,0 +1,13 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0",
+  "FriendlyName": "Minecraft Anvil",
+  "Description": "Offline Minecraft Java chunk extraction and local tile caching",
+  "CanContainContent": false,
+  "EnabledByDefault": false,
+  "SupportedTargetPlatforms": ["Win64"],
+  "Modules": [
+    { "Name": "MinecraftAnvil", "Type": "Runtime", "LoadingPhase": "PostDefault", "PlatformAllowList": ["Win64"] }
+  ]
+}

@@ -1,0 +1,107 @@
+#ifndef MC_SOLAR_DISK_USH
+#define MC_SOLAR_DISK_USH
+
+#if MATERIAL_SKY_ATMOSPHERE && PROJECT_SUPPORT_SKY_ATMOSPHERE
+float3 McSkyToBackgroundTransmittance(float3 eyeKm, float3 ray, float radiusKm, float topKm)
+{
+    if (dot(eyeKm, eyeKm) >= topKm * topKm)
+    {
+        float2 hit = RayIntersectSphere(eyeKm, ray, float4(0.0, 0.0, 0.0, topKm));
+        if (hit.x < 0.0 || hit.y <= hit.x + 0.001)
+            return 1.0;
+        eyeKm += ray * (hit.x + 0.001);
+    }
+    return GetAtmosphereTransmittance(eyeKm, ray, radiusKm, topKm,
+        View.TransmittanceLutTexture, View.TransmittanceLutTextureSampler);
+}
+
+float3 McSpaceSolarTransmission(float3 transmission)
+{
+    // Keep the LUT's extinction. Map the deepest red grazing path toward amber before filmic mapping.
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    float3 balanced = float3(transmission.r, max(transmission.g, 0.76 * transmission.r), transmission.b);
+    return balanced * (dot(transmission, luma) / max(dot(balanced, luma), 0.000001));
+}
+
+#if PIXELSHADER
+float McSolarDetailWeight()
+{
+    return 1.0 - smoothstep(0.065, 0.105, ResolvedView.TanAndInvTanHalfFOV.y);
+}
+
+float3 McSolarPhotosphere(FMaterialPixelParameters Parameters, Texture2D photo, SamplerState photoSampler,
+    Texture2D grain, SamplerState grainSampler, float diameter, float space, float clock)
+{
+    if (ResolvedView.RenderingReflectionCaptureMask != 0.0)
+        return 0.0;
+
+    // Match the sealed disk response in ordinary ground views and sky captures.
+    // Only resolve surface detail once the disk covers enough of the perspective view.
+    float zoom = McSolarDetailWeight();
+    float cosRadius = cos(radians(diameter * 0.5));
+    [branch] if (ResolvedView.RealTimeReflectionCapture != 0.0 || (space <= 0.0 && zoom <= 0.0))
+        return MaterialExpressionSkyAtmosphereLightDiskLuminance(Parameters, 0, cosRadius);
+
+    float3 sun = ResolvedView.AtmosphereLightDirection[0].xyz;
+    float3 ray = -Parameters.CameraVector;
+    float sunCos = dot(sun, ray);
+    [branch] if (sunCos <= cosRadius)
+        return 0.0;
+
+    float3 eyeKm = (ResolvedView.SkyCameraTranslatedWorldOrigin -
+                    ResolvedView.SkyPlanetTranslatedWorldCenterAndViewHeight.xyz) * CM_TO_SKY_UNIT;
+    float3 transmission = McSkyToBackgroundTransmittance(eyeKm, ray,
+        ResolvedView.SkyAtmosphereBottomRadiusKm, ResolvedView.SkyAtmosphereTopRadiusKm);
+    [branch] if (!any(transmission > 0.0))
+        return 0.0;
+    transmission = lerp(transmission, McSpaceSolarTransmission(transmission), space);
+
+    float3 discLuminance = ResolvedView.AtmosphereLightDiscLuminance[0].rgb;
+    float softEdge = saturate(2.0 * (sunCos - cosRadius) / max(1.0 - cosRadius, 1e-7));
+    // A fixed east reference is continuous through the Minecraft sun's zenith and nadir.
+    float sinRadius = sin(radians(diameter * 0.5));
+    float3 axis = abs(sun.x) < 0.99 ? float3(1, 0, 0) : float3(0, 1, 0);
+    float3 east = normalize(axis - sun * dot(axis, sun));
+    float3 south = cross(east, sun);
+    float2 disk = float2(dot(ray, east), dot(ray, south)) / sinRadius;
+    float r2 = dot(disk, disk);
+    [branch] if (r2 >= 1.0)
+        return 0.0;
+
+    // The perspective footprint stays defined even in quads that straddle the disk edge.
+    float2 stepSize = 2.0 * ResolvedView.TanAndInvTanHalfFOV.xy * ResolvedView.ViewSizeAndInvSize.zw;
+    stepSize *= max(0.0, dot(ray, ResolvedView.ViewForward)) / sinRadius;
+    float3 ddxRay = ResolvedView.ViewRight - ray * dot(ray, ResolvedView.ViewRight);
+    float3 ddyRay = ray * dot(ray, ResolvedView.ViewUp) - ResolvedView.ViewUp;
+    float2 dx = float2(dot(ddxRay, east), dot(ddxRay, south)) * stepSize.x;
+    float2 dy = float2(dot(ddyRay, east), dot(ddyRay, south)) * stepSize.y;
+    float edge = saturate((1.0 - sqrt(r2)) / max(0.5 * (length(dx) + length(dy)), 0.00001));
+    float limb = lerp(0.32, 1.0, pow(saturate(1.0 - r2), 0.48));
+
+    const float photoRadius = 1920.0 / 4096.0;
+    float measured = Texture2DSampleGrad(photo, photoSampler, 0.5 + photoRadius * disk,
+        photoRadius * dx, photoRadius * dy).r;
+    float surface = pow(max(measured / 0.855, 0.012), 1.18);
+    const float grainTiles = 4.0;
+    float2 cells = disk * grainTiles;
+    float cellA = Texture2DSampleGrad(grain, grainSampler, cells + clock * float2(0.0021, 0.0013),
+        grainTiles * dx, grainTiles * dy).r;
+    float cellB = Texture2DSampleGrad(grain, grainSampler, cells + float2(0.38, 0.61) -
+        clock * float2(0.0014, -0.0018), grainTiles * dx, grainTiles * dy).r;
+    float granulation = 0.82 + 0.36 * lerp(cellA, cellB, 0.5 + 0.42 * sin(clock * 0.21));
+
+    // Compress the resolved disk before Bloom. Apply the atmosphere afterwards so dusk keeps its extinction.
+    float peak = max(max(discLuminance.r, discLuminance.g), discLuminance.b);
+    // Allow more headroom against bright low-sun inscatter in a ground telescope view.
+    float lowSun = (1.0 - smoothstep(0.03, 0.24, sun.z)) * (1.0 - space);
+    float detailPeak = 1.34 + 20.0 * lowSun;
+    float detailScale = min(1.0, detailPeak * ResolvedView.OneOverPreExposure / max(peak, 0.001));
+    float measuredProfile = edge * limb * surface * granulation;
+    float wideProfile = lerp(softEdge, measuredProfile, smoothstep(0.0, 0.2, space));
+    float diskProfile = lerp(wideProfile, detailScale * measuredProfile, zoom);
+    return discLuminance * transmission * diskProfile;
+}
+#endif
+#endif
+
+#endif

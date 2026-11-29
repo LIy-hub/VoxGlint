@@ -126,6 +126,12 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         return new UnrealSettingsScreen(parent, minecraft, zh);
     }
 
+    static UnrealSettingsScreen createFarTerrain(Screen parent) {
+        UnrealSettingsScreen screen = create(parent);
+        screen.activeCategory = Category.DISTANT_TERRAIN;
+        return screen;
+    }
+
     public static Button entry(Screen parent, Runnable applyVideoChanges) {
         Minecraft minecraft = Minecraft.getInstance();
         boolean zh = minecraft.getLanguageManager().getSelected().equals("zh_cn");
@@ -348,9 +354,12 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         } else if ("1".equals(effective.get("HWRT"))) {
             pathBadge = chinese ? "● 硬件光追" : "● Hardware RT";
             badgeCol = 0xFF5CD68D;
-        } else {
-            pathBadge = chinese ? "● 软件兼容" : "● Software";
+        } else if ("1".equals(effective.get("SoftwareLumen"))) {
+            pathBadge = chinese ? "● 软件 Lumen" : "● Software Lumen";
             badgeCol = 0xFF5CC8E6;
+        } else {
+            pathBadge = chinese ? "● 光栅化" : "● Raster";
+            badgeCol = 0xFFE8B44C;
         }
         g.text(font, pathBadge, 10, 19, badgeCol);
 
@@ -395,14 +404,25 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         if (stats != null && stats.frameMs() > 0.01f) {
             parts.add(Math.round(1000.0f / stats.frameMs()) + " FPS");
         }
-        String scaleRaw = effective.get("r.ScreenPercentage");
-        if (scaleRaw != null && !"0".equals(scaleRaw)) {
-            try {
-                int pct = (int) Math.round(Double.parseDouble(scaleRaw));
-                int w = Math.max(1, Math.round(minecraft.getWindow().getWidth() * pct / 100.0f));
-                int h = Math.max(1, Math.round(minecraft.getWindow().getHeight() * pct / 100.0f));
-                parts.add(w + "×" + h);
-            } catch (NumberFormatException ignored) {}
+        String inRaw = effective.get("RenderInput");
+        String outRaw = effective.get("RenderOutput");
+        if (inRaw != null && !inRaw.equals("0x0")) {
+            String inFmt = inRaw.replace('x', '×');
+            if (outRaw != null && !outRaw.equals("0x0") && !outRaw.equals(inRaw)) {
+                parts.add(inFmt + " → " + outRaw.replace('x', '×'));
+            } else {
+                parts.add(inFmt);
+            }
+        } else {
+            String scaleRaw = effective.get("r.ScreenPercentage");
+            if (scaleRaw != null && !"0".equals(scaleRaw)) {
+                try {
+                    int pct = (int) Math.round(Double.parseDouble(scaleRaw));
+                    int w = Math.max(1, Math.round(minecraft.getWindow().getWidth() * pct / 100.0f));
+                    int h = Math.max(1, Math.round(minecraft.getWindow().getHeight() * pct / 100.0f));
+                    parts.add(w + "×" + h);
+                } catch (NumberFormatException ignored) {}
+            }
         }
         return String.join(" · ", parts);
     }
@@ -412,7 +432,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         g.fill(navW - 1, HEADER_H, navW, height - FOOTER_H, COL_BORDER);
 
         Category[] cats = Category.values();
-        int itemH = 26;
+        int itemH = categoryRowHeight();
         int y = HEADER_H + 8;
         boolean searching = !searchQuery.isEmpty();
         for (Category cat : cats) {
@@ -437,6 +457,10 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             }
             y += itemH + 3;
         }
+    }
+
+    private int categoryRowHeight() {
+        return Math.clamp((height - HEADER_H - FOOTER_H - 8) / Category.values().length - 3, 15, 26);
     }
 
     private boolean hasModifiedInCategory(Category cat) {
@@ -471,8 +495,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             }
 
             OptionEntry entry = row.entry;
-            String disabled = entry.disabledReason.get();
-            boolean active = disabled == null;
+            boolean active = entry.disabledReason() == null;
             boolean hovered = inRect(mouseX, mouseY, listX, ry, listW - 6, row.height)
                     && mouseY >= listY && mouseY <= listY + listH;
             boolean modified = Boolean.TRUE.equals(entry.modifiedCheck.get());
@@ -600,7 +623,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         y += 10;
 
         // Disabled reason
-        String disabled = entry.disabledReason.get();
+        String disabled = entry.disabledReason();
         if (disabled != null) {
             g.fill(tx, y, tx + tw, y + 1, 0x66E67E50);
             y += 6;
@@ -740,7 +763,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         // Left category navigation
         if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && mx >= 0 && mx < navW && my >= HEADER_H && my < height - FOOTER_H) {
             int y = HEADER_H + 8;
-            int itemH = 26;
+            int itemH = categoryRowHeight();
             for (Category cat : Category.values()) {
                 if (my >= y && my <= y + itemH) {
                     activeCategory = cat;
@@ -785,7 +808,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         if (hit != null && !hit.isHeader) {
             OptionEntry entry = hit.entry;
             focusedEntry = entry;
-            if (entry.disabledReason.get() != null) {
+            if (entry.disabledReason() != null) {
                 return true;
             }
             if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
@@ -881,7 +904,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         if (searchBox != null && searchBox.isFocused()) {
             return searchBox.keyPressed(event);
         }
-        if (focusedEntry != null && focusedEntry.disabledReason.get() == null) {
+        if (focusedEntry != null && focusedEntry.disabledReason() == null) {
             if (event.key() == GLFW.GLFW_KEY_HOME && focusedEntry.resetter != null) {
                 focusedEntry.resetter.run();
                 rebuildRows();
@@ -970,15 +993,29 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     private void resetCurrentCategory() {
         try {
             var settings = VoxGlintOptionCatalog.settingsForCategory(allOptions, activeCategory);
-            if (!settings.isEmpty()) {
-                graphics.clearSettings(settings);
-            }
-            if (activeCategory == Category.MATERIALS) {
-                saveBridge(new BridgeSettings(bridgeSettings.hudMaxFps(), bridgeSettings.debugPanel(),
-                        BridgeSettings.Toggle.STARTUP, TerrainReliefSettings.DEFAULT, true));
+            BridgeQuality nextQuality = null;
+            BridgeSettings nextBridge = bridgeSettings;
+            if (activeCategory == Category.GENERAL) {
+                nextQuality = BridgeQuality.Startup;
+                nextBridge = bridgeSettings.withDisableRayTracing(false);
+            } else if (activeCategory == Category.DISTANT_TERRAIN) {
+                FarTerrainSettings.DEFAULT.save();
+            } else if (activeCategory == Category.MATERIALS) {
+                nextBridge = new BridgeSettings(bridgeSettings.hudMaxFps(), bridgeSettings.debugPanel(),
+                        BridgeSettings.Toggle.STARTUP, TerrainReliefSettings.DEFAULT, true, false,
+                        bridgeSettings.disableRayTracing(), BridgeSettings.DEFAULT_TERRAIN_FILTERING,
+                        BridgeSettings.DEFAULT_TERRAIN_ANISOTROPY);
             } else if (activeCategory == Category.PHOTO_ADVANCED) {
-                saveBridge(new BridgeSettings(0, BridgeSettings.Toggle.STARTUP,
-                        bridgeSettings.gradientNormals(), bridgeSettings.relief(), bridgeSettings.connectedGlass()));
+                nextBridge = new BridgeSettings(0, BridgeSettings.Toggle.STARTUP,
+                        bridgeSettings.gradientNormals(), bridgeSettings.relief(),
+                        bridgeSettings.connectedGlass(), bridgeSettings.cullInnerLeaves(),
+                        bridgeSettings.disableRayTracing(), bridgeSettings.terrainFiltering(),
+                        bridgeSettings.terrainAnisotropy());
+            }
+            VoxGlintProfiles.reset(nextQuality, graphics, settings, bridgeSettings, nextBridge);
+            bridgeSettings = nextBridge;
+            if (nextQuality != null) {
+                quality = nextQuality;
             }
             notifyInfo("已重置本页设置", "Reset settings on this page");
             rebuildRows();
@@ -989,11 +1026,10 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
 
     private void resetAllSettings() {
         try {
-            BridgeQuality.High.save();
-            quality = BridgeQuality.High;
-            graphics.resetAllUserSettings();
-            saveBridge(new BridgeSettings(0, BridgeSettings.Toggle.STARTUP,
-                    BridgeSettings.Toggle.STARTUP, TerrainReliefSettings.DEFAULT, true));
+            VoxGlintProfiles.resetAll(graphics, bridgeSettings);
+            quality = BridgeQuality.Startup;
+            bridgeSettings = BridgeSettings.DEFAULT;
+            FarTerrainSettings.DEFAULT.save();
             notifyInfo("已恢复全部默认设置", "Restored all defaults");
             rebuildRows();
         } catch (IOException e) {
@@ -1025,13 +1061,10 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     @Override public void setExpertExpanded(boolean expanded) { this.expertExpanded = expanded; }
 
     @Override
-    public void saveQuality(BridgeQuality next, boolean clearOverrides) {
+    public void saveQuality(BridgeQuality next) {
         try {
-            next.save();
+            VoxGlintProfiles.applyPreset(next, graphics);
             quality = next;
-            if (clearOverrides) {
-                graphics.clearQualityOverrides();
-            }
             rebuildRows();
         } catch (IOException e) {
             notifyError("无法保存画质预设", "Could not save quality preset", e);
@@ -1054,6 +1087,15 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             bridgeSettings = next;
         } catch (IOException e) {
             notifyError("无法保存设置", "Could not save settings", e);
+        }
+    }
+
+    @Override
+    public void saveFarTerrain(FarTerrainSettings next) {
+        try {
+            next.save();
+        } catch (IOException e) {
+            notifyError("无法保存远景地形设置", "Could not save distant terrain settings", e);
         }
     }
 

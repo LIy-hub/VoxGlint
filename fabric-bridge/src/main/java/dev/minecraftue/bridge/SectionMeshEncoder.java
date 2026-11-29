@@ -7,6 +7,7 @@ import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.util.ARGB;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -142,11 +143,16 @@ final class SectionMeshEncoder {
             ByteBuffer target = targets[bucket];
             int targetQuad = target.position() / BridgeWire.SECTION_QUAD_BYTES;
             int face = faceIndex(vertices, first * stride + position, stride);
+            WaterCapture.Cell waterCell = bucket == BridgeWire.WATER ? findWaterCell(runs, first / 4) : null;
+            boolean waterTop = waterCell != null && (face == Direction.UP.get3DDataValue()
+                    || face == BridgeWire.GEOMETRIC_NORMAL
+                    || face == Direction.DOWN.get3DDataValue()
+                    && vertices.getFloat(first * stride + position + Float.BYTES) - (waterCell.pos().getY() & 15) > 0.003f);
             int faceOffset = target.position();
             target.put((byte) (face | faceFlags));
             int lava = capture.lavaOwner(layer,first/4);
             int[] lavaUV = lava >= 0 ? new int[4] : null;
-            Vec3[] geometry = lava >= 0 || bucket == BridgeWire.WATER || (bucket != BridgeWire.FOLIAGE && (faceFlags & BridgeWire.FACE_VEGETATION) == 0)
+            Vec3[] geometry = lava >= 0 || bucket == BridgeWire.WATER || (bucket != BridgeWire.FOLIAGE && !(bucket == BridgeWire.CUTOUT_NO_SHADOW && (faceFlags & BridgeWire.FACE_VEGETATION) != 0))
                     && face != BridgeWire.GEOMETRIC_NORMAL && face != Direction.DOWN.get3DDataValue() ? new Vec3[4] : null;
             int skyLight = 0;
             for (int vertex = first; vertex < first + 4; vertex++) {
@@ -159,8 +165,15 @@ final class SectionMeshEncoder {
                 if (lavaUV != null) lavaUV[vertex-first] = Math.round(Math.clamp(u,0,1)*65535) << 16 | Math.round(Math.clamp(v,0,1)*65535);
                 target.putFloat(x).putFloat(y).putFloat(z)
                         .putFloat(u).putFloat(v);
-                for (int channel = 0; channel < 4; channel++) {
-                    target.put(vertices.get(start + color + channel));
+                if (waterTop) {
+                    int original = ARGB.fromABGR(vertices.getInt(start + color));
+                    int tint = water.surfaceColor(waterCell.pos(), x, z, original);
+                    target.put((byte) ARGB.red(tint)).put((byte) ARGB.green(tint))
+                            .put((byte) ARGB.blue(tint)).put((byte) ARGB.alpha(tint));
+                } else {
+                    for (int channel = 0; channel < 4; channel++) {
+                        target.put(vertices.get(start + color + channel));
+                    }
                 }
                 // The lamp's own vanilla propagated light would otherwise make even its handle self-lit.
                 int block = sourceLevel > 0 ? sourceLevel : lava < 0 && (entry & SectionCapture.MATERIAL_LIGHT_BIT) == 0
@@ -170,8 +183,8 @@ final class SectionMeshEncoder {
                 target.put((byte) ((sky << 4) | block));
             }
             if (lavaUV != null) target.put(faceOffset,(byte)(face | (faceFlags & 0x40) | capture.addLavaFace(lava,geometry,lavaUV,face) << 3));
-            if (bucket == BridgeWire.WATER) {
-                water.writeFace(waterFaces, findWaterCell(runs, first / 4), geometry, skyLight);
+            if (waterCell != null) {
+                water.writeFace(waterFaces, waterCell, geometry, skyLight);
             } else if (geometry != null) {
                 for (var contact : water.contacts(base, geometry, face)) {
                     shores.add(new Shore(bucket, targetQuad, contact));

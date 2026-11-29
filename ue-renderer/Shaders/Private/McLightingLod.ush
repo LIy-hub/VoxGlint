@@ -1,0 +1,70 @@
+#pragma once
+
+#include "/MinecraftUEViewer/Private/McTerrainSkyLight.ush"
+
+float3 McLightingLodDelta(FMaterialPixelParameters Parameters, float3 EyeHigh, float3 EyeLow)
+{
+    const FDFVector3 World = WSToDF(GetWorldPosition(Parameters));
+    const float3 Delta = DFDemote(DFSubtract(World, MakeDFVector3(EyeHigh, EyeLow))) * 0.01;
+    return float3(-Delta.y, Delta.z, Delta.x);
+}
+
+float3 McLightingLodFill(FMaterialPixelParameters Parameters, Texture3D Cache, SamplerState CacheSampler,
+    float RawLight, float3 Albedo, float3 EyeHigh, float3 EyeLow, float4 Settings, float4 CacheMin, float4 CacheWrap,
+    float MaterialReceivesDirect)
+{
+    float Flags;
+    const float Block = McTerrainBlockLight(RawLight, Flags);
+    if (Settings.x <= 0.0 || Settings.w <= 0.0 || Block <= 0.0 || Flags >= 8.0 ||
+        ResolvedView.RenderingReflectionCaptureMask > 0.0)
+    {
+        return 0.0;
+    }
+
+    const float3 Delta = McLightingLodDelta(Parameters, EyeHigh, EyeLow);
+    const float3 Cell = (Delta - CacheMin.xyz) * 0.25;
+    const float3 Border = min(Cell, CacheWrap.w - Cell);
+    const float InCache = CacheMin.w * smoothstep(0.5, 2.5, min(Border.x, min(Border.y, Border.z)));
+    const float3 DefaultTint = float3(1.0, 0.66, 0.37);
+    float4 Sample = 0.0;
+    [branch] if (InCache > 0.0)
+    {
+        Sample = Texture3DSampleLevel(Cache, CacheSampler, (Cell + CacheWrap.xyz) / CacheWrap.w, 0) * InCache;
+    }
+
+    const float Peak = max(Sample.r, max(Sample.g, Sample.b));
+    const float Confidence = smoothstep(0.06, 0.38, Peak);
+    const float3 Tint = lerp(DefaultTint, Sample.rgb / max(Peak, 0.001), Confidence);
+    const float Level = Block * 15.0;
+    // A scalar multiplier alone cannot match the falloff around a level-15 point lamp. Fit the
+    // diffuse receiver over one to four blocks, and keep low vanilla light levels distinguishable.
+    const float Offset = max(0.75, 15.0 - Level);
+    const float InverseDistance = rsqrt(0.46 + Offset * Offset);
+    const float NearSource = max(InverseDistance * InverseDistance * InverseDistance - 0.0003,
+        0.012 * smoothstep(0.0, 10.0, Level));
+    const float Light = lerp(0.173 * Block * Block * Block, NearSource, Confidence);
+
+    // Coverage is spatially filtered over four blocks. A higher MC level is nearer the source
+    // and sees more of its direct contribution than the probe centre does.
+    const float Coverage = pow(saturate(Sample.a), lerp(1.15, 0.28, smoothstep(12.0, 14.0, Level)));
+    const float Distance = length(Delta);
+    const float Fade = smoothstep(Settings.y, Settings.z, Distance);
+    const float Weight = 1.0 - min(1.0 - Fade, Coverage * MaterialReceivesDirect);
+    const float Luminance = max(0.26, dot(Tint, float3(0.2126, 0.7152, 0.0722)));
+    return Albedo * Tint * (Settings.w * Settings.x * Weight * Light / Luminance);
+}
+
+float3 McLightingLodClamp(FMaterialPixelParameters Parameters, float3 Surface, float3 EyeHigh, float3 EyeLow,
+    float4 Peaks, float SmallFixture)
+{
+    const float Peak = max(Surface.r, max(Surface.g, Surface.b));
+    if (Peaks.z <= 0.0 || Peak <= 0.0 || ResolvedView.RenderingReflectionCaptureMask > 0.0)
+    {
+        return Surface;
+    }
+    const float Start = lerp(64.0, 32.0, SmallFixture);
+    const float End = lerp(96.0, 64.0, SmallFixture);
+    const float Limit = lerp(Peaks.y, Peaks.x, SmallFixture);
+    const float Amount = Peaks.z * smoothstep(Start, End, length(McLightingLodDelta(Parameters, EyeHigh, EyeLow)));
+    return Surface * lerp(1.0, min(1.0, Limit / Peak), Amount);
+}

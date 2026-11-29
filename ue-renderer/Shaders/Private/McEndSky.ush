@@ -1,0 +1,119 @@
+#ifndef MC_END_SKY_USH
+#define MC_END_SKY_USH
+
+#include "/MinecraftUEViewer/Private/McNightSkyCommon.ush"
+
+struct FMcEndSkyParams
+{
+    float3 GalacticCore;
+    float3 GalacticPole;
+};
+
+float3 McEndCelestialDirection(float3 Ray, FMcEndSkyParams Sky)
+{
+    return dot(Ray, Sky.GalacticCore) * McGalacticCenter
+         + dot(Ray, cross(Sky.GalacticPole, Sky.GalacticCore)) * McGalacticEast
+         + dot(Ray, Sky.GalacticPole) * McGalacticNorth;
+}
+
+bool McEndIsSkyCapture()
+{
+    return ResolvedView.RealTimeReflectionCapture != 0.0 || ResolvedView.RenderingReflectionCaptureMask != 0.0;
+}
+
+void McEndSkyFootprint(float3 Ray, out float3 Dx, out float3 Dy)
+{
+#if PIXELSHADER
+    McSkyRayFootprint(Ray, Dx, Dy);
+#else
+    // Ray hit shaders have no screen derivatives. Use the angular pixel footprint.
+    float stepAngle = max(0.0001, 2.0 * ResolvedView.TanAndInvTanHalfFOV.x * ResolvedView.ViewSizeAndInvSize.z);
+    float3 reference = abs(Ray.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+    Dx = normalize(cross(Ray, reference)) * stepAngle;
+    Dy = cross(Ray, Dx);
+#endif
+}
+
+float3 McEndBackgroundLensed(Texture2D Galaxy, SamplerState GalaxySampler, float3 Ray,
+                             float3 Dx, float3 Dy, bool Capture, FMcEndSkyParams Sky,
+                             float StarLensingWeight, float NebulaIllum)
+{
+    float3 celestial = McEndCelestialDirection(Ray, Sky);
+    float3 celestialDx = McEndCelestialDirection(Dx, Sky);
+    float3 celestialDy = McEndCelestialDirection(Dy, Sky);
+    float2 uv = McGalaxyUV(celestial);
+    float2 gradX = McGalaxyGradient(celestial, celestialDx);
+    float2 gradY = McGalaxyGradient(celestial, celestialDy);
+#if PIXELSHADER
+    float3 detail = Texture2DSampleGrad(Galaxy, GalaxySampler, uv, gradX, gradY).rgb;
+    float3 veil = Texture2DSampleGrad(Galaxy, GalaxySampler, uv, gradX * 8.0, gradY * 8.0).rgb;
+#else
+    float mip = max(0.0, log2(4096.0 * max(max(length(gradX), length(gradY)), 0.00001)));
+    float3 detail = Texture2DSampleLevel(Galaxy, GalaxySampler, uv, mip).rgb;
+    float3 veil = Texture2DSampleLevel(Galaxy, GalaxySampler, uv, mip + 3.0).rgb;
+#endif
+    float luma = dot(detail, McNightLuma);
+    float veilLuma = dot(veil, McNightLuma);
+    float latitude = dot(Ray, Sky.GalacticPole);
+    float lane = exp2(-42.0 * latitude * latitude);
+    float wideHalo = exp2(-14.0 * latitude * latitude);
+    float transmission = lerp(0.06, 1.0, smoothstep(0.24, 1.08, luma / max(veilLuma, 0.0015)));
+    float clouds = veilLuma / (1.0 + 5.5 * veilLuma);
+    float knots = max(0.0, luma - 0.80 * veilLuma);
+    float3 dustColor = lerp(float3(0.16, 0.22, 0.68), float3(0.22, 0.48, 1.00),
+                            smoothstep(-0.018, 0.016, veil.b - veil.r));
+    float3 sky = float3(0.0005, 0.0007, 0.0014);
+    sky += lane * (dustColor * (18.5 * clouds * transmission) +
+                   float3(0.40, 0.62, 1.00) * (5.2 * knots / (1.0 + 7.5 * knots)));
+    sky += wideHalo * float3(0.016, 0.032, 0.088) * (0.35 + 1.15 * clouds) * transmission;
+
+    float illum = max(0.0, NebulaIllum);
+    [branch] if (illum > 0.001)
+    {
+        // Shockwave-lit deep-space nebulae: royal End violet and electric sapphire filaments
+        // reusing existing galaxy samples while preserving silhouetted dark dust rifts.
+        float colorShift = smoothstep(-0.018, 0.018, veil.b - veil.r);
+        float3 nebulaViolet = lerp(float3(0.62, 0.09, 1.48), float3(0.10, 0.62, 1.65), colorShift);
+        float3 nebulaCyan = lerp(float3(0.12, 0.78, 1.74), float3(0.76, 0.16, 1.52), 1.0 - colorShift);
+        float broadCloud = saturate(clouds * 2.4 + knots * 4.2);
+        float3 litLane = lane * (nebulaViolet * (22.0 * clouds * transmission) +
+                                 nebulaCyan * (10.5 * knots / (1.0 + 5.0 * knots)));
+        float3 litVeil = (0.28 + 0.72 * wideHalo) * nebulaViolet * (0.18 + 1.35 * broadCloud) * transmission;
+        sky += (litLane + litVeil * 0.38) * illum * (Capture ? 0.50 : 1.0);
+    }
+
+    float starWeight = saturate(StarLensingWeight);
+    [branch] if (starWeight > 0.005)
+    {
+        float3 dim = 0.0, hero = 0.0;
+        float pixelAngle = max(length(celestialDx), length(celestialDy));
+        McAccumulateStars(Galaxy, GalaxySampler, celestial, pixelAngle, 108.0, 0.50,
+            0.042, 0.0036, 0.035, 0.46, 0.025, !Capture, true, 0.0, 0.0, 0.0, dim, hero);
+        if (!Capture)
+        {
+            McAccumulateStars(Galaxy, GalaxySampler, celestial, pixelAngle, 236.0, 0.62,
+                0.042, 0.0, 0.0, 0.0, 0.0, true, false, 0.0, 0.0, 0.0, dim, hero);
+        }
+        // Preserve crisp pinprick white and ice-blue stars across deep space while keeping Einstein rings clean.
+        float3 dimCol = lerp(float3(0.92, 0.94, 1.00) * dot(dim, McNightLuma), dim, 0.58);
+        float3 heroCol = lerp(float3(1.00, 0.96, 0.92) * dot(hero, McNightLuma), hero, 0.65);
+        sky += (dimCol * 8.5 + heroCol * (22.0 * starWeight)) * lerp(0.35, 1.0, starWeight);
+    }
+
+    return sky;
+}
+
+float3 McEndBackgroundLensed(Texture2D Galaxy, SamplerState GalaxySampler, float3 Ray,
+                             float3 Dx, float3 Dy, bool Capture, FMcEndSkyParams Sky,
+                             float StarLensingWeight)
+{
+    return McEndBackgroundLensed(Galaxy, GalaxySampler, Ray, Dx, Dy, Capture, Sky, StarLensingWeight, 0.0);
+}
+
+float3 McEndBackground(Texture2D Galaxy, SamplerState GalaxySampler, float3 Ray,
+                       float3 Dx, float3 Dy, bool Capture, FMcEndSkyParams Sky)
+{
+    return McEndBackgroundLensed(Galaxy, GalaxySampler, Ray, Dx, Dy, Capture, Sky, 1.0);
+}
+
+#endif

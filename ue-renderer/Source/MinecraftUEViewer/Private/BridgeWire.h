@@ -6,10 +6,13 @@ namespace BridgeWire
 {
     constexpr int32 Port = 39182;
     constexpr uint32 Magic = 0x4D435545;
-    constexpr uint32 Version = 28;
+    constexpr uint32 Version = 30;
     constexpr int32 ResetPayloadBytes = 16;
     constexpr int32 ControlShmBytes = 32;
     constexpr int32 TerrainShmBytes = 25;
+    constexpr int32 TerrainShmBatchedBytes = TerrainShmBytes + 8;
+    constexpr int32 TerrainEditBatchHeaderBytes = 14;
+    constexpr int32 TerrainEditColumnBytes = 16;
     constexpr int32 CameraPayloadBytes = 89;
     enum class ELocalPlayerView : uint8
     {
@@ -32,13 +35,16 @@ namespace BridgeWire
     constexpr int32 ShoreSegmentBytes = 17;
     constexpr int32 MaxShoreSegmentsPerQuad = 2;
     constexpr int32 ChunkWaterGridBytes = 12 + 256 * 4;
-    constexpr int32 EnvironmentStateBytes = 52;
+    constexpr int32 EnvironmentStateBytes = 72;
     constexpr int32 ChunkPrecipitationBytes = 12 + 256 * 2;
     constexpr uint16 PrecipHeightMask = 2047;
     constexpr uint16 PrecipValidBit = 1u << 14;
     constexpr uint8 WeatherCapabilityKnown = 1u << 0;
     constexpr uint8 WeatherCapabilityAllowed = 1u << 1;
     constexpr uint8 WeatherRaining = 1u << 2;
+    constexpr uint8 CameraSkyLightKnown = 1u << 4;
+    constexpr uint8 CameraSkyLightZero = 1u << 5;
+    constexpr int32 CameraSkyLightBandShift = 6;
     constexpr uint8 WeatherThundering = 1u << 3;
 
     inline uint8 PrecipType(uint16 Cell) { return uint8((Cell >> 12) & 3u); }
@@ -77,6 +83,8 @@ namespace BridgeWire
     constexpr int32 MaxUiPixels = 4096 * 4096;
     constexpr int32 UiSlots = 3;
     constexpr int32 UiSlotBytes = MaxUiPixels * 4;
+    constexpr int32 UiNoticeBytes = 30;
+    constexpr int32 GpuUiOfferBytes = 37;
     constexpr int32 MaxBlockCoordinate = 32000000;
     constexpr int32 MaxChunkCoordinate = MaxBlockCoordinate / 16;
     constexpr double BlockSize = 100.0;
@@ -88,9 +96,26 @@ namespace BridgeWire
     constexpr int32 MaxCrackVertices = 8192;
     constexpr int32 DynamicTextureHeaderBytes = 16;
     constexpr int32 DynamicMeshHeaderBytes = 19;
+    constexpr int32 DynamicMeshSpecialExtBytes = 5;
     constexpr int32 DynamicBatchHeaderBytes = 11;
     constexpr int32 DynamicInstanceBytes = 52;
-    constexpr int32 DynamicVertexBytes = 28;
+    constexpr int32 DynamicVertexBytes = 30;
+    constexpr uint8 DynamicBeaconEmission = 4;
+    constexpr uint8 DynamicEmissionFullbright = 5;
+    constexpr uint8 DynamicEmissionLightMax = 6;
+    constexpr uint8 DynamicMaxEmission = DynamicEmissionLightMax;
+    constexpr uint8 DynamicNoShadow = 1u << 4;
+    constexpr uint8 DynamicTextSurface = 1u << 5;
+    constexpr uint8 DynamicSortLayerShift = 6;
+    constexpr uint8 DynamicShaderStandard = 0;
+    constexpr uint8 DynamicShaderEndPortal = 1;
+    constexpr uint8 DynamicShaderEndGateway = 2;
+    constexpr uint8 DynamicShaderAdditive = 3;
+    constexpr uint8 DynamicShaderUnlit = 4;
+    constexpr uint8 DynamicShaderMax = DynamicShaderUnlit;
+    constexpr int32 BeaconBeamHeaderBytes = 18;
+    constexpr int32 BeaconSegmentBytes = 6;
+    constexpr int32 BeaconTailBlocks = 2048;
     constexpr int32 MaxDynamicTextures = 512;
     constexpr int32 MaxDynamicTexturePixels = 4096 * 1024;
     constexpr int32 MaxDynamicScenePixels = 16 * 1024 * 1024;
@@ -115,7 +140,8 @@ namespace BridgeWire
     constexpr int32 DynamicLocalPlayer = 2;
     constexpr int32 DynamicParticles = 3;
     constexpr int32 DynamicSpaceCount = 4;
-    constexpr int32 InputBaseSize = 65;
+    constexpr int32 InputBaseSize = 69;
+    constexpr int32 InputViewportGenerationOffset = 69; // Including the four-byte length prefix.
     constexpr int32 MaxTerrainReleases = 32;
     constexpr int32 ReleasedUiSlotsOffset = 25;
     constexpr int32 InputEventSize = 6;
@@ -130,6 +156,7 @@ namespace BridgeWire
     constexpr float MaxWheelDelta = 512.0f;
     constexpr uint8 ScrollHorizontal = 1;
     constexpr uint8 ScrollScreen = 2;
+    constexpr int32 ClipmapSettingsBytes = 8;
 
     enum class EMessage : uint8
     {
@@ -166,7 +193,11 @@ namespace BridgeWire
         ChunkWaterGrid = 37,
         TerrainShm = 38,
         ChunkWaterBubbles = 39,
-        SectionGlass = 40
+        SectionGlass = 40,
+        DynamicTextureEvict = 41,
+        BeaconBeam = 42,
+        TerrainEditBatch = 43,
+        ClipmapSettings = 44
     };
 
     enum class EAtlasCacheStatus : uint8 { None, Rejected, Ready, Preparing };
@@ -185,7 +216,8 @@ namespace BridgeWire
     {
         Other,
         Underwater,
-        InLava
+        InLava,
+        PowderSnow
     };
 
     struct FEnvironmentState
@@ -204,6 +236,13 @@ namespace BridgeWire
         FColor SkyColor = FColor::White;
         FVector3f FogRgb = FVector3f::ZeroVector;
         float GameTimeSec = 0.0f;
+        float NightVision = 0.0f;
+        float Blindness = 0.0f;
+        float Darkness = 0.0f;
+        float BossFog = 0.0f;
+        uint8 HeldLightLevel = 0;
+        uint8 HeldLightSide = 0;
+        uint16 HeldLightKelvin = 0;
     };
 
     struct FLightningStrike
@@ -213,6 +252,7 @@ namespace BridgeWire
         uint32 Seed = 0;
         float RemainingSeconds = 0.0f;
         float TotalSeconds = 0.0f;
+        bool bUdwVisual = false;
     };
 
     struct FEmitterFootprint
@@ -238,6 +278,8 @@ namespace BridgeWire
         FEmitterFootprint Footprint;
         FColor SampleTint = FColor::White;
         float SampleArea = 0;
+
+        bool IsCenteredPoint() const { return Width == 0 && Normal.Y > 0.99f; }
     };
 
     struct FSectionLight
@@ -339,6 +381,17 @@ namespace BridgeWire
         int32 I32()
         {
             return static_cast<int32>(U32());
+        }
+
+        uint64 U64()
+        {
+            const uint64 High = U32();
+            return (High << 32) | U32();
+        }
+
+        int64 I64()
+        {
+            return static_cast<int64>(U64());
         }
 
         float Float()

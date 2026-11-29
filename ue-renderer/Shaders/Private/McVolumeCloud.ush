@@ -1,0 +1,47 @@
+#ifndef MC_VOLUME_CLOUD_USH
+#define MC_VOLUME_CLOUD_USH
+
+#include "/MinecraftUEViewer/Private/McNightCloudLighting.ush"
+
+float McCloudViewDistanceKm(FMaterialPixelParameters parameters)
+{
+#if SHADER_RENDERVIEW_PS || SHADER_RENDERVIEW_CS
+    // Use translated coordinates to keep the subtraction precise in large worlds.
+    if (McNightCloudMainView())
+        return length(parameters.WorldPosition_CamRelative - ResolvedView.TranslatedWorldCameraOrigin) * 1.0e-5;
+#endif
+    // Keep the authored density for captures and the light-space shadow/AO maps.
+    return 0.0;
+}
+
+float McCloudDetailWeight(float distanceKm)
+{
+    return 1.0 - smoothstep(8.0, 28.0, distanceKm);
+}
+
+float McCloudSamplingWeight(float detailWeight)
+{
+    // Meet the skip threshold continuously, even when the camera crosses it.
+    return saturate((detailWeight - 0.01) / 0.99);
+}
+
+float McCloudFarContrast(float distanceKm)
+{
+    return 1.0 - smoothstep(12.0, 35.0, distanceKm);
+}
+
+float McCloudTerminalFade(float distanceKm, float traceDistanceKm)
+{
+    return 1.0 - smoothstep(0.70 * traceDistanceKm, traceDistanceKm, distanceKm);
+}
+
+float3 McCloudErosionSample(Texture3D noise, SamplerState noiseSampler, float3 uvw,
+                            float3 neutral, float distanceKm)
+{
+    float weight = McCloudDetailWeight(distanceKm);
+    [branch] if (weight < 0.01)
+        return neutral;
+    return lerp(neutral, Texture3DSampleLevel(noise, noiseSampler, uvw, 0).rgb, McCloudSamplingWeight(weight));
+}
+
+#endif

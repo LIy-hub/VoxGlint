@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3584" height="512" viewBox="0 0 3584 512" role="img" aria-labelledby="title">
+  <title id="title">VoxGlint horizontal wordmark</title>
+  <!-- Space Grotesk 2.0.0 (SIL OFL 1.1), Bold / Regular. All glyphs are outlines. -->
+  <g transform="translate(178.2657 -43.0000) scale(4.600000)">
+    <path fill="#077DF9" d="M14 38H42V53H54V68H60L64 51L91 24H119L64 112H54L19 56H14Z"/>
+    <path fill="#3BE7BB" d="M64 51L91 24L52 102Z"/>
+  </g>
+  <g fill="#FFFFFF">
+    <path id="v" transform="translate(846.8543 432) scale(0.5028571 -0.5028571)" d="M196 0H422L600 700H464L316 85H302L154 700H18Z"/>
+    <path id="o" transform="translate(1168.0200 432) scale(0.5028571 -0.5028571)" d="M338 -14C514 -14 626 86 626 266V434C626 614 514 714 338 714C162 714 50 614 50 434V266C50 86 162 -14 338 -14ZM338 104C240 104 182 166 182 262V438C182 534 240 596 338 596C436 596 494 534 494 438V262C494 166 436 104 338 104Z"/>
+    <path id="x" transform="translate(1526.3514 432) scale(0.5028571 -0.5028571)" d="M22 0H172L313 259H331L472 0H622L417 353L620 700H470L331 447H313L174 700H24L227 353Z"/>
+    <path id="g" transform="translate(1890.5914 432) scale(0.5028571 -0.5028571)" d="M324 -14C432 -14 476 31 497 76H511V0H587V333H293V261H505V244C505 133 451 61 334 61C214 61 144 138 144 268V432C144 562 214 639 333 639C452 639 504 565 504 466V459H587V464C587 616 498 714 333 714C167 714 60 615 60 430V270C60 85 168 -14 324 -14Z"/>
+    <path id="l" transform="translate(2248.8771 432) scale(0.5028571 -0.5028571)" d="M80 0H518V76H164V700H80Z"/>
+    <path id="i" transform="translate(2557.8371 432) scale(0.5028571 -0.5028571)" d="M80 0H164V700H80Z"/>
+    <path id="n" transform="translate(2706.9343 432) scale(0.5028571 -0.5028571)" d="M80 0H163V648H177L420 0H583V700H500V53H487L243 700H80Z"/>
+    <path id="t" transform="translate(3059.2314 432) scale(0.5028571 -0.5028571)" d="M252 0H336V624H561V700H27V624H252Z"/>
+  </g>
+</svg>

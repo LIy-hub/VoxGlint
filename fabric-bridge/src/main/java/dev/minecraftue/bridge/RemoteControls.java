@@ -62,12 +62,16 @@ public final class RemoteControls {
                     || screen.children().stream().anyMatch(widget -> widget instanceof EditBox field && field.isFocused())
                     ? TEXT : SCREEN;
         }
-        return gameplayScreen(minecraft) ? GAMEPLAY : minecraft.player != null ? KEYBOARD : 0;
+        return acceptsGameplayInput(minecraft) ? GAMEPLAY : minecraft.player != null ? KEYBOARD : 0;
     }
 
     static boolean gameplayScreen(Minecraft minecraft) {
-        return minecraft.player != null && minecraft.player.isAlive() && !minecraft.isPaused()
+        return minecraft.player != null && minecraft.player.isAlive()
                 && minecraft.gui.screen() == null && minecraft.gui.overlay() == null;
+    }
+
+    static boolean acceptsGameplayInput(Minecraft minecraft) {
+        return !minecraft.isPaused() && gameplayScreen(minecraft);
     }
 
     public void beforeTick(Minecraft minecraft) {
@@ -152,7 +156,7 @@ public final class RemoteControls {
             }
         }
         syncPointerScreen(minecraft);
-        boolean gameplay = gameplayScreen(minecraft);
+        boolean gameplay = acceptsGameplayInput(minecraft);
         if (!gameplay && gameplayActive) {
             ((RemoteMouse) minecraft.mouseHandler).minecraftUe$resetSmoothing();
         } else if (gameplay && !gameplayActive) {
@@ -200,7 +204,7 @@ public final class RemoteControls {
                 }
             }
             case BridgeWire.GAMEPLAY_DOWN, BridgeWire.GAMEPLAY_UP -> {
-                if (!gameplayScreen(minecraft)) {
+                if (!acceptsGameplayInput(minecraft)) {
                     return;
                 }
                 int bit = 1 << value;
@@ -212,7 +216,7 @@ public final class RemoteControls {
             }
             case BridgeWire.SCROLL -> {
                 boolean screen = (event.flags() & BridgeWire.SCROLL_SCREEN) != 0;
-                if (screen ? pointerScreen != null : gameplayScreen(minecraft)) {
+                if (screen ? pointerScreen != null : acceptsGameplayInput(minecraft)) {
                     float amount = Float.intBitsToFloat(value);
                     boolean horizontal = (event.flags() & BridgeWire.SCROLL_HORIZONTAL) != 0;
                     mouse.minecraftUe$scroll(window, horizontal ? amount : 0, horizontal ? 0 : amount);
@@ -290,6 +294,12 @@ public final class RemoteControls {
             lookSerial = 0;
         }
         dx = dy = 0;
+    }
+
+    void disconnect(Minecraft minecraft) {
+        stop(minecraft);
+        peer = null;
+        rejectedCapture = 0;
     }
 
     public void returnToMinecraft(Minecraft minecraft) {

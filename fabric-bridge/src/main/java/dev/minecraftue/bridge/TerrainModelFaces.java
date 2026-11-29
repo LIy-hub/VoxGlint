@@ -25,33 +25,52 @@ final class TerrainModelFaces {
     private final BlockStateModelSet models;
     private final IdentityHashMap<BlockStateModelPart, Boolean> shells = new IdentityHashMap<>();
     private final BlockPos.MutableBlockPos adjacent = new BlockPos.MutableBlockPos();
+    private final BlockPos.MutableBlockPos enclosedProbe = new BlockPos.MutableBlockPos();
     private final List<BlockStateModelPart> neighborParts = new ArrayList<>();
     private final RandomSource neighborRandom = RandomSource.create(0);
     private final QuadInstance backInstance = new QuadInstance();
+    private BlockGetter enclosedRegion;
+    private long enclosedPos = Long.MIN_VALUE;
+    private boolean enclosedValue;
 
     TerrainModelFaces(BlockStateModelSet models) {
         this.models = models;
     }
 
     void put(List<BlockStateModelPart> parts, BlockQuadOutput output, float x, float y, float z,
-             BakedQuad quad, QuadInstance instance, BlockGetter region, BlockPos pos, BlockState state, boolean foliage) {
+             BakedQuad quad, QuadInstance instance, BlockGetter region, BlockPos pos, BlockState state,
+             boolean foliage, boolean cullInnerLeaves, SectionCapture capture) {
         Direction face = quad.direction();
         boolean addBack = false;
-        if ((!foliage || face.getAxisDirection() == Direction.AxisDirection.NEGATIVE)
+        boolean innerFoliage = false;
+        if ((!foliage || cullInnerLeaves || face.getAxisDirection() == Direction.AxisDirection.NEGATIVE)
                 && !state.hasOffsetFunction() && parts.size() == 1
                 && shells.computeIfAbsent(parts.getFirst(), TerrainModelFaces::isCubeShell)) {
             adjacent.setWithOffset(pos, face);
             BlockState neighbor = region.getBlockState(adjacent);
             if (foliage) {
-                // The positive-facing leaf owns the shared plane, even across section boundaries.
                 if (SectionCapture.isFoliage(neighbor) && hasNeighborFace(state, neighbor, face)) {
-                    return;
+                    // The positive-facing leaf owns the shared plane, even across section boundaries.
+                    if (face.getAxisDirection() == Direction.AxisDirection.NEGATIVE) {
+                        return;
+                    }
+                    // When enabled, thin interior leaf-to-leaf planes and mark retained inner planes so UE
+                    // excludes them from shadows and opaque foliage ray-tracing BLAS.
+                    if (cullInnerLeaves) {
+                        if (((pos.getX() + pos.getY() + pos.getZ()) & 1) != 0 || isEnclosed(region, pos)) {
+                            return;
+                        }
+                        innerFoliage = true;
+                    }
                 }
             } else {
                 addBack = !hasNeighborFace(state, neighbor, face);
             }
         }
 
+        if (capture != null) {
+            capture.setInnerFoliageFace(innerFoliage);
+        }
         output.put(x, y, z, quad, instance);
         if (addBack) {
             // Reuse authored UVs and the light/tint at each corner while reversing the winding.
@@ -67,6 +86,26 @@ final class TerrainModelFaces {
             output.put(x - face.getStepX() * BACK_FACE_INSET, y - face.getStepY() * BACK_FACE_INSET,
                     z - face.getStepZ() * BACK_FACE_INSET, back, backInstance);
         }
+    }
+
+    private boolean isEnclosed(BlockGetter region, BlockPos pos) {
+        long key = pos.asLong();
+        if (enclosedRegion == region && enclosedPos == key) {
+            return enclosedValue;
+        }
+        boolean sealed = true;
+        for (Direction dir : FACES) {
+            enclosedProbe.setWithOffset(pos, dir);
+            BlockState other = region.getBlockState(enclosedProbe);
+            if (!SectionCapture.isFoliage(other) && !other.isSolidRender()) {
+                sealed = false;
+                break;
+            }
+        }
+        enclosedRegion = region;
+        enclosedPos = key;
+        enclosedValue = sealed;
+        return sealed;
     }
 
     private boolean hasNeighborFace(BlockState state, BlockState neighbor, Direction face) {

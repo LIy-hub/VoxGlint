@@ -10,7 +10,8 @@ import uuid
 
 
 MAGIC = 0x4D435545
-VERSION = 28
+VERSION = 30
+CAP_TERRAIN_EDIT_BATCH = 1 << 13
 HEADER = 64
 PAGE = 16 * 1024
 BULK_PAGES = 1024
@@ -26,6 +27,17 @@ def frame(kind, body=b""):
     return struct.pack(">IB", len(body) + 1, kind) + body
 
 
+def terrain_edit_batch(scene, batch, sections, min_section=0):
+    columns = {}
+    for x, y, z in sections:
+        assert 0 <= y - min_section < 64
+        columns[(x, z)] = columns.get((x, z), 0) | (1 << (y - min_section))
+    assert batch > 0 and columns
+    body = struct.pack(">IQH", scene, batch, len(columns))
+    body += b"".join(struct.pack(">iiQ", *column, mask) for column, mask in sorted(columns.items()))
+    return frame(43, body)
+
+
 def frames(payload):
     offset = 0
     while offset < len(payload):
@@ -37,16 +49,19 @@ def frames(payload):
 
 
 class BridgeReplay:
-    def __init__(self, port, *, timeout=15, version=VERSION):
+    def __init__(self, port, *, timeout=15, version=VERSION, single_window=False):
         self.port = port
         self.timeout = timeout
         self.version = version
+        self.single_window = single_window
         self.terrain_leases = {}
         self.release_order = []
         self.incoming = bytearray()
         self.meshes = {}
         self.lights = {}
         self.scene = self.token = self.camera_seq = self.ready_scene = 0
+        self.viewport = self.viewport_generation = 0
+        self.presenting_window = self.released_ui_slots = 0
 
     def __enter__(self):
         control_id, terrain_id, session_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
@@ -69,7 +84,7 @@ class BridgeReplay:
                 received += chunk
             if received != reset:
                 raise RuntimeError(f"Invalid v{self.version} reset confirmation: {received.hex()}")
-            self.socket.sendall(frame(12, struct.pack(">iiHHB", 0, 0, 854, 480, 0)))
+            self.socket.sendall(frame(12, struct.pack(">iiHHB", 0, 0, 854, 480, self.single_window)))
             return self
         except BaseException:
             self.__exit__(None, None, None)
@@ -97,11 +112,18 @@ class BridgeReplay:
             if kind == 8:
                 payload = offset + 5
                 self.ready_scene, = struct.unpack_from(">I", self.incoming, payload + 16)
+                self.released_ui_slots |= self.incoming[payload + 20]
+                self.presenting_window, = struct.unpack_from(">Q", self.incoming, payload + 50)
                 event_count = self.incoming[payload + 21]
                 release_count = self.incoming[payload + 63]
-                assert size == 65 + event_count * 6 + release_count * 8
+                tail = 68 if self.version >= 29 else 64
+                self.viewport, = struct.unpack_from(">I", self.incoming, payload + 12)
+                if self.version >= 29:
+                    self.viewport_generation, = struct.unpack_from(">I", self.incoming, payload + 64)
+                    assert bool(self.viewport) == bool(self.viewport_generation)
+                assert size == 1 + tail + event_count * 6 + release_count * 8
                 for release in range(release_count):
-                    token, = struct.unpack_from(">Q", self.incoming, payload + 64 + event_count * 6 + release * 8)
+                    token, = struct.unpack_from(">Q", self.incoming, payload + tail + event_count * 6 + release * 8)
                     self.terrain_leases.pop(token)
                     self.release_order.append(token)
             offset = end
@@ -114,10 +136,13 @@ class BridgeReplay:
                 raise TimeoutError(f"UE replay stalled (ready={self.ready_scene}, leases={len(self.terrain_leases)})")
             self.receive(0.05)
 
-    def publish_camera(self, pose, capture=0, movement_flags=0):
+    def publish_camera(self, pose, capture=0, movement_flags=0, viewport_generation=0):
         kind, body = next(frames(pose))
         assert kind == 5 and len(body) == 89
-        words = struct.unpack("<12Q", body + struct.pack(">IB", capture, movement_flags) + bytes(2))
+        sample = body + struct.pack(">IB2x", capture, movement_flags)
+        if self.version >= 29:
+            sample += struct.pack(">I4x", viewport_generation)
+        words = struct.unpack("<13Q" if self.version >= 29 else "<12Q", sample)
         ctypes.c_uint64.from_buffer(self.control, 448).value = self.camera_seq + 1
         for index, word in enumerate(words):
             ctypes.c_uint64.from_buffer(self.control, 512 + index * 8).value = word
@@ -154,7 +179,7 @@ class BridgeReplay:
                 return page
         return None
 
-    def section(self, mesh, lights, urgent=False):
+    def section(self, mesh, lights, urgent=False, *, batch=0):
         """Reserve and write a section, returning None if no credit or the descriptor bytes."""
         assert 44 <= len(mesh) <= MAX_SECTION and 18 <= len(lights) <= MAX_MATERIAL_LIGHTS
         assert len(mesh) + len(lights) <= MAX_SECTION + MAX_LIGHTS
@@ -169,10 +194,13 @@ class BridgeReplay:
         self.terrain[offset:offset + len(mesh)] = mesh
         end = offset + len(mesh)
         self.terrain[end:end + len(lights)] = lights
-        return frame(38, struct.pack(">IQIIIB", self.scene, self.token, offset, len(mesh), len(lights), int(urgent)))
+        descriptor = struct.pack(">IQIIIB", self.scene, self.token, offset, len(mesh), len(lights), int(urgent))
+        if batch:
+            descriptor += struct.pack(">Q", batch)
+        return frame(38, descriptor)
 
     def sendall(self, payload):
-        """Wrap a batch of existing v26 logical frames, pairing mesh and light bodies by coordinate."""
+        """Replay logical fixture frames, including legacy terrain, environment and dynamic meshes."""
         outgoing = bytearray()
         entries = list(frames(payload))
         index = 0
@@ -198,6 +226,13 @@ class BridgeReplay:
                         self.meshes.pop(key)
                         self.lights.pop(key, None)
             if kind not in (2, 25):
+                if self.version >= 30 and kind == 24 and len(body) == 52:
+                    body += bytes(20)
+                elif self.version >= 30 and kind == 30 and len(body) >= 19:
+                    count, = struct.unpack_from(">I", body, 15)
+                    if len(body) == 19 + 28 * count:
+                        body = body[:19] + b"".join(body[start:start + 28] + b"\xa0\x00"
+                                                   for start in range(19, len(body), 28))
                 outgoing.extend(frame(kind, body))
                 continue
             if kind == 2:

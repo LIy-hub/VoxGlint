@@ -1,0 +1,30 @@
+#ifndef MCUE_END_LENS_COMMON
+#define MCUE_END_LENS_COMMON
+
+static const float McEndLensDiskRadius = 13.8;
+static const float McEndLensDiskThickness = 2.25;
+
+float2 McEndLensImpact(float3 ray, float3 toHoleRs, float3 diskNormal)
+{
+    float3 perp = toHoleRs - dot(toHoleRs, ray) * ray;
+    float impactSq = dot(perp, perp);
+    float diskHeight = dot(perp, diskNormal);
+    float diskPlaneSq = max(0.0, impactSq - diskHeight * diskHeight);
+    float disk = sqrt(diskPlaneSq / (McEndLensDiskRadius * McEndLensDiskRadius)
+                    + diskHeight * diskHeight / (McEndLensDiskThickness * McEndLensDiskThickness));
+    return float2(sqrt(impactSq), disk);
+}
+
+float McEndLensWeight(float3 ray, float3 toHoleRs, float3 diskNormal)
+{
+    float alignment = dot(ray, toHoleRs) * rsqrt(max(dot(toHoleRs, toHoleRs), 1.0e-4));
+    float weakField = smoothstep(0.12, 0.76, alignment);
+    if (weakField <= 0.0) return 0.0;
+    float2 measure = McEndLensImpact(ray, toHoleRs, diskNormal);
+    // The existing geodesic renderer owns the shadow and bright disk.
+    float outsideCore = smoothstep(4.2, 6.5, measure.x);
+    float outsideDisk = smoothstep(0.90, 1.26, measure.y);
+    return outsideCore * outsideDisk * weakField;
+}
+
+#endif

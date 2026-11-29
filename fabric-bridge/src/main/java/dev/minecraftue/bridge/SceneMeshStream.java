@@ -46,8 +46,8 @@ final class SceneMeshStream {
     private static final boolean TRACE = Boolean.getBoolean("minecraftue.terrainTrace");
     private static final int BULK_WORKERS = WORKER_THREADS - 1;
     private final AtomicInteger workerIds = new AtomicInteger();
-    private final ThreadPoolExecutor worker = compilerPool(BULK_WORKERS, "bulk");
-    private final ThreadPoolExecutor priorityWorker = compilerPool(1, "near");
+    private final ThreadPoolExecutor worker = compilerPool(BULK_WORKERS, BULK_WORKERS, "bulk");
+    private final ThreadPoolExecutor priorityWorker = compilerPool(1, WORKER_THREADS, "near");
     private final List<SectionBufferBuilderPack> allocatedBuffers = new CopyOnWriteArrayList<>();
     private final ThreadLocal<SectionBufferBuilderPack> workerBuffers = ThreadLocal.withInitial(() -> {
         SectionBufferBuilderPack pack = new SectionBufferBuilderPack();
@@ -59,6 +59,8 @@ final class SceneMeshStream {
     private final Set<ChunkPos> replacements = new HashSet<>();
     private final NavigableSet<SectionPos> dirty = new TreeSet<>(this::compareSections);
     private final NavigableSet<SectionPos> urgentDirty = new TreeSet<>(this::compareSections);
+    private final Map<SectionPos, EditGroup> editedThisTick = new HashMap<>();
+    private final Map<SectionPos, Long> sectionBatches = new HashMap<>();
     private final Map<SectionPos, Long> editTimes = new HashMap<>();
     private final Set<SectionPos> published = new HashSet<>();
     private final Map<SectionPos, byte[]> publishedGlass = new HashMap<>();
@@ -72,15 +74,18 @@ final class SceneMeshStream {
     private SectionPos focus;
     private int trackedRadius;
     private boolean notifiedReady;
+    private boolean editBatchesEnabled;
+    private long nextEditBatch;
 
-    private ThreadPoolExecutor compilerPool(int threads, String name) {
-        return new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.NANOSECONDS, new ArrayBlockingQueue<>(threads),
+    private ThreadPoolExecutor compilerPool(int threads, int queued, String name) {
+        return new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.NANOSECONDS, new ArrayBlockingQueue<>(queued),
                 task -> Thread.ofPlatform().daemon()
                         .name("Minecraft UE Section Compiler-" + name + "-" + workerIds.incrementAndGet()).unstarted(task));
     }
 
-    void start(Minecraft minecraft, ClientLevel level, TextureAtlas blocks, boolean stainedGlass) {
+    void start(Minecraft minecraft, ClientLevel level, TextureAtlas blocks, boolean stainedGlass, boolean editBatches) {
         this.level = level;
+        editBatchesEnabled = editBatches;
         atlas = new TerrainAtlasTransfer(blocks);
         emissionColors = atlas.emissionColors();
         glassFilters = stainedGlass ? GlassFilterMaterials.load(minecraft.getResourceManager()) : GlassFilterMaterials.EMPTY;
@@ -99,11 +104,15 @@ final class SceneMeshStream {
         glassFilters = GlassFilterMaterials.EMPTY;
         closeAtlas();
         notifiedReady = false;
+        editBatchesEnabled = false;
         neighborhood.clear();
         tracked.clear();
         replacements.clear();
         dirty.clear();
         urgentDirty.clear();
+        editedThisTick.clear();
+        sectionBatches.clear();
+        nextEditBatch = 0;
         editTimes.clear();
         published.clear();
         publishedGlass.clear();
@@ -136,7 +145,41 @@ final class SceneMeshStream {
 
     void blockChanged(ClientLevel changedLevel, BlockPos pos) {
         if (level == changedLevel) {
-            SectionPos.aroundAndAtBlockPos(pos.asLong(), packed -> markDirty(SectionPos.of(packed), true));
+            var affected = editBatchesEnabled ? new ArrayList<SectionPos>(8) : null;
+            SectionPos.aroundAndAtBlockPos(pos.asLong(), packed -> {
+                SectionPos section = SectionPos.of(packed);
+                if (markDirty(section, true) && affected != null) {
+                    affected.add(section);
+                }
+            });
+            if (affected != null && affected.size() > 1) {
+                groupEdit(affected);
+            }
+        }
+    }
+
+    private void groupEdit(List<SectionPos> affected) {
+        // Only edits sharing an affected section depend on each other.
+        EditGroup group = null;
+        for (SectionPos section : affected) {
+            EditGroup previous = editedThisTick.get(section);
+            if (previous == null || previous == group) continue;
+            if (group == null) {
+                group = previous;
+                continue;
+            }
+            if (previous.sections.size() > group.sections.size()) {
+                EditGroup smaller = group;
+                group = previous;
+                previous = smaller;
+            }
+            group.sections.addAll(previous.sections);
+            for (SectionPos member : previous.sections) editedThisTick.put(member, group);
+        }
+        if (group == null) group = new EditGroup();
+        for (SectionPos section : affected) {
+            group.sections.add(section);
+            editedThisTick.put(section, group);
         }
     }
 
@@ -158,12 +201,12 @@ final class SceneMeshStream {
         }
     }
 
-    private void markDirty(SectionPos pos, boolean fromEdit) {
+    private boolean markDirty(SectionPos pos, boolean fromEdit) {
         if (pos.y() < level.getMinSectionY() || pos.y() > level.getMaxSectionY() || !tracked.contains(pos.chunk())) {
-            return;
+            return false;
         }
         LevelChunk chunk = neighborhood.get(pos.chunk());
-        if (published.contains(pos) || jobs.containsKey(pos)
+        if (published.contains(pos) || jobs.containsKey(pos) || sectionBatches.containsKey(pos)
                 || !chunk.getSection(chunk.getSectionIndexFromSectionY(pos.y())).hasOnlyAir()) {
             dirty.add(pos);
             CompileJob running = jobs.get(pos);
@@ -174,7 +217,9 @@ final class SceneMeshStream {
                     editTimes.putIfAbsent(pos, System.nanoTime());
                 }
             }
+            return true;
         }
+        return false;
     }
 
     void tick(LocalTransport.Connection connection, int scene, SectionPos player, Vec3 eye, int radius) {
@@ -205,6 +250,9 @@ final class SceneMeshStream {
             updateColumns(connection, center, radius);
             trackedRadius = radius;
         }
+        if (!announceEdits(connection, scene)) {
+            return;
+        }
         collectJobs(connection, scene, true);
         collectJobs(connection, scene, false);
         if (!notifiedReady && tracked.contains(center)
@@ -222,24 +270,66 @@ final class SceneMeshStream {
         scheduleJobs(connection, scene, center, eye, regions, false, stopAt);
     }
 
+    private boolean announceEdits(LocalTransport.Connection connection, int scene) {
+        if (editedThisTick.isEmpty()) return true;
+        if (connection.readyScene != scene) {
+            editedThisTick.clear();
+            return true;
+        }
+        if (!connection.canQueueSection(true)) return false;
+
+        var groups = new HashSet<>(editedThisTick.values()).stream().filter(group -> group.sections.size() > 1).toList();
+        var manifests = new ArrayList<ByteBuffer>(groups.size());
+        long batch = nextEditBatch;
+        for (EditGroup group : groups) {
+            Map<ChunkPos, Long> columns = new HashMap<>();
+            for (SectionPos section : group.sections) {
+                long mask = 1L << (section.y() - level.getMinSectionY());
+                columns.merge(section.chunk(), mask, (a, b) -> a | b);
+            }
+            int bytes = BridgeWire.TERRAIN_EDIT_BATCH_HEADER_BYTES + columns.size() * BridgeWire.TERRAIN_EDIT_COLUMN_BYTES;
+            ByteBuffer manifest = BridgeWire.frame(BridgeWire.TERRAIN_EDIT_BATCH, bytes)
+                    .putInt(scene).putLong(++batch).putShort((short) columns.size());
+            columns.forEach((column, mask) -> manifest.putInt(column.x()).putInt(column.z()).putLong(mask));
+            manifests.add(manifest.flip());
+        }
+        if (!manifests.isEmpty() && !connection.sendTerrain(manifests)) return false;
+
+        for (EditGroup group : groups) {
+            long id = ++nextEditBatch;
+            for (SectionPos section : group.sections) sectionBatches.put(section, id);
+            if (group.sections.stream().anyMatch(urgentDirty::contains)) urgentDirty.addAll(group.sections);
+            if (TRACE) {
+                LOGGER.info("Terrain edit batch announced scene={} batch={} sections={}", scene, id, group.sections.size());
+            }
+        }
+        editedThisTick.clear();
+        return true;
+    }
+
     private void scheduleJobs(LocalTransport.Connection connection, int scene, ChunkPos center, Vec3 eye,
                               RenderRegionCache regions, boolean urgent, long stopAt) {
         if (!connection.canQueueSection(urgent)) {
             return;
         }
-        int slots = urgent ? 1 : BULK_WORKERS;
+        // Queue several nearby sections for an edit within one tick, on the existing priority worker.
+        int nearSlots = sectionBatches.isEmpty() ? 1 : WORKER_THREADS;
+        int slots = urgent ? nearSlots : BULK_WORKERS;
         for (CompileJob job : jobs.values()) {
             if (job.urgent == urgent) {
                 slots--;
             }
         }
-        if (slots == 0) {
+        if (slots <= 0) {
             return;
         }
         boolean coveredFaces = connection.controlShm.supports(ControlSharedMemory.CAP_COVERED_FACE_LIGHTS);
         boolean vegetationShading = connection.controlShm.supports(ControlSharedMemory.CAP_VEGETATION_SHADING);
         boolean materialLights = connection.controlShm.supports(ControlSharedMemory.CAP_MATERIAL_LIGHTS);
         boolean textureEmission = connection.controlShm.supports(ControlSharedMemory.CAP_TEXTURE_EMISSION);
+        boolean fixtureFaces = connection.controlShm.supports(ControlSharedMemory.CAP_SMALL_EMITTER_FACES);
+        boolean cullInnerLeaves = BridgeSettings.cullInnerLeavesEnabled();
+        boolean innerFoliageFaces = cullInnerLeaves && connection.controlShm.supports(ControlSharedMemory.CAP_INNER_FOLIAGE_FACES);
         boolean mineralGlow = connection.controlShm.supports(ControlSharedMemory.CAP_MINERAL_GLOW);
         Iterator<SectionPos> candidates = (urgent ? urgentDirty : dirty).iterator();
         while (slots > 0 && candidates.hasNext() && connection.canQueueSection(urgent)) {
@@ -260,7 +350,6 @@ final class SceneMeshStream {
                     break;
                 }
                 published.remove(next);
-                tracePublication(scene, next, urgent, token);
             } else {
                 RenderSectionRegion region = regions.createRegion(level, next.asLong());
                 SectionCompiler source = compiler;
@@ -268,7 +357,8 @@ final class SceneMeshStream {
                 var filters = !glassFilters.isEmpty() && chunkSection.maybeHas(glassFilters::contains)
                         ? glassFilters : GlassFilterMaterials.EMPTY;
                 var task = new FutureTask<>(() -> compile(source, scene, next, region, eye, colors,
-                        coveredFaces, vegetationShading, materialLights, textureEmission, mineralGlow, filters));
+                        coveredFaces, vegetationShading, materialLights, textureEmission, mineralGlow,
+                        fixtureFaces, cullInnerLeaves, innerFoliageFaces, filters));
                 try {
                     (urgent ? priorityWorker : worker).execute(task);
                 } catch (RejectedExecutionException busy) {
@@ -329,6 +419,9 @@ final class SceneMeshStream {
                     }
                     dirty.remove(section);
                     urgentDirty.remove(section);
+                EditGroup edit = editedThisTick.remove(section);
+                if (edit != null) edit.sections.remove(section);
+                sectionBatches.remove(section);
                     editTimes.remove(section);
                     published.remove(section);
                     publishedGlass.remove(section);
@@ -394,7 +487,6 @@ final class SceneMeshStream {
                 long token = publishSection(connection, scene, section, urgent, update);
                 if (token != 0) {
                     published.add(section);
-                    tracePublication(scene, section, urgent, token);
                     it.remove();
                 }
             } catch (ExecutionException e) {
@@ -418,7 +510,12 @@ final class SceneMeshStream {
         if (!Arrays.equals(previous, digest)) {
             parts = digest == null ? List.of(SectionGlass.clear(scene, section)) : update.glass().parts();
         }
-        long token = connection.sendSection(scene, urgent, update.mesh(), update.lights(), parts);
+        long batch = sectionBatches.getOrDefault(section, 0L);
+        long token = connection.sendSection(scene, urgent, batch, update.mesh(), update.lights(), parts);
+        if (token != 0) {
+            sectionBatches.remove(section);
+            tracePublication(scene, section, urgent, token, batch);
+        }
         if (token != 0 && !parts.isEmpty()) {
             if (TRACE) {
                 LOGGER.info("SectionGlass scene={} section={} parts={} boxes={} token={}",
@@ -433,10 +530,10 @@ final class SceneMeshStream {
         return token;
     }
 
-    private void tracePublication(int scene, SectionPos section, boolean urgent, long token) {
-        if (TRACE && urgent) {
-            LOGGER.info("V27 terrain edit published scene={} token={} section={} dirty={} jobs={} sinceDirtyMs={} publishedEpochMs={}",
-                    scene, token, section, dirty.size(), jobs.size(), elapsedEditMs(section), System.currentTimeMillis());
+    private void tracePublication(int scene, SectionPos section, boolean urgent, long token, long batch) {
+        if (TRACE && (urgent || batch != 0)) {
+            LOGGER.info("V27 terrain edit published scene={} token={} section={} dirty={} jobs={} sinceDirtyMs={} publishedEpochMs={} batch={}",
+                    scene, token, section, dirty.size(), jobs.size(), elapsedEditMs(section), System.currentTimeMillis(), batch);
             editTimes.remove(section);
         }
     }
@@ -444,12 +541,14 @@ final class SceneMeshStream {
     private SectionUpdate compile(SectionCompiler source, int scene, SectionPos section, RenderSectionRegion region,
                                   Vec3 eye, Map<Identifier, TerrainEmission.Color> emissionColors,
                                   boolean coveredFaces, boolean vegetationShading, boolean materialLights,
-                                  boolean textureEmission, boolean mineralGlow, GlassFilterMaterials filters) {
+                                  boolean textureEmission, boolean mineralGlow, boolean fixtureFaces,
+                                  boolean cullInnerLeaves, boolean innerFoliageFaces, GlassFilterMaterials filters) {
         SectionBufferBuilderPack buffers = workerBuffers.get();
         var sort = VertexSorting.byDistance((float) (eye.x - section.minBlockX()),
                 (float) (eye.y - section.minBlockY()), (float) (eye.z - section.minBlockZ()));
         SectionCompiler.Results result = null;
-        SectionCapture capture = SectionCapture.begin(emissionColors, vegetationShading, materialLights, textureEmission, mineralGlow);
+        SectionCapture capture = SectionCapture.begin(emissionColors, vegetationShading, materialLights,
+                textureEmission, mineralGlow, fixtureFaces, cullInnerLeaves, innerFoliageFaces);
         try {
             result = source.compile(section, region, sort, buffers);
             var mesh = SectionMeshEncoder.encode(section, result.renderedLayers, capture);
@@ -469,6 +568,10 @@ final class SceneMeshStream {
     }
 
     private record CompileJob(FutureTask<SectionUpdate> task, boolean urgent) {}
+
+    private static final class EditGroup {
+        final Set<SectionPos> sections = new HashSet<>();
+    }
 
     private record SectionUpdate(ByteBuffer mesh, ByteBuffer lights, SectionGlass.Snapshot glass) {}
 }
