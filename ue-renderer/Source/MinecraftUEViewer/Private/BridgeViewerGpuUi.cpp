@@ -1,5 +1,6 @@
 #include "BridgeViewer.h"
 #include "BridgeFrameGeneration.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #if PLATFORM_WINDOWS
 #include "BatchedElements.h"
@@ -11,7 +12,6 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "PipelineStateCache.h"
-#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RHIStaticStates.h"
 #include "ShaderParameterStruct.h"
 #include "SimpleElementShaders.h"

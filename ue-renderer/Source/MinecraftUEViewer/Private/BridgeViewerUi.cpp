@@ -123,7 +123,7 @@ bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
     }
     if (!UiMemory)
     {
-        UiMemory = FPlatformMemory::MapNamedSharedMemoryRegion(MemoryId.ToString(EGuidFormats::DigitsWithHyphensInBraces),
+        UiMemory = FPlatformMemory::MapNamedSharedMemoryRegion(BridgeShm::MappingName(MemoryId),
             false, FPlatformMemory::ESharedMemoryAccess::Read, UiSlots * UiSlotBytes);
         UiMemoryId = MemoryId;
     }

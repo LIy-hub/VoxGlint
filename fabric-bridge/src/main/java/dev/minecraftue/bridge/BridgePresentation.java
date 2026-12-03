@@ -19,12 +19,14 @@ import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.glfw.GLFWNativeWin32.glfwGetWin32Window;
 
 public final class BridgePresentation {
-    public static final boolean REQUESTED = Platform.isWindows() && !RendererProcess.OFFSCREEN
+    public static final boolean REQUESTED = (Platform.isWindows() || Platform.isMac()) && !RendererProcess.OFFSCREEN
             && Boolean.parseBoolean(System.getProperty("minecraftue.singleWindow",
                     Boolean.toString(RendererProcess.INSTANCE.enabled())));
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final long RECONNECT_TIMEOUT = 20_000_000_000L;
     private static final long RESIZE_SETTLE_TIME = 100_000_000L;
+    private static final long VIEWER_PID = Long.getLong("minecraftue.viewerPid", 0L);
+    private static long nextViewerCheck;
     private static final long FOCUS_HANDOFF_TIMEOUT = 500_000_000L;
     private static long disconnectedAt;
     private static long resizeAt;
@@ -49,14 +51,14 @@ public final class BridgePresentation {
     public static void start(long window) {
         if (RendererProcess.OFFSCREEN) {
             LOGGER.info("Minecraft UE Bridge started with the native window hidden for offscreen rendering");
-        } else {
+        } else if (!(REQUESTED && Platform.isMac())) {
             glfwShowWindow(window);
         }
         WorldBridge.INSTANCE.start();
     }
 
     static void updateStartupScreen(Minecraft minecraft, LocalTransport transport) {
-        if (!REQUESTED) {
+        if (!REQUESTED || Platform.isMac()) {
             return;
         }
         var overlay = minecraft.gui.overlay();
@@ -141,6 +143,14 @@ public final class BridgePresentation {
             return;
         }
         long now = System.nanoTime();
+        if (!hidden && VIEWER_PID > 0 && now - nextViewerCheck >= 0) {
+            nextViewerCheck = now + 1_000_000_000L;
+            if (ProcessHandle.of(VIEWER_PID).filter(ProcessHandle::isAlive).isEmpty()) {
+                LOGGER.error("UE window closed before presentation handoff. Stopping the background client.");
+                minecraft.stop();
+                return;
+            }
+        }
         Window window = minecraft.getWindow();
         if (!hidden) {
             long viewerHandle = startupReady && connection != null && connection.viewport.generation() != 0
@@ -174,6 +184,12 @@ public final class BridgePresentation {
         if (viewerHandle == 0) {
             pendingFocusViewer = null;
             return false;
+        }
+        if (Platform.isMac()) {
+            ((NativeWindowMode) (Object) window).minecraftUe$syncNativeFullscreen(false);
+            glfwHideWindow(window.handle());
+            LOGGER.info("Minecraft UE Bridge handed off presentation; native window hidden");
+            return true;
         }
         User32 windows = User32.INSTANCE;
         HWND viewer = hwnd(viewerHandle);

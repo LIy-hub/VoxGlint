@@ -8,7 +8,6 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.Locale;
 import java.util.UUID;
 
 /**
@@ -77,7 +76,7 @@ final class ControlSharedMemory implements AutoCloseable {
     private static final VarHandle VH_INT = ValueLayout.JAVA_INT.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
     private static final VarHandle VH_LONG = ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
     private final UUID id = UUID.randomUUID();
-    private final Win32SharedMemory memory;
+    private final SharedMemory memory;
     private final MemorySegment segment;
     private final ByteBuffer stateBytes = ByteBuffer.allocate(192).order(ByteOrder.LITTLE_ENDIAN);
     private final ByteBuffer lookBytes = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
@@ -91,8 +90,7 @@ final class ControlSharedMemory implements AutoCloseable {
     private VoxelShape lastSelectionOutline;
 
     ControlSharedMemory(long nonce) {
-        String name = "{" + id.toString().toUpperCase(Locale.ROOT) + "}";
-        memory = Win32SharedMemory.create(name, TOTAL_BYTES);
+        memory = SharedMemory.create(id, TOTAL_BYTES);
         segment = memory.segment();
         VH_INT.set(segment, 0L, MAGIC);
         VH_INT.set(segment, 4L, VERSION);

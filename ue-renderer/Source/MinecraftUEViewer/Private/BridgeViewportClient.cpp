@@ -15,6 +15,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/IConsoleManager.h"
 #include "Input/DragAndDrop.h"
+#include "Framework/Application/IInputProcessor.h"
 #include "GameFramework/PlayerController.h"
 #include "InputCoreTypes.h"
 #include "InputKeyEventArgs.h"
@@ -25,6 +26,10 @@
 #include "UnrealClient.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/SWindow.h"
+#if PLATFORM_MAC
+#include "Mac/MacPlatformMisc.h"
+#include "Mac/MacSystemIncludes.h"
+#endif
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
 #endif
@@ -98,10 +103,52 @@ namespace
     {
 #if PLATFORM_WINDOWS
         return FBridgeWindowsInput::Modifiers();
+#elif PLATFORM_MAC
+        const auto Mods = FSlateApplication::Get().GetModifierKeys();
+        return (Mods.IsShiftDown() ? 1 : 0) | (Mods.IsControlDown() ? 2 : 0) |
+            (Mods.IsAltDown() ? 4 : 0) | (Mods.IsCommandDown() ? 8 : 0);
 #else
         return 0;
 #endif
     }
+#if PLATFORM_MAC
+    class FMacBridgeKeyboard final : public IInputProcessor
+    {
+    public:
+        explicit FMacBridgeKeyboard(UBridgeViewportClient* Client) : Owner(Client) {}
+        void Tick(float, FSlateApplication&, TSharedRef<ICursor>) override {}
+        bool HandleKeyDownEvent(FSlateApplication&, const FKeyEvent& Key) override
+        {
+            return Send(Key, Key.IsRepeat() ? BridgeWire::EInputAction::Repeat : BridgeWire::EInputAction::Press);
+        }
+        bool HandleKeyUpEvent(FSlateApplication&, const FKeyEvent& Key) override
+        {
+            return Send(Key, BridgeWire::EInputAction::Release);
+        }
+    private:
+        TWeakObjectPtr<UBridgeViewportClient> Owner;
+        bool Send(const FKeyEvent& Key, BridgeWire::EInputAction Action)
+        {
+            uint32 Scan = Key.GetKeyCode();
+            // UE assigns synthetic codes to modifier changes. GLFW expects the Cocoa keycode.
+            switch (Scan)
+            {
+                case MMK_RightCommand: Scan = kVK_RightCommand; break;
+                case MMK_LeftCommand: Scan = kVK_Command; break;
+                case MMK_LeftShift: Scan = kVK_Shift; break;
+                case MMK_RightShift: Scan = kVK_RightShift; break;
+                case MMK_LeftControl: Scan = kVK_Control; break;
+                case MMK_RightControl: Scan = kVK_RightControl; break;
+                case MMK_LeftAlt: Scan = kVK_Option; break;
+                case MMK_RightAlt: Scan = kVK_RightOption; break;
+                case MMK_CapsLock: Scan = kVK_CapsLock; break;
+                default: break;
+            }
+            return Owner.IsValid() && !Key.GetKey().IsGamepadKey() && Scan < 128 &&
+                Owner->ForwardKeyboard({Action, Scan, PointerModifiers()});
+        }
+    };
+#endif
 }
 
 void UBridgeViewportClient::Init(FWorldContext& WorldContext, UGameInstance* OwningGameInstance, bool bCreateNewAudioDevice)
@@ -124,6 +171,12 @@ void UBridgeViewportClient::Init(FWorldContext& WorldContext, UGameInstance* Own
         {
             WindowsInput = MakeShared<FBridgeWindowsInput>(StaticCastSharedRef<FWindowsApplication>(App.ToSharedRef()), this);
         }
+    }
+#elif PLATFORM_MAC
+    if (FSlateApplication::IsInitialized() && !FSlateApplication::Get().IsRenderingOffScreen())
+    {
+        MacKeyboard = MakeShared<FMacBridgeKeyboard>(this);
+        FSlateApplication::Get().RegisterInputPreProcessor(MacKeyboard);
     }
 #endif
 }
@@ -215,13 +268,20 @@ bool UBridgeViewportClient::TryStartControl()
     {
         return false;
     }
+#elif PLATFORM_MAC
+    ABridgeViewer* Target = Viewer.Get();
+    if (bCaptured || !Viewport || !Viewport->HasFocus() || IsConsoleActive() || IsRenderingPhoto() ||
+        !Target || !Target->StartControl())
+    {
+        return false;
+    }
+#else
+    return false;
+#endif
     bCaptured = true;
     bAutoCaptureOnFocus = false;
     SetGameplayMouse(Target->IsGameplayInput());
     return true;
-#else
-    return false;
-#endif
 }
 
 bool UBridgeViewportClient::SendWheel(float Amount, bool bHorizontal, FIntPoint Position)
@@ -477,6 +537,18 @@ void UBridgeViewportClient::FlushPendingMouseLook()
         }
     }
 }
+
+#if PLATFORM_MAC
+bool UBridgeViewportClient::InputChar(FViewport* InViewport, int32 ControllerId, TCHAR Character)
+{
+    if (Character >= 32 && Viewer.IsValid() && Viewer->IsTextInput() &&
+        ForwardKeyboard({BridgeWire::EInputAction::Character, uint32(Character), 0}))
+    {
+        return true;
+    }
+    return Super::InputChar(InViewport, ControllerId, Character);
+}
+#endif
 
 bool UBridgeViewportClient::InputAxis(const FInputKeyEventArgs& EventArgs)
 {
@@ -949,6 +1021,21 @@ uint64 UBridgeViewportClient::PollMinecraftPresentation()
         UE_LOG(LogTemp, Display, TEXT("Minecraft UI presented; UE window ready for handoff."));
         return reinterpret_cast<UPTRINT>(Native->GetOSWindowHandle());
     }
+#elif PLATFORM_MAC
+    const TSharedPtr<SWindow> GameWindow = GetWindow();
+    if (bDrewMinecraftUi && GameWindow)
+    {
+        if (!bHandoffFenceStarted)
+        {
+            HandoffFence.BeginFence(FRenderCommandFence::ESyncDepth::RHIThread);
+            bHandoffFenceStarted = true;
+        }
+        if (HandoffFence.IsFenceComplete())
+        {
+            GameWindow->BringToFront(true);
+            return 1; // macOS peers use a readiness flag, without sharing a Cocoa pointer.
+        }
+    }
 #endif
     return 0;
 }
@@ -964,6 +1051,13 @@ void UBridgeViewportClient::BeginDestroy()
 {
     PerformanceHud.Reset();
     Photo.Reset();
+#if PLATFORM_MAC
+    if (MacKeyboard && FSlateApplication::IsInitialized())
+    {
+        FSlateApplication::Get().UnregisterInputPreProcessor(MacKeyboard);
+        MacKeyboard.Reset();
+    }
+#endif
     WindowsInput.Reset();
     if (FileDropLayer)
     {
