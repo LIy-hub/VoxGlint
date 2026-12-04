@@ -10,12 +10,32 @@
 #include "RenderGraphUtils.h"
 #include "SceneView.h"
 #include "ShaderParameterStruct.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 namespace
 {
+    DEFINE_LOG_CATEGORY_STATIC(LogMinecraftWaterSun, Log, All);
+
     constexpr int32 ShadowSize = 512;
     constexpr int32 MaxCasterQuads = 196608;
     constexpr float WaterIOR = 1.333f;
+    constexpr double SnapCm = 1600.0;
+    constexpr double CasterGatherLimitCm = 100.0 * (84.0 + 14.0);
+
+    bool IsBridgeTraceEnabled()
+    {
+        static const bool bEnabled = FParse::Param(FCommandLine::Get(), TEXT("BridgeTrace"));
+        return bEnabled;
+    }
+
+    bool IsInCasterRange(const FVector& Delta)
+    {
+        return FMath::Abs(Delta.X) < CasterGatherLimitCm &&
+               FMath::Abs(Delta.Y) < CasterGatherLimitCm &&
+               FMath::Abs(Delta.Z) < CasterGatherLimitCm;
+    }
 
     DECLARE_GPU_STAT_NAMED(McWaterP2Shadows, TEXT("MinecraftWaterP2Shadows"));
 
@@ -30,6 +50,7 @@ namespace
             SHADER_PARAMETER(FVector3f, ShadowAxis)
             SHADER_PARAMETER(FVector3f, ShadowCenterM)
             SHADER_PARAMETER(float, ShadowRadiusM)
+            SHADER_PARAMETER(uint32, StartQuad)
         END_SHADER_PARAMETER_STRUCT()
 
         static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& P)
@@ -69,6 +90,11 @@ namespace
         return BridgeWire::ToUnreal(Section.X * 16.0, Section.Y * 16.0, Section.Z * 16.0) * BridgeWire::BlockSize;
     }
 
+    FVector CasterOffsetFromCenter(const FIntVector& Section, const FVector& Center)
+    {
+        return SectionOrigin(Section) + FVector(800, -800, 800) - Center;
+    }
+
     UTextureRenderTarget2D* MakeShadow(UObject* Owner)
     {
         auto* Shadow = NewObject<UTextureRenderTarget2D>(Owner);
@@ -88,28 +114,30 @@ namespace
         return RegisterExternalTexture(Graph, Resource->TextureRHI, Name);
     }
 
-    void DrawShadow(FRDGBuilder& Graph, const FGlobalShaderMap* ShaderMap, const FBridgeWaterSunFrame& Frame,
-        FRDGBufferSRVRef Casters, FRDGTextureRef Grid, FRDGTextureRef Target, bool bWater)
+    void DrawShadowSlice(FRDGBuilder& Graph, const FGlobalShaderMap* ShaderMap, const FBridgeWaterSunFrame& Frame,
+        FRDGBufferSRVRef Casters, FRDGTextureRef Grid, FRDGTextureRef Target, FRDGTextureRef Depth, bool bWater,
+        uint32 StartQuad, uint32 QuadCount, bool bClear)
     {
+        if (QuadCount == 0) return;
         const FIntPoint Size = Target->Desc.Extent;
-        FRDGTextureRef Depth = Graph.CreateTexture(FRDGTextureDesc::Create2D(Size, PF_DepthStencil, FClearValueBinding::DepthFar,
-            TexCreate_DepthStencilTargetable), TEXT("Minecraft.WaterP2.ShadowDepth"));
         auto* Parameters = Graph.AllocParameters<FWaterSunShadowPass>();
         Parameters->VS.CasterPositions = Casters;
         Parameters->VS.ShadowAxis = bWater ? Frame.SunWater : Frame.SunAir;
         Parameters->VS.ShadowCenterM = Frame.CenterM;
         Parameters->VS.ShadowRadiusM = Frame.RadiusM;
+        Parameters->VS.StartQuad = StartQuad;
         Parameters->PS.WaterGrid = Grid;
         Parameters->PS.WaterOnly = bWater;
-        Parameters->RenderTargets[0] = FRenderTargetBinding(Target, ERenderTargetLoadAction::EClear);
-        Parameters->RenderTargets.DepthStencil = FDepthStencilBinding(Depth, ERenderTargetLoadAction::EClear,
+        const ERenderTargetLoadAction LoadAction = bClear ? ERenderTargetLoadAction::EClear : ERenderTargetLoadAction::ELoad;
+        Parameters->RenderTargets[0] = FRenderTargetBinding(Target, LoadAction);
+        Parameters->RenderTargets.DepthStencil = FDepthStencilBinding(Depth, LoadAction,
             ERenderTargetLoadAction::ENoAction, FExclusiveDepthStencil::DepthWrite_StencilNop);
         const TShaderMapRef<FWaterSunShadowVS> VS(ShaderMap);
         const TShaderMapRef<FWaterSunShadowPS> PS(ShaderMap);
-        const uint32 Count = Frame.Casters->Num() / 2;
+        const uint32 PrimCount = QuadCount * 2;
         Graph.AddPass(bWater ? RDG_EVENT_NAME("WaterP2.RefractedShadow") : RDG_EVENT_NAME("WaterP2.AirShadow"),
             Parameters, ERDGPassFlags::Raster | ERDGPassFlags::NeverCull,
-            [Parameters, VS, PS, Size, Count](FRHICommandList& RHICmd)
+            [Parameters, VS, PS, Size, PrimCount](FRHICommandList& RHICmd)
             {
                 RHICmd.SetViewport(0, 0, 0.0f, Size.X, Size.Y, 1.0f);
                 FGraphicsPipelineStateInitializer Pipeline;
@@ -124,7 +152,7 @@ namespace
                 SetGraphicsPipelineState(RHICmd, Pipeline, 0);
                 SetShaderParameters(RHICmd, VS, VS.GetVertexShader(), Parameters->VS);
                 SetShaderParameters(RHICmd, PS, PS.GetPixelShader(), Parameters->PS);
-                RHICmd.DrawPrimitive(0, Count, 1);
+                RHICmd.DrawPrimitive(0, PrimCount, 1);
             });
     }
 }
@@ -140,6 +168,7 @@ void FBridgeWaterSun::CommitSection(const FIntVector& Section, const FVector3f& 
         RemoveSection(Section);
         return;
     }
+    const bool bExisting = SectionCasters.Contains(Section);
     FWaterCasterPositions& Casters = SectionCasters.FindOrAdd(Section);
     if (Casters.Num() == Positions.Num())
     {
@@ -152,21 +181,44 @@ void FBridgeWaterSun::CommitSection(const FIntVector& Section, const FVector3f& 
                 break;
             }
         }
-        if (bEqual) return;
+        if (bEqual)
+        {
+            if (IsBridgeTraceEnabled())
+            {
+                ++TraceStats.SkippedSame;
+            }
+            return;
+        }
     }
     Casters.SetNumUninitialized(Positions.Num());
     for (int32 I = 0; I < Positions.Num(); ++I)
     {
         Casters[I] = (Positions[I] - RegionOffset) * 0.01f;
     }
-    ++Revision;
+    MarkSectionChanged(Section);
+    if (IsBridgeTraceEnabled())
+    {
+        if (bExisting) ++TraceStats.Modified; else ++TraceStats.Added;
+    }
 }
 
 void FBridgeWaterSun::RemoveSection(const FIntVector& Section)
 {
     if (SectionCasters.Remove(Section))
     {
-        ++Revision;
+        MarkSectionChanged(Section);
+        if (IsBridgeTraceEnabled()) ++TraceStats.Removed;
+    }
+}
+
+void FBridgeWaterSun::MarkSectionChanged(const FIntVector& Section)
+{
+    const FVector Center = FVector(CachedCenterCell) * SnapCm + FVector(SnapCm * 0.5);
+    const bool bAffectsGather = !CombinedCasters || IsInCasterRange(CasterOffsetFromCenter(Section, Center));
+    bCastersDirty |= bAffectsGather;
+    if (IsBridgeTraceEnabled())
+    {
+        if (bAffectsGather) ++TraceStats.InRange; else ++TraceStats.OutOfRange;
     }
 }
 
@@ -178,7 +230,7 @@ void FBridgeWaterSun::Reset()
     }
     CombinedCasters.Reset();
     SectionCasters.Reset();
-    ++Revision;
+    bCastersDirty = true;
 }
 
 void FBridgeWaterSun::SetLightFunction(UDirectionalLightComponent& Light, bool bEnabled)
@@ -198,10 +250,31 @@ void FBridgeWaterSun::SetLightFunction(UDirectionalLightComponent& Light, bool b
 FBridgeWaterSunFrame FBridgeWaterSun::Update(const FBridgeWaterSunInputs& Input, bool bVolume, bool bCaustics)
 {
     FBridgeWaterSunFrame Frame;
-    constexpr double SnapCm = 1600.0;
+    const auto FlushGtTrace = [this]()
+    {
+        if (!IsBridgeTraceEnabled()) return;
+        const double Now = FPlatformTime::Seconds();
+        if (TraceStats.LastLogTime == 0.0) TraceStats.LastLogTime = Now;
+        if (Now - TraceStats.LastLogTime >= 1.0)
+        {
+            UE_LOG(LogMinecraftWaterSun, Display,
+                TEXT("WaterSunGT added=%u mod=%u rem=%u same=%u inRange=%u outRange=%u gathers=%u gatherVerts=%llu active=%u inactive=%u reasons(cell=%u origin=%u geom=%u) totalSections=%d"),
+                TraceStats.Added, TraceStats.Modified, TraceStats.Removed, TraceStats.SkippedSame,
+                TraceStats.InRange, TraceStats.OutOfRange, TraceStats.Gathers, TraceStats.GatherVertices,
+                TraceStats.Active, TraceStats.Inactive, TraceStats.ReasonCell, TraceStats.ReasonOrigin,
+                TraceStats.ReasonGeom, SectionCasters.Num());
+            TraceStats = {};
+            TraceStats.LastLogTime = Now;
+        }
+    };
     if (!Input.Light || !Input.Grid || !Input.bNearWater || Input.Direction.Z < 0.035f || (!bVolume && !bCaustics))
     {
         if (BoundLight.IsValid()) SetLightFunction(*BoundLight.Get(), false);
+        if (IsBridgeTraceEnabled())
+        {
+            ++TraceStats.Inactive;
+            FlushGtTrace();
+        }
         return Frame;
     }
 
@@ -223,16 +296,23 @@ FBridgeWaterSunFrame FBridgeWaterSun::Update(const FBridgeWaterSunInputs& Input,
     const FVector Center = FVector(Cell) * SnapCm + FVector(SnapCm * 0.5);
     const bool bWide = Input.Tier >= 2;
     Frame.RadiusM = bWide ? 80.0f : 56.0f;
-    if (!CombinedCasters || CachedCenterCell != Cell || CachedGridOrigin != Input.GridOrigin || CombinedRevision != Revision)
+    const bool bNeedGather = !CombinedCasters || CachedCenterCell != Cell || CachedGridOrigin != Input.GridOrigin || bCastersDirty;
+    if (bNeedGather)
     {
+        if (IsBridgeTraceEnabled())
+        {
+            ++TraceStats.Gathers;
+            if (CachedCenterCell != Cell || !CombinedCasters) ++TraceStats.ReasonCell;
+            if (CachedGridOrigin != Input.GridOrigin) ++TraceStats.ReasonOrigin;
+            if (bCastersDirty) ++TraceStats.ReasonGeom;
+        }
         TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftWaterP2CasterGather);
         struct FCandidate { const FIntVector* Section; const FWaterCasterPositions* Data; double Distance; };
         TArray<FCandidate> Candidates;
-        const double Limit = 100.0 * (84.0 + 14.0);
         for (const auto& Pair : SectionCasters)
         {
-            const FVector Delta = SectionOrigin(Pair.Key) + FVector(800, -800, 800) - Center;
-            if (FMath::Abs(Delta.X) < Limit && FMath::Abs(Delta.Y) < Limit && FMath::Abs(Delta.Z) < Limit)
+            const FVector Delta = CasterOffsetFromCenter(Pair.Key, Center);
+            if (IsInCasterRange(Delta))
             {
                 Candidates.Add({&Pair.Key, &Pair.Value, Delta.SquaredLength()});
             }
@@ -250,14 +330,24 @@ FBridgeWaterSunFrame FBridgeWaterSun::Update(const FBridgeWaterSunInputs& Input,
             }
             if (Combined->Num() == LimitVertices) break;
         }
+        if (IsBridgeTraceEnabled())
+        {
+            TraceStats.GatherVertices += Combined->Num();
+        }
         CombinedCasters = MoveTemp(Combined);
-        CombinedRevision = Revision;
+        ++CombinedRevision;
         CachedCenterCell = Cell;
         CachedGridOrigin = Input.GridOrigin;
+        bCastersDirty = false;
     }
     if (CombinedCasters->IsEmpty())
     {
         if (BoundLight.IsValid()) SetLightFunction(*BoundLight.Get(), false);
+        if (IsBridgeTraceEnabled())
+        {
+            ++TraceStats.Inactive;
+            FlushGtTrace();
+        }
         return Frame;
     }
     Frame.Casters = CombinedCasters;
@@ -295,14 +385,41 @@ FBridgeWaterSunFrame FBridgeWaterSun::Update(const FBridgeWaterSunInputs& Input,
         Mat.SetTextureParameterValue(TEXT("CausticsTex"), Input.CausticTexture);
     }
     SetLightFunction(*Input.Light, Frame.bCaustics);
+    if (IsBridgeTraceEnabled())
+    {
+        ++TraceStats.Active;
+        FlushGtTrace();
+    }
     return Frame;
 }
 
 FBridgeWaterSunTextures FBridgeWaterSunRenderState::Prepare(FRDGBuilder& Graph, const FSceneViewFamily& Family,
     const FBridgeWaterSunFrame& Frame)
 {
+    const auto FlushRtTrace = [this]()
+    {
+        if (!IsBridgeTraceEnabled()) return;
+        const double Now = FPlatformTime::Seconds();
+        if (RtTraceStats.LastLogTime == 0.0) RtTraceStats.LastLogTime = Now;
+        if (Now - RtTraceStats.LastLogTime >= 1.0)
+        {
+            UE_LOG(LogMinecraftWaterSun, Display,
+                TEXT("WaterSunRT active=%u cacheHit=%u redraw=%u inactive=%u uploads=%u uploadVerts=%llu airDraws=%u waterDraws=%u reasons(first=%u geom=%u origin=%u center=%u grid=%u sun=%u radius=%u)"),
+                RtTraceStats.Active, RtTraceStats.CacheHit, RtTraceStats.Redraw, RtTraceStats.Inactive,
+                RtTraceStats.Uploads, RtTraceStats.UploadVertices, RtTraceStats.AirDraws, RtTraceStats.WaterDraws,
+                RtTraceStats.ReasonFirst, RtTraceStats.ReasonGeom, RtTraceStats.ReasonOrigin, RtTraceStats.ReasonCenter,
+                RtTraceStats.ReasonGrid, RtTraceStats.ReasonSun, RtTraceStats.ReasonRadius);
+            RtTraceStats = {};
+            RtTraceStats.LastLogTime = Now;
+        }
+    };
     if (!Frame.IsActive() || Family.GetFeatureLevel() < ERHIFeatureLevel::SM5)
     {
+        if (IsBridgeTraceEnabled())
+        {
+            ++RtTraceStats.Inactive;
+            FlushRtTrace();
+        }
         return {};
     }
     FBridgeWaterSunTextures Textures;
@@ -312,35 +429,272 @@ FBridgeWaterSunTextures FBridgeWaterSunRenderState::Prepare(FRDGBuilder& Graph, 
     Textures.WaterShadow = RegisterTexture(Graph, Frame.WaterShadow, TEXT("Minecraft.WaterP2.WaterShadow"));
     if (!Textures.Grid || !Textures.AirShadow || !Textures.WaterShadow || !Frame.Casters)
     {
+        if (IsBridgeTraceEnabled())
+        {
+            ++RtTraceStats.Inactive;
+            FlushRtTrace();
+        }
         return {};
     }
-    const bool bNewGeometry = !CasterBuffer || GeometryRevision != Frame.Revision || CachedOrigin != Frame.Origin ||
-        CachedCenter != Frame.CenterM;
-    if (bNewGeometry || GridRevision != Frame.GridRevision || !Frame.SunAir.Equals(CachedSun, 0.0035f) || CachedRadius != Frame.RadiusM)
+    constexpr uint32 QuadsPerSlice = 12288;
+    constexpr float SunAngleThreshold = 0.010f;
+    const bool bFirstInit = !bHasPublished || !CasterBuffer;
+    const bool bOrigin = CachedOrigin != Frame.Origin;
+    const bool bCenter = CachedCenter != Frame.CenterM;
+    const bool bRadius = CachedRadius != Frame.RadiusM;
+    const bool bImmediate = bFirstInit || bOrigin || bCenter || bRadius;
+
+    const bool bGeomRev = GeometryRevision != Frame.Revision;
+    const bool bGridRev = GridRevision != Frame.GridRevision;
+    const bool bSunDir = !Frame.SunAir.Equals(CachedSun, SunAngleThreshold);
+    const bool bNeedUpdate = bImmediate || bGeomRev || bGridRev || bSunDir;
+
+    if (bImmediate)
     {
+        Staging.bActive = false;
         RDG_EVENT_SCOPE_STAT(Graph, McWaterP2Shadows, "MinecraftWaterP2Shadows");
-        FRDGBufferRef Buffer;
-        if (bNewGeometry)
-        {
-            Buffer = CreateStructuredBuffer(Graph, TEXT("Minecraft.WaterP2.Casters"), *Frame.Casters);
-            Graph.QueueBufferExtraction(Buffer, &CasterBuffer);
-        }
-        else
-        {
-            Buffer = Graph.RegisterExternalBuffer(CasterBuffer);
-        }
+        FRDGBufferRef Buffer = CreateStructuredBuffer(Graph, TEXT("Minecraft.WaterP2.Casters"), *Frame.Casters);
+        Graph.QueueBufferExtraction(Buffer, &CasterBuffer);
         FRDGBufferSRVRef Casters = Graph.CreateSRV(Buffer);
         const FGlobalShaderMap* Shaders = GetGlobalShaderMap(Family.GetShaderPlatform());
-        DrawShadow(Graph, Shaders, Frame, Casters, Textures.Grid, Textures.AirShadow, false);
-        DrawShadow(Graph, Shaders, Frame, Casters, Textures.Grid, Textures.WaterShadow, true);
+        const FIntPoint Size = Textures.AirShadow->Desc.Extent;
+        FRDGTextureRef Depth = Graph.CreateTexture(FRDGTextureDesc::Create2D(Size, PF_DepthStencil, FClearValueBinding::DepthFar,
+            TexCreate_DepthStencilTargetable), TEXT("Minecraft.WaterP2.ShadowDepth"));
+        const uint32 TotalQuads = uint32(Frame.Casters->Num() / 4);
+        DrawShadowSlice(Graph, Shaders, Frame, Casters, Textures.Grid, Textures.AirShadow, Depth, false, 0, TotalQuads, true);
+        DrawShadowSlice(Graph, Shaders, Frame, Casters, Textures.Grid, Textures.WaterShadow, Depth, true, 0, TotalQuads, true);
         FRDGViewableResource* Outputs[] = {Textures.AirShadow, Textures.WaterShadow};
         Graph.UseExternalAccessMode(Outputs, ERHIAccess::SRVMask);
         GeometryRevision = Frame.Revision;
+        UploadedRevision = Frame.Revision;
         GridRevision = Frame.GridRevision;
         CachedOrigin = Frame.Origin;
         CachedSun = Frame.SunAir;
         CachedCenter = Frame.CenterM;
         CachedRadius = Frame.RadiusM;
+        bHasPublished = true;
+        if (IsBridgeTraceEnabled())
+        {
+            ++RtTraceStats.Active;
+            ++RtTraceStats.Redraw;
+            ++RtTraceStats.Uploads;
+            RtTraceStats.UploadVertices += Frame.Casters->Num();
+            ++RtTraceStats.AirDraws;
+            ++RtTraceStats.WaterDraws;
+            if (bFirstInit) ++RtTraceStats.ReasonFirst;
+            if (bGeomRev) ++RtTraceStats.ReasonGeom;
+            if (bOrigin) ++RtTraceStats.ReasonOrigin;
+            if (bCenter) ++RtTraceStats.ReasonCenter;
+            if (bGridRev) ++RtTraceStats.ReasonGrid;
+            if (bSunDir) ++RtTraceStats.ReasonSun;
+            if (bRadius) ++RtTraceStats.ReasonRadius;
+        }
+    }
+    else if (bNeedUpdate || Staging.bActive)
+    {
+        if (!Staging.bActive)
+        {
+            Staging.bActive = true;
+            Staging.bNeedAir = bGeomRev || bSunDir;
+            Staging.bDrawingWater = !Staging.bNeedAir;
+            Staging.NextQuad = 0;
+            Staging.Frame = Frame;
+            if (IsBridgeTraceEnabled())
+            {
+                ++RtTraceStats.Redraw;
+                if (bGeomRev) ++RtTraceStats.ReasonGeom;
+                if (bGridRev) ++RtTraceStats.ReasonGrid;
+                if (bSunDir) ++RtTraceStats.ReasonSun;
+            }
+        }
+
+        if (IsBridgeTraceEnabled())
+        {
+            ++RtTraceStats.Active;
+        }
+
+        RDG_EVENT_SCOPE_STAT(Graph, McWaterP2Shadows, "MinecraftWaterP2Shadows");
+        const bool bUploadCasters = Staging.Frame.Revision != UploadedRevision;
+        FRDGBufferRef Buffer;
+        if (bUploadCasters)
+        {
+            Buffer = CreateStructuredBuffer(Graph, TEXT("Minecraft.WaterP2.Casters"), *Staging.Frame.Casters);
+            Graph.QueueBufferExtraction(Buffer, &CasterBuffer);
+            UploadedRevision = Staging.Frame.Revision;
+            if (IsBridgeTraceEnabled())
+            {
+                ++RtTraceStats.Uploads;
+                RtTraceStats.UploadVertices += Staging.Frame.Casters->Num();
+            }
+        }
+        else
+        {
+            Buffer = Graph.RegisterExternalBuffer(CasterBuffer);
+        }
+
+        const FIntPoint Size = Textures.AirShadow->Desc.Extent;
+        const auto GetOrCreatePooled = [&](TRefCountPtr<IPooledRenderTarget>& Pool, const FRDGTextureDesc& Desc, const TCHAR* Name, bool& bCreated) -> FRDGTextureRef
+        {
+            if (Pool && Pool->GetDesc().Extent == Size)
+            {
+                bCreated = false;
+                return Graph.RegisterExternalTexture(Pool, Name);
+            }
+            bCreated = true;
+            return Graph.CreateTexture(Desc, Name);
+        };
+        const FRDGTextureDesc ColorDesc = FRDGTextureDesc::Create2D(Size, PF_R32_FLOAT, FClearValueBinding::Black,
+            TexCreate_RenderTargetable | TexCreate_ShaderResource);
+        const FRDGTextureDesc DepthDesc = FRDGTextureDesc::Create2D(Size, PF_DepthStencil, FClearValueBinding::DepthFar,
+            TexCreate_DepthStencilTargetable | TexCreate_ShaderResource);
+        TRefCountPtr<IPooledRenderTarget>& TargetPool = Staging.bDrawingWater ? StagingWaterShadow : StagingAirShadow;
+        bool bCreatedTarget = false;
+        bool bCreatedDepth = false;
+        FRDGTextureRef StageTarget = GetOrCreatePooled(
+            TargetPool,
+            ColorDesc,
+            Staging.bDrawingWater ? TEXT("Minecraft.WaterP2.StageWater") : TEXT("Minecraft.WaterP2.StageAir"),
+            bCreatedTarget);
+        FRDGTextureRef StageDepth = GetOrCreatePooled(StagingDepth, DepthDesc, TEXT("Minecraft.WaterP2.StageDepth"), bCreatedDepth);
+
+        FRDGBufferSRVRef Casters = Graph.CreateSRV(Buffer);
+        const FGlobalShaderMap* Shaders = GetGlobalShaderMap(Family.GetShaderPlatform());
+        const uint32 TotalQuads = uint32(Staging.Frame.Casters->Num() / 4);
+        const uint32 StartQuad = Staging.NextQuad;
+        const uint32 SliceQuads = FMath::Min(QuadsPerSlice, TotalQuads > StartQuad ? TotalQuads - StartQuad : 0u);
+        const bool bClear = StartQuad == 0;
+
+        DrawShadowSlice(Graph, Shaders, Staging.Frame, Casters, Textures.Grid,
+            StageTarget, StageDepth, Staging.bDrawingWater, StartQuad, SliceQuads, bClear);
+
+        if (bCreatedTarget)
+        {
+            Graph.QueueTextureExtraction(StageTarget, &TargetPool);
+        }
+        if (bCreatedDepth)
+        {
+            Graph.QueueTextureExtraction(StageDepth, &StagingDepth);
+        }
+
+        if (IsBridgeTraceEnabled())
+        {
+            if (Staging.bDrawingWater) ++RtTraceStats.WaterDraws; else ++RtTraceStats.AirDraws;
+        }
+
+        Staging.NextQuad = StartQuad + SliceQuads;
+        if (Staging.NextQuad >= TotalQuads)
+        {
+            if (!Staging.bDrawingWater)
+            {
+                Staging.bDrawingWater = true;
+                Staging.NextQuad = 0;
+            }
+            else
+            {
+                TArray<FRDGViewableResource*, TInlineAllocator<2>> Outputs;
+                if (Staging.bNeedAir && StagingAirShadow.IsValid())
+                {
+                    FRDGTextureRef StageAir = Graph.RegisterExternalTexture(StagingAirShadow, TEXT("Minecraft.WaterP2.StageAir"));
+                    AddCopyTexturePass(Graph, StageAir, Textures.AirShadow);
+                    Outputs.Add(Textures.AirShadow);
+                }
+                AddCopyTexturePass(Graph, StageTarget, Textures.WaterShadow);
+                Outputs.Add(Textures.WaterShadow);
+                Graph.UseExternalAccessMode(Outputs, ERHIAccess::SRVMask);
+
+                GeometryRevision = Staging.Frame.Revision;
+                GridRevision = Staging.Frame.GridRevision;
+                CachedSun = Staging.Frame.SunAir;
+                Staging.bActive = false;
+            }
+        }
+    }
+    else
+    {
+        if (IsBridgeTraceEnabled())
+        {
+            ++RtTraceStats.Active;
+            ++RtTraceStats.CacheHit;
+        }
+    }
+    if (IsBridgeTraceEnabled())
+    {
+        FlushRtTrace();
     }
     return Textures;
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWaterSunCacheTest, "VoxGlint.Water.SunShadowCache",
+    EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeWaterSunCacheTest::RunTest(const FString& Parameters)
+{
+    // 1. Boundary & negative coordinate checks for CasterOffsetFromCenter / IsInCasterRange
+    const FVector CenterZero = FVector(800.0, 800.0, 800.0); // Cell (0, 0, 0)
+    // Section (0,0,0) center is (800, -800, 800) -> Delta = (0, -1600, 0) -> in range
+    TestTrue(TEXT("Section (0,0,0) in range"), IsInCasterRange(CasterOffsetFromCenter(FIntVector(0, 0, 0), CenterZero)));
+    // Section (0,0,6) -> X = 6*1600 + 800 = 10400 -> Delta.X = 9600 < 9800 -> in range
+    TestTrue(TEXT("Section (0,0,6) in range"), IsInCasterRange(CasterOffsetFromCenter(FIntVector(0, 0, 6), CenterZero)));
+    // Section (0,0,7) -> X = 7*1600 + 800 = 12000 -> Delta.X = 11200 >= 9800 -> out of range
+    TestFalse(TEXT("Section (0,0,7) out of range"), IsInCasterRange(CasterOffsetFromCenter(FIntVector(0, 0, 7), CenterZero)));
+    // Negative section (-6,0,0) -> Y = -(-6)*1600 - 800 = 8800 -> Delta.Y = 8000 < 9800 -> in range
+    TestTrue(TEXT("Negative section (-6,0,0) in range"), IsInCasterRange(CasterOffsetFromCenter(FIntVector(-6, 0, 0), CenterZero)));
+    // Negative section (-8,0,0) -> Y = 12800 - 800 = 12000 -> Delta.Y = 11200 >= 9800 -> out of range
+    TestFalse(TEXT("Negative section (-8,0,0) out of range"), IsInCasterRange(CasterOffsetFromCenter(FIntVector(-8, 0, 0), CenterZero)));
+
+    // 2. End-to-end FBridgeWaterSun cache invalidation & retention test
+    FBridgeWaterSun Sun;
+    UDirectionalLightComponent* Light = NewObject<UDirectionalLightComponent>(GetTransientPackage());
+    FTextureResource DummyGrid;
+    FBridgeWaterSunInputs Input;
+    Input.Eye = FVector(100.0, 100.0, 100.0); // Cell (0,0,0)
+    Input.GridOrigin = FVector::ZeroVector;
+    Input.Direction = FVector3f(0.0f, 0.0f, 1.0f);
+    Input.Radiance = FVector3f(1.0f, 1.0f, 1.0f);
+    Input.Grid = &DummyGrid;
+    Input.Light = Light;
+    Input.Tier = 4;
+    Input.bNearWater = true;
+
+    const FVector3f RegionOffset = FVector3f::ZeroVector;
+    const FVector3f QuadPos[4] = {{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {0, 100, 0}};
+
+    // Commit in-range section (0,0,0)
+    Sun.CommitSection(FIntVector(0, 0, 0), RegionOffset, QuadPos);
+    const FBridgeWaterSunFrame F1 = Sun.Update(Input, true, false);
+    TestTrue(TEXT("Frame1 casters valid"), F1.Casters.IsValid());
+    TestEqual(TEXT("Frame1 caster verts"), F1.Casters.IsValid() ? F1.Casters->Num() : 0, 4);
+
+    // Identical commit must not bump revision
+    Sun.CommitSection(FIntVector(0, 0, 0), RegionOffset, QuadPos);
+    const FBridgeWaterSunFrame F2 = Sun.Update(Input, true, false);
+    TestEqual(TEXT("Identical commit keeps revision"), F2.Revision, F1.Revision);
+
+    // Out-of-range commit (positive and negative) must NOT bump revision
+    Sun.CommitSection(FIntVector(0, 0, 10), RegionOffset, QuadPos);
+    Sun.CommitSection(FIntVector(-10, 0, -10), RegionOffset, QuadPos);
+    const FBridgeWaterSunFrame F3 = Sun.Update(Input, true, false);
+    TestEqual(TEXT("Out-of-range commit keeps revision"), F3.Revision, F1.Revision);
+
+    // Out-of-range removal must NOT bump revision
+    Sun.RemoveSection(FIntVector(-10, 0, -10));
+    const FBridgeWaterSunFrame F4 = Sun.Update(Input, true, false);
+    TestEqual(TEXT("Out-of-range remove keeps revision"), F4.Revision, F1.Revision);
+
+    // Moving camera into range of (0,0,10) must pick up retained section
+    Input.Eye = FVector(10 * 1600.0 + 100.0, 100.0, 100.0);
+    const FBridgeWaterSunFrame F5 = Sun.Update(Input, true, false);
+    TestTrue(TEXT("Moved camera casters valid"), F5.Casters.IsValid());
+    TestNotEqual(TEXT("Moved camera updates revision"), F5.Revision, F4.Revision);
+    TestEqual(TEXT("Moved camera picked up distant section"), F5.Casters.IsValid() ? F5.Casters->Num() : 0, 4);
+
+    // Removing the last in-range caster must clear casters
+    Sun.RemoveSection(FIntVector(0, 0, 10));
+    const FBridgeWaterSunFrame F6 = Sun.Update(Input, true, false);
+    TestFalse(TEXT("Removing last caster clears casters"), F6.Casters.IsValid());
+
+    Sun.Reset();
+    return true;
+}
+#endif

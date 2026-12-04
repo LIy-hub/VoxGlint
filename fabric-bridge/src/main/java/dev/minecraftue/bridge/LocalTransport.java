@@ -27,7 +27,8 @@ import java.util.concurrent.locks.LockSupport;
 
 final class LocalTransport {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final InetSocketAddress ENDPOINT = new InetSocketAddress("127.0.0.1", BridgeWire.PORT);
+    private static final InetSocketAddress ENDPOINT = new InetSocketAddress("127.0.0.1",
+        Integer.getInteger("minecraftue.port", BridgeWire.PORT));
 
     private final Thread worker;
     private volatile boolean running = true;
