@@ -4,18 +4,13 @@ import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.logging.LogUtils;
-import com.sun.jna.Pointer;
-import com.sun.jna.platform.win32.Kernel32;
-import com.sun.jna.platform.win32.WinBase;
-import com.sun.jna.platform.win32.WinNT;
 import org.slf4j.Logger;
 
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
-import java.util.Locale;
 import java.util.UUID;
 
-/** Publishes full-resolution pixels through acknowledged Windows shared-memory slots. */
+/** Publishes full-resolution pixels through acknowledged shared-memory slots. */
 public final class UiCapture {
     public static final UiCapture INSTANCE = new UiCapture();
     public static final int TARGET_FPS = 120;
@@ -154,8 +149,7 @@ public final class UiCapture {
         private static final int MAPPING_BYTES = BridgeWire.UI_SLOTS * BridgeWire.UI_SLOT_BYTES;
         final LocalTransport.Connection connection;
         final UUID id = UUID.randomUUID();
-        final WinNT.HANDLE mapping;
-        final Pointer address;
+        final SharedMemory mapping;
         int dimensions;
         int generation;
         int lastSlot = -1;
@@ -163,28 +157,16 @@ public final class UiCapture {
 
         Source(LocalTransport.Connection connection) {
             this.connection = connection;
-            Kernel32 kernel = Kernel32.INSTANCE;
-            String name = "{" + id.toString().toUpperCase(Locale.ROOT) + "}";
-            mapping = kernel.CreateFileMapping(WinBase.INVALID_HANDLE_VALUE, null, WinNT.PAGE_READWRITE, 0, MAPPING_BYTES, name);
-            if (mapping == null) {
-                throw new IllegalStateException("CreateFileMapping failed: " + kernel.GetLastError());
-            }
-            address = kernel.MapViewOfFile(mapping, WinNT.FILE_MAP_WRITE, 0, 0, MAPPING_BYTES);
-            if (address == null) {
-                int error = kernel.GetLastError();
-                kernel.CloseHandle(mapping);
-                throw new IllegalStateException("MapViewOfFile failed: " + error);
-            }
+            mapping = SharedMemory.create(id, MAPPING_BYTES);
         }
 
         ByteBuffer pixels(int slot, int bytes) {
-            return address.getByteBuffer((long) slot * BridgeWire.UI_SLOT_BYTES, bytes);
+            return mapping.segment().asSlice((long) slot * BridgeWire.UI_SLOT_BYTES, bytes).asByteBuffer();
         }
 
         @Override
         public void close() {
-            Kernel32.INSTANCE.UnmapViewOfFile(address);
-            Kernel32.INSTANCE.CloseHandle(mapping);
+            mapping.close();
         }
     }
 }

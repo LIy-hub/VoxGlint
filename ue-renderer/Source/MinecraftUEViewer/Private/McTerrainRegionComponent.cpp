@@ -248,6 +248,33 @@ namespace
         }
     }
 
+    void UploadTerrainRange(FRHICommandListImmediate& RHICmdList, FRHIBuffer* Buffer,
+        uint32 Offset, const void* Data, uint32 Bytes)
+    {
+        if (Bytes == 0)
+        {
+            return;
+        }
+#if PLATFORM_MAC
+        // Metal's write locks replace the backing buffer and do not support a
+        // nonzero destination offset. Keep the other sections in the page intact.
+        FBufferRHIRef Staging = RHICmdList.CreateBuffer(
+            FRHIBufferCreateDesc::CreateVertex(TEXT("MinecraftTerrain.Upload"), Bytes)
+            .AddUsage(BUF_Dynamic | BUF_SourceCopy | BUF_KeepCPUAccessible).SetInitialState(ERHIAccess::CopySrc));
+        void* Target = RHICmdList.LockBuffer(Staging, 0, Bytes, RLM_WriteOnly);
+        FMemory::Memcpy(Target, Data, Bytes);
+        RHICmdList.UnlockBuffer(Staging);
+        RHICmdList.Transition(FRHITransitionInfo(Buffer, ERHIAccess::Unknown, ERHIAccess::CopyDest));
+        RHICmdList.CopyBufferRegion(Buffer, Offset, Staging, 0, Bytes);
+        RHICmdList.Transition(FRHITransitionInfo(Buffer, ERHIAccess::CopyDest, ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask));
+        RHICmdList.EnqueueLambda([Staging = MoveTemp(Staging)](FRHICommandListImmediate&) {});
+#else
+        void* Target = RHICmdList.LockBuffer(Buffer, Offset, Bytes, RLM_WriteOnly);
+        FMemory::Memcpy(Target, Data, Bytes);
+        RHICmdList.UnlockBuffer(Buffer);
+#endif
+    }
+
     class FVertexPage
     {
     public:
@@ -357,15 +384,14 @@ namespace
             }
         }
 
-        void Upload(FRHICommandListBase& RHICmdList, int32 Start, const FLayerData& Data, uint8 Changed)
+        void Upload(FRHICommandListImmediate& RHICmdList, int32 Start, const FLayerData& Data, uint8 Changed)
         {
             const auto UploadStream = [&](FVertexBuffer& Buffer, const auto& Values)
             {
                 const uint32 Stride = Values.GetTypeSize();
                 const uint32 Bytes = Values.Num() * Stride;
-                void* Target = RHICmdList.LockBuffer(Buffer.VertexBufferRHI, Start * VerticesPerQuad * Stride, Bytes, RLM_WriteOnly);
-                FMemory::Memcpy(Target, Values.GetData(), Bytes);
-                RHICmdList.UnlockBuffer(Buffer.VertexBufferRHI);
+                UploadTerrainRange(RHICmdList, Buffer.VertexBufferRHI, Start * VerticesPerQuad * Stride,
+                    Values.GetData(), Bytes);
             };
             if (Changed & PositionChanged) UploadStream(Positions, Data.Positions);
             if (Changed & UVChanged) UploadStream(UVs, Data.UVs);
@@ -396,9 +422,7 @@ namespace
                 TArray<FFaceData> UploadFaces;
                 UploadFaces.SetNumZeroed(Data.Positions.Num() / VerticesPerQuad);
                 for (const FIndexedFaceData& Face : Data.WetFaces) UploadFaces[Face.Quad] = Face.Data;
-                void* Target = RHICmdList.LockBuffer(FaceBuffer, Start * sizeof(FFaceData), Bytes, RLM_WriteOnly);
-                FMemory::Memcpy(Target, UploadFaces.GetData(), Bytes);
-                RHICmdList.UnlockBuffer(FaceBuffer);
+                UploadTerrainRange(RHICmdList, FaceBuffer, Start * sizeof(FFaceData), UploadFaces.GetData(), Bytes);
             }
         }
 
@@ -454,7 +478,7 @@ public:
         IndexBuffer.ReleaseResource();
     }
 
-    void Apply(FRHICommandListBase& RHICmdList, ERHIFeatureLevel::Type FeatureLevel,
+    void Apply(FRHICommandListImmediate& RHICmdList, ERHIFeatureLevel::Type FeatureLevel,
         TConstArrayView<FRegionUpload> Updates, bool bInvalidateShadow)
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftTerrainUpload);

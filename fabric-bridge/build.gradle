@@ -33,6 +33,9 @@ tasks.named('runClient', JavaExec) {
     if (providers.gradleProperty('externalRenderer').isPresent()) {
         systemProperty 'minecraftue.renderer.autostart', 'false'
     }
+    providers.gradleProperty('bridgeViewerPid').orNull?.with { pid ->
+        systemProperty 'minecraftue.viewerPid', pid
+    }
     providers.gradleProperty('bridgeQuality').orNull?.with { quality ->
         systemProperty 'minecraftue.quality', quality
     }
@@ -82,12 +85,12 @@ tasks.register('verifyHudProgress', JavaExec) {
 
 tasks.register('verifyTerrainSharedMemory', JavaExec) {
     group = 'verification'
-    description = 'Check the Windows terrain mapping capacity, reservation and release contract.'
+    description = 'Check the terrain mapping capacity, reservation and release contract.'
     dependsOn tasks.named('atlasContractClasses')
     classpath = sourceSets.atlasContract.runtimeClasspath
     mainClass = 'dev.minecraftue.bridge.TerrainSharedMemoryContract'
     jvmArgs '--enable-native-access=ALL-UNNAMED'
-    onlyIf { System.getProperty('os.name').startsWith('Windows') }
+    onlyIf { ['Windows', 'Mac'].any { System.getProperty('os.name').startsWith(it) } }
 }
 
 tasks.register('verifySettings', JavaExec) {

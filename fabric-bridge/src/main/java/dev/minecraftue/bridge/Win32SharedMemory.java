@@ -10,7 +10,7 @@ import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
 
 /** Pure Java 25 FFM wrapper for Windows named shared memory (no JNI DLL or JNA overhead). */
-final class Win32SharedMemory implements AutoCloseable {
+final class Win32SharedMemory implements SharedMemory {
     private static final int PAGE_READWRITE = 0x04;
     private static final int FILE_MAP_ALL_ACCESS = 0x000F001F;
     private static final MemorySegment INVALID_HANDLE_VALUE = MemorySegment.ofAddress(-1L);
@@ -96,7 +96,7 @@ final class Win32SharedMemory implements AutoCloseable {
         }
     }
 
-    MemorySegment segment() {
+    public MemorySegment segment() {
         return view;
     }
 

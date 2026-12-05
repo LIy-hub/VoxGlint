@@ -40,6 +40,9 @@ public:
 
     virtual void Init(FWorldContext& WorldContext, UGameInstance* OwningGameInstance, bool bCreateNewAudioDevice = true) override;
     virtual bool InputKey(const FInputKeyEventArgs& EventArgs) override;
+#if PLATFORM_MAC
+    virtual bool InputChar(FViewport* InViewport, int32 ControllerId, TCHAR Character) override;
+#endif
     virtual bool InputAxis(const FInputKeyEventArgs& EventArgs) override;
     virtual bool InputTouch(FViewport* InViewport, FTouchId TouchId, ETouchType::Type Type,
         const FVector2D& TouchLocation, float Force, uint64 Timestamp) override;
@@ -72,6 +75,9 @@ private:
     TWeakObjectPtr<ABridgeViewer> Viewer;
     TSharedPtr<FBridgePerformanceHud, ESPMode::ThreadSafe> PerformanceHud;
     TSharedPtr<FBridgePhotoCapture> Photo;
+#if PLATFORM_MAC
+    TSharedPtr<class IInputProcessor> MacKeyboard;
+#endif
     TSharedPtr<FBridgeWindowsInput> WindowsInput;
     TSharedPtr<SWidget> FileDropLayer;
     FString PendingRelease;

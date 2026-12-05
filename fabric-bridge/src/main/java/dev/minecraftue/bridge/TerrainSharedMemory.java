@@ -6,7 +6,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.BitSet;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -25,7 +24,7 @@ final class TerrainSharedMemory implements AutoCloseable {
     private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private final UUID id = UUID.randomUUID();
-    private final Win32SharedMemory memory;
+    private final SharedMemory memory;
     private final MemorySegment segment;
     private final Lane bulk = new Lane(0, BULK_PAGES, 96);
     private final Lane priority = new Lane(BULK_PAGES, PRIORITY_PAGES, 32);
@@ -35,7 +34,7 @@ final class TerrainSharedMemory implements AutoCloseable {
     private boolean closed;
 
     TerrainSharedMemory(long nonce) {
-        memory = Win32SharedMemory.create("{" + id.toString().toUpperCase(Locale.ROOT) + "}", TOTAL_BYTES);
+        memory = SharedMemory.create(id, TOTAL_BYTES);
         segment = memory.segment();
         segment.set(U32, 0, BridgeWire.MAGIC);
         segment.set(U32, 4, BridgeWire.VERSION);
