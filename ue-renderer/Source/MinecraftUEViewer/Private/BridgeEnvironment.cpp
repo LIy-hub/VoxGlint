@@ -3418,6 +3418,10 @@ void ABridgeViewer::UpdatePointLights()
                     struct FPatchSample { FLinearColor Color; float Power; };
                     TArray<FPatchSample, TInlineAllocator<BridgeWire::MaxMaterialPatches>> Samples;
                     float TotalPower = 0.0f;
+                    const bool bCoveredEmitter = (Source.Flags & CoveredFace) != 0;
+                    bool bCanCombineFaces = !bMegaLights && !bCoveredEmitter && Source.Patches.Num() > 1;
+                    bool bHasDifferentFaces = false;
+                    FVector3f FirstFaceNormal = FVector3f::ZeroVector;
                     for (int32 I = 0; I < Source.Patches.Num(); ++I)
                     {
                         const auto& Patch = Source.Patches[I];
@@ -3440,18 +3444,35 @@ void ABridgeViewer::UpdatePointLights()
                         }
                         Samples.Add({Color, Power});
                         TotalPower += Power;
+                        if (bCanCombineFaces && Power > 0.0f)
+                        {
+                            if (Patch.Width <= 0.0f)
+                            {
+                                bCanCombineFaces = false;
+                            }
+                            else if (FirstFaceNormal.IsNearlyZero())
+                            {
+                                FirstFaceNormal = Patch.Normal;
+                            }
+                            else if (!Patch.Normal.Equals(FirstFaceNormal))
+                            {
+                                bHasDifferentFaces = true;
+                            }
+                        }
                     }
-                    if (bMegaLights && (Source.Flags & CoveredFace) && TotalPower > 0.0f)
+                    const bool bCombineCovered = bMegaLights && bCoveredEmitter;
+                    if (TotalPower > 0.0f && (bCombineCovered || (bCanCombineFaces && bHasDifferentFaces)))
                     {
-                        // All material samples feed the same physical aperture. Keep the
-                        // sampled color and block flux on one rect behind the cover.
                         FLinearColor Combined = FLinearColor::Black;
                         for (const auto& Sample : Samples)
                         {
                             Combined += Sample.Color * (Sample.Power / TotalPower);
                         }
                         Combined.A = 1.0f;
-                        Offer(int8(FMath::CountTrailingZeros(uint32(Source.Flags & FaceMask))), 1.0, 1.0f, Combined);
+                        const int8 Face = bCombineCovered
+                            ? int8(FMath::CountTrailingZeros(uint32(Source.Flags & FaceMask)))
+                            : CenterSource;
+                        Offer(Face, 1.0, 1.0f, Combined);
                         continue;
                     }
                     // Partition the block's lumens before budget selection. Losing a slot cannot brighten its siblings.
@@ -3463,7 +3484,8 @@ void ABridgeViewer::UpdatePointLights()
                     }
                     continue;
                 }
-                if (Source.Flags == 0)
+                if (Source.Flags == 0 || (!bMegaLights && !(Source.Flags & CoveredFace) &&
+                    FMath::CountBits(uint32(Source.Flags & FaceMask)) > 1))
                 {
                     Offer(CenterSource, 1.0, 1.0f);
                     continue;
@@ -3730,8 +3752,8 @@ void ABridgeViewer::UpdatePointLights()
                 ? ECastRayTracedShadow::Enabled : ECastRayTracedShadow::Disabled);
             Light.SetVolumetricScatteringIntensity(bCentered ? 0.0f : 0.65f);
             Light.SetLightColor(Color);
-            const float AttenuationRadius = !bMegaLights || bCentered ? 480.0f + 1220.0f * Level :
-                bCovered ? 200.0f + 630.0f * Level : bFaceLight ? 240.0f + 810.0f * Level : 300.0f + 920.0f * Level;
+            const float AttenuationRadius = bCentered ? 480.0f + 1220.0f * Level :
+                bCovered ? 200.0f + 630.0f * Level : bFaceLight ? 240.0f + 810.0f * Level : 320.0f + 960.0f * Level;
             Light.SetAttenuationRadius(AttenuationRadius);
             Light.SetSpecularScale(bCentered ? 0.04f : bFaceLight ? FaceSpecularScale : 1.0f);
             if (bNew) Light.RegisterComponent();
@@ -4033,4 +4055,34 @@ void ABridgeViewer::TraceEnvironment() const
         uint32(State.Dimension), EndKeyLight->IsVisible(), TerrainSkyLight->IsVisible(), TerrainFog->GetComponentLocation().Z,
         TerrainFog->SecondFogData.FogDensity, TerrainFog->bEnableVolumetricFog, !bHardwareSceneLighting,
         ExposureSim.AutoBoundsEV.X, ExposureSim.AutoBoundsEV.Y);
+
+    int32 RectCount = 0, PointCount = 0, ProfiledCount = 0, ShadowCount = 0, VisibleCount = 0, BehindCount = 0;
+    float SumRadius = 0.0f, MaxRadius = 0.0f;
+    TSet<FIntVector> UniqueBlocks;
+    const FVector CamPos = Camera ? Camera->GetActorLocation() : FVector::ZeroVector;
+    const FVector CamFwd = Camera ? Camera->GetActorForwardVector() : FVector::ForwardVector;
+    for (const auto& Pair : ActivePointLights)
+    {
+        UniqueBlocks.Add(Pair.Value.Block);
+        const ULocalLightComponent* Light = PointLightPool[Pair.Value.Slot];
+        if (!Light) continue;
+        const bool bVis = Light->IsVisible() && Light->Intensity > 0.0f;
+        if (bVis) ++VisibleCount;
+        if (bVis && Light->CastShadows) ++ShadowCount;
+        if (Light->IsA<URectLightComponent>()) ++RectCount;
+        else if (Light->IESTexture != nullptr) ++ProfiledCount;
+        else ++PointCount;
+        SumRadius += Light->AttenuationRadius;
+        MaxRadius = FMath::Max(MaxRadius, Light->AttenuationRadius);
+        if (bVis && FVector::DotProduct(Light->GetComponentLocation() - CamPos, CamFwd) < -Light->AttenuationRadius)
+        {
+            ++BehindCount;
+        }
+    }
+    const int32 PoolTotal = ActivePointLights.Num();
+    UE_LOG(LogMinecraftBridgeEnvironment, Display,
+        TEXT("PointLightBreakdown active=%d uniqueBlocks=%d visible=%d shadows=%d rect=%d point=%d profiled=%d behindCam=%d avgRadiusCm=%.0f maxRadiusCm=%.0f lodClusters=%d megaLights=%d"),
+        PoolTotal, UniqueBlocks.Num(), VisibleCount, ShadowCount, RectCount, PointCount, ProfiledCount, BehindCount,
+        PoolTotal > 0 ? SumRadius / float(PoolTotal) : 0.0f, MaxRadius,
+        LightingLod ? LightingLod->ActiveClusterCount() : 0, BridgeQuality::MegaLights());
 }

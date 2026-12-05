@@ -5,6 +5,7 @@ StructuredBuffer<float3> CasterPositions;
 float3 ShadowAxis;
 float3 ShadowCenterM;
 float ShadowRadiusM;
+uint StartQuad;
 Texture2D WaterGrid;
 uint WaterOnly;
 
@@ -18,7 +19,7 @@ FWaterShadowVertex MainVS(uint ID : SV_VertexID)
 {
     static const uint Corners[] = {0, 1, 2, 0, 2, 3};
     FWaterShadowVertex Out;
-    Out.PositionM = CasterPositions[(ID / 6u) * 4u + Corners[ID % 6u]];
+    Out.PositionM = CasterPositions[(ID / 6u + StartQuad) * 4u + Corners[ID % 6u]];
     Out.Clip = float4(McWaterShadowPosition(Out.PositionM, ShadowAxis, ShadowCenterM, ShadowRadiusM), 1.0);
     return Out;
 }

@@ -36,6 +36,9 @@ tasks.named('runClient', JavaExec) {
     providers.gradleProperty('bridgeViewerPid').orNull?.with { pid ->
         systemProperty 'minecraftue.viewerPid', pid
     }
+    providers.gradleProperty('bridgePort').orNull?.with { port ->
+        systemProperty 'minecraftue.port', port
+    }
     providers.gradleProperty('bridgeQuality').orNull?.with { quality ->
         systemProperty 'minecraftue.quality', quality
     }

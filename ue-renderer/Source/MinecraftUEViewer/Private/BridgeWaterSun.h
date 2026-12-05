@@ -78,6 +78,7 @@ public:
     void Reset();
 
 private:
+    void MarkSectionChanged(const FIntVector& Section);
     void SetLightFunction(UDirectionalLightComponent& Light, bool bEnabled);
 
     TMap<FIntVector, FWaterCasterPositions> SectionCasters;
@@ -88,9 +89,27 @@ private:
     TWeakObjectPtr<UDirectionalLightComponent> BoundLight;
     FVector CachedGridOrigin = FVector::ZeroVector;
     FIntVector CachedCenterCell = FIntVector::ZeroValue;
-    uint64 Revision = 0;
-    uint64 CombinedRevision = MAX_uint64;
+    uint64 CombinedRevision = 0;
     bool bTriedMaterial = false;
+    bool bCastersDirty = true;
+
+    struct FTraceStats
+    {
+        double LastLogTime = 0.0;
+        uint32 Added = 0;
+        uint32 Modified = 0;
+        uint32 Removed = 0;
+        uint32 SkippedSame = 0;
+        uint32 InRange = 0;
+        uint32 OutOfRange = 0;
+        uint32 Gathers = 0;
+        uint64 GatherVertices = 0;
+        uint32 Active = 0;
+        uint32 Inactive = 0;
+        uint32 ReasonCell = 0;
+        uint32 ReasonOrigin = 0;
+        uint32 ReasonGeom = 0;
+    } TraceStats;
 };
 
 class FBridgeWaterSunRenderState
@@ -100,10 +119,46 @@ public:
 
 private:
     TRefCountPtr<FRDGPooledBuffer> CasterBuffer;
+    TRefCountPtr<IPooledRenderTarget> StagingAirShadow;
+    TRefCountPtr<IPooledRenderTarget> StagingWaterShadow;
+    TRefCountPtr<IPooledRenderTarget> StagingDepth;
+    TRefCountPtr<IPooledRenderTarget> StagingGrid;
     uint64 GeometryRevision = MAX_uint64;
+    uint64 UploadedRevision = MAX_uint64;
     uint64 GridRevision = MAX_uint64;
     FVector CachedOrigin = FVector::ZeroVector;
     FVector3f CachedSun = FVector3f::ZeroVector;
+    FVector3f CachedSunWater = FVector3f::ZeroVector;
     FVector3f CachedCenter = FVector3f::ZeroVector;
     float CachedRadius = 0.0f;
+    bool bHasPublished = false;
+
+    struct FStagingBuild
+    {
+        bool bActive = false;
+        bool bNeedAir = false;
+        bool bDrawingWater = false;
+        uint32 NextQuad = 0;
+        FBridgeWaterSunFrame Frame;
+    } Staging;
+
+    struct FRtTraceStats
+    {
+        double LastLogTime = 0.0;
+        uint32 Active = 0;
+        uint32 CacheHit = 0;
+        uint32 Redraw = 0;
+        uint32 Inactive = 0;
+        uint32 Uploads = 0;
+        uint64 UploadVertices = 0;
+        uint32 AirDraws = 0;
+        uint32 WaterDraws = 0;
+        uint32 ReasonFirst = 0;
+        uint32 ReasonGeom = 0;
+        uint32 ReasonOrigin = 0;
+        uint32 ReasonCenter = 0;
+        uint32 ReasonGrid = 0;
+        uint32 ReasonSun = 0;
+        uint32 ReasonRadius = 0;
+    } RtTraceStats;
 };

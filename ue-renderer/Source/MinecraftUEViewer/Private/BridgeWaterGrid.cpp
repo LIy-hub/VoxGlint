@@ -196,13 +196,40 @@ void ABridgeViewer::UpdateWaterGrid()
             }
         }
     }
+    const FIntRect Field = Intersection(Expanded(Raw, FetchLimit), Window);
+    const bool bUpdateGrid = Field.Width() > 0 && Field.Height() > 0;
+    if (bTrace)
+    {
+        static double LastGridLog = 0.0;
+        static uint32 GridRevBumps = 0, GridMovedBumps = 0, GridDirtySum = 0, GridInWindowSum = 0, GridEmptyField = 0;
+        if (bUpdateGrid) ++GridRevBumps; else ++GridEmptyField;
+        if (bMoved) ++GridMovedBumps;
+        GridDirtySum += DirtyWaterChunks.Num();
+        for (const FIntPoint Chunk : DirtyWaterChunks)
+        {
+            const FIntRect ChunkRect(Chunk * 16, Chunk * 16 + FIntPoint(16, 16));
+            if (Intersection(Expanded(ChunkRect, FetchLimit), Window).Area() > 0)
+            {
+                ++GridInWindowSum;
+            }
+        }
+        const double Now = FPlatformTime::Seconds();
+        if (LastGridLog == 0.0) LastGridLog = Now;
+        if (Now - LastGridLog >= 1.0)
+        {
+            UE_LOG(LogTemp, Display,
+                TEXT("WaterGridTrace revBumps=%u moved=%u dirtyChunks=%u inWindowDirty=%u emptyField=%u"),
+                GridRevBumps, GridMovedBumps, GridDirtySum, GridInWindowSum, GridEmptyField);
+            GridRevBumps = GridMovedBumps = GridDirtySum = GridInWindowSum = GridEmptyField = 0;
+            LastGridLog = Now;
+        }
+    }
     DirtyWaterChunks.Reset();
     WaterGridOrigin = Origin;
     bWaterGridReady = true;
+    if (!bUpdateGrid) return;
     ++WaterGridRevision;
 
-    const FIntRect Field = Intersection(Expanded(Raw, FetchLimit), Window);
-    if (Field.Width() <= 0 || Field.Height() <= 0) return;
     const FIntRect Work = Expanded(Field, FetchLimit + 1);
     const int32 WorkWidth = Work.Width();
     const auto WorkIndex = [&](FIntPoint P)
