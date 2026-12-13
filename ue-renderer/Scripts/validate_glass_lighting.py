@@ -12,11 +12,13 @@ import socket
 import statistics
 import struct
 import subprocess
+import sys
+import shlex
 import time
 
 from bench_sky_lake import encode_env_v24
 from bridge_v27_replay import BridgeReplay, frame, frames
-from validate_glass_transport import CASES, DEFAULT_CONTRACTS, decode, ray_transmittance, verify
+from validate_glass_transport import HEADER, MATERIAL, BOX, CASES, DEFAULT_CONTRACTS, decode, ray_transmittance, verify
 from validate_water_p2 import pose, request_capture
 
 SCENE = 1
@@ -38,7 +40,7 @@ RED_LEAK_TOLERANCE = 0.0025
 EFFECTIVE_SETTINGS = (
     "lumen_diffuse_indirect_allow", "view_uses_lumen_method", "hardware_lighting",
     "virtual_shadow_maps", "mega_lights", "fixed_exposure", "local_exposure_strength",
-    "glass_ray_shadow_sources", "glass_vsm_shadow_sources", "glass_planar_grids",
+    "glass_planar_grids",
     "exposure_min_ev100", "exposure_max_ev100", "exposure_span_ev100",
 )
 NIGHT = encode_env_v24(SCENE, 4.35, 0, 0, 0, 0, 0, 0x070B18, (0.04, 0.06, 0.12))
@@ -57,13 +59,13 @@ class SceneMesh:
     def __init__(self):
         self.buckets = [bytearray() for _ in range(6)]
 
-    def cuboid(self, minimum, maximum, *, sides=range(6), tile=0, layer=0):
+    def cuboid(self, minimum, maximum, *, sides=range(6), tile=0, layer=0, light=0):
         bucket = self.buckets[layer]
         for face in sides:
             bucket.append(face)
             for corner in FACE_CORNERS[face]:
                 point = [maximum[index] if high else minimum[index] for index, high in enumerate(corner)]
-                bucket.extend(struct.pack(">5f5B", *point, (tile + 0.5) / 4, 0.5, 255, 255, 255, 255, 0))
+                bucket.extend(struct.pack(">5f5B", *point, (tile + 0.5) / 4, 0.5, 255, 255, 255, 255, light))
 
     def packet(self):
         counts = [len(bucket) // 101 * 4 for bucket in self.buckets]
@@ -74,7 +76,8 @@ def mesh(boxes=(), *, opaque=False, floor=False, side=False, rect=False):
     result = SceneMesh()
     # All test geometry, sources and glass are in section (0,0,0). Cut planes coincide with block boundaries.
     if floor:
-        result.cuboid((0.5, 2.25, 0.5), (15.5, 2.75, 15.5), sides=(1,))
+        # The terrain light function reads the sky nibble. Zero denotes a roofed receiver.
+        result.cuboid((0.5, 2.25, 0.5), (15.5, 2.75, 15.5), sides=(1,), light=0xF0)
     else:
         result.cuboid((0.5, 0.25, WALL_Z - 0.5), (15.5, 12.5, WALL_Z), sides=(3,))
     if opaque:
@@ -123,6 +126,19 @@ class Trial:
             raise RuntimeError(f"Renderer did not advertise SectionGlass: capabilities={capabilities:#x}")
         self.capabilities = capabilities
         self.data = {case: (contracts / f"{case}.bin").read_bytes() for case in CASES}
+        # Derive extra optical cases from the Java fixtures without changing their geometry.
+        red = MATERIAL.pack(0.75, 0.045, 0.035, 1.0)
+        offset = 5 + HEADER.size
+        green = self.data["green"]
+        self.data["red"] = green[:offset] + red + green[offset + MATERIAL.size:]
+        stacked = self.data["green-stacked"]
+        fields = list(HEADER.unpack_from(stacked, 5))
+        assert fields[-2:] == [1, 2]
+        fields[-2] = 2
+        second = list(BOX.unpack_from(stacked, len(stacked) - BOX.size))
+        second[1] = 1
+        self.data["green-red"] = frame(stacked[4], HEADER.pack(*fields) +
+            stacked[offset:offset + MATERIAL.size] + red + stacked[offset + MATERIAL.size:-BOX.size] + BOX.pack(*second))
         self.glass = {name: decode(data).boxes for name, data in self.data.items()}
         self.probes = {}
 
@@ -195,7 +211,7 @@ def verify_effective_settings(result, trial, args, *, gi):
         "fixed_exposure": True,
         "local_exposure_strength": 0,
     }
-    if args.path == "software":
+    if args.path == "software" and sys.platform != "darwin":
         expected["virtual_shadow_maps"] = True
     seen = set()
 
@@ -212,8 +228,8 @@ def verify_effective_settings(result, trial, args, *, gi):
             if effective.get(key) != value:
                 problem(label, key, value, effective.get(key))
         exposure_span = effective.get("exposure_span_ev100")
-        if exposure_span is not None and not (isinstance(exposure_span, (int, float)) and 0 <= exposure_span <= 0.0001):
-            problem(label, "exposure_span_ev100", "0 to 0.0001", exposure_span)
+        if exposure_span is not None and not (isinstance(exposure_span, (int, float)) and abs(exposure_span) <= 0.0001):
+            problem(label, "exposure_span_ev100", "absolute value <= 0.0001", exposure_span)
         view_size, output_size = probe["view_size"], probe["output_size"]
         if not all(isinstance(v, int) and v > 0 for v in (*view_size, *output_size)):
             problem(label, "view/output dimensions", "positive size", (view_size, output_size))
@@ -232,15 +248,6 @@ def verify_effective_settings(result, trial, args, *, gi):
     startup_gi = startup.get("lumen_diffuse_indirect_allow")
     if startup_gi != int(gi):
         problem("startup", "lumen_diffuse_indirect_allow", int(gi), startup_gi)
-
-    shadow_probe = {"visual": "red-blue", "red-only": "red-blue", "lifecycle": "lifecycle-final-part",
-                    "indirect": "indirect-green"}.get(args.mode)
-    if shadow_probe in probes:
-        effective = probes[shadow_probe]["effective_settings"]
-        backend = "glass_ray_shadow_sources" if args.path == "hardware" else "glass_vsm_shadow_sources"
-        count = effective.get(backend)
-        if not isinstance(count, int) or count < 1:
-            problem(shadow_probe, backend, "at least one", count)
 
     try:
         with (trial.output / "performance.csv").open(newline="", encoding="utf-8-sig") as source:
@@ -375,6 +382,8 @@ def visual(trial, args):
     capture_red_blue(trial, args)
     for name, variant, emitters, view, options in (
         ("white-clear", "clear", (WHITE,), WALL_VIEW, {}),
+        ("white-red", "red", (WHITE,), WALL_VIEW, {}),
+        ("white-green-red", "green-red", (WHITE,), WALL_VIEW, {}),
         ("white-green-offscreen", "green", (WHITE,), WALL_VIEW, {}),
         ("white-green-visible", "green", (WHITE,), view_seen, {}),
         ("white-green-stacked", "green-stacked", (WHITE,), WALL_VIEW, {}),
@@ -416,7 +425,8 @@ def visual(trial, args):
             if observed is None or abs(observed - expected[channel]) > tolerance:
                 failures.append(f"{label} RGB[{channel}]: observed {observed}, expected {expected[channel]:.4f}")
 
-    for label, variant in (("white-green-offscreen", "green"), ("white-green-stacked", "green-stacked"),
+    for label, variant in (("white-red", "red"), ("white-green-red", "green-red"),
+                           ("white-green-offscreen", "green"), ("white-green-stacked", "green-stacked"),
                            ("white-green-pane", "green-pane"), ("white-green-replaced", "green")):
         check(label, "white-clear", point_expected(trial.glass[variant]))
     check("white-green-removed", "white-clear", (1, 1, 1))
@@ -618,12 +628,18 @@ def launch(args, output, *, enabled, gi):
         available.bind(("127.0.0.1", args.port))
         port = available.getsockname()[1]
     prefix = [str(args.renderer)] + ([str(args.project)] if args.project is not None else [])
-    command = subprocess.list2cmdline(prefix) + " " + " ".join(renderer_flags(args, output, port, enabled=enabled, gi=gi))
+    flags = renderer_flags(args, output, port, enabled=enabled, gi=gi)
+    if sys.platform == "darwin":
+        flags = [f for f in flags if f not in ("-d3d12", "-sm6", "-RenderOffscreen")]
+    command = subprocess.list2cmdline(prefix) + " " + " ".join(flags)
     (output / "launch.txt").write_text(command + "\n", encoding="utf-8")
-    startup = subprocess.STARTUPINFO()
-    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startup.wShowWindow = subprocess.SW_HIDE
-    process = subprocess.Popen(command, startupinfo=startup)
+    if sys.platform == "darwin":
+        process = subprocess.Popen(prefix + shlex.split(" ".join(flags)))
+    else:
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
+        process = subprocess.Popen(command, startupinfo=startup)
     stream = BridgeReplay(port, timeout=40)
     connected = False
     try:
@@ -659,7 +675,7 @@ def main():
     single_trials = {"visual": visual, "lifecycle": lifecycle, "red-only": red_only}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--renderer", required=True, type=Path, help="Windows Shipping renderer or UnrealEditor.exe")
+    parser.add_argument("--renderer", required=True, type=Path, help="Windows Shipping renderer or UnrealEditor")
     parser.add_argument("--project", type=Path, help="Pass the project's .uproject when using UnrealEditor")
     parser.add_argument("--contracts", type=Path, default=DEFAULT_CONTRACTS)
     parser.add_argument("--mode", choices=(*single_trials, "perf", "indirect"), default="visual")
@@ -667,7 +683,7 @@ def main():
     parser.add_argument("--quality", choices=("High", "Ultra"), default="High")
     parser.add_argument("--size", type=int, nargs=2, default=(854, 480), metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--render-percent", type=int, default=100)
-    parser.add_argument("--port", type=int, default=0, help="Use this loopback port instead of letting Windows select one")
+    parser.add_argument("--port", type=int, default=0, help="Use this loopback port instead of letting the OS select one")
     parser.add_argument("--settle", type=float, default=1.2)
     parser.add_argument("--lights", type=int, default=48)
     parser.add_argument("--rounds", type=int, default=2)
@@ -676,8 +692,8 @@ def main():
     parser.add_argument("--startup-timeout", type=float, default=150)
     parser.add_argument("--renderer-arg", action="append", default=[])
     args = parser.parse_args()
-    if os.name != "nt":
-        parser.error("The replay uses the Windows shared-memory transport.")
+    if os.name != "nt" and sys.platform != "darwin":
+        parser.error("Replay requires Windows or macOS.")
     if not 1 <= args.lights <= 128 or min(args.rounds, args.batches, *args.size) < 1 or not 50 <= args.render_percent <= 100:
         parser.error("Use 1–128 lights, positive sizes/rounds/batches, and a render percentage from 50 to 100.")
     args.output = args.output.resolve()

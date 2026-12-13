@@ -188,8 +188,8 @@ def check_filtered_lantern(args, output):
         measured = (blue - dark) / (clear - dark)
         report = {"expected": expected.tolist(), "measured": measured.tolist(), "probes": trial.probes}
         (output / "transmission.json").write_text(json.dumps(report, indent=2))
-        shadow_path = "glass_ray_shadow_sources" if args.path == "hardware" else "glass_vsm_shadow_sources"
-        assert trial.probes["blue"]["effective_settings"][shadow_path] >= 1, report
+        settings = trial.probes["blue"]["effective_settings"]
+        assert settings["hardware_lighting"] == (args.path == "hardware"), report
         assert max(abs(measured - expected)) < .0045, report
 
 

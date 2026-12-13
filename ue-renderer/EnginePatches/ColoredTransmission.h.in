@@ -1,0 +1,9 @@
+#pragma once
+#include "CoreMinimal.h"
+class FSceneInterface;
+class FTextureResource;
+
+// Render thread only. Pass null to unregister before scene teardown.
+// RGBA32F preorder BVH, 512 texels/row. See ColoredTransmission.ush.
+RENDERER_API void SetColoredTransmission(const FSceneInterface* Scene, FTextureResource* Texture,
+    FVector Origin, float UnitCm, uint32 Count, FBox3f Bounds);

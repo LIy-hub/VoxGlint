@@ -1,7 +1,9 @@
-"""Replay logical frames on the Windows shared-memory and loopback transport."""
+"""Replay logical frames on Windows and macOS shared-memory and loopback transport."""
 
 import ctypes
 import mmap
+import os
+import sys
 import select
 import socket
 import struct
@@ -63,12 +65,30 @@ class BridgeReplay:
         self.viewport = self.viewport_generation = 0
         self.presenting_window = self.released_ui_slots = 0
 
+    def _mapping(self, identifier, size):
+        if sys.platform != "darwin":
+            return mmap.mmap(-1, size, tagname="{" + str(identifier).upper() + "}")
+        name = ("/vg" + identifier.hex[:28]).encode()
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.shm_open.argtypes = (ctypes.c_char_p, ctypes.c_int)
+        fd = libc.shm_open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, ctypes.c_int(0o600))
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "shm_open")
+        self.names.append(name)
+        try:
+            length = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+            os.ftruncate(fd, length)
+            return mmap.mmap(fd, length)
+        finally:
+            os.close(fd)
+
     def __enter__(self):
+        self.names = []
         control_id, terrain_id, session_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         self.control = self.terrain = self.socket = None
         try:
-            self.control = mmap.mmap(-1, 640, tagname="{" + str(control_id).upper() + "}")
-            self.terrain = mmap.mmap(-1, TERRAIN_BYTES, tagname="{" + str(terrain_id).upper() + "}")
+            self.control = self._mapping(control_id, 640)
+            self.terrain = self._mapping(terrain_id, TERRAIN_BYTES)
             nonce = session_id.int & (2**64 - 1)
             struct.pack_into("<IIQ", self.control, 0, MAGIC, self.version, nonce)
             struct.pack_into("<IIIIQ", self.terrain, 0, MAGIC, self.version, TERRAIN_BYTES, HEADER, nonce)
@@ -91,6 +111,8 @@ class BridgeReplay:
             raise
 
     def __exit__(self, _type, _value, _traceback):
+        for name in self.names:
+            ctypes.CDLL(None).shm_unlink(name)
         for resource in (self.socket, self.terrain, self.control):
             if resource is not None:
                 resource.close()

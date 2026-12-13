@@ -1,0 +1,13 @@
+#pragma once
+#include "ColoredTransmission.h"
+#include "ShaderParameterStruct.h"
+
+BEGIN_SHADER_PARAMETER_STRUCT(FColoredTransmissionParameters, )
+    SHADER_PARAMETER_TEXTURE(Texture2D, CTVolumes)
+    SHADER_PARAMETER(FVector4f, CTOriginScale)
+    SHADER_PARAMETER(FVector3f, CTMin)
+    SHADER_PARAMETER(uint32, CTCount)
+    SHADER_PARAMETER(FVector3f, CTMax)
+END_SHADER_PARAMETER_STRUCT()
+
+FColoredTransmissionParameters GetColoredTransmission(const FSceneView& View, const FSphere* Influence = nullptr);

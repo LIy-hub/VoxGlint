@@ -48,7 +48,6 @@ struct FBridgeGlassCapture::FPendingReadback
     int32 LumenDiffuseIndirect = INDEX_NONE;
     int32 LocalExposureStrength = INDEX_NONE;
     int32 PlanarGrids = 0;
-    FBridgeGlassLighting::FLocalShadowCounts GlassShadows;
     bool bViewUsesLumenMethod = false;
     bool bHardwareLighting = false;
     bool bMegaLights = false;
@@ -70,7 +69,6 @@ struct FBridgeGlassCapture::FEyeAdaptationReadback
 
 FBridgeGlassCapture::FBridgeGlassCapture(const FAutoRegister& AutoReg, UWorld* World, const FString& InDirectory, bool bInReportSettings)
     : FWorldSceneViewExtension(AutoReg, World), Directory(InDirectory),
-        bTraceHandoffs(FParse::Param(FCommandLine::Get(), TEXT("BridgeGlassTraceHandoffs"))),
 #if !UE_BUILD_SHIPPING
         bTraceExposure(FParse::Param(FCommandLine::Get(), TEXT("BridgeExposureTrace"))),
 #endif
@@ -102,25 +100,8 @@ TSharedPtr<FBridgeGlassCapture, ESPMode::ThreadSafe> FBridgeGlassCapture::Create
 
 void FBridgeGlassCapture::Tick(bool bSceneReady, const FBridgeGlassLighting& Lighting)
 {
-    const int32 PendingHandoffs = Lighting.PendingHandoffCount();
     const double Now = FPlatformTime::Seconds();
-    if (bTraceHandoffs && LastPendingHandoffs != PendingHandoffs)
-    {
-        const FString Path = Directory / TEXT("light-handoffs.csv");
-        const FString Row = FString::Printf(TEXT("%.6f,%d\n"), Now, PendingHandoffs);
-        if (LastPendingHandoffs == INDEX_NONE)
-        {
-            FFileHelper::SaveStringToFile(TEXT("time_seconds,pending_sources\n") + Row, *Path,
-                FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
-        }
-        else
-        {
-            FFileHelper::SaveStringToFile(Row, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
-                &IFileManager::Get(), FILEWRITE_Append);
-        }
-        LastPendingHandoffs = PendingHandoffs;
-    }
-    if (!bSceneReady || PendingHandoffs != 0 || Now < NextCheck)
+    if (!bSceneReady || Now < NextCheck)
     {
         return;
     }
@@ -145,11 +126,10 @@ void FBridgeGlassCapture::Tick(bool bSceneReady, const FBridgeGlassLighting& Lig
     const bool bFixedExposure = BridgeQuality::ExposureMode() == 0;
     const int32 ExposureStrength = BridgeQuality::LocalExposureStrength();
     const int32 PlanarGrids = Lighting.PlanarGridCount();
-    const auto Shadows = Lighting.LocalShadowCounts();
     FScreenshotRequest::RequestScreenshot(Basename + TEXT(".png"), false, false);
     ENQUEUE_RENDER_COMMAND(MinecraftGlassRequestCapture)(
         [Self = StaticCastSharedRef<FBridgeGlassCapture>(AsShared()), Basename, bHardwareLighting, bMegaLights,
-            bFixedExposure, ExposureStrength, PlanarGrids, Shadows](FRHICommandListImmediate&)
+            bFixedExposure, ExposureStrength, PlanarGrids](FRHICommandListImmediate&)
         {
             Self->Readback = MakeShared<FPendingReadback, ESPMode::ThreadSafe>(Basename);
             Self->Readback->bHardwareLighting = bHardwareLighting;
@@ -157,7 +137,6 @@ void FBridgeGlassCapture::Tick(bool bSceneReady, const FBridgeGlassLighting& Lig
             Self->Readback->bFixedExposure = bFixedExposure;
             Self->Readback->LocalExposureStrength = ExposureStrength;
             Self->Readback->PlanarGrids = PlanarGrids;
-            Self->Readback->GlassShadows = Shadows;
         });
 }
 
@@ -309,15 +288,14 @@ void FBridgeGlassCapture::PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneV
         "\"hardware_lighting\":%s,\"virtual_shadow_maps\":%s,\"mega_lights\":%s,\"fixed_exposure\":%s,\"local_exposure_strength\":%d,"
         "\"eye_adaptation_exposure\":%.9g,\"local_highlight_contrast_scale\":%.9g,\"local_shadow_contrast_scale\":%.9g,"
         "\"exposure_min_ev100\":%.9g,\"exposure_max_ev100\":%.9g,\"exposure_span_ev100\":%.9g,"
-        "\"glass_ray_shadow_sources\":%d,\"glass_vsm_shadow_sources\":%d,\"glass_planar_grids\":%d}\n"),
+        "\"glass_planar_grids\":%d}\n"),
         Linear.X, Linear.Y, Linear.Z, double(Completed->PreExposure), Size.X, Size.Y, Completed->ViewSize.X,
         Completed->ViewSize.Y, Completed->LumenDiffuseIndirect, BoolValue(Completed->bViewUsesLumenMethod),
         BoolValue(Completed->bHardwareLighting), BoolValue(Completed->bVirtualShadowMaps), BoolValue(Completed->bMegaLights),
         BoolValue(Completed->bFixedExposure), Completed->LocalExposureStrength, double(Completed->EyeAdaptationExposure),
         double(Completed->LocalHighlightContrastScale), double(Completed->LocalShadowContrastScale), double(Completed->ExposureMinEv100),
         double(Completed->ExposureMaxEv100), double(Completed->ExposureMaxEv100) - double(Completed->ExposureMinEv100),
-        Completed->GlassShadows.RayTraced,
-        Completed->bVirtualShadowMaps ? Completed->GlassShadows.ShadowMapped : 0, Completed->PlanarGrids);
+        Completed->PlanarGrids);
     const FString Temp = Completed->Path + TEXT(".tmp");
     if (FFileHelper::SaveStringToFile(Json, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
     {

@@ -95,9 +95,8 @@ if ($ArchiveSymbols) {
     }
 }
 
-if (-not $EngineRoot) {
-    $EngineRoot = Join-Path $env:ProgramFiles 'Epic Games\UE_5.8'
-}
+. (Join-Path $PSScriptRoot 'ue-renderer\EnginePatches\Initialize-SourceEngine.ps1')
+$EngineRoot = Resolve-VoxGlintEngine $EngineRoot
 $uat = Join-Path $EngineRoot 'Engine\Build\BatchFiles\RunUAT.bat'
 $engineLicenses = Join-Path $EngineRoot 'Engine\Source\ThirdParty\Licenses'
 if (-not (Test-Path -LiteralPath $uat -PathType Leaf)) {
@@ -202,7 +201,8 @@ try {
         $selectedDescriptor = ($projectSettings | ConvertTo-Json -Depth 32) + [Environment]::NewLine
         [IO.File]::WriteAllText($project, $selectedDescriptor, [Text.UTF8Encoding]::new($false))
     }
-    & (Join-Path $PSScriptRoot 'Prepare-RendererAssets.ps1') -EngineRoot $EngineRoot
+    Initialize-VoxGlintEngine $EngineRoot $project
+    & (Join-Path $PSScriptRoot 'Prepare-RendererAssets.ps1') -EngineRoot $EngineRoot -SkipEditorBuild
     & $uat @uatArguments
     if ($LASTEXITCODE -ne 0) {
         throw "Unreal BuildCookRun failed with exit code $LASTEXITCODE. Staging: $staging"

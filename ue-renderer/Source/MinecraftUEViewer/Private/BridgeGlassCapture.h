@@ -24,7 +24,6 @@ private:
     FScreenPassTexture CaptureHdr(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs);
 
     const FString Directory;
-    const bool bTraceHandoffs;
 #if !UE_BUILD_SHIPPING
     struct FEyeAdaptationReadback;
     FScreenPassTexture TraceExposure(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs);
@@ -35,7 +34,6 @@ private:
     const bool bCaptureLateHdr;
     FString LastRequest;
     double NextCheck = 0.0;
-    int32 LastPendingHandoffs = INDEX_NONE;
     bool bSettingsReported = false;
     TSharedPtr<FPendingReadback, ESPMode::ThreadSafe> Readback;
 };

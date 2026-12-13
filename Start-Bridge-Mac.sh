@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")" && pwd)"
-engine="${UE_ROOT:-/Users/Shared/Epic Games/UE_5.8}/Engine"
+engine="${UE_ROOT:-$HOME/Downloads/UnrealEngine-5.8.4-release}/Engine"
 editor="$engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor"
 project="$root/ue-renderer/MinecraftUEViewer.uproject"
 content="$root/ue-renderer/Content/Bridge"
@@ -16,6 +16,10 @@ xcodebuild -version
 xcrun -sdk macosx -find metal >/dev/null
 if [[ -z "${JAVA_HOME:-}" && -x "$HOME/.local/share/voxglint/jdk-25-arm64/Contents/Home/bin/java" ]]; then
     export JAVA_HOME="$HOME/.local/share/voxglint/jdk-25-arm64/Contents/Home"
+fi
+bash "$root/ue-renderer/EnginePatches/Apply.sh" "$(dirname "$engine")"
+if [[ ! -x "$engine/Binaries/Mac/ShaderCompileWorker" ]]; then
+    "$engine/Build/BatchFiles/Mac/Build.sh" ShaderCompileWorker Mac Development -NoUBA
 fi
 "$engine/Build/BatchFiles/Mac/Build.sh" MinecraftUEViewerEditor Mac Development -NoUBA "-Project=$project"
 
