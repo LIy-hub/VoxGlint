@@ -1167,10 +1167,10 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     return foam, debug_color, exit_transmission, sky_reflection
 
 
-def build_sun_caustics(*, glass=False):
-    name = "M_McGlassLightFunction" if glass else "M_McSunCausticsLF"
+def build_sun_caustics():
+    name = "M_McSunCausticsLF"
     graph = MaterialGraph(name, unreal.MaterialShadingModel.MSM_UNLIT, unreal.BlendMode.BLEND_OPAQUE,
-                          recreate=not glass)
+                          recreate=True)
     graph.material.set_editor_property("material_domain", unreal.MaterialDomain.MD_LIGHT_FUNCTION)
     # This world-space projection uses renderer-supplied shadow textures and can't be baked to an atlas tile.
     fallback = "/Engine/EngineResources/DefaultTexture"
@@ -1199,33 +1199,14 @@ def build_sun_caustics(*, glass=False):
     """, 1, -80, 60, include_paths=("/MinecraftUEViewer/Private/McWaterSun.ush",),
         Grid=grid, AirShadow=air, WetShadow=wet, Pattern=pattern, GridOrigin=origin, Center=center, SunAir=sun,
         SunWater=refracted, Radius=radius, Strength=strength, Phase=phase, CameraRelative=position)
-    if glass:
-        # The legacy light function writes one attenuation channel, so the viewer supplies one emitter per RGB channel.
-        ray = graph.vector_param("GlassRay", zero, -600, 1240)
-        output = graph.custom("Transmission through world-space glass between the receiver and this emitter", """
-            const FDFVector3 World = WSToDF(GetWorldPosition_NoMaterialOffsets(Parameters));
-            const FDFVector3 Anchor = MakeDFVector3(GlassHigh, GlassLow);
-            const float3 Origin = DFSubtractDemote(World, Anchor) * 0.01;
-            const float SkyVisibility = Directional > 0.5 ? McDirectionalTerrainVisibility(Parameters) : 1.0;
-            return SkyVisibility * WaterFactor *
-                McGlassTransmission(Volumes, uint(Count), Origin, float4(Ray, Directional), Channel);
-        """, 1, 390, 600,
-            include_paths=("/MinecraftUEViewer/Private/McGlassLightFunction.ush", TERRAIN_SKY_LIGHT_INCLUDE),
-            Volumes=graph.texture(fallback, "GlassVolumes", -600, 1040, linear=True),
-            Count=graph.scalar_param("GlassNodeCount", 0.0, -600, 1140), Ray=ray, Directional=(ray, "A"),
-            GlassHigh=graph.vector_param("GlassAnchorHigh", zero, -600, 1340),
-            GlassLow=graph.vector_param("GlassAnchorLow", zero, -600, 1440),
-            Channel=graph.vector_param("GlassChannel", unreal.LinearColor(1.0, 0.0, 0.0, 0.0), -600, 1540),
-            WaterFactor=output)
-    else:
-        output = graph.custom("Minecraft sky shadow and local water caustics", """
-            const float SkyVisibility = McDirectionalTerrainVisibility(Parameters);
-            if (Strength <= 0.0) return SkyVisibility;
-            const float Distance = length(CameraRelative.xyz - ResolvedView.TranslatedWorldCameraOrigin);
-            const float CausticFade = saturate((8200.0 - Distance) / 1640.0);
-            return SkyVisibility * lerp(1.0, WaterFactor, CausticFade);
-        """, 1, 390, 600, include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,),
-            Strength=strength, CameraRelative=position, WaterFactor=output)
+    output = graph.custom("Minecraft sky shadow and local water caustics", """
+        const float SkyVisibility = McDirectionalTerrainVisibility(Parameters);
+        if (Strength <= 0.0) return SkyVisibility;
+        const float Distance = length(CameraRelative.xyz - ResolvedView.TranslatedWorldCameraOrigin);
+        const float CausticFade = saturate((8200.0 - Distance) / 1640.0);
+        return SkyVisibility * lerp(1.0, WaterFactor, CausticFade);
+    """, 1, 390, 600, include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,),
+        Strength=strength, CameraRelative=position, WaterFactor=output)
     graph.output(output, "EMISSIVE_COLOR")
     graph.save()
 
@@ -2159,12 +2140,9 @@ def main():
         build_sky_materials()
     elif os.environ.get("MCUE_VOLUME_CLOUDS_ONLY") == "1":
         build_cloud_materials(volume_only=True)
-    elif os.environ.get("MCUE_GLASS_LIGHT_ONLY") == "1":
-        build_sun_caustics(glass=True)
     elif os.environ.get("MCUE_TERRAIN_SKY_LIGHT_ONLY") == "1":
         build_non_water_terrain()
         build_sun_caustics()
-        build_sun_caustics(glass=True)
     elif os.environ.get("MCUE_WATER_OPTICS_ONLY") == "1":
         build_terrain("M_McWater", unreal.BlendMode.BLEND_OPAQUE, unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER)
         build_water_particle("M_McPlankton", False)
@@ -2189,7 +2167,6 @@ def main():
                 build_water_textures()
             build_terrain("M_McWater", blend.BLEND_OPAQUE, shading.MSM_SINGLE_LAYER_WATER)
             build_sun_caustics()
-            build_sun_caustics(glass=True)
             build_water_particle("M_McPlankton", False)
             build_water_particle("M_McWaterBubble", True)
             build_surface_water_particles()

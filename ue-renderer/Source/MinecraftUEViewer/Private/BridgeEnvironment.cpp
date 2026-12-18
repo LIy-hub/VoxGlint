@@ -3197,7 +3197,6 @@ void ABridgeViewer::ApplyLightFallback(UMaterialInstanceDynamic& Material, bool 
 void ABridgeViewer::RecyclePointLight(int32 Slot)
 {
     ULocalLightComponent* Light = PointLightPool[Slot];
-    GlassLighting.Forget(*Light);
     Light->SetVisibility(false);
     if (Light->IsA<URectLightComponent>())
     {
@@ -3299,7 +3298,7 @@ void ABridgeViewer::UpdatePointLights()
     {
         // Staged edits still display the previous complete terrain and can be captured.
         BridgeQuality::TraceFrame(Environment.IsSet() && CameraFrames > 0 && LoadedSections > 0 &&
-            PendingSections.IsEmpty() && DecodeJobs.IsEmpty() && GlassLighting.PendingHandoffCount() == 0, SceneSerial,
+            PendingSections.IsEmpty() && DecodeJobs.IsEmpty(), SceneSerial,
             Camera ? Camera->GetActorTransform() : FTransform::Identity,
             ActivePointLights.Num() + (LightingLod ? LightingLod->ActiveClusterCount() : 0));
     }
@@ -3518,7 +3517,7 @@ void ABridgeViewer::UpdatePointLights()
 
     // Main lights have first claim on the budget. Retiring main lights keep their slots until dark.
     const int32 Spare = FMath::Max(0, NearBudget - Candidates.Num());
-    const int32 BlendLimit = bMegaLights || GlassLighting.NeedsUpdate() ? 0 : FMath::Min(Spare, FallbackShadowBlends);
+    const int32 BlendLimit = bMegaLights ? 0 : FMath::Min(Spare, FallbackShadowBlends);
     int32 ReservedBlends = 0;
     int32 AdmissionsLeft = bMegaLights ? 16 : 8;
     int32 BlendStartsLeft = 1;
@@ -3757,7 +3756,7 @@ void ABridgeViewer::UpdatePointLights()
             Light.SetAttenuationRadius(AttenuationRadius);
             Light.SetSpecularScale(bCentered ? 0.04f : bFaceLight ? FaceSpecularScale : 1.0f);
             if (bNew) Light.RegisterComponent();
-            Light.SetVisibility(!GlassLighting.Replaces(Light));
+            Light.SetVisibility(true);
         };
         Configure(*Main, bRegister);
         if (Active->AlternateSlot != INDEX_NONE)
@@ -3792,10 +3791,9 @@ void ABridgeViewer::TickPointLightFades(float DeltaSeconds)
         return Before != After && (Before == 0.0f || After == 0.0f ||
             FMath::Abs(Before - After) > FMath::Max(MinBlockLightIntensity, 0.006f * FMath::Max(Before, After)));
     };
-    const auto ApplyIntensity = [this](ULocalLightComponent& Light, float Intensity)
+    const auto ApplyIntensity = [](ULocalLightComponent& Light, float Intensity)
     {
         Light.SetIntensity(Intensity);
-        GlassLighting.UpdateLocalIntensity(Light);
     };
     TArray<FIntVector, TInlineAllocator<12>> Retired;
     const auto Update = [&](const FIntVector& Key, FActiveBlockLight& Active)
@@ -3924,18 +3922,8 @@ bool ABridgeViewer::ApplySectionGlass(BridgeWire::FReader Reader, int32 Size)
 
 void ABridgeViewer::UpdateGlassLighting()
 {
-    if (!GlassLighting.NeedsUpdate() || !Camera || !TerrainSun)
-    {
-        return;
-    }
-    TArray<ULocalLightComponent*, TInlineAllocator<64>> Lights;
-    Lights.Reserve(ActivePointLights.Num());
-    for (const auto& Pair : ActivePointLights)
-    {
-        Lights.Add(PointLightPool[Pair.Value.Slot]);
-    }
-    GlassLighting.Update(*this, Camera->GetActorLocation(), *TerrainSun, TerrainAtmosphere, Lights,
-        PointLightRevision, BridgeQuality::HardwareLighting());
+    if (Camera && GlassLighting.NeedsUpdate())
+        GlassLighting.Update(*this, Camera->GetActorLocation());
 }
 
 bool ABridgeViewer::DecodeSectionLights(BridgeWire::FReader Reader, int32 Size, const FIntVector& Section,

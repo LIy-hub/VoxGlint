@@ -90,7 +90,12 @@ float McWaterCausticFactor(Texture2D Grid, Texture2D AirShadow, Texture2D WaterS
         return 1.0;
     float AirLit = McWaterSunVisibility(AirShadow, Entry + SunAir * 0.08, SunAir, Center, Radius, 0.10);
     float WaterLit = McWaterSunVisibility(WaterShadow, P + SunWater * 0.16, SunWater, Center, Radius, 0.16);
+#if PIXELSHADER
     float Footprint = max(length(ddx(Entry)), length(ddy(Entry)));
+#else
+    // Compute light-function passes have no screen-space pixel footprint.
+    float Footprint = 0.0;
+#endif
     float Focus = McWaterRippleFocus(Pattern, PatternSampler, Entry + float3(PhaseM, 0), Path, Footprint);
     float Depth = exp2(-0.20 * Path) * smoothstep(0.0, 0.20, Path);
     return 1.0 - Strength * AirLit * WaterLit * Depth * (1.0 - saturate(Focus * 2.2));

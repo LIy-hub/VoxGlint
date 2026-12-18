@@ -1,7 +1,5 @@
 ﻿param(
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else {
-        Join-Path $env:ProgramFiles 'Epic Games\UE_5.8'
-    }),
+    [string]$EngineRoot = $env:UE_ROOT,
     [switch]$Build,
     [string]$MinecraftArgs,
     [switch]$BridgeTrace,
@@ -19,22 +17,18 @@
 
 $ErrorActionPreference = 'Stop'
 $project = Join-Path $PSScriptRoot 'ue-renderer\MinecraftUEViewer.uproject'
-$editor = Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor.exe'
-if (-not (Test-Path -LiteralPath $editor -PathType Leaf)) {
-    throw "找不到 UE 编辑器：$editor"
-}
 $bridgePort = 39182
 $occupiedPorts = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $bridgePort -State Listen -ErrorAction SilentlyContinue |
     Select-Object -ExpandProperty LocalPort -Unique)
 if ($occupiedPorts.Count) {
     throw "桥接端口 $($occupiedPorts -join '、') 已被占用。请先退出占用端口的窗口。"
 }
-if ($Build) {
-    & (Join-Path $EngineRoot 'Engine\Build\BatchFiles\Build.bat') MinecraftUEViewerEditor Win64 Development "-Project=$project" -WaitMutex -NoHotReload -NoHotReloadFromIDE
-    if ($LASTEXITCODE -ne 0) { throw 'UE 编译失败。' }
-}
-
-& (Join-Path $PSScriptRoot 'Prepare-RendererAssets.ps1') -EngineRoot $EngineRoot -SkipEditorBuild:$Build
+# -Build remains accepted for existing shortcuts. Every launch now checks incremental dependencies.
+. (Join-Path $PSScriptRoot 'ue-renderer\EnginePatches\Initialize-SourceEngine.ps1')
+$EngineRoot = Resolve-VoxGlintEngine $EngineRoot
+Initialize-VoxGlintEngine $EngineRoot $project
+$editor = Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor.exe'
+& (Join-Path $PSScriptRoot 'Prepare-RendererAssets.ps1') -EngineRoot $EngineRoot -SkipEditorBuild
 
 foreach ($variable in 'JAVA_HOME', 'GRADLE_USER_HOME') {
     if (-not [Environment]::GetEnvironmentVariable($variable)) {

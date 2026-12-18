@@ -8,3 +8,6 @@
 *.jpg binary
 *.png binary
 *.uasset binary
+
+/ue-renderer/EnginePatches/* text eol=lf
+/Start-Bridge-Mac.sh text eol=lf
