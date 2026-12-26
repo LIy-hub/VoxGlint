@@ -223,21 +223,41 @@ void McEndPlasma(Texture2D Field, SamplerState FieldSampler, FMcEndBlackHolePara
         float ign = P.SupernovaEnvelope.x;
         float peak = P.SupernovaEnvelope.y;
         float glow = P.SupernovaEnvelope.w;
-        float innerMask = 1.0 - smoothstep(2.15, 5.8, r);
-        float outerMask = smoothstep(4.2, 10.2, r);
-        float peakEnergy = saturate((0.72 * ign + 1.18 * peak) * master);
+        float innerThroat = 1.0 - smoothstep(2.05, 4.4, r);
+        float innerDisk = 1.0 - smoothstep(2.40, 6.4, r);
+        float outerMask = smoothstep(4.6, 10.6, r);
+
+        // Phase 1 concentrates energy tightly into the inner throat before Phase 2 detonates outward.
+        float ignitionFocus = ign * lerp(innerThroat, 1.0, smoothstep(0.05, 0.45, peak));
+        float peakEnergy = saturate((0.88 * ignitionFocus + 1.15 * peak) * master);
         float glowEnergy = saturate(glow * master);
-        // Energy-stratified supernova palette (ACES-aware vivid chroma):
-        // incandescent white-cyan throat -> blazing electric blue-cyan inner -> deep End violet outer.
-        float3 afterglowCol = lerp(float3(1.38, 0.88, 0.38), float3(0.76, 0.14, 1.42), outerMask * 0.85);
-        float3 burstCol = lerp(float3(0.06, 0.88, 1.86), float3(0.68, 0.08, 1.62), outerMask);
-        burstCol = lerp(burstCol, float3(1.32, 1.58, 1.88), saturate(innerMask * 0.84 + filamentHot * 0.38 * peak));
-        chroma = lerp(chroma, afterglowCol, glowEnergy * 0.74);
+
+        // Preserve sculptural filament troughs & dark dust rifts so high-contrast plasma veins stay vivid at peak.
+        float f2 = filamentHot * filamentHot;
+        float ridgeHot = filamentHot * sqrt(max(filamentHot, 0.0));
+        float3 warmGold = float3(1.48, 0.94, 0.28);
+        float3 deepIndigoViolet = float3(0.28, 0.05, 1.48);
+        float afterglowSplit = smoothstep(4.2, 9.8, r);
+        float3 afterglowCol = lerp(warmGold, deepIndigoViolet, afterglowSplit * 0.90);
+        // Damp the high-R + high-B magenta crossover where warm gold meets outer indigo-violet.
+        float midBridge = 4.0 * afterglowSplit * (1.0 - afterglowSplit);
+        afterglowCol *= lerp(float3(1.0, 1.0, 1.0), float3(0.76, 0.96, 1.02), midBridge * 0.85);
+
+        float3 troughCol = lerp(float3(0.012, 0.22, 1.12), float3(0.14, 0.018, 0.88), outerMask);
+        float3 riverCol = lerp(float3(0.01, 0.88, 2.05), float3(0.30, 0.04, 1.66), outerMask);
+        float3 burstCol = lerp(troughCol, riverCol, smoothstep(0.16, 0.80, filamentHot));
+        burstCol = lerp(burstCol, float3(1.16, 1.58, 2.08),
+                        saturate(innerThroat * (0.35 + 0.55 * ridgeHot) + f2 * 0.45 * peak));
+
+        chroma = lerp(chroma, afterglowCol, glowEnergy * 0.72);
         chroma = lerp(chroma, burstCol, peakEnergy);
-        filamentRadiance *= 1.0 + saturate(master) * (0.28 * threads * (ign + peak));
-        supernovaBoost = 1.0 + master * (1.20 * ign * (0.35 + 1.15 * innerMask)
-                                       + 2.25 * peak * (0.45 + 0.90 * innerMask)
-                                       + 0.72 * glow);
+
+        // Sculpted contrast boost: push bright ridges & threads harder while deepening dark rifts.
+        float contrastGain = lerp(0.42, 1.72, saturate(ridgeHot * 0.85 + threads * 0.45)) * (1.0 - 0.42 * dustLane);
+        filamentRadiance *= lerp(1.0, contrastGain, saturate((ign + peak) * master * 0.88));
+        supernovaBoost = 1.0 + master * (0.95 * ignitionFocus * (0.20 + 1.25 * innerThroat)
+                                       + 1.45 * peak * (0.26 + 0.82 * innerDisk)
+                                       + 0.45 * glow);
     }
     float3 source = chroma * (EmissiveWeight * 2.85 * filamentRadiance * radialPower * innerRimBoost * beaming * verticalEmit * supernovaBoost);
 
@@ -341,17 +361,17 @@ float3 McEndPhotonRing(FMcEndBlackHoleParams P, float Impact, float Cr, float Li
     float ign = P.SupernovaEnvelope.x;
     float peak = P.SupernovaEnvelope.y;
     float glow = P.SupernovaEnvelope.w;
-    // Phase 1 implosive compression ring tightening inward onto b_crit as Ignition ramps up.
-    float pinchRadius = McEndCriticalB + 0.26 * (1.0 - ign);
-    float pinchW = max(0.032, rw * 2.2);
-    float pinchRing = exp(-pow((Impact - pinchRadius) / pinchW, 2.0)) * ign * (1.0 - 0.65 * peak);
-    // Razor-sharp incandescent white overload hugging b_crit + electric blue-cyan inner corona.
-    float sharpCore = innerEdge * exp(-max(0.0, d) / (rw * 2.1 + 0.028));
-    float cyanRim = innerEdge * exp(-max(0.0, d) / (0.26 + rw * 3.0));
-    float overload = (1.75 * ign + 3.20 * peak + 0.68 * glow) * master;
-    float3 whiteOverload = float3(1.42, 1.62, 1.90) * (sharpCore * overload + pinchRing * 2.2 * master);
-    float3 rimTint = lerp(float3(0.06, 0.92, 1.88), float3(0.72, 0.12, 1.58), saturate(glow * 1.1 - peak));
-    float3 rimOverload = rimTint * (cyanRim * (0.95 * ign + 1.95 * peak + 0.58 * glow) * master);
+    // Phase 1 implosive compression ring tightening rapidly inward onto b_crit before detonation.
+    float pinchRadius = McEndCriticalB + 0.52 * (1.0 - ign) * (1.0 - ign);
+    float pinchW = max(0.036, rw * 2.4);
+    float pinchRing = exp(-pow((Impact - pinchRadius) / pinchW, 2.0)) * ign * (1.0 - 0.78 * peak);
+    // Razor-sharp incandescent blue-white overload hugging b_crit + electric blue-cyan inner corona.
+    float sharpCore = innerEdge * exp(-max(0.0, d) / (rw * 2.0 + 0.025));
+    float cyanRim = innerEdge * exp(-max(0.0, d) / (0.28 + rw * 3.0));
+    float overload = (1.90 * ign + 3.15 * peak + 0.65 * glow) * master;
+    float3 whiteOverload = float3(1.36, 1.64, 2.04) * (sharpCore * overload + pinchRing * 2.5 * master);
+    float3 rimTint = lerp(float3(0.03, 0.94, 2.00), float3(0.46, 0.08, 1.66), saturate(glow * 1.15 - peak));
+    float3 rimOverload = rimTint * (cyanRim * (1.05 * ign + 2.05 * peak + 0.58 * glow) * master);
     return baseRing + (whiteOverload + rimOverload) * lerp(0.70, 1.30, smoothstep(-0.85, 0.85, LimbBias));
 }
 
@@ -384,10 +404,10 @@ float3 McEndCoronaHalo(FMcEndBlackHoleParams P, float3 Ray, float Impact, float 
         float glow = P.SupernovaEnvelope.w;
         float peakMix = saturate((0.65 * ign + 1.15 * peak) * master);
         float glowMix = saturate(glow * master);
-        coreTint = lerp(coreTint, float3(0.88, 0.34, 1.36), glowMix * 0.65);
-        coreTint = lerp(coreTint, float3(0.10, 0.96, 1.88), peakMix);
-        outerTint = lerp(outerTint, float3(0.66, 0.10, 1.56), saturate(peakMix * 0.85 + glowMix * 0.70));
-        float haloBoost = 1.0 + master * (1.05 * ign + 2.15 * peak + 0.78 * glow);
+        coreTint = lerp(coreTint, float3(0.32, 0.08, 1.48), glowMix * 0.62);
+        coreTint = lerp(coreTint, float3(0.03, 0.94, 2.00), peakMix);
+        outerTint = lerp(outerTint, float3(0.34, 0.05, 1.62), saturate(peakMix * 0.85 + glowMix * 0.70));
+        float haloBoost = 1.0 + master * (1.00 * ign + 2.05 * peak + 0.72 * glow);
         coreTint *= haloBoost;
         outerTint *= haloBoost;
     }
@@ -435,7 +455,8 @@ float3 McEndSupernovaFlare(FMcEndBlackHoleParams P, float3 Ray, float3 ToHole, f
     float glow = P.SupernovaEnvelope.w;
     float drive = (0.38 * ign + 1.10 * peak + 0.16 * glow) * master;
     float cosA = dot(Ray, ToHole);
-    [branch] if (drive <= 0.015 || cosA <= 0.32)
+    // distSq <= 0.95 implies tan(angle) <= 0.975 (angle <= 44.3 deg, cosA >= 0.715); 0.62 leaves generous margin.
+    [branch] if (drive <= 0.015 || cosA <= 0.62)
         return 0.0.xxx;
 
     float3 diskRight = P.DiskAxis - dot(P.DiskAxis, ToHole) * ToHole;
@@ -444,7 +465,7 @@ float3 McEndSupernovaFlare(FMcEndBlackHoleParams P, float3 Ray, float3 ToHole, f
     diskRight = rightLen > 0.001 ? diskRight / rightLen : normalize(cross(ToHole, fallbackAxis));
     float3 diskUp = cross(ToHole, diskRight);
 
-    float2 proj = float2(dot(Ray, diskRight), dot(Ray, diskUp)) / max(cosA, 0.32);
+    float2 proj = float2(dot(Ray, diskRight), dot(Ray, diskUp)) / cosA;
     float distSq = dot(proj, proj);
     [branch] if (distSq > 0.95)
         return 0.0.xxx;
@@ -458,33 +479,48 @@ float3 McEndSupernovaFlare(FMcEndBlackHoleParams P, float3 Ray, float3 ToHole, f
     float absBx = abs(bp.x);
     float absBy = abs(bp.y);
 
-    float yWidth = 0.0028 + 0.0068 * absBx;
-    float barBody = exp(-absBy / yWidth) * exp(-absBx / 0.72) * rcp(1.0 + 9.0 * absBx * absBx);
-    float barCore = exp(-absBy / (0.0014 + 0.0028 * absBx)) * exp(-absBx / 0.42) * rcp(1.0 + 16.0 * absBx * absBx);
+    // Tight narrow-band pre-cull skips ~88% of sky pixels outside the thin horizontal streak and compact starburst.
+    bool inBar = (absBy < 0.055) && (absBx < 0.94);
+    bool inStar = (distSq < 0.16);
+    [branch] if (!inBar && !inStar)
+        return 0.0.xxx;
 
-    // Subtle, razor-fine seed-rotated 4-point optical diffraction starburst (no wide cones).
-    float crossAngle = seed * 6.2831853 + 0.42;
-    float cs, cc;
-    sincos(crossAngle, cs, cc);
-    float2 cp1 = float2(cc * proj.x - cs * proj.y, cs * proj.x + cc * proj.y);
-    float spikeA = exp(-abs(cp1.y) / (0.0018 + 0.0048 * abs(cp1.x))) * exp(-abs(cp1.x) / 0.28) * rcp(1.0 + 22.0 * cp1.x * cp1.x);
-    float spikeB = exp(-abs(cp1.x) / (0.0018 + 0.0048 * abs(cp1.y))) * exp(-abs(cp1.y) / 0.28) * rcp(1.0 + 22.0 * cp1.y * cp1.y);
-    float starburst = (spikeA + spikeB) * (0.22 * ign + 0.78 * peak);
+    float barBody = 0.0;
+    float barCore = 0.0;
+    if (inBar)
+    {
+        float yWidth = 0.0028 + 0.0068 * absBx;
+        barBody = exp(-absBy / yWidth) * exp(-absBx / 0.72) * rcp(1.0 + 9.0 * absBx * absBx);
+        barCore = exp(-absBy / (0.0014 + 0.0028 * absBx)) * exp(-absBx / 0.42) * rcp(1.0 + 16.0 * absBx * absBx);
+    }
+
+    float starburst = 0.0;
+    if (inStar)
+    {
+        // Subtle, razor-fine seed-rotated 4-point optical diffraction starburst (no wide cones).
+        float crossAngle = seed * 6.2831853 + 0.42;
+        float cs, cc;
+        sincos(crossAngle, cs, cc);
+        float2 cp1 = float2(cc * proj.x - cs * proj.y, cs * proj.x + cc * proj.y);
+        float spikeA = exp(-abs(cp1.y) / (0.0018 + 0.0048 * abs(cp1.x))) * exp(-abs(cp1.x) / 0.28) * rcp(1.0 + 22.0 * cp1.x * cp1.x);
+        float spikeB = exp(-abs(cp1.x) / (0.0018 + 0.0048 * abs(cp1.y))) * exp(-abs(cp1.y) / 0.28) * rcp(1.0 + 22.0 * cp1.y * cp1.y);
+        starburst = (spikeA + spikeB) * (0.22 * ign + 0.78 * peak);
+    }
 
     // Strictly preserve the pitch-black event horizon shadow silhouette at the center.
-    float shadowCut = smoothstep(McEndCriticalB * 0.72, McEndCriticalB * 1.15, Impact);
+    float shadowCut = smoothstep(McEndCriticalB * 0.76, McEndCriticalB * 1.18, Impact);
     float radial = sqrt(distSq);
-    float3 streakTint = lerp(float3(0.06, 0.88, 1.88), float3(0.64, 0.10, 1.55), smoothstep(0.16, 0.62, radial));
-    float3 flare = float3(1.36, 1.58, 1.90) * (barCore * 11.5 + starburst * 4.2)
-                 + streakTint * (barBody * 7.8 + starburst * 3.8);
-    float fwdFade = smoothstep(0.08, 0.32, cosA);
+    float3 streakTint = lerp(float3(0.03, 0.90, 1.98), float3(0.42, 0.06, 1.62), smoothstep(0.15, 0.60, radial));
+    float3 flare = float3(1.28, 1.60, 2.02) * (barCore * 11.5 + starburst * 4.0)
+                 + streakTint * (barBody * 8.2 + starburst * 3.6);
+    float fwdFade = smoothstep(0.62, 0.74, cosA);
     return flare * (drive * fwdFade * shadowCut * (Capture ? 0.30 : 1.0));
 }
 
 // Layer 2: Relativistic bipolar polar jets along +/- DiskNormal with helical plasma filaments
 // and far-end fracture/retraction during Phase 4 cooling.
 float3 McEndRelativisticJets(Texture2D Field, SamplerState FieldSampler, FMcEndBlackHoleParams P,
-                             float3 Ray, float R0, float PixelAngle, bool Escaped,
+                             float3 Ray, float3 ToHole, float R0, float PixelAngle, bool Escaped,
                              float StrongWeight, float DiskTransmission, bool Capture)
 {
     float jetStrength = P.SupernovaDynamics.y;
@@ -492,7 +528,17 @@ float3 McEndRelativisticJets(Texture2D Field, SamplerState FieldSampler, FMcEndB
     [branch] if (jetStrength <= 0.0005 || jetReach <= 0.005)
         return 0.0.xxx;
 
-    float3 axis = normalize(P.DiskNormal);
+    float3 axis = P.DiskNormal;
+    // Great-circle plane pre-cull rejects ~80% of sky pixels in 2 vector ops before closest-point math.
+    float3 jetPlane = cross(ToHole, axis);
+    float jetPlaneLenSq = dot(jetPlane, jetPlane);
+    if (jetPlaneLenSq > 1.0e-4)
+    {
+        float planeDot = dot(Ray, jetPlane);
+        [branch] if (planeDot * planeDot > 0.0625 * jetPlaneLenSq)
+            return 0.0.xxx;
+    }
+
     float rn = dot(Ray, axis);
     float denom = max(1.0e-5, 1.0 - rn * rn);
     float crDot = dot(P.CenterRs, Ray);
@@ -510,12 +556,16 @@ float3 McEndRelativisticJets(Texture2D Field, SamplerState FieldSampler, FMcEndB
     float3 closestOnRay = t * Ray;
     float3 closestOnAxis = P.CenterRs + s * axis;
     float3 delta = closestOnRay - closestOnAxis;
-    float perpDist = length(delta);
+    float perpDistSq = dot(delta, delta);
 
-    float halfWidth = 0.28 + 0.030 * z + 0.00016 * z * z;
+    // Parabolic magnetic launch funnel near the poles widening smoothly into a collimated beam.
+    float launchFunnel = 0.54 * exp(-max(0.0, z - 1.5) * 0.28);
+    float halfWidth = 0.26 + launchFunnel + 0.028 * z + 0.00015 * z * z;
     halfWidth = max(halfWidth, PixelAngle * t * 1.35);
-    [branch] if (perpDist > halfWidth * 3.8)
+    float cullRadius = halfWidth * 3.8;
+    [branch] if (perpDistSq > cullRadius * cullRadius)
         return 0.0.xxx;
+    float perpDist = sqrt(perpDistSq);
 
     // Occlude the receding far jet arm behind the black hole event horizon & foreground accretion disk.
     float jetOcclude = (t > R0 && !Escaped) ? 0.0
@@ -523,12 +573,12 @@ float3 McEndRelativisticJets(Texture2D Field, SamplerState FieldSampler, FMcEndB
     if (jetOcclude <= 0.001)
         return 0.0.xxx;
 
-    float baseMask = smoothstep(1.40, 3.60, z);
+    float baseMask = smoothstep(1.35, 3.30, z);
     float uZ = z / max(activeLen, 1.0);
-    float tipFade = 1.0 - smoothstep(0.68, 1.08, uZ);
+    float tipFade = 1.0 - smoothstep(0.68, 1.06, uZ);
     float peak = P.SupernovaEnvelope.y;
     float glow = P.SupernovaEnvelope.w;
-    float headShock = exp(-pow((uZ - 0.90) * 7.0, 2.0)) * peak * smoothstep(0.12, 0.85, jetReach);
+    float headShock = exp(-pow((uZ - 0.89) * 7.5, 2.0)) * peak * smoothstep(0.12, 0.85, jetReach);
 
     // Dual-frequency helical relativistic plasma strands from a SINGLE periodic Field.gb fetch.
     float3 sideDir = cross(Ray, axis);
@@ -536,30 +586,40 @@ float3 McEndRelativisticJets(Texture2D Field, SamplerState FieldSampler, FMcEndB
     float across = sideLen > 1.0e-5 ? dot(delta, sideDir / sideLen) / max(halfWidth, 0.001) : 0.0;
     float seed = P.SupernovaDynamics.x;
     float flowPhase = P.SupernovaDynamics.w;
-    float axialCoord = log2(1.0 + z * 0.22) * 1.25 - flowPhase * 0.44;
+    float axialCoord = log2(1.0 + z * 0.24) * 1.35 - flowPhase * 0.48;
     float polarity = s >= 0.0 ? 1.0 : -1.0;
     float2 helixGB = Texture2DSampleLevel(Field, FieldSampler,
-        float2(axialCoord + 0.22 * across * polarity + seed * 0.43, 0.40 * across + 0.50 + seed * 0.71), 1.0).gb;
+        float2(axialCoord + 0.28 * across * polarity + seed * 0.43, 0.44 * across + 0.50 + seed * 0.71), 1.0).gb;
     float helix1 = helixGB.x;
     float helix2 = helixGB.y;
+    float strand1 = pow(saturate(1.0 - abs(2.0 * helix1 - 1.0)), 1.65);
+    float strand2 = pow(saturate(1.0 - abs(2.0 * helix2 - 1.0)), 1.85);
 
-    // Phase 4 far-end fracture and pinch-off dissolution back toward the core.
-    float coolingFrac = saturate(glow * 1.25 - peak * 1.15);
-    float dissolveField = 0.55 * helix1 + 0.45 * helix2;
-    float farBreak = smoothstep(0.10, 0.90, uZ) * coolingFrac;
-    float pinchMask = smoothstep(farBreak * 0.88, farBreak * 0.88 + 0.22, dissolveField);
-
+    // Astrophysical recollimation / Mach shock diamonds pulsing outward along the relativistic spine.
+    float machPhase = log2(1.0 + z * 0.26) * 2.5 - flowPhase * 0.72 + seed * 3.14159;
+    float machKnot = pow(0.5 + 0.5 * sin(machPhase * 6.2831853), 3.2) * smoothstep(2.0, 8.0, z);
+    // Subtle magnetic helical kink keeps the jet looking like living plasma instead of a rigid rod.
+    float kink = (helix1 - 0.5) * 0.26 * smoothstep(2.5, 20.0, z);
+    float rCore = abs(across + kink);
     float rNorm = perpDist / max(halfWidth, 0.001);
-    float edgeWin = 1.0 - smoothstep(2.9, 3.8, rNorm);
-    float spine = exp(-rNorm * rNorm * 5.4);
-    float innerSheath = exp(-rNorm * rNorm * 1.35) * (0.55 + 0.90 * helix1);
-    float outerCocoon = exp(-rNorm * 0.88) * (0.42 + 0.82 * helix2) * edgeWin;
 
-    float3 jetCol = float3(1.32, 1.58, 1.92) * (spine * (1.28 + 0.95 * helix2 + 1.45 * headShock))
-                  + float3(0.05, 0.88, 1.88) * (innerSheath * 1.15)
-                  + float3(0.64, 0.08, 1.58) * (outerCocoon * 0.42);
-    float axialAtten = rcp(1.0 + 0.022 * z);
-    return jetCol * (17.0 * baseMask * tipFade * pinchMask * axialAtten * jetStrength * jetOcclude * (Capture ? 0.32 : 1.0));
+    // Phase 4 far-end fracture and pinch-off dissolution into receding luminous knots.
+    float coolingFrac = saturate(glow * 1.25 - peak * 1.15);
+    float dissolveField = 0.52 * helix1 + 0.48 * strand2;
+    float farBreak = smoothstep(0.08, 0.88, uZ) * coolingFrac;
+    float pinchMask = smoothstep(farBreak * 0.90, farBreak * 0.90 + 0.20, dissolveField);
+
+    float edgeWin = 1.0 - smoothstep(2.8, 3.8, rNorm);
+    float spine = exp(-rCore * rCore * (5.2 - 1.4 * machKnot));
+    float innerSheath = exp(-rNorm * rNorm * 1.25) * (0.32 + 1.15 * strand1 + 0.45 * helix1);
+    float outerCocoon = exp(-rNorm * 0.86) * (0.24 + 1.10 * strand2 + 0.35 * helix2) * edgeWin;
+    float headFlare = exp(-rNorm * rNorm * 0.65) * headShock;
+
+    float3 jetCol = float3(1.24, 1.58, 2.04) * (spine * (1.15 + 0.95 * strand2 + 1.35 * machKnot) + headFlare * 1.4)
+                  + float3(0.03, 0.90, 2.02) * (innerSheath * 1.18 + headFlare * 0.9)
+                  + float3(0.44, 0.05, 1.66) * (outerCocoon * 0.52);
+    float axialAtten = rcp(1.0 + 0.020 * z);
+    return jetCol * (16.5 * baseMask * tipFade * pinchMask * axialAtten * jetStrength * jetOcclude * (Capture ? 0.32 : 1.0));
 }
 
 // Layer 3: Expanding spherical plasma shockwave ring + starfield spatial ripple + nebula illumination drive.
@@ -577,15 +637,17 @@ float3 McEndSupernovaShockwave(Texture2D Field, SamplerState FieldSampler, FMcEn
     float progress = P.SupernovaEnvelope.z;
     float waveAngle = lerp(0.05, 1.70, progress);
     float cosView = clamp(dot(Ray, ToHole), -1.0, 1.0);
-    // Cheap cosine pre-check avoids acos on rays far outside the blast band.
-    float cosOuter = cos(min(3.14159, waveAngle + 0.18));
-    float cosInner = cos(max(0.0, waveAngle - 0.40));
+    // Single sincos + angle-addition identities replace 3 transcendent cos() calls per pixel
+    // and tightly cull zero-contribution margins outside [-0.30, +0.13] rad around the wavefront.
+    float swSin, swCos;
+    sincos(waveAngle, swSin, swCos);
+    float cosOuter = (waveAngle + 0.13 >= 3.14159) ? -1.0 : (swCos * 0.9915619 - swSin * 0.1296341);
+    float cosInner = (waveAngle <= 0.30) ? 1.0 : (swCos * 0.9553365 + swSin * 0.2955202);
     bool insideBand = (shockVis > 0.0005) && (cosView >= cosOuter) && (cosView <= cosInner);
     if (!insideBand)
     {
         // Fast cosine-space swept nebula wake behind the wavefront (zero acos / zero texture fetch).
-        float cosWave = cos(waveAngle);
-        float sweptWake = smoothstep(cosWave - 0.06, cosWave + 0.06, cosView)
+        float sweptWake = smoothstep(swCos - 0.06, swCos + 0.06, cosView)
                         * smoothstep(0.015, 0.14, progress) * (0.42 * shockVis + 0.42 * glow);
         NebulaIllum = sweptWake * master;
         return 0.0.xxx;
@@ -599,7 +661,7 @@ float3 McEndSupernovaShockwave(Texture2D Field, SamplerState FieldSampler, FMcEn
                     * (0.42 * shockVis + 0.42 * glow);
     NebulaIllum = sweptWake * master;
 
-    float bandWindow = smoothstep(-0.38, -0.16, rawDelta) * (1.0 - smoothstep(0.10, 0.18, rawDelta));
+    float bandWindow = smoothstep(-0.30, -0.14, rawDelta) * (1.0 - smoothstep(0.08, 0.13, rawDelta));
     if (bandWindow <= 0.0005)
         return 0.0.xxx;
 
@@ -608,17 +670,19 @@ float3 McEndSupernovaShockwave(Texture2D Field, SamplerState FieldSampler, FMcEn
     float3 tangY = cross(ToHole, tangX);
     float ringAz = atan2(dot(Ray, tangY), dot(Ray, tangX)) * McEndInvTau;
 
-    // Single dual-frequency periodic Field.gb fetch along curved blast coordinates
-    // gives billowing macro clouds (.g) + razor-fine cosmic shock filaments (.b) with half the bandwidth.
+    // Single dual-frequency periodic Field.gb fetch along curved blast coordinates.
+    // Adaptive mip smooths small launch radii (eliminating spiky gears around the upper lens arch)
+    // while keeping razor-sharp cosmic filaments once the shockwave expands across the sky.
     float seed = P.SupernovaDynamics.x;
     float flowPhase = P.SupernovaDynamics.w;
+    float swMip = lerp(3.2, 1.0, smoothstep(0.12, 0.58, viewAngle));
     float2 swUV = float2(ringAz * 2.0 + 0.30 * viewAngle + seed * 0.73,
                          viewAngle * 2.60 - progress * 2.70 - flowPhase * 0.08);
-    float2 swGB = Texture2DSampleLevel(Field, FieldSampler, swUV, 1.0).gb;
+    float2 swGB = Texture2DSampleLevel(Field, FieldSampler, swUV, swMip).gb;
     float swN1 = swGB.x;
     float swN2 = swGB.y;
 
-    float anglePerturb = ((swN1 - 0.5) * 0.038 + (swN2 - 0.5) * 0.018) * smoothstep(0.0, 0.22, progress);
+    float anglePerturb = ((swN1 - 0.5) * 0.038 + (swN2 - 0.5) * 0.018) * smoothstep(0.10, 0.38, progress);
     float dAngle = rawDelta + anglePerturb;
 
     // Spatial/gravitational starfield ripple passing along the blast crest.
@@ -640,22 +704,24 @@ float3 McEndSupernovaShockwave(Texture2D Field, SamplerState FieldSampler, FMcEn
                     * exp(-max(-dAngle, 0.0) / (trailW * 2.2)) * bandWindow;
     NebulaIllum = max(NebulaIllum, (waveIllum * 1.35 * shockVis + sweptWake * 0.72) * master);
 
+    // Double-shock structure: razor electric-cyan forward shock arc + translucent lacy End-violet plasma filaments
+    // (dark starry space shows through gaps between gossamer violet shock veins).
     float shockProfile = dAngle >= 0.0
         ? exp(-(dAngle * dAngle) / (leadW * leadW))
         : exp(-(-dAngle) / trailW);
-    float razorCrest = exp(-pow(dAngle / (leadW * 0.72), 2.0));
-    float ridge = pow(saturate(1.0 - abs(2.0 * swN2 - 1.0)), 1.65);
-    float filament = (0.36 + 0.96 * ridge + 0.34 * swN1) * smoothstep(0.08, 0.72, swN1 * 0.6 + ridge * 0.4);
+    float razorCrest = exp(-pow(dAngle / (leadW * 0.58), 2.0));
+    float ridge = pow(saturate(1.0 - abs(2.0 * swN2 - 1.0)), 1.75);
+    float lacyWake = (0.14 + 1.25 * ridge) * smoothstep(0.16, 0.76, swN1 * 0.55 + ridge * 0.55);
+    float filament = lerp(lacyWake, 0.65 + 0.75 * ridge, razorCrest);
 
-    // Leading electric cyan-white shock front transitioning smoothly into lacy End violet plasma wake.
-    float3 crestCol = lerp(float3(0.08, 1.02, 1.92), float3(1.18, 1.56, 1.92), saturate(ridge * 0.70));
-    float3 wakeCol = lerp(float3(0.28, 0.04, 1.04), float3(0.72, 0.08, 1.60), smoothstep(-trailW * 1.8, 0.0, dAngle));
-    float3 ringCol = lerp(wakeCol, crestCol, saturate(razorCrest * 0.90 + smoothstep(-0.028, 0.008, dAngle) * 0.42));
+    float3 crestCol = lerp(float3(0.05, 1.06, 2.02), float3(1.16, 1.60, 2.04), saturate(ridge * 0.72));
+    float3 wakeCol = lerp(float3(0.20, 0.03, 0.96), float3(0.52, 0.06, 1.66), smoothstep(-trailW * 1.8, 0.0, dAngle));
+    float3 ringCol = lerp(wakeCol, crestCol, saturate(razorCrest * 0.94 + smoothstep(-0.024, 0.008, dAngle) * 0.42));
 
     float shadowCut = Escaped ? 1.0 : smoothstep(McEndCriticalB, McEndCriticalB + 0.5, Impact);
-    float emergeFade = smoothstep(0.0, 0.14, progress);
-    float expandFade = lerp(1.15, 0.74, progress) * emergeFade;
-    return ringCol * (8.2 * shockProfile * filament * expandFade * bandWindow * shockVis * master * shadowCut * (Capture ? 0.35 : 1.0));
+    float emergeFade = smoothstep(0.04, 0.22, progress);
+    float expandFade = lerp(1.18, 0.78, progress) * emergeFade;
+    return ringCol * (8.8 * shockProfile * filament * expandFade * bandWindow * shockVis * master * shadowCut * (Capture ? 0.35 : 1.0));
 }
 
 float3 McEvaluateEndBlackHoleSky(float3 Ray, float3 dx, float3 dy, bool capture,
@@ -697,15 +763,17 @@ float3 McEvaluateEndBlackHoleSky(float3 Ray, float3 dx, float3 dy, bool capture,
                        * (1.0 - smoothstep(0.0, 0.25, cr) * smoothstep(McEndOutflowRadius, McEndOutflowRadius + 3.0, r0));
     [branch] if (strongWeight <= 0.0)
     {
-        if (!supernovaActive)
-            return McEndBackground(Galaxy, GalaxySampler, weakSkyRay, dx, dy, capture, Sky);
+        float3 overlay = 0.0.xxx;
         float nebulaIllum = 0.0;
-        float3 shockwave = McEndSupernovaShockwave(Field, FieldSampler, P, Ray, toHole, impact, true, capture,
-                                                   weakSkyRay, nebulaIllum);
-        float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, r0, pixel, true, 0.0, 1.0, capture);
-        float3 flare = McEndSupernovaFlare(P, Ray, toHole, impact, capture);
-        return McEndProtectSupernovaOverlay(shockwave + jets + flare)
-             + McEndBackgroundLensed(Galaxy, GalaxySampler, weakSkyRay, dx, dy, capture, Sky, 1.0, nebulaIllum);
+        [branch] if (supernovaActive)
+        {
+            float3 shockwave = McEndSupernovaShockwave(Field, FieldSampler, P, Ray, toHole, impact, true, capture,
+                                                       weakSkyRay, nebulaIllum);
+            float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, toHole, r0, pixel, true, 0.0, 1.0, capture);
+            float3 flare = McEndSupernovaFlare(P, Ray, toHole, impact, capture);
+            overlay = McEndProtectSupernovaOverlay(shockwave + jets + flare);
+        }
+        return overlay + McEndBackgroundLensed(Galaxy, GalaxySampler, weakSkyRay, dx, dy, capture, Sky, 1.0, nebulaIllum);
     }
 
     float3 light = 0.0;
@@ -828,7 +896,7 @@ float3 McEvaluateEndBlackHoleSky(float3 Ray, float3 dx, float3 dy, bool capture,
         {
             float3 shockwave = McEndSupernovaShockwave(Field, FieldSampler, P, Ray, toHole, impact, false, capture,
                                                        weakSkyRay, nebulaIllum);
-            float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, r0, pixel, false, strongWeight, transmission, capture);
+            float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, toHole, r0, pixel, false, strongWeight, transmission, capture);
             float3 flare = McEndSupernovaFlare(P, Ray, toHole, impact, capture);
             supernovaOverlay = McEndProtectSupernovaOverlay(shockwave + jets + flare);
         }
@@ -861,7 +929,7 @@ float3 McEvaluateEndBlackHoleSky(float3 Ray, float3 dx, float3 dy, bool capture,
     {
         float3 shockwave = McEndSupernovaShockwave(Field, FieldSampler, P, Ray, toHole, impact, true, capture,
                                                    exitDir, nebulaIllum);
-        float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, r0, pixel, true, strongWeight, transmission, capture);
+        float3 jets = McEndRelativisticJets(Field, FieldSampler, P, Ray, toHole, r0, pixel, true, strongWeight, transmission, capture);
         float3 flare = McEndSupernovaFlare(P, Ray, toHole, impact, capture);
         supernovaOverlay = McEndProtectSupernovaOverlay(shockwave + jets + flare);
     }

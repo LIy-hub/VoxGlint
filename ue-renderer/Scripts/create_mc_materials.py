@@ -12,7 +12,7 @@ import unreal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
-from create_terrain_materials import TERRAIN_SAMPLE, assets, custom_inputs, library, link, tools
+from create_terrain_materials import assets, custom_inputs, library, link, tools
 from create_stock_cloud_layers import (
     CUMULUS_SHADER, VOLUME_CLOUD_INCLUDE, build_cloud, build_stock_cloud_volume, cloud_input,
 )
@@ -23,10 +23,13 @@ WATER_INTERFACE_INCLUDE = "/MinecraftUEViewer/Private/McWaterInterface.ush"
 WATER_P3_INCLUDE = "/MinecraftUEViewer/Private/McWaterP3.ush"
 WATER_FALLBACK = "/Game/Bridge/T_WaterArrayFallback"
 WET_TERRAIN_INCLUDE = "/MinecraftUEViewer/Private/McWetTerrain.ush"
+TERRAIN_WEATHER_INCLUDE = "/MinecraftUEViewer/Private/McTerrainWeather.ush"
 TERRAIN_SKY_LIGHT_INCLUDE = "/MinecraftUEViewer/Private/McTerrainSkyLight.ush"
+TERRAIN_MATERIAL_RESPONSE = "/MinecraftUEViewer/Private/McTerrainMaterialResponse.ush"
 LIGHTING_LOD_INCLUDE = "/MinecraftUEViewer/Private/McLightingLod.ush"
 NIGHT_CLOUD_INCLUDE = "/MinecraftUEViewer/Private/McNightCloudLighting.ush"
 CIRRUS_INCLUDE = "/MinecraftUEViewer/Private/McCirrusSky.ush"
+CLOUD_OCCUPANCY_SHADER = Path(__file__).resolve().parents[1] / "Shaders" / "Private" / "McCloudOccupancy.ush"
 SPACE_SKY_INCLUDE = "/MinecraftUEViewer/Private/McSpaceSky.ush"
 END_BLACK_HOLE_INCLUDE = "/MinecraftUEViewer/Private/McEndBlackHole.ush"
 SOLAR_DISK_INCLUDE = "/MinecraftUEViewer/Private/McSolarDisk.ush"
@@ -34,11 +37,14 @@ LUNAR_DISK_INCLUDE = "/MinecraftUEViewer/Private/McLunarDisk.ush"
 SOLAR_DISK_PATH = "/Game/SolarSky/MF_SolarDisk"
 EARTH_FOLDER = "/Game/Bridge/EarthOrbit"
 
-SAMPLE = (
-    "#if RAYHITGROUPSHADER\nreturn Texture2DSampleLevel(Atlas, AtlasSampler, UV, 0);\n#else\n"
-    + TERRAIN_SAMPLE
-    + "\n#endif"
-)
+SPRITE_INCLUDE = "/MinecraftUEViewer/Private/McBoundedTerrainAtlas.ush"
+SAMPLE = """
+#if RAYHITGROUPSHADER
+    return McSpriteRaySample(Atlas, AtlasSampler, UV, Dimensions.xy, Rect);
+#else
+    return McSpriteSample(Atlas, AtlasSampler, UV, Dimensions.xyz, Rect, Mode, ddx(UV), ddy(UV));
+#endif
+"""
 
 # Shared HLSL helper snippet for sampling the player-centered 256x256 precipitation height/biome grid.
 # PrecipOrigin = (OriginMcX, OriginMcZ, GridSizeBlocks=256, MinY)
@@ -203,15 +209,17 @@ float horizonMask = smoothstep(-0.02, 0.14, up);
 #if MCUE_FULL_ORBIT
 const float spaceFactor = 1.0;
 const float spaceNightUnlock = 1.0;
+const float planetSurface = 1.0;
 #else
 const float spaceFactor = reflectionCapture ? 0.0 : SpaceParams.x;
 const float spaceNightUnlock = reflectionCapture ? 0.0 : SpaceParams.y;
+const float planetSurface = reflectionCapture ? 0.0 : SpaceParams.w;
 #endif
 const float radiusKm = PlanetCenterRelKm.w;
 const float topKm = radiusKm + ResolvedView.SkyAtmosphereTopRadiusKm - ResolvedView.SkyAtmosphereBottomRadiusKm;
 const float3 eyeKm = -PlanetCenterRelKm.xyz;
 FMcSpaceSurface surfaceHit = (FMcSpaceSurface)0;
-[branch] if (spaceFactor > 0.001)
+[branch] if (max(spaceFactor, planetSurface) > 0.001)
 {
     surfaceHit = McIntersectSpaceSurface(PlanetCenterRelKm.xyz, viewDir, radiusKm);
     float visible = 1.0 - surfaceHit.Coverage;
@@ -222,6 +230,10 @@ FMcSpaceSurface surfaceHit = (FMcSpaceSurface)0;
     float planetInterior = surfaceHit.Coverage * smoothstep(0.05, 0.48, surfaceHit.ViewCos);
     sky = McSpaceAtmosphereRadiance(AtmoLuminance, spaceFactor, planetInterior) + sun * visible;
 }
+#if MATERIAL_SKY_ATMOSPHERE && PROJECT_SUPPORT_SKY_ATMOSPHERE && !MCUE_FULL_ORBIT
+[branch] if (!reflectionCapture)
+    sky = McSpaceFlightHorizon(Parameters, sky, viewDir, PlanetCenterRelKm.xyz, radiusKm, sunAlt, spaceFactor);
+#endif
 #endif
 
 // The sun altitude comes from the material instance and is uniform across the view.
@@ -418,7 +430,7 @@ earthDy = ddy_coarse(viewDir);
 #endif
 [branch] if (surfaceHit.Coverage > 0.0)
 {
-    sky += spaceFactor * surfaceHit.Coverage * McShadeSpaceSurface(EarthAlbedo, EarthAlbedoSampler,
+    sky += planetSurface * surfaceHit.Coverage * McShadeSpaceSurface(EarthAlbedo, EarthAlbedoSampler,
         EarthData, EarthDataSampler, PlanetCenterRelKm.xyz, viewDir, earthDx, earthDy,
         surfaceHit, radiusKm, topKm, PlanetScrollRad.xy, Clock, SunDir.xyz);
 }
@@ -435,7 +447,7 @@ if (QualityTier < 0.5 && up > 0.02) {
     float sunsetWarm = exp(-abs(sunAlt) * 6.0) * smoothstep(-0.1, 0.85, dot(viewDir, normalize(SunDir.xyz)));
     float3 dayCol = lerp(float3(1.05, 1.08, 1.15), float3(0.55, 0.60, 0.66), overcast);
     float3 warmCol = float3(1.65, 0.72, 0.36) * sunsetWarm * (1.0 - overcast * 0.7);
-    float3 planeRadiance = (dayCol + warmCol) * max(0.2, CloudFallbackLum);
+    float3 planeRadiance = (dayCol + warmCol) * max(0.0, CloudFallbackLum);
     [branch] if (CloudSHStrength > 0.0 && !reflectionCapture)
     {
         float3 diffuse = McCloudSH(viewDir * 1.0e4, CloudSH0, CloudSHX, CloudSHY, CloudSHZ, CloudSHCeiling);
@@ -478,7 +490,7 @@ class MaterialGraph:
         )
         if not self.material:
             raise RuntimeError(f"Could not create {path}")
-        if name in ("M_McSolid", "M_McSkyDome", "M_CirrusSky", "M_McEndSkyDome") and not recreate:
+        if name in ("M_McSolid", "M_McWater", "M_McSkyDome", "M_CirrusSky", "M_McEndSkyDome") and not recreate:
             # Repeat until the editor has removed every old expression before rebuilding the retained package.
             count = library.get_num_material_expressions(self.material)
             while count:
@@ -489,8 +501,8 @@ class MaterialGraph:
                 count = remaining
         else:
             library.delete_all_material_expressions(self.material)
-        self.material.set_editor_property("blend_mode", blend)
         self.material.set_editor_property("shading_model", shading)
+        self.material.set_editor_property("blend_mode", blend)
 
     def node(self, kind, x, y, **properties):
         expression = library.create_material_expression(self.material, getattr(unreal, f"MaterialExpression{kind}"), x, y)
@@ -605,6 +617,48 @@ def lighting_lod_parameters(graph):
                        parameter_name=name) for index, name in enumerate(names)]
 
 
+def raster_sky_parameters(graph):
+    path = "/Game/Bridge/MPC_McRasterSky"
+    specs = (
+        ("RasterSkyZenith", unreal.LinearColor(0.0, 0.0, 0.0, 0.0)),
+        ("RasterSkyHorizon", unreal.LinearColor(0.0, 0.0, 0.0, 0.0)),
+        ("RasterSkyGround", unreal.LinearColor(0.0, 0.0, 0.0, 0.0)),
+        ("RasterSunBounce", unreal.LinearColor(0.0, 0.0, 1.0, 0.0)),
+    )
+    collection = assets.load_asset(path) if assets.does_asset_exist(path) else None
+    if not collection:
+        collection = tools.create_asset("MPC_McRasterSky", "/Game/Bridge", unreal.MaterialParameterCollection,
+                                        unreal.MaterialParameterCollectionFactoryNew())
+        if not collection:
+            raise RuntimeError(f"Could not create {path}")
+        parameters = []
+        for name, default in specs:
+            parameter = unreal.CollectionVectorParameter()
+            parameter.set_editor_property("parameter_name", name)
+            parameter.set_editor_property("default_value", default)
+            parameters.append(parameter)
+        collection.set_editor_property("vector_parameters", parameters)
+        if not assets.save_loaded_asset(collection, False):
+            raise RuntimeError(f"Could not save {path}")
+    else:
+        existing = list(collection.get_editor_property("vector_parameters"))
+        existing_names = {str(param.get_editor_property("parameter_name")) for param in existing}
+        changed = False
+        for name, default in specs:
+            if name not in existing_names:
+                parameter = unreal.CollectionVectorParameter()
+                parameter.set_editor_property("parameter_name", name)
+                parameter.set_editor_property("default_value", default)
+                existing.append(parameter)
+                changed = True
+        if changed:
+            collection.set_editor_property("vector_parameters", existing)
+            if not assets.save_loaded_asset(collection, False):
+                raise RuntimeError(f"Could not save {path}")
+    return [graph.node("CollectionParameter", -870, 2040 + index * 90, collection=collection,
+                       parameter_name=name) for index, (name, _) in enumerate(specs)]
+
+
 def lighting_ray_switch(graph, normal, ray_traced, x, y):
     switch = graph.node("RayTracingQualitySwitch", x, y)
     for pin, source in (("Normal", normal), ("RayTraced", ray_traced)):
@@ -615,56 +669,94 @@ def lighting_ray_switch(graph, normal, ray_traced, x, y):
     return switch
 
 
-def build_wet_coat(graph, uv, atlas_size, normal_atlas, normal, porosity, metallic, base, vertex, vertex_normal,
-                   precip_grid, grid_origin):
+def terrain_weather_position(graph, y):
+    return graph.node("WorldPosition", -1080, y,
+                      world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS)
+
+
+def terrain_weather_wind(graph, y):
+    wind = graph.vector_param("TerrainWeatherWind", unreal.LinearColor(1, 0, 0, 0), -1080, y)
+    clock = graph.scalar_param("TerrainWeatherClock", 0.0, -1080, y - 120)
+    return (wind, "RGBA"), clock
+
+
+def build_wet_coat(graph, uv, atlas_size, rect, normal_atlas, normal, porosity, metallic, base, base_roughness,
+                   vertex, vertex_normal, precip_grid, grid_origin, grid_valid):
     gray = "/Engine/EngineResources/Gray"
     options = dict(include_paths=(WET_TERRAIN_INCLUDE,))
-    position = graph.node("WorldPosition", -1080, -2040,
-                          world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS)
+    position = terrain_weather_position(graph, -2040)
     history = graph.texture(gray, "TerrainWetHistory", -1080, -2150, linear=True)
     history_valid = graph.scalar_param("TerrainWetHistoryValid", 0.0, -1080, -2280)
     puddles = graph.scalar_param("TerrainWetPuddlesEnabled", 1.0, -1080, -2400)
+    rain_enabled = graph.scalar_param("TerrainWetRainEnabled", 0.0, -1080, -3310)
+    snow_enabled = graph.scalar_param("TerrainDynamicSnowEnabled", 0.0, -1080, -3430)
     rain_rate = graph.scalar_param("SurfaceRainRate", 0.0, -1080, -2520)
     clock = graph.scalar_param("TerrainPuddleClock", 0.0, -1080, -2640)
     footsteps = graph.texture(gray, "TerrainPuddleFootsteps", -1080, -2760, linear=True)
     foot_count = graph.scalar_param("TerrainPuddleFootstepCount", 0.0, -1080, -2890)
     wind = graph.vector_param("TerrainPuddleWind", unreal.LinearColor(1, 0, 0, 0), -1080, -3010)
     depression = graph.scalar_param("TerrainPuddleDepression", 0.0, -1080, -3130)
+    weather_wind, weather_clock = terrain_weather_wind(graph, -3550)
     curvature = graph.custom(
         "Small-scale curvature from the existing stone normal",
         "return McWetMicroCurvature(UV, Dimensions.xy, BaseNormal);",
         1, -821, -1930, **options, UV=uv, Dimensions=atlas_size, BaseNormal=normal
     )
+    permeable = graph.custom("Permeable grass, soil and sand", "return smoothstep(0.76, 0.90, saturate(Porosity));",
+                             1, -820, -2360, Porosity=porosity)
     wet = graph.custom(
-        "Rain history, sky exposure and shallow depressions",
-        "return McWetTerrainState(Position, VertexNormal, Curvature, History, Precip, Origin, Valid, Puddles, Rain);",
+        "Column rain, snow and melt history with height masking",
+        "return McWetTerrainState(Position, VertexNormal, Curvature, History, Precip, Origin, Valid, RainEnabled, Puddles, SnowEnabled, Rain, Permeable, Snow);",
         4, -675, -2150, **options, Position=position, VertexNormal=vertex_normal, Curvature=curvature,
-        History=history, Precip=precip_grid, Origin=grid_origin, Valid=history_valid, Puddles=puddles, Rain=rain_rate
+        History=history, Precip=precip_grid, Origin=grid_origin, Valid=history_valid, Puddles=puddles, Rain=rain_rate,
+        RainEnabled=rain_enabled, SnowEnabled=snow_enabled, Permeable=permeable, extra_outputs=(("Snow", 1),),
+    )
+    snow = (wet, "Snow")
+    snow_detail = graph.custom(
+        "Snow grain and sparse ice facets",
+        "return McSnowDetail(Position, Cover, SnowNormal, OptionalNormal);",
+        3, -675, -3430, **options, Position=position, Cover=snow,
+        SnowNormal=graph.texture(gray, "TerrainFabSnowNormal", -1080, -3790, linear=True),
+        OptionalNormal=graph.scalar_param("TerrainFabSnowNormalValid", 0.0, -1080, -3910),
+    )
+    wall_rain = graph.custom(
+        "Gravity-driven exposed wall rain",
+        "return McWetWallRain(Position, VertexNormal, Precip, Origin, GridValid, Rain * Enabled, Wind, Clock);",
+        3, -675, -3650, **options, Position=position, VertexNormal=vertex_normal, Precip=precip_grid,
+        Origin=grid_origin, GridValid=grid_valid, Rain=rain_rate, Enabled=rain_enabled, Wind=weather_wind, Clock=weather_clock,
     )
     color = graph.custom(
-        "Absorption in the stone beneath the water",
+        "Soaked stone and snow albedo",
         "float absorb = saturate(Porosity) * (1.0 - Metallic);"
-        "float cover = 0.024 * smoothstep(0.70, 5.6, Wet.w);"
-        "return Base * (1.0 - Wet.x * lerp(0.025, 0.45, absorb)) * (1.0 - cover);",
-        3, 100, -340, Base=base, Wet=wet, Porosity=porosity, Metallic=metallic
+        "float cover = 0.024 * smoothstep(0.70, 5.6, Wet.w) + 0.20 * Wall.x;"
+        "float3 stone = Base * (1.0 - Wet.x * lerp(0.025, 0.45, absorb)) * (1.0 - cover);"
+        "float pigment = 0.92 + 0.08 * saturate(dot(Base, float3(.2126, .7152, .0722)));"
+        "return lerp(stone, pigment * float3(0.79, 0.83, 0.88), Snow);",
+        3, 100, -340, Base=base, Wet=wet, Porosity=porosity, Metallic=metallic, Snow=snow, Wall=wall_rain,
     )
     weight = graph.custom(
         "Thin dielectric film and pooled coverage",
-        "float film = smoothstep(0.015, 0.90, Wet.x) * lerp(0.24, 0.15, saturate(Porosity));"
-        "return lerp(film, 0.68, smoothstep(0.48, 5.3, Wet.w));",
-        1, -355, -2500, Wet=wet, Porosity=porosity
+        "float film = smoothstep(0.015, 0.90, Wet.x) * lerp(lerp(0.24, 0.15, saturate(Porosity)), 0.035, Permeable);"
+        "float pool = lerp(film, lerp(0.68, 0.23, Permeable), smoothstep(lerp(0.48, 0.75, Permeable), 5.3, Wet.w));"
+        "return max(lerp(0.32, 0.07, Permeable) * Wall.x, pool) * (1.0 - Snow);",
+        1, -355, -2500, Wet=wet, Porosity=porosity, Permeable=permeable, Snow=snow, Wall=wall_rain,
     )
     roughness = graph.custom(
         "Independent water-surface roughness",
         "float pool = smoothstep(0.55, 5.0, Wet.w);"
-        "return lerp(0.33, 0.098, pool) - 0.038 * Wet.y * (1.0 - pool) + 0.016 * pool * Wet.z;",
-        1, -150, -2310, Wet=wet
+        "float coat = lerp(0.33, 0.098, pool) - 0.038 * Wet.y * (1.0 - pool) + 0.016 * pool * Wet.z;"
+        "coat = lerp(coat, lerp(0.54, 0.42, smoothstep(0.75, 2.3, Wet.w)), Permeable);"
+        "return lerp(coat, lerp(0.13, 0.46, Permeable), saturate(Wall.x));",
+        1, -150, -2310, Wet=wet, Permeable=permeable, Wall=wall_rain,
     )
     top_normal = graph.custom(
-        "Water-surface normal with rain rings and grounded foot impulses",
-        "return McWetCoatNormal(Position, Parameters.TangentToWorld, Bottom, Wet, Coat, Clock, Footsteps, Feet, Origin.xy, Wind);",
+        "Water impulses, wall trails and snow normal",
+        "float3 layer = McWetCoatNormal(Position, Parameters.TangentToWorld, Bottom, Wet, Coat, Clock, Footsteps, Feet, Origin.xy, Wind, Permeable);"
+        "layer = McTerrainRainNormal(Parameters.TangentToWorld, NormalWS, layer, Wall, 0.38);"
+        "return normalize(lerp(layer, float3(Bottom.xy * 0.20 + Detail.xy, 1.0), Snow));",
         3, -150, -2150, **options, Position=position, Bottom=normal, Wet=wet, Coat=weight, Clock=clock,
-        Footsteps=footsteps, Feet=foot_count, Origin=grid_origin, Wind=wind
+        Footsteps=footsteps, Feet=foot_count, Origin=grid_origin, Wind=wind,
+        NormalWS=vertex_normal, Permeable=permeable, Wall=wall_rain, Snow=snow, Detail=snow_detail,
     )
     refraction = graph.custom(
         "Shallow bed refraction with the water surface kept in place",
@@ -675,35 +767,110 @@ def build_wet_coat(graph, uv, atlas_size, normal_atlas, normal, porosity, metall
                           2, -275, -3060, UV=uv, Refraction=refraction)
     bed_normal = graph.custom(
         "Stone bed normal and local basin slope",
-        "return McPuddleBedNormal(Atlas, UV, Refraction, Original, Parameters.TangentToWorld);",
-        3, -275, -2920, **options, Atlas=normal_atlas, UV=uv, Refraction=refraction, Original=normal
+        "return McPuddleBedNormal(Atlas, UV, Refraction, Original, Parameters.TangentToWorld, Dimensions.xyz, Rect);",
+        3, -275, -2920, **options, Atlas=normal_atlas, UV=uv, Refraction=refraction, Original=normal,
+        Dimensions=atlas_size, Rect=rect
     )
+    snow_bed = graph.custom("Reduced relief under snow", "return normalize(lerp(Bed, float3(Bed.xy * 0.20 + Detail.xy, 1.0), Cover));",
+                            3, -82, -2840, Bed=bed_normal, Detail=snow_detail, Cover=snow)
     bottom_normal = graph.node("ClearCoatNormalCustomOutput", -150, -2000)
-    link(bed_normal, bottom_normal)
-    return color, top_normal, weight, roughness, bed_uv
+    link(snow_bed, bottom_normal)
+    base_roughness = graph.custom("Snow crystals in the rough dielectric layer",
+                                  "return lerp(Roughness, lerp(0.86, 0.23, Detail.z), Cover);",
+                                  1, 100, -250, Roughness=base_roughness, Detail=snow_detail, Cover=snow)
+    metallic = graph.custom("Dielectric snow coverage", "return Metallic * (1.0 - Cover);", 1, 100, -125,
+                            Metallic=metallic, Cover=snow)
+    return color, top_normal, weight, roughness, bed_uv, base_roughness, metallic
+
+
+def build_glass_weather(graph, normal, vertex_normal, precip, grid_origin, grid_valid, roughness):
+    wet_options = dict(include_paths=(WET_TERRAIN_INCLUDE,))
+    wind, clock = terrain_weather_wind(graph, -2990)
+    drops = graph.custom(
+        "Exposed window droplets",
+        "return McTerrainGlassRain(Position, Normal, Precip, Origin, GridValid, Rain * Enabled, Wind, Clock, Drops, OptionalDrops);",
+        3, -675, -2430, **wet_options, Position=terrain_weather_position(graph, -2430), Normal=vertex_normal,
+        Precip=precip, Origin=grid_origin, GridValid=grid_valid,
+        Rain=graph.scalar_param("SurfaceRainRate", 0.0, -1080, -2550),
+        Enabled=graph.scalar_param("TerrainWetRainEnabled", 0.0, -1080, -2670), Wind=wind, Clock=clock,
+        Drops=graph.texture("/Engine/EngineResources/Gray", "TerrainFabGlassDroplets", -1080, -3230, linear=True),
+        OptionalDrops=graph.scalar_param("TerrainFabGlassDropletsValid", 0.0, -1080, -3350),
+    )
+    glass_normal = graph.custom("Window refraction normal", "return McTerrainRainNormal(Parameters.TangentToWorld, NormalWS, Base, Drops, 0.42);",
+                                3, -330, -2430, **wet_options, NormalWS=vertex_normal, Base=normal, Drops=drops)
+    ior = graph.custom("Window refraction index", "return 1.08 + 0.027 * saturate(Drops.x);", 1, -330, -2310, Drops=drops)
+    gloss = graph.custom("Wet glass sheen", "return lerp(Roughness, 0.12, 0.51 * saturate(Drops.x));", 1, -330, -2550,
+                         Roughness=roughness, Drops=drops)
+    return glass_normal, ior, gloss
+
+
+def build_foliage_wind(graph, vegetation, light_uv):
+    def motion(current, previous, y, rgba):
+        now = graph.vector_param(current, unreal.LinearColor(0, 0, 0, 0), -1300, y)
+        last = graph.vector_param(previous, unreal.LinearColor(0, 0, 0, 0), -1300, y - 125)
+        switch = graph.node("PreviousFrameSwitch", -995, y)
+        link(now, switch, "Current Frame", "RGBA" if rgba else "")
+        link(last, switch, "Previous Frame", "RGBA" if rgba else "")
+        return switch
+    wind = motion("TerrainWeatherWind", "TerrainPreviousWind", -2800, True)
+    phase = motion("TerrainWindPhase", "TerrainPreviousWindPhase", -3100, False)
+    enabled = graph.scalar_param("TerrainFoliageWindEnabled", 0.0, -1080, -3220)
+    shadow_wind = graph.scalar_param("TerrainFoliageShadowWind", 0.0, -1080, -3340)
+    shadow_switch = graph.node("ShadowReplace", -795, -3220)
+    link(enabled, shadow_switch, "Default")
+    link(shadow_wind, shadow_switch, "Shadow")
+    anchor = graph.custom("Base-anchored vegetation bend", "return float(uint(round(Packed.x * 65535.0)) & 127u) / 127.0;",
+                          1, -770, -2650, Packed=light_uv) if vegetation else graph.scalar(1.0, -775, -2650)
+    wpo = graph.custom(
+        "Two-scale wind with shadow-pass control",
+        f"return McTerrainFoliageWind(Parameters, Wind, Travel, Enabled, Anchor, {'true' if vegetation else 'false'});",
+        3, -525, -2780, include_paths=(TERRAIN_WEATHER_INCLUDE,), Wind=wind,
+        Travel=phase, Enabled=shadow_switch, Anchor=anchor,
+    )
+    graph.output(wpo, "WORLD_POSITION_OFFSET")
+    if vegetation:
+        # Remove the per-vertex bending bits before interpolating the existing block and sky light.
+        unpacked_light = graph.custom("Plant vertex light", "return float2(float(uint(round(Packed.x * 65535.0)) & 65408u) / 65535.0, Packed.y);",
+                                      2, -775, 680, Packed=light_uv)
+        interpolated_light = graph.node("VertexInterpolator", -560, 680)
+        link(unpacked_light, interpolated_light, "VS")
+        return interpolated_light
+    return light_uv
 
 
 def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0, subsurface_opacity=0.62):
     water = shading == unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER
+    thin_translucent = shading == unreal.MaterialShadingModel.MSM_THIN_TRANSLUCENT
     wet_coat = shading == unreal.MaterialShadingModel.MSM_CLEAR_COAT
-    graph = MaterialGraph(name, shading, blend, recreate=not wet_coat)
     foliage = shading == unreal.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE
+    vegetation = name == "M_McVegetation"
     translucent = blend == unreal.BlendMode.BLEND_TRANSLUCENT
+    weather_material = wet_coat or foliage or translucent
+    # UE recompiles during edits. Set Water / ThinTranslucent once the required output expression is wired.
+    assembly_shading = unreal.MaterialShadingModel.MSM_DEFAULT_LIT if (water or thin_translucent) else shading
+    graph = MaterialGraph(name, assembly_shading, blend, recreate=not (weather_material or water))
     graph.material.set_editor_property("two_sided", foliage if two_sided is None else two_sided)
     graph.material.set_editor_property("opacity_mask_clip_value", 0.5)
 
     uv = graph.node("TextureCoordinate", -1520, -140)
     light_uv = graph.node("TextureCoordinate", -875, 635, coordinate_index=1)
+    if foliage:
+        light_uv = build_foliage_wind(graph, vegetation, light_uv)
     size = graph.vector_param("AtlasDimensions", unreal.LinearColor(16, 16, 0, 0), -1520, 30)
     mode = graph.scalar_param("TerrainFilter", 0.0, -1520, 205)
     white = "/Engine/EngineResources/WhiteSquareTexture"
     gray = "/Engine/EngineResources/Gray"
 
+    # Resolve once from the original UV, before bending albedo and PBR for the puddle bed.
+    bounds = graph.texture(gray, "AtlasSpriteBounds", -1520, 480, linear=True)
+    rect = graph.custom("Source sprite in base texels", "return McSpriteRect(Bounds, UV, Dimensions.xyz);",
+                        4, -1250, 500, include_paths=(SPRITE_INCLUDE,), Bounds=bounds, UV=uv, Dimensions=size)
+
     def sample(parameter, preview, y, atlas=None):
         if atlas is None:
             atlas = graph.texture(preview, parameter, -1520, y)
         return graph.custom(f"Sample {parameter}", SAMPLE, 4, -1100, y,
-                            Atlas=atlas, UV=uv, Dimensions=size, Mode=mode)
+                            include_paths=(SPRITE_INCLUDE,), Atlas=atlas, UV=uv, Dimensions=size, Rect=rect, Mode=mode)
 
     pbr = sample("PbrAtlas", gray, 730)
     vertex = graph.node("VertexColor", -870, -170)
@@ -722,7 +889,7 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
     if water:
         pack_normals = graph.texture(gray, "NormalAtlas", -1520, 330, linear=True)
         foam, debug_color, exit_transmission, sky_reflection = build_water(
-            graph, vertex, pack_normals, uv, precip_grid, grid_origin, grid_valid, local_rain, p1, debug, face_uvs)
+            graph, vertex, pack_normals, uv, size, rect, mode, precip_grid, grid_origin, grid_valid, local_rain, p1, debug, face_uvs)
         albedo = sample("VoxelAtlas", white, -455)
         emissive_base = graph.scalar_param("EmissiveBase", 48.0, -610, 560)
         water_glow = graph.custom("Resource pack water emission",
@@ -741,12 +908,13 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
                             Texel=albedo, Tint=vertex)
         normal = graph.custom(
             "LabPBR tangent-space normal",
-            "return normalize(float3((Encoded.rg * 255.0 - 128.0) / 127.0, max(0.004, Encoded.b * 2.0 - 1.0)));",
-            3, -610, 330, Encoded=encoded_normal
+            "return McTerrainLabNormal(Encoded);",
+            3, -610, 330, include_paths=(TERRAIN_MATERIAL_RESPONSE,), Encoded=encoded_normal
         )
         porosity = graph.mask(encoded_normal, "a", -610, 470)
         roughness = graph.custom("Convert linear roughness to UE perceptual roughness",
-                                 "return sqrt(max(0.0016, Packed.r));", 1, -610, 730, Packed=pbr)
+                                 "return McTerrainLabRoughness(Packed.r);", 1, -610, 730,
+                                 include_paths=(TERRAIN_MATERIAL_RESPONSE,), Packed=pbr)
         metallic = graph.mask(pbr, "g", -610, 830)
         fallback = graph.scalar_param("FallbackBlockFill", 0.0, -875, 497)
         sky_fill = graph.vector_param("FallbackSkyFill", unreal.LinearColor(0.0, 0.0, 0.0, 0.0), -860, 925)
@@ -802,12 +970,19 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
         )
         final_albedo = graph.mask(wet_surface, "rgb", 80, -380)
         final_rough = graph.mask(wet_surface, "a", 80, -250)
+        if vegetation:
+            final_rough = graph.custom("Matte grass and petal roughness",
+                                       "return max(Roughness, lerp(0.94, 0.86, saturate(Wetness)));",
+                                       1, 290, -250, Roughness=final_rough, Wetness=wetness)
         if wet_coat:
-            final_albedo, final_normal, coat_weight, coat_roughness, bed_uv = build_wet_coat(
-                graph, uv, size, normal_atlas, normal, porosity, metallic, final_albedo, vertex, v_normal,
-                precip_grid, grid_origin)
+            final_albedo, final_normal, coat_weight, coat_roughness, bed_uv, final_rough, metallic = build_wet_coat(
+                graph, uv, size, rect, normal_atlas, normal, porosity, metallic, final_albedo, final_rough, vertex, v_normal,
+                precip_grid, grid_origin, grid_valid)
             link(bed_uv, albedo, "UV")
             link(bed_uv, pbr, "UV")
+        elif translucent:
+            final_normal, glass_ior, final_rough = build_glass_weather(
+                graph, normal, v_normal, precip_grid, grid_origin, grid_valid, final_rough)
         else:
             final_normal = graph.custom(
                 "Puddle normal flattening and rain ripples",
@@ -817,10 +992,16 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
                 PrecipGrid=precip_grid, GridOrigin=grid_origin, GridValid=grid_valid
             )
         eye_high, eye_low, lod_settings, cache_min, cache_wrap, lod_peaks = lighting_lod_parameters(graph)
+        sky_zenith, sky_horizon, sky_ground, sun_bounce = raster_sky_parameters(graph)
         unlit_fixture = shading == unreal.MaterialShadingModel.MSM_UNLIT
         tint_cache = graph.texture("/Engine/EngineResources/DefaultVolumeTexture", "LightingLodVolume",
                                    -870, 1880, linear=True)
-        emission_parts = graph.custom("Surface emission, sky and legacy light", r"""
+        normal_setup = (
+            "float3 worldNormal = WorldNormal;" if unlit_fixture
+            else "float3 worldNormal = TransformTangentVectorToWorld(Parameters.TangentToWorld, NormalTS);"
+        )
+        normal_input = dict(WorldNormal=v_normal) if unlit_fixture else dict(NormalTS=final_normal)
+        emission_parts = graph.custom("Surface emission, sky and legacy light", f"""
             Surface = 0.0;
             if (Debug > 5.5 && Debug < 6.5) return float3(Shore.r, Shore.g * 0.68, 0.02) * 24.0;
             float flags;
@@ -829,34 +1010,36 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
             float block = flags < 8.0 ? level : 0;
             float mask = Packed.b;
             if (mode > 0.5 && mode < 1.5) mask = 0;
-            if (mode > 1.5) {
+            if (mode > 1.5) {{
                 float y = dot(Texel.rgb, float3(.2126, .7152, .0722));
                 float peak = max(Texel.r, max(Texel.g, Texel.b));
                 float value = .5 * (peak + y);
-                if (mode > 4.5) {
+                if (mode > 4.5) {{
                     // Preserve the hue of dark mineral grains while keeping bright deposits subtle.
                     mask *= .006 / (.012 + .988*peak);
-                } else if (mode > 3.5) {
+                }} else if (mode > 3.5) {{
                     float reference = max(1.0/255.0, (1.0-mask)/.75);
                     float ring = smoothstep(.89, 1.005, y / reference);
                     mask = .018 + saturate(4.0*mask) * .30 * ring * ring;
-                } else if (mode > 2.5) {
+                }} else if (mode > 2.5) {{
                     mask = smoothstep(.032, .74, value);
-                } else {
+                }} else {{
                     mask *= .035 + .965 * smoothstep(.015, .80, value);
-                }
-            }
+                }}
+            }}
             if (flags >= 8.0) mask *= pow(level,1.25);
-            float3 blockFill = float3(1.0, 0.66, 0.37) * (Fill * (1.0 - saturate(LodSettings.x)) * pow(block, 3.0));
-            float3 skyFill = Sky.rgb * (pow(LightUV.y, 4.0) * Packed.a);
             float emissiveGain = EmissiveBase + EmissiveDayBoost * (LightUV.y * LightUV.y);
-            float ambientVisibility = lerp(1.0, McTerrainSkyVisibility(LightUV.y), SkyOcclusion);
             Surface = Pigment * (mask * emissiveGain);
-            return Tint * (blockFill + skyFill + AmbientFloor.rgb * ambientVisibility);
+            if (SkyZenith.a > 0.001 && abs(SunBounce.a - 7.0) < 0.5) Surface = 0.0;
+            {normal_setup}
+            return McTerrainAmbientColorDirectional(Tint, block, LightUV.y, Packed.a,
+                Fill, Sky.rgb, AmbientFloor.rgb, SkyOcclusion, LodSettings.x,
+                worldNormal, SkyZenith, SkyHorizon, SkyGround, SunBounce);
             """, 3, -130, 555, Packed=pbr, Texel=albedo, Pigment=tint, Tint=final_albedo, Fill=fallback, Sky=sky_fill, LightUV=light_uv,
             EmissiveBase=emissive_base, EmissiveDayBoost=emissive_day, AmbientFloor=ambient_floor,
             SkyOcclusion=sky_occlusion, Shore=shore, Debug=debug, LodSettings=lod_settings,
-            include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,), extra_outputs=(("Surface", 3),))
+            SkyZenith=sky_zenith, SkyHorizon=sky_horizon, SkyGround=sky_ground, SunBounce=sun_bounce,
+            **normal_input, include_paths=(TERRAIN_MATERIAL_RESPONSE,), extra_outputs=(("Surface", 3),))
         surface = (emission_parts, "Surface")
         clamped_surface = graph.custom("Distance limit for visible emitter peaks", """
             return McLightingLodClamp(Parameters, Surface, EyeHigh.rgb, EyeLow.rgb, Peaks, SmallFixture);
@@ -865,11 +1048,13 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
         surface_output = lighting_ray_switch(graph, clamped_surface, surface, 370, 660)
         block_fill = graph.custom("Primary-view Minecraft block light", """
             if (Debug > 5.5 && Debug < 6.5) return 0.0;
+            if (SkyZenith.a > 0.001 && abs(SunBounce.a - 7.0) < 0.5) return 0.0;
             return McLightingLodFill(Parameters, Cache, CacheSampler, LightUV.x, Albedo, EyeHigh.rgb, EyeLow.rgb,
                 Settings, CacheMin, CacheWrap, ReceivesDirect);
             """, 3, 110, 900, include_paths=(LIGHTING_LOD_INCLUDE,), Cache=tint_cache, LightUV=light_uv,
             Albedo=final_albedo, EyeHigh=eye_high, EyeLow=eye_low, Settings=lod_settings, CacheMin=cache_min,
-            CacheWrap=cache_wrap, ReceivesDirect=graph.scalar(float(not unlit_fixture), -220, 1350), Debug=debug)
+            CacheWrap=cache_wrap, ReceivesDirect=graph.scalar(float(not unlit_fixture), -220, 1350), Debug=debug,
+            SkyZenith=sky_zenith, SunBounce=sun_bounce)
         fill_output = lighting_ray_switch(graph, block_fill, graph.scalar(0.0, 110, 1140), 370, 900)
         emissive = graph.custom("Terrain emission and direct-view fill", "return Ambient + Surface + Fill;", 3,
                                 600, 650, Ambient=emission_parts, Surface=surface_output, Fill=fill_output)
@@ -885,12 +1070,54 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
         if shading == unreal.MaterialShadingModel.MSM_UNLIT:
             graph.output(emissive, "EMISSIVE_COLOR")
         elif wet_coat:
+            # Incandescent molten lava and strong glowing solid blocks must never accumulate rain puddles,
+            # clear-coat mirror films, snow frost, or GGX rect-light specular/diffuse washout hotspots up close.
+            hot_surface = graph.custom(
+                "Hot emissive surface suppression for lava and glowing solid blocks",
+                """
+                float flags;
+                float level = McTerrainBlockLight(LightUV.x, flags);
+                float mode = fmod(flags, 8.0);
+                float isLive = step(1.5, mode) * step(mode, 2.5);
+                float isSource = step(7.5, flags) * smoothstep(0.70, 0.90, level);
+                float hotLava = isLive * isSource * smoothstep(0.70, 0.92, Packed.b);
+                float hotEmitter = max(hotLava, isSource * smoothstep(0.55, 0.90, Packed.b));
+                return float2(hotLava, hotEmitter);
+                """,
+                2, 220, -470, include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,), LightUV=light_uv, Packed=pbr
+            )
+            solid_albedo = graph.custom(
+                "Suppress external diffuse washout and snow frost on molten lava",
+                "return lerp(WetAlbedo, DryAlbedo * 0.12, saturate(Hot.x));",
+                3, 250, -360, WetAlbedo=final_albedo, DryAlbedo=tint, Hot=hot_surface
+            )
+            solid_rough = graph.custom(
+                "Keep molten lava viscous and matte without wet gloss",
+                "return max(WetRough, lerp(0.0, 0.94, saturate(Hot.x)));",
+                1, 250, -250, WetRough=final_rough, Hot=hot_surface
+            )
+            solid_specular = graph.custom(
+                "Suppress dielectric specular highlights on molten lava",
+                "return lerp(0.5, 0.0, saturate(Hot.x));",
+                1, 250, -155, Hot=hot_surface
+            )
+            solid_normal = graph.custom(
+                "Exclude rain ripples and snow normals from molten lava",
+                "return normalize(lerp(WetNormal, BaseNormal, saturate(Hot.x)));",
+                3, 250, -60, WetNormal=final_normal, BaseNormal=normal, Hot=hot_surface
+            )
+            solid_coat = graph.custom(
+                "Prevent rain clear-coat puddles on hot emitting blocks",
+                "return Coat * (1.0 - saturate(Hot.y));",
+                1, 250, 45, Coat=coat_weight, Hot=hot_surface
+            )
             # The raw CustomData outputs are hidden from the editor's Python enum.
-            attributes = graph.node("MakeMaterialAttributes", 430, -255)
-            for pin, expression in (("BaseColor", final_albedo), ("Roughness", final_rough),
+            attributes = graph.node("MakeMaterialAttributes", 490, -255)
+            for pin, expression in (("BaseColor", solid_albedo), ("Specular", solid_specular),
+                                    ("Roughness", solid_rough),
                                     ("Metallic", metallic), ("AmbientOcclusion", occlusion),
-                                    ("EmissiveColor", emissive), ("Normal", final_normal),
-                                    ("ClearCoat", coat_weight), ("ClearCoatRoughness", coat_roughness)):
+                                    ("EmissiveColor", emissive), ("Normal", solid_normal),
+                                    ("ClearCoat", solid_coat), ("ClearCoatRoughness", coat_roughness)):
                 link(expression, attributes, pin)
             graph.material.set_editor_property("use_material_attributes", True)
             graph.output(attributes, "MATERIAL_ATTRIBUTES")
@@ -903,10 +1130,19 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
             graph.output(final_normal, "NORMAL")
 
         if foliage:
+            specular = graph.custom("Matte foliage specular in dry and wet weather",
+                                    ("return lerp(0.08, 0.12, saturate(Wetness));" if vegetation else
+                                     "return lerp(0.12, 0.18, saturate(Wetness));"),
+                                    1, 290, -110, Wetness=wetness)
+            graph.output(specular, "SPECULAR")
             if subsurface_scale != 1.0:
                 sss_scale = graph.scalar_param("VegetationSubsurfaceScale", subsurface_scale, -355, 40)
                 sss_color = graph.custom(
-                    "Scaled vegetation subsurface transmission", "return Albedo * Scale;", 3, -130, 10,
+                    "Pigment and highlight control for vegetation transmission", r"""
+                    float3 pigment = pow(saturate(Albedo), 1.22);
+                    float peak = max(pigment.r, max(pigment.g, pigment.b));
+                    return pigment * (saturate(Scale) / (1.0 + 1.45 * peak));
+                    """, 3, -130, 10,
                     Albedo=final_albedo, Scale=sss_scale
                 )
                 graph.output(sss_color, "SUBSURFACE_COLOR")
@@ -914,18 +1150,63 @@ def build_terrain(name, blend, shading, *, two_sided=None, subsurface_scale=1.0,
                 graph.output(final_albedo, "SUBSURFACE_COLOR")
             graph.output(graph.scalar(subsurface_opacity, -130, 105), "OPACITY")
 
-    if blend == unreal.BlendMode.BLEND_MASKED or translucent:
+    if blend == unreal.BlendMode.BLEND_MASKED:
         coverage = graph.custom("Minecraft alpha coverage",
                                 "float a = Texel.a * VertexAlpha; return a < 0.1 ? 0.0 : a;",
                                 1, -355, -165, Texel=albedo, VertexAlpha=(vertex, "A"))
-        graph.output(coverage, "OPACITY" if translucent else "OPACITY_MASK")
-    if translucent:
+        graph.output(coverage, "OPACITY_MASK")
+    elif translucent:
+        if thin_translucent:
+            glass_optics = graph.custom(
+                "Physical stained-glass RGB transmission and coverage",
+                """
+                float a = saturate(Texel.a * VertexAlpha);
+                if (a < 0.08)
+                {
+                    SurfaceCoverage = 0.0;
+                    TopOpacity = 0.0;
+                    return float3(1.0, 1.0, 1.0);
+                }
+                float3 col = saturate(Albedo);
+                float peak = max(col.r, max(col.g, col.b));
+                float minC = min(col.r, min(col.g, col.b));
+                float chroma = (peak > 1.0e-4) ? saturate((peak - minC) / peak) : 0.0;
+                float3 normHue = (peak > 1.0e-4) ? (col / peak) : float3(1.0, 1.0, 1.0);
+                float3 tintedFilter = pow(max(normHue, float3(1.0e-4, 1.0e-4, 1.0e-4)), 1.65) * lerp(0.50, 0.92, peak);
+                float3 neutralFilter = lerp(float3(0.08, 0.08, 0.08), float3(0.95, 0.95, 0.95), peak);
+                float3 glassFilter = lerp(neutralFilter, tintedFilter, chroma);
+                SurfaceCoverage = smoothstep(0.06, 0.14, a);
+                // Vanilla Minecraft stained glass panes have center alpha ~0.298 (76/255); reach full filter
+                // strength by a=0.25 so backlit and head-on stained glass never looks washed out or clear.
+                float filterWeight = smoothstep(0.06, 0.25, a) * lerp(0.72, 0.92, chroma);
+                float3 transmittance = clamp(lerp(float3(1.0, 1.0, 1.0), glassFilter, filterWeight), 0.025, 1.0);
+                float borderMask = smoothstep(0.76, 0.96, a);
+                float paneTop = lerp(a * 0.48, a * 0.30, chroma);
+                TopOpacity = lerp(paneTop, a, borderMask);
+                return transmittance;
+                """,
+                3, -120, -165,
+                Texel=albedo, VertexAlpha=(vertex, "A"), Albedo=final_albedo,
+                extra_outputs=(("SurfaceCoverage", 1), ("TopOpacity", 1)),
+            )
+            if not library.connect_material_property(glass_optics, "TopOpacity", unreal.MaterialProperty.MP_OPACITY):
+                raise RuntimeError(f"Failed connecting TopOpacity -> OPACITY on {name}")
+            thin_out = graph.node("ThinTranslucentMaterialOutput", 340, -165)
+            trans_pin, cov_pin = library.get_material_expression_input_names(thin_out)
+            link(glass_optics, thin_out, trans_pin)
+            link(glass_optics, thin_out, cov_pin, "SurfaceCoverage")
+            graph.material.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_THIN_TRANSLUCENT)
+        else:
+            coverage = graph.custom("Minecraft alpha coverage",
+                                    "float a = Texel.a * VertexAlpha; return a < 0.1 ? 0.0 : a;",
+                                    1, -355, -165, Texel=albedo, VertexAlpha=(vertex, "A"))
+            graph.output(coverage, "OPACITY")
         graph.material.set_editor_property("translucency_lighting_mode",
                                            unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
         graph.material.set_editor_property("refraction_method", unreal.RefractionMode.RM_INDEX_OF_REFRACTION)
-        graph.output(graph.scalar(1.08, -120, 35), "REFRACTION")
+        graph.output(glass_ior, "REFRACTION")
 
-    graph.save()
+    graph.save(check_compile=weather_material or water)
 
 
 def lunar_surface_inputs(graph, x, y):
@@ -939,7 +1220,7 @@ def lunar_surface_inputs(graph, x, y):
     return dict(LunarAlbedo=albedo, LunarRelief=relief, MoonDiameter=diameter)
 
 
-def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_valid, local_rain,
+def build_water(graph, tint, pack_normals, uv, size, rect, mode, precip_grid, grid_origin, grid_valid, local_rain,
                 p1, debug, faces):
     def pixel(name, code, channels, x, y, *, fallback="0.0", **kwargs):
         return graph.custom(name, f"#if PIXELSHADER\n{code}\n#else\nreturn {fallback};\n#endif",
@@ -966,7 +1247,10 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     ripple_rain = graph.scalar_param("WaterRippleRain", 0.0, -1520, -2660)
     p3 = graph.scalar_param("WaterP3Enabled", 0.0, -1520, -2760)
     wpo_enabled = graph.scalar_param("WaterWpoEnabled", 0.0, -1520, -2860)
+    loaded_sections = graph.texture("/Engine/EngineResources/Gray", "WaterHandoffSections", -1520, -2950, linear=True)
+    handoff_info = graph.vector_param("WaterHandoffInfo", unreal.LinearColor(0, 0, 0, 0), -1520, -3070)
     global_rain = graph.scalar_param("GlobalWaterRain", 0, -1280, -1500)
+    turbidity = graph.scalar_param("StormWaterTurbidity", 0, -1100, -430)
     clock = graph.scalar_param("EnvClock", 0, -1280, -1570)
     flow, strength, drop, face_mode, west_east, north_south = (faces[f"F{i}"] for i in range(2, 8))
     p2 = graph.scalar_param("WaterP2", 0.0, -1150, -2080)
@@ -998,17 +1282,9 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     waves = pixel("Near and far weights for the three water spectra",
                   "return McWaterP1Waves(Site, Coverage, P1, Mode, Ice);", 3, -700, -1630, fallback="1.0",
                   Site=site, Coverage=coverage, P1=p1, Mode=face_mode, Ice=ice)
-    optical_ice = graph.custom("Blend ice optics to the open-water far field",
-                               "return Ice * Coverage;", 1, -640, -2570, Ice=ice, Coverage=coverage)
     exposure = pixel("Rain exposure at the water surface", """
-                     float Exposed = P1 < 0.5 ? McWaterRainExposure(Parameters, Grid, Origin, Valid, LocalRain)
-                         : McWaterP1Rain(Parameters, Grid, Origin, Valid, GlobalRain, Site, Mode.x) * Coverage;
-                     if (Domain.z > 0.0 && RippleRain > 0.0 && Site.x >= 0.0)
-                     {
-                         float2 Local = McWaterRelativeMC(Parameters, WaterOrigin.xyz).xy - Domain.xy;
-                         Exposed *= 1.0 - RippleRain * McRippleFade(Local, Domain.z);
-                     }
-                     return Exposed;
+                     return McWaterRainWithLocalRipple(Parameters, Grid, Origin, Valid, LocalRain, GlobalRain, P1,
+                         Mode.x, Site, Coverage, Domain, RippleRain, WaterOrigin.xyz);
                      """, 1, -600, -1060, Grid=precip_grid, Origin=grid_origin, Valid=grid_valid,
                      LocalRain=local_rain, GlobalRain=global_rain, P1=p1, Mode=face_mode, Site=site,
                      Domain=ripple_info, RippleRain=ripple_rain, WaterOrigin=water_info, Coverage=coverage)
@@ -1022,10 +1298,11 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     surface = pixel(
         "FFT and local ripple normal with slope variance", """
         return McWaterSurface(Parameters, Position, Derivatives, Moments, Ready, Wind, Exposed,
-                              PackNormals, PackNormalsSampler, UV, PackWeight, Waves, Motion, ExitFace, Ripple.xy);
+                              PackNormals, PackNormalsSampler, UV, Dimensions.xyz, Rect, Mode, PackWeight, Waves, Motion, ExitFace, Ripple.xy);
         """, 4, -150, -1260, fallback="float4(0, 0, 1, 0.018)",
         Position=relative_pos, Derivatives=derivatives, Moments=moments, Ready=ready, Wind=wind, Exposed=exposure,
-        PackNormals=pack_normals, UV=uv, PackWeight=pack_weight, Waves=waves, Motion=motion, ExitFace=exit_face,
+        PackNormals=pack_normals, UV=uv, Dimensions=size, Rect=rect, Mode=mode,
+        PackWeight=pack_weight, Waves=waves, Motion=motion, ExitFace=exit_face,
         Ripple=local_ripple
     )
     graph.output(graph.mask(surface, "rgb", 120, -1240), "NORMAL")
@@ -1037,6 +1314,20 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
                        return float2(max(Crest.x, Ripple.z), Crest.y + Ripple.w);
                        """, 2, -450, -920, Position=relative_pos, Displacement=displacement, Ready=ready,
                        Waves=waves, Ripple=local_ripple, P1=p1)
+
+    sun_power = graph.scalar_param("SunCaustics", 0.0, -620, -350)
+    sun_dir = graph.vector_param("WaterSunDirection", unreal.LinearColor(0, 0, 1, 0), -620, -250)
+    crest = pixel("Forward scattering at wave crests",
+                  "return McWaterCrest(Parameters, FoamAndHeight.y, SunDir.xyz, SunPower);", 1, -90, -240,
+                  FoamAndHeight=crest_data, SunDir=sun_dir, SunPower=sun_power)
+    phase_g = graph.custom("Scattering phase at crests",
+                           "float3 A, S; float G; McWaterOpticalPreset(Tint.rgb, A, S, G); return lerp(lerp(0.40, 0.72, Crest), G, P2);",
+                           1, 155, 35, Crest=crest, Tint=tint, P2=p2, include_paths=(WATER_INCLUDE,))
+    volume = graph.node("SingleLayerWaterMaterialOutput", 460, -560)
+    scattering, absorption, phase, color_scale = library.get_material_expression_input_names(volume)
+    link(phase_g, volume, phase)
+    # Depth below water only compiles after the shading model and its required output are active.
+    graph.material.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER)
 
     scene_depth = graph.node("SceneDepthWithoutWater", -620, -620)
     pixel_depth = graph.node("PixelDepth", -620, -510)
@@ -1069,12 +1360,13 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     wpo = graph.custom("Vertical waves with strict geometric and shore clearance", """
         #if VERTEXSHADER
         return McWaterGeometryOffset(Parameters, Grid, Field, float4(GridInfo, GridValid), Displacement, Ripple, float4(Domain, 0),
-            Mask, Wind, Enabled, Ready);
+            LoadedSections, HandoffInfo, Mask, Wind, Enabled, Ready);
         #else
         return 0.0;
         #endif
         """, 3, 125, -2380, include_paths=(WATER_P3_INCLUDE,), Grid=water_grid, Field=water_field,
         GridInfo=water_info, GridValid=(water_info, "A"), Displacement=displacement, Ripple=ripple, Domain=ripple_info,
+        LoadedSections=loaded_sections, HandoffInfo=(handoff_info, "RGBA"),
         Mask=(tint, "A"), Wind=wind, Enabled=wpo_enabled, Ready=ready)
     graph.output(wpo, "WORLD_POSITION_OFFSET")
     base_color = pixel("Foam reflectance or equivalent Fresnel F0 below the free surface", """
@@ -1098,22 +1390,12 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     graph.output(specular, "SPECULAR")
 
     graph.material.set_editor_property("refraction_method", unreal.RefractionMode.RM_PIXEL_NORMAL_OFFSET)
-    refraction = graph.custom("Pixel-normal refraction at a shore or across an open stream", """
-                              if (P1 > 0.5 && Mode.x > 1.5) return 1.0;
-                              if (P1 > 0.5 && (Mode.x > 0.5 || Drop.x > 0.5))
-                                  return 1.0 + 0.017 * saturate((SceneD - PixelD) / 25.0);
-                              return 1.0 + 0.024 * saturate(Depth / 25.0);
-                              """, 1, 155, -420, Depth=vertical_depth, SceneD=scene_depth,
-                              PixelD=pixel_depth, P1=p1, Mode=face_mode, Drop=drop)
+    refraction = pixel("Pixel-normal refraction at a shore or across an open stream",
+                       "return McWaterRefraction(Parameters, Depth, SceneD, PixelD, P1, Mode, Drop.x);",
+                       1, 155, -420, fallback="1.0", Depth=vertical_depth, SceneD=scene_depth,
+                       PixelD=pixel_depth, P1=p1, Mode=face_mode, Drop=drop)
     graph.output(refraction, "REFRACTION")
 
-    sun_power = graph.scalar_param("SunCaustics", 0.0, -620, -350)
-    sun_dir = graph.vector_param("WaterSunDirection", unreal.LinearColor(0, 0, 1, 0), -620, -250)
-    crest = pixel("Forward scattering at wave crests",
-                  "return McWaterCrest(Parameters, FoamAndHeight.y, SunDir.xyz, SunPower);", 1, -90, -240,
-                  FoamAndHeight=crest_data, SunDir=sun_dir, SunPower=sun_power)
-    volume = graph.node("SingleLayerWaterMaterialOutput", 460, -560)
-    scattering, absorption, phase, color_scale = library.get_material_expression_input_names(volume)
     density = pixel("Optical path through connected water before the ray exits into air",
                     "return McWaterP1Density(Parameters, Grid, Field, Origin, Valid, SceneD, PixelD, Refraction, Mode, Drop.x, Site, Coverage, P1, EyeInWater);",
                     1, -260, -40, fallback="1.0", Grid=water_grid, Field=water_field, Origin=water_info, Valid=(water_info, "A"),
@@ -1121,24 +1403,19 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
                     Site=site, Coverage=coverage, P1=p1, EyeInWater=eye_in_water)
     coefficients = """
         float3 Abs, Scat;
-        McWaterCoefficients(Tint.rgb, P2, Abs, Scat);
-        Abs = lerp(Abs, float3(0.0074, 0.0016, 0.00135), Ice);
-        Scat = lerp(Scat, float3(0.000012, 0.000094, 0.000105), Ice);
-        McWaterApplyOpticalScale(OpticalScale.rg, Abs, Scat);
+        McWaterVolumeCoefficients(Tint.rgb, P2, Storm, Site, Coverage, Ice, OpticalScale.rg, Abs, Scat);
     """
     scatter = graph.custom("Biome and wave-crest scattering", coefficients +
                            "return (Scat + Crest * float3(0.0000017, 0.000011, 0.000008) + Air * float3(0.00025, 0.00028, 0.00030)) * Density;",
                            3, 155, -240, include_paths=(WATER_INCLUDE,), Tint=tint, Crest=crest, Density=density,
-                           P2=p2, Ice=optical_ice, OpticalScale=optical_scale,
+                           P2=p2, Ice=ice, OpticalScale=optical_scale, Storm=turbidity, Site=site, Coverage=coverage,
                            Air=pixel("Air entrainment", "return P1 * McWaterP1Air(Parameters, Strength, Drop, Mode);",
                                      1, -220, -120, P1=p1, Strength=strength, Drop=drop, Mode=face_mode))
     absorb = graph.custom("Biome absorption per centimetre", coefficients + "return Abs * Density;",
                            3, 155, -110, include_paths=(WATER_INCLUDE,), Tint=tint, Density=density,
-                           P2=p2, Ice=optical_ice, OpticalScale=optical_scale)
+                           P2=p2, Ice=ice, OpticalScale=optical_scale, Storm=turbidity, Site=site, Coverage=coverage)
     link(scatter, volume, scattering)
     link(absorb, volume, absorption)
-    link(graph.custom("Scattering phase at crests", "float3 A, S; float G; McWaterOpticalPreset(Tint.rgb, A, S, G); return lerp(lerp(0.40, 0.72, Crest), G, P2);",
-                      1, 155, 35, Crest=crest, Tint=tint, P2=p2, include_paths=(WATER_INCLUDE,)), volume, phase)
     scene_caustics = graph.scalar_param("UseSceneCaustics", 0.0, -610, 188)
     focus = pixel("Refracted lake-bed caustics with dispersion and VSM transmission",
                   "return UseSceneCaustics > 0.5 ? 1.0 : McWaterCausticColor(Parameters, Caustics, SceneD, PixelD, Refraction, SunDir.xyz, SunPower, Ready, Waves.y);",
@@ -1167,10 +1444,10 @@ def build_water(graph, tint, pack_normals, uv, precip_grid, grid_origin, grid_va
     return foam, debug_color, exit_transmission, sky_reflection
 
 
-def build_sun_caustics():
-    name = "M_McSunCausticsLF"
+def build_sun_caustics(*, glass=False):
+    name = "M_McGlassLightFunction" if glass else "M_McSunCausticsLF"
     graph = MaterialGraph(name, unreal.MaterialShadingModel.MSM_UNLIT, unreal.BlendMode.BLEND_OPAQUE,
-                          recreate=True)
+                          recreate=not glass)
     graph.material.set_editor_property("material_domain", unreal.MaterialDomain.MD_LIGHT_FUNCTION)
     # This world-space projection uses renderer-supplied shadow textures and can't be baked to an atlas tile.
     fallback = "/Engine/EngineResources/DefaultTexture"
@@ -1199,14 +1476,33 @@ def build_sun_caustics():
     """, 1, -80, 60, include_paths=("/MinecraftUEViewer/Private/McWaterSun.ush",),
         Grid=grid, AirShadow=air, WetShadow=wet, Pattern=pattern, GridOrigin=origin, Center=center, SunAir=sun,
         SunWater=refracted, Radius=radius, Strength=strength, Phase=phase, CameraRelative=position)
-    output = graph.custom("Minecraft sky shadow and local water caustics", """
-        const float SkyVisibility = McDirectionalTerrainVisibility(Parameters);
-        if (Strength <= 0.0) return SkyVisibility;
-        const float Distance = length(CameraRelative.xyz - ResolvedView.TranslatedWorldCameraOrigin);
-        const float CausticFade = saturate((8200.0 - Distance) / 1640.0);
-        return SkyVisibility * lerp(1.0, WaterFactor, CausticFade);
-    """, 1, 390, 600, include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,),
-        Strength=strength, CameraRelative=position, WaterFactor=output)
+    if glass:
+        # The legacy light function writes one attenuation channel, so the viewer supplies one emitter per RGB channel.
+        ray = graph.vector_param("GlassRay", zero, -600, 1240)
+        output = graph.custom("Transmission through world-space glass between the receiver and this emitter", """
+            const FDFVector3 World = WSToDF(GetWorldPosition_NoMaterialOffsets(Parameters));
+            const FDFVector3 Anchor = MakeDFVector3(GlassHigh, GlassLow);
+            const float3 Origin = DFSubtractDemote(World, Anchor) * 0.01;
+            const float SkyVisibility = Directional > 0.5 ? McDirectionalTerrainVisibility(Parameters) : 1.0;
+            return SkyVisibility * WaterFactor *
+                McGlassTransmission(Volumes, uint(Count), Origin, float4(Ray, Directional), Channel);
+        """, 1, 390, 600,
+            include_paths=("/MinecraftUEViewer/Private/McGlassLightFunction.ush", TERRAIN_SKY_LIGHT_INCLUDE),
+            Volumes=graph.texture(fallback, "GlassVolumes", -600, 1040, linear=True),
+            Count=graph.scalar_param("GlassNodeCount", 0.0, -600, 1140), Ray=ray, Directional=(ray, "A"),
+            GlassHigh=graph.vector_param("GlassAnchorHigh", zero, -600, 1340),
+            GlassLow=graph.vector_param("GlassAnchorLow", zero, -600, 1440),
+            Channel=graph.vector_param("GlassChannel", unreal.LinearColor(1.0, 0.0, 0.0, 0.0), -600, 1540),
+            WaterFactor=output)
+    else:
+        output = graph.custom("Minecraft sky shadow and local water caustics", """
+            const float SkyVisibility = McDirectionalTerrainVisibility(Parameters);
+            if (Strength <= 0.0) return SkyVisibility;
+            const float Distance = length(CameraRelative.xyz - ResolvedView.TranslatedWorldCameraOrigin);
+            const float CausticFade = saturate((8200.0 - Distance) / 1640.0);
+            return SkyVisibility * lerp(1.0, WaterFactor, CausticFade);
+        """, 1, 390, 600, include_paths=(TERRAIN_SKY_LIGHT_INCLUDE,),
+            Strength=strength, CameraRelative=position, WaterFactor=output)
     graph.output(output, "EMISSIVE_COLOR")
     graph.save()
 
@@ -1460,6 +1756,53 @@ def build_space_cloud_materials(volume_only=False, *, material_paths=None, updat
             build_space_instance(parent, name, "UseSpaceCloudFade")
 
 
+def live_cumulus_extinction(material, nodes):
+    for node in nodes:
+        if not isinstance(node, unreal.MaterialExpressionCustom):
+            continue
+        if str(node.get_editor_property("description")) != "Cumulus extinction":
+            continue
+        if cloud_input(material, node, "Height"):
+            return node
+    return None
+
+
+def bind_cumulus_occupancy(material=None):
+    material = material or assets.load_asset("/Game/CloudStudy/M_CloudStudy")
+    if not material:
+        raise RuntimeError("Missing volume material /Game/CloudStudy/M_CloudStudy")
+    nodes = list(library.get_material_expressions(material))
+    extinction = live_cumulus_extinction(material, nodes)
+    occupancy = next((n for n in nodes if isinstance(n, unreal.MaterialExpressionCustom)
+                      and str(n.get_editor_property("description")) == "Cumulus shell bounds"), None)
+    advanced = next((n for n in nodes if isinstance(n, unreal.MaterialExpressionVolumetricAdvancedMaterialOutput)), None)
+    if not extinction or not occupancy or not advanced:
+        raise RuntimeError("M_CloudStudy is missing cumulus extinction, shell bounds, or volumetric output")
+
+    if not all(cloud_input(material, extinction, pin) for pin in
+               ("Position", "Height", "Lattice", "WeatherOffset", "ShapeOffset")):
+        raise RuntimeError("M_CloudStudy cumulus extinction is missing occupancy inputs")
+
+    # Use the exact same connected expression for empty-space rejection and shading.
+    # Do not enable this on the separate stacked weather graph.
+    extinction.set_editor_properties(dict(
+        code="#define MC_CUMULUS_REUSE 1\n" + CUMULUS_SHADER.read_text(encoding="utf-8") + "\n#undef MC_CUMULUS_REUSE\n",
+        include_file_paths=[VOLUME_CLOUD_INCLUDE],
+    ))
+    occupancy.set_editor_properties(dict(
+        code=CLOUD_OCCUPANCY_SHADER.read_text(encoding="utf-8"),
+        inputs=custom_inputs("Cumulus"),
+        include_file_paths=[],
+        output_type=unreal.CustomMaterialOutputType.CMOT_FLOAT4,
+    ))
+    link(extinction, occupancy, "Cumulus")
+    link(occupancy, advanced, "ConservativeDensity")
+    library.recompile_material(material)
+    if not assets.save_loaded_asset(material, False):
+        raise RuntimeError("Could not save M_CloudStudy occupancy")
+    unreal.log("MCUE_CLOUD_OCCUPANCY /Game/CloudStudy/M_CloudStudy")
+
+
 def build_night_cloud_ambient(volume_only=False, *, material_paths=None):
     paths = ["/Game/Bridge/M_EpicCloudLayers", "/Game/CloudStudy/M_CloudStudy"]
     if not volume_only:
@@ -1477,6 +1820,8 @@ def build_night_cloud_ambient(volume_only=False, *, material_paths=None):
         if cumulus := custom_nodes.get("Cumulus extinction"):
             cumulus.set_editor_properties(dict(code=CUMULUS_SHADER.read_text(encoding="utf-8"),
                                                include_file_paths=[VOLUME_CLOUD_INCLUDE]))
+        if path == "/Game/CloudStudy/M_CloudStudy":
+            bind_cumulus_occupancy(material)
 
         def named_parameter(name, default, x, y):
             cls = unreal.MaterialExpressionVectorParameter if isinstance(default, unreal.LinearColor) else unreal.MaterialExpressionScalarParameter
@@ -1907,7 +2252,7 @@ def build_skydome(solar, *, cirrus=False):
     link(ground, switch, "False")
     link(full_orbit, switch, "True")
     graph.output(switch, "EMISSIVE_COLOR")
-    graph.save()
+    graph.save(check_compile=True)
     build_space_instance(graph.material, "MI_McSpaceCirrusSky" if cirrus else "MI_McSpaceSkyDome", "UseSpaceSky")
     build_space_instance(graph.material, "MI_McOrbitCirrusSky" if cirrus else "MI_McOrbitSkyDome",
                          "UseSpaceSky", "UseFullOrbitSky")
@@ -2065,16 +2410,140 @@ def build_small_emitter():
     build_terrain("M_McSmallEmitter", unreal.BlendMode.BLEND_MASKED, unreal.MaterialShadingModel.MSM_UNLIT)
 
 
+LAVA_INCLUDE = "/MinecraftUEViewer/Private/McLava.ush"
+LAVA_FIELD = "/Game/Bridge/T_McLavaField"
+
+
+def prepare_lava_field():
+    if assets.does_asset_exist(LAVA_FIELD) and os.environ.get("MCUE_IMPORT_LAVA") != "1":
+        return
+    source = Path(__file__).resolve().parents[1] / "Saved" / "T_McLavaField.tga"
+    if not source.is_file():
+        raise RuntimeError("Run Scripts/bake_lava.py before importing T_McLavaField")
+    task = unreal.AssetImportTask()
+    task.set_editor_properties(dict(filename=str(source), destination_path="/Game/Bridge",
+                                    destination_name="T_McLavaField", automated=True, replace_existing=True))
+    tools.import_asset_tasks([task])
+    texture = assets.load_asset(LAVA_FIELD)
+    if not texture or not task.get_editor_property("imported_object_paths"):
+        raise RuntimeError("Could not import T_McLavaField")
+    texture.set_editor_properties(dict(srgb=False, compression_settings=unreal.TextureCompressionSettings.TC_BC7,
+                                       mip_gen_settings=unreal.TextureMipGenSettings.TMGS_SIMPLE_AVERAGE))
+    if not assets.save_loaded_asset(texture, False):
+        raise RuntimeError("Could not save T_McLavaField")
+
+
+def build_lava_fountain():
+    graph = MaterialGraph("M_McLavaFountain", unreal.MaterialShadingModel.MSM_UNLIT,
+                          unreal.BlendMode.BLEND_OPAQUE)
+    include = ("/MinecraftUEViewer/Private/McLavaFountain.ush",)
+    inputs = {name: graph.node("TextureCoordinate", -810, i * 130, coordinate_index=i)
+              for i, name in enumerate(("Radial", "Profile", "Seed", "Timing"))}
+
+    def animated(name, y):
+        switch = graph.node("PreviousFrameSwitch", -740, y)
+        for prefix, pin, dy in (("", "Current Frame", 0), ("Previous", "Previous Frame", 145)):
+            value = graph.vector_param(prefix + name, unreal.LinearColor(0, 0, 0, 0), -1100, y + dy)
+            link(value, switch, pin, "RGBA")
+        return switch
+
+    inputs["Vent"] = animated("Fountain", 560)
+    inputs["Impulse"] = animated("Impulse", 900)
+    offset = graph.custom("Ballistic transport and stretching of closed lava meshes", """
+        return McJetPosition(Radial, Profile, Seed, Timing, Vent, Impulse);
+        """, 3, -350, 440, include_paths=include, **inputs)
+    color = graph.custom("Cooling skin on molten ejecta", """
+        float3 Delta = GetTranslatedWorldPosition(Parameters) - ResolvedView.TranslatedWorldCameraOrigin;
+        return McJetColor(Radial, Profile, Seed, Timing, Vent, Impulse, Gain, Field, FieldSampler, Delta);
+        """, 3, -350, 0, include_paths=include,
+        Gain=graph.scalar_param("VisibleGain", 1, -810, -120),
+        Field=graph.texture(LAVA_FIELD, "LavaField", -810, -265, linear=True), **inputs)
+    graph.output(offset, "WORLD_POSITION_OFFSET")
+    graph.output(color, "EMISSIVE_COLOR")
+    graph.save(check_compile=True)
+
+
+def build_lava():
+    prepare_lava_field()
+    build_lava_fountain()
+    graph = MaterialGraph("M_McLava", unreal.MaterialShadingModel.MSM_UNLIT, unreal.BlendMode.BLEND_OPAQUE)
+    visible = graph.scalar_param("LavaVisibleGain", 36.0, -1250, 0)
+    reflection = graph.scalar_param("LavaReflectionGain", 44.0, -1250, 110)
+    day = graph.scalar_param("LavaDayResponse", .85, -1250, 220)
+    primary = graph.custom("Adapt to bright exteriors without raising GI or reflection energy", """
+        if (ResolvedView.RenderingReflectionCaptureMask > 0.0) return Reflected;
+        float Compensation = clamp(ResolvedView.OneOverPreExposure * .11, .34, 12.0);
+        return Visible * Compensation;
+        """, 1, -950, 0, Visible=visible, Reflected=reflection)
+    gain = lighting_ray_switch(graph, primary, reflection, -670, 0)
+    uv = graph.node("TextureCoordinate", -1250, 410)
+    atlas = graph.texture("/Engine/EngineResources/WhiteSquareTexture", "VoxelAtlas", -1250, 550)
+    pbr = graph.texture("/Engine/EngineResources/Gray", "PbrAtlas", -1250, 730, linear=True)
+    vertex = graph.node("VertexColor", -660, 845)
+    surface = graph.custom("Molten basalt, incandescent rifts and cooling skin", """
+        float3 Pigment = Texture2DSampleLevel(Atlas, AtlasSampler, UV, 0).rgb;
+        float Mask = Texture2DSampleLevel(Packed, PackedSampler, UV, 0).b;
+        return McLavaSurface(Parameters, Field, FieldSampler, float4(Motion, Impact), normalize(Parameters.TangentToWorld[2]),
+            Clock, Gain, Day, LightUV.y, Pigment, Mask, VentA, VentB);
+        """, 3, -310, 0, include_paths=(LAVA_INCLUDE,), Gain=gain, Day=day, UV=uv, Atlas=atlas, Packed=pbr,
+        Field=graph.texture(LAVA_FIELD, "LavaField", -660, 380, linear=True),
+        Clock=graph.scalar_param("EnvClock", 0, -660, 550),
+        LightUV=graph.node("TextureCoordinate", -660, 690, coordinate_index=1),
+        VentA=(graph.vector_param("VentA", unreal.LinearColor(0, 0, 0, 0), -660, 980), "RGBA"),
+        VentB=(graph.vector_param("VentB", unreal.LinearColor(0, 0, 0, 0), -660, 1120), "RGBA"),
+        Motion=vertex, Impact=(vertex, "A"))
+    graph.output(surface, "EMISSIVE_COLOR")
+    graph.save(check_compile=True)
+
+    graph = MaterialGraph("M_McLavaCard", unreal.MaterialShadingModel.MSM_DEFAULT_LIT,
+                          unreal.BlendMode.BLEND_OPAQUE)
+    radiance = graph.vector_param("Radiance", unreal.LinearColor(0, 0, 0, 1), -540, 0)
+    normal = graph.node("PixelNormalWS", -540, 140)
+    direction = graph.vector_param("Direction", unreal.LinearColor(0, 0, 1, 0), -540, 290)
+    graph.output(graph.node("Constant3Vector", -200, -140, constant=unreal.LinearColor(0, 0, 0, 1)), "BASE_COLOR")
+    graph.output(graph.scalar(1.0, -200, 240), "ROUGHNESS")
+    graph.output(graph.scalar(0.0, -200, 160), "SPECULAR")
+    graph.output(graph.custom("Directional low-frequency lava radiance", """
+        float Facing = Direction.w > 0.5 ? 1.0 : saturate(dot(N, Direction.xyz));
+        return Radiance.rgb * Facing * McLavaCard(Parameters, Field, FieldSampler, Clock);
+        """, 3, -200, 0, include_paths=(LAVA_INCLUDE,), Radiance=radiance, N=(normal, ""),
+        Direction=(direction, "RGBA"), Field=graph.texture(LAVA_FIELD, "LavaField", -540, 450, linear=True),
+        Clock=graph.scalar_param("EnvClock", 0, -540, 620)), "EMISSIVE_COLOR")
+    graph.save(check_compile=True)
+
+    if os.environ.get("MCUE_LAVA_ONLY") == "1" and assets.does_asset_exist("/Game/Bridge/M_McTerrainLumenProxy"):
+        return
+    proxy = MaterialGraph("M_McTerrainLumenProxy", unreal.MaterialShadingModel.MSM_DEFAULT_LIT,
+                          unreal.BlendMode.BLEND_OPAQUE)
+    proxy.material.set_editor_property("used_with_instanced_static_meshes", True)
+    r = proxy.node("PerInstanceCustomData", -520, -120, data_index=0, const_default_value=0.28)
+    g = proxy.node("PerInstanceCustomData", -520, 0, data_index=1, const_default_value=0.25)
+    b = proxy.node("PerInstanceCustomData", -520, 120, data_index=2, const_default_value=0.24)
+    albedo = proxy.custom("Proxy instance linear albedo", "return float3(R, G, B);", 3, -220, 0, R=r, G=g, B=b)
+    proxy.output(albedo, "BASE_COLOR")
+    proxy.output(proxy.scalar(0.88, -220, 160), "ROUGHNESS")
+    proxy.output(proxy.scalar(0.15, -220, 260), "SPECULAR")
+    proxy.output(proxy.scalar(0.0, -220, 360), "METALLIC")
+    proxy.save(check_compile=True)
+
+
+def build_vegetation():
+    blend = unreal.BlendMode.BLEND_MASKED
+    shading = unreal.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE
+    build_terrain("M_McFoliage", blend, shading)
+    build_terrain("M_McVegetation", blend, shading,
+                  two_sided=False, subsurface_scale=0.20, subsurface_opacity=0.42)
+
+
 def build_non_water_terrain():
+    build_lava()
     blend = unreal.BlendMode
     shading = unreal.MaterialShadingModel
     build_solid()
     build_small_emitter()
     build_terrain("M_McCutout", blend.BLEND_MASKED, shading.MSM_DEFAULT_LIT)
-    build_terrain("M_McFoliage", blend.BLEND_MASKED, shading.MSM_TWO_SIDED_FOLIAGE)
-    build_terrain("M_McVegetation", blend.BLEND_MASKED, shading.MSM_TWO_SIDED_FOLIAGE,
-                  two_sided=False, subsurface_scale=0.52, subsurface_opacity=0.42)
-    build_terrain("M_McTranslucent", blend.BLEND_TRANSLUCENT, shading.MSM_DEFAULT_LIT)
+    build_vegetation()
+    build_terrain("M_McTranslucent", blend.BLEND_TRANSLUCENT, shading.MSM_THIN_TRANSLUCENT)
 
 
 def build_night_post():
@@ -2107,6 +2576,9 @@ def build_night_post():
 
 
 def main():
+    if os.environ.get("MCUE_LAVA_ONLY") == "1":
+        build_lava()
+        return
     p3_assets = os.environ.get("MCUE_WATER_P3_ONLY")
     if os.environ.get("MCUE_LIGHTING_LOD_ONLY") == "1":
         build_non_water_terrain()
@@ -2121,12 +2593,26 @@ def main():
         build_night_post()
     elif os.environ.get("MCUE_LUNAR_SHAFT_ONLY") == "1":
         build_sky_materials()
+    elif os.environ.get("MCUE_CAVE_SKY_ONLY") == "1":
+        solar = assets.load_asset(SOLAR_DISK_PATH)
+        if not isinstance(solar, unreal.MaterialFunction):
+            raise RuntimeError(f"Missing solar disk function at {SOLAR_DISK_PATH}")
+        build_skydome(solar)
+        build_skydome(solar, cirrus=True)
     elif os.environ.get("MCUE_NIGHT_POST_ONLY") == "1":
         build_night_post()
     elif os.environ.get("MCUE_SMALL_EMITTER_ONLY") == "1":
         build_small_emitter()
     elif os.environ.get("MCUE_WET_STONE_ONLY") == "1":
         build_solid()
+    elif os.environ.get("MCUE_FOLIAGE_WIND_ONLY") == "1":
+        build_vegetation()
+    elif os.environ.get("MCUE_TRANSLUCENT_ONLY") == "1":
+        build_terrain("M_McTranslucent", unreal.BlendMode.BLEND_TRANSLUCENT, unreal.MaterialShadingModel.MSM_THIN_TRANSLUCENT)
+    elif os.environ.get("MCUE_TERRAIN_WEATHER_ONLY") == "1":
+        build_solid()
+        build_vegetation()
+        build_terrain("M_McTranslucent", unreal.BlendMode.BLEND_TRANSLUCENT, unreal.MaterialShadingModel.MSM_THIN_TRANSLUCENT)
     elif os.environ.get("MCUE_AURORA_SKY_ONLY") == "1":
         import_aurora_field()
         build_sky_materials()
@@ -2140,9 +2626,14 @@ def main():
         build_sky_materials()
     elif os.environ.get("MCUE_VOLUME_CLOUDS_ONLY") == "1":
         build_cloud_materials(volume_only=True)
+    elif os.environ.get("MCUE_CLOUD_OCCUPANCY_ONLY") == "1":
+        bind_cumulus_occupancy()
+    elif os.environ.get("MCUE_GLASS_LIGHT_ONLY") == "1":
+        build_sun_caustics(glass=True)
     elif os.environ.get("MCUE_TERRAIN_SKY_LIGHT_ONLY") == "1":
         build_non_water_terrain()
         build_sun_caustics()
+        build_sun_caustics(glass=True)
     elif os.environ.get("MCUE_WATER_OPTICS_ONLY") == "1":
         build_terrain("M_McWater", unreal.BlendMode.BLEND_OPAQUE, unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER)
         build_water_particle("M_McPlankton", False)
@@ -2154,9 +2645,7 @@ def main():
     elif os.environ.get("MCUE_P2_CAUSTICS_ONLY") == "1":
         build_sun_caustics()
     elif os.environ.get("MCUE_VEGETATION_ONLY") == "1":
-        build_terrain("M_McFoliage", unreal.BlendMode.BLEND_MASKED, unreal.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE)
-        build_terrain("M_McVegetation", unreal.BlendMode.BLEND_MASKED, unreal.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE,
-                      two_sided=False, subsurface_scale=0.52, subsurface_opacity=0.42)
+        build_vegetation()
     elif "--cloud-only" in sys.argv:
         build_cloud_materials()
     else:
@@ -2167,6 +2656,7 @@ def main():
                 build_water_textures()
             build_terrain("M_McWater", blend.BLEND_OPAQUE, shading.MSM_SINGLE_LAYER_WATER)
             build_sun_caustics()
+            build_sun_caustics(glass=True)
             build_water_particle("M_McPlankton", False)
             build_water_particle("M_McWaterBubble", True)
             build_surface_water_particles()

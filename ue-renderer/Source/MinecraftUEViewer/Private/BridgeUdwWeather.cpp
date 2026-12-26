@@ -9,7 +9,9 @@
 #include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/Parse.h"
+#include "Misc/ScopeExit.h"
 #include "UObject/SoftObjectPath.h"
+#include "VoxGlintFabWeatherAdapter.h"
 #include "VoxGlintUdwAdapter.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVoxGlintWeather, Log, All);
@@ -79,12 +81,27 @@ FBridgeUdwWeather::~FBridgeUdwWeather()
     if (AVoxGlintUdwAdapter* Actor = Adapter.Get())
     {
         Actor->Destroy();
+#if !UE_BUILD_SHIPPING
+        UE_CLOG(IsTraceEnabled(), LogVoxGlintWeather, Display, TEXT("UDW adapter stopped"));
+#endif
     }
 }
 
 bool FBridgeUdwWeather::IsReady() const
 {
     return Adapter.IsValid();
+}
+
+bool FBridgeUdwWeather::IsFab() const
+{
+    const AVoxGlintUdwAdapter* Actor = Adapter.Get();
+    return Actor && Actor->IsA<AVoxGlintFabWeatherAdapter>();
+}
+
+bool FBridgeUdwWeather::ProvidesLocalLightningFlash() const
+{
+    const AVoxGlintUdwAdapter* Actor = Adapter.Get();
+    return Actor && Actor->ProvidesLocalLightningFlash();
 }
 
 bool FBridgeUdwWeather::Apply(const FVoxGlintUdwFrame& Frame)
@@ -125,9 +142,11 @@ bool FBridgeUdwWeather::RenderLightning(const FMinecraftLightningEvent& Event)
 bool ABridgeViewer::TickUdwWeather(bool bClockPaused)
 {
     using namespace BridgeWire;
-    const bool bWeatherAllowed = Environment && ((Environment->Flags & WeatherCapabilityKnown) == 0 ||
-        (Environment->Flags & WeatherCapabilityAllowed) != 0);
-    if (!FBridgeUdwWeather::IsRequested() || !bWeatherAllowed || Environment->Dimension != EDimension::Overworld)
+    // Reconcile after creation, destruction and adapter failure, including early
+    // exits. The atlas may be installed before or after any of those events.
+    ON_SCOPE_EXIT { UpdateTerrainFabWeatherTextures(); };
+    if (!FBridgeUdwWeather::IsRequested() || !Environment || !BridgeScene::AllowsWeather(*Environment) ||
+        !Camera || CameraFrames == 0)
     {
         if (UdwWeather)
         {
@@ -142,7 +161,7 @@ bool ABridgeViewer::TickUdwWeather(bool bClockPaused)
     }
 
     UMinecraftWeatherSubsystem* Weather = GetWorld()->GetSubsystem<UMinecraftWeatherSubsystem>();
-    if (!Weather || !Camera || CameraFrames == 0)
+    if (!Weather)
     {
         PendingUdwLightning.Reset();
         return false;
@@ -166,9 +185,32 @@ bool ABridgeViewer::TickUdwWeather(bool bClockPaused)
     Frame.Thunder = WeatherSim.Thunder;
     Frame.LocalRain = WeatherSim.LocalRain;
     Frame.LocalSnow = WeatherSim.LocalSnow;
-    Frame.WindStrength = WeatherSim.WindStrength;
+    Frame.WindStrength = AtmosphereBus.WindStrength;
     Frame.PrecipitationScale = Environment->Medium == ECameraMedium::Other ? BridgeQuality::PrecipDensityScale() : 0.0f;
-    Frame.bClockPaused = bClockPaused;
+    Frame.bClockPaused = bClockPaused || AtmosphereBus.bPhoto;
+    Frame.SunHeight = AtmosphereBus.SunDirection.Z;
+    Frame.Climate = AtmosphereBus.Climate;
+    Frame.WindDirection = AtmosphereBus.WindDir2D;
+    Frame.SunDirection = AtmosphereBus.SunDirection;
+    Frame.LightningLocation = AtmosphereBus.LightningLocation;
+    Frame.GustFactor = AtmosphereBus.GustFactor;
+    Frame.EnvBaseEV = AtmosphereBus.EnvBaseEV;
+    Frame.GoldenHour = AtmosphereBus.GoldenHour;
+    Frame.MoonPhase = AtmosphereBus.MoonPhase;
+    Frame.SkyFlash = AtmosphereBus.SkyFlash;
+    Frame.LightningIntensity = AtmosphereBus.LightningIntensity;
+    Frame.CloudBaseCm = float(Frame.CameraTransform.GetLocation().Z +
+        (AtmosphereBus.LayerBottomKm - AtmosphereBus.HeightKm) * 100000.0);
+    Frame.WeatherFade = AtmosphereBus.WeatherFade;
+    Frame.RecentRainEnergy = AtmosphereBus.RecentRainEnergy;
+    Frame.TimeSinceRainStop = AtmosphereBus.TimeSinceRainStop;
+    Frame.Dust = AtmosphereBus.Dust;
+    Frame.Debris = AtmosphereBus.Debris;
+    Frame.Rainbow = AtmosphereBus.Rainbow;
+    Frame.DeltaSeconds = Frame.bClockPaused ? 0.0f : FMath::Clamp(GetWorld()->GetDeltaSeconds(), 0.0f, 0.1f);
+    Frame.QualityTier = FMath::Clamp(BridgeQuality::PresetTier(), 0, 4);
+    Frame.bSheetLightning = AtmosphereBus.bSheetLightning;
+    Frame.bPhoto = AtmosphereBus.bPhoto;
 
     const bool bOwnsPrecipitation = UdwWeather->Apply(Frame);
     for (const FMinecraftLightningEvent& Event : PendingUdwLightning)

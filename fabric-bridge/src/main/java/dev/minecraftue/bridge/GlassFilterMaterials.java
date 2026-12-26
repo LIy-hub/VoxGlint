@@ -50,7 +50,7 @@ final class GlassFilterMaterials {
         loadEntries(resources).forEach((id, material) -> {
             var registry = BuiltInRegistries.BLOCK;
             if (registry.containsKey(id)) {
-                Block block = registry.getValue(id);
+                Block block = McWorld.block(id);
                 if (!block.defaultBlockState().isAir()) {
                     byBlock.put(block, material);
                 }
@@ -62,8 +62,8 @@ final class GlassFilterMaterials {
     static Map<Identifier, Material> loadEntries(ResourceManager resources) {
         Map<Identifier, Material> entries = new HashMap<>();
         VANILLA.forEach((color, material) -> {
-            entries.put(Identifier.withDefaultNamespace(color + "_stained_glass"), material);
-            entries.put(Identifier.withDefaultNamespace(color + "_stained_glass_pane"), material);
+            entries.put(McResources.vanilla(color + "_stained_glass"), material);
+            entries.put(McResources.vanilla(color + "_stained_glass_pane"), material);
         });
         var stacks = resources.listResourceStacks("voxglint", id -> id.getPath().equals(RESOURCE_PATH));
         stacks.forEach((file, stack) -> {

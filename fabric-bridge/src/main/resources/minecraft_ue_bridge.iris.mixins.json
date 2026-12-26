@@ -1,0 +1,8 @@
+{
+  "required": false,
+  "package": "dev.minecraftue.bridge.mixin.iris",
+  "plugin": "dev.minecraftue.bridge.mixin.iris.IrisMixinPlugin",
+  "compatibilityLevel": "JAVA_${javaVersion}",
+  "client": ["IrisLifecycleMixin", "IrisConfigApiMixin", "IrisShaderPackScreenMixin", "IrisShaderPackListMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

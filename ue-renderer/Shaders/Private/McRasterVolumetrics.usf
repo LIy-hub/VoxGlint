@@ -1,0 +1,622 @@
+#include "/Engine/Private/Common.ush"
+
+// Half-resolution raymarch parameters
+Texture2D<float> OpaqueDepth;
+Texture3D<float4> FloodfillVolume;
+SamplerState FloodfillSampler;
+Texture3D<uint> OcclusionVolume;
+Texture3D<float4> TransmissionVolume;
+
+int2 PixelMin;
+int2 PixelMax;
+int3 VolumeRingWrap;
+int VolumeSize;
+int3 VolumeWindowMin3;
+float InvVolumeSize;
+
+float3 CameraPositionMC;
+float FloodfillGain;
+float3 KeyLightDirUE;
+float KeyLightStrength;
+float3 KeyLightDirMC;
+float Daylight;
+float3 KeyLightColor;
+float Overcast;
+
+float3 SkyHorizonColor;
+float CaveOutdoor;
+float3 NetherFogColor;
+float FogDensityScale;
+
+float Clock;
+float LpvFogStrength;
+float FadeStartBlocks;
+float FadeEndBlocks;
+
+float AtmosphereLook;
+float ColorStrength;
+float AirMediaWeight;
+uint VolumetricSteps;
+uint Dimension;
+
+uint FrameCounter;
+uint bHasFloodfillVolume;
+uint bLpvCloudyFog;
+float KeyVisibility;
+
+// Composite parameters
+Texture2D<float4> SceneColor;
+Texture2D<float4> VolumetricTex;
+int2 HalfMax;
+uint DebugView;
+uint bHasVolumeTex;
+
+static const float3 LumaWeights = float3(0.2126, 0.7152, 0.0722);
+static const float InvFourPi = 0.0795774715;
+static const float MaxRayDistM = 320.0;
+static const float MinRayDistM = 0.75;
+
+float3 PointFromDepth(float2 PixelCenter, float DeviceZ)
+{
+    return SvPositionToTranslatedWorld(float4(PixelCenter, DeviceZ, 1.0)) - View.TranslatedWorldCameraOrigin;
+}
+
+// Inverse of BridgeWire::ToUnreal(X, Y, Z) = (Z, -X, Y).
+float3 UeDirToMcDir(float3 DirUE)
+{
+    return float3(-DirUE.y, DirUE.z, DirUE.x);
+}
+
+float InterleavedGradientNoise(float2 PixelPos)
+{
+    return frac(52.9829189 * frac(dot(PixelPos, float2(0.06711056, 0.00583715))));
+}
+
+float HenyeyGreenstein(float CosTheta, float G)
+{
+    float G2 = G * G;
+    float Denom = max(1.0 + G2 - 2.0 * G * CosTheta, 1.0e-4);
+    return (1.0 - G2) * InvFourPi / (Denom * sqrt(Denom));
+}
+
+float Hash31(float3 P)
+{
+    P = frac(P * 0.1031);
+    P += dot(P, P.zyx + 31.32);
+    return frac((P.x + P.y) * P.z);
+}
+
+float ValueNoise3D(float3 P)
+{
+    float3 Cell = floor(P);
+    float3 F = frac(P);
+    float3 U = F * F * (3.0 - 2.0 * F);
+
+    float N000 = Hash31(Cell + float3(0.0, 0.0, 0.0));
+    float N100 = Hash31(Cell + float3(1.0, 0.0, 0.0));
+    float N010 = Hash31(Cell + float3(0.0, 1.0, 0.0));
+    float N110 = Hash31(Cell + float3(1.0, 1.0, 0.0));
+    float N001 = Hash31(Cell + float3(0.0, 0.0, 1.0));
+    float N101 = Hash31(Cell + float3(1.0, 0.0, 1.0));
+    float N011 = Hash31(Cell + float3(0.0, 1.0, 1.0));
+    float N111 = Hash31(Cell + float3(1.0, 1.0, 1.0));
+
+    float Nx00 = lerp(N000, N100, U.x);
+    float Nx10 = lerp(N010, N110, U.x);
+    float Nx01 = lerp(N001, N101, U.x);
+    float Nx11 = lerp(N011, N111, U.x);
+
+    float Nxy0 = lerp(Nx00, Nx10, U.y);
+    float Nxy1 = lerp(Nx01, Nx11, U.y);
+
+    return lerp(Nxy0, Nxy1, U.z);
+}
+
+float3 SafeClampScatter(float3 V, float MaxVal)
+{
+    return float3(
+        isfinite(V.x) ? clamp(V.x, 0.0, MaxVal) : 0.0,
+        isfinite(V.y) ? clamp(V.y, 0.0, MaxVal) : 0.0,
+        isfinite(V.z) ? clamp(V.z, 0.0, MaxVal) : 0.0);
+}
+
+uint LoadOcclusionSafe(int3 BlockCoord, out bool bInWindow)
+{
+    int3 Local = BlockCoord - VolumeWindowMin3;
+    bInWindow = all(Local >= 0) && all(Local < VolumeSize);
+    if (!bInWindow)
+    {
+        return 0u;
+    }
+    int3 Ring = (Local + VolumeRingWrap) & (VolumeSize - 1);
+    return OcclusionVolume.Load(int4(Ring, 0));
+}
+
+float3 ShapeGlassTransmission(float3 RawTrans, float Strength)
+{
+    float S = clamp(Strength, 0.0, 2.5);
+    float3 SafeT = saturate(RawTrans);
+    if (S <= 0.001)
+    {
+        return float3(1.0, 1.0, 1.0);
+    }
+    if (S <= 1.0)
+    {
+        return lerp(float3(1.0, 1.0, 1.0), SafeT, S);
+    }
+    float Peak = max(SafeT.r, max(SafeT.g, SafeT.b));
+    if (Peak <= 1.0e-4)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float SatPow = 1.0 + 0.85 * (S - 1.0);
+    float3 Chroma = saturate(SafeT / Peak);
+    return pow(max(Chroma, float3(1.0e-4, 1.0e-4, 1.0e-4)), SatPow) * Peak;
+}
+
+float3 ShapeColoredLpv(float3 LinearLight, float Strength)
+{
+    float S = clamp(Strength, 0.0, 2.5);
+    float Peak = max(LinearLight.r, max(LinearLight.g, LinearLight.b));
+    if (Peak <= 1.0e-5)
+    {
+        return LinearLight;
+    }
+    float MinC = min(LinearLight.r, min(LinearLight.g, LinearLight.b));
+    float Chroma = saturate((Peak - MinC) / Peak);
+    float Luma = max(dot(LinearLight, LumaWeights), 1.0e-5);
+    float3 Tint = LinearLight / Peak;
+
+    float3 ShapedTint;
+    float EnergyGain = 1.0;
+    if (S <= 1.0)
+    {
+        ShapedTint = lerp(float3(1.0, 1.0, 1.0), Tint, S);
+    }
+    else
+    {
+        float Boost = S - 1.0;
+        float SatPow = 1.0 + 0.68 * Boost;
+        ShapedTint = pow(max(Tint, float3(1.0e-4, 1.0e-4, 1.0e-4)), SatPow);
+        EnergyGain = 1.0 + 0.34 * Boost * Chroma;
+    }
+
+    float ShapedLuma = max(dot(ShapedTint, LumaWeights), 0.14);
+    return ShapedTint * (Luma / ShapedLuma) * EnergyGain;
+}
+
+// Exact 3D Amanatides-Woo voxel DDA shadow & stained-glass transmission march (36 grid steps, zero glass skipping).
+float3 TraceVoxelSunVisibility(float3 StartBlockPos, float3 LightDirMC, float Strength, out float GlassChroma)
+{
+    GlassChroma = 0.0;
+
+    int3 BlockCoord = int3(floor(StartBlockPos));
+    int3 Local = BlockCoord - VolumeWindowMin3;
+    if (any(Local < 0) || any(Local >= VolumeSize))
+    {
+        return float3(1.0, 1.0, 1.0);
+    }
+
+    int3 Step = int3(
+        LightDirMC.x >= 0.0 ? 1 : -1,
+        LightDirMC.y >= 0.0 ? 1 : -1,
+        LightDirMC.z >= 0.0 ? 1 : -1);
+    float3 AbsDir = abs(LightDirMC);
+    float3 TDelta = float3(
+        AbsDir.x > 1.0e-5 ? (1.0 / AbsDir.x) : 1.0e30,
+        AbsDir.y > 1.0e-5 ? (1.0 / AbsDir.y) : 1.0e30,
+        AbsDir.z > 1.0e-5 ? (1.0 / AbsDir.z) : 1.0e30);
+    float3 NextBoundary = float3(
+        LightDirMC.x >= 0.0 ? (float(BlockCoord.x) + 1.0 - StartBlockPos.x) : (StartBlockPos.x - float(BlockCoord.x)),
+        LightDirMC.y >= 0.0 ? (float(BlockCoord.y) + 1.0 - StartBlockPos.y) : (StartBlockPos.y - float(BlockCoord.y)),
+        LightDirMC.z >= 0.0 ? (float(BlockCoord.z) + 1.0 - StartBlockPos.z) : (StartBlockPos.z - float(BlockCoord.z)));
+    float3 TMax = float3(
+        AbsDir.x > 1.0e-5 ? (NextBoundary.x * TDelta.x) : 1.0e30,
+        AbsDir.y > 1.0e-5 ? (NextBoundary.y * TDelta.y) : 1.0e30,
+        AbsDir.z > 1.0e-5 ? (NextBoundary.z * TDelta.z) : 1.0e30);
+
+    const uint ExitBitX = (Step.x > 0) ? 0x01u : 0x02u;
+    const uint ExitBitY = (Step.y > 0) ? 0x04u : 0x08u;
+    const uint ExitBitZ = (Step.z > 0) ? 0x10u : 0x20u;
+    const uint EntryBitX = (Step.x > 0) ? 0x02u : 0x01u;
+    const uint EntryBitY = (Step.y > 0) ? 0x08u : 0x04u;
+    const uint EntryBitZ = (Step.z > 0) ? 0x20u : 0x10u;
+
+    float3 Vis = float3(1.0, 1.0, 1.0);
+    bool bHitGlass = false;
+    uint PendingEntryBit = 0u;
+    static const int MaxDdaSteps = 36;
+
+    [loop]
+    for (int I = 0; I < MaxDdaSteps; ++I)
+    {
+        Local = BlockCoord - VolumeWindowMin3;
+        if (any(Local < 0) || any(Local >= VolumeSize))
+        {
+            break;
+        }
+        int3 Ring = (Local + VolumeRingWrap) & (VolumeSize - 1);
+        uint Occ = OcclusionVolume.Load(int4(Ring, 0));
+
+        // bit 7 = stained glass / colored light filter (checked before solid bit so transmissive glass always filters).
+        const bool bIsGlass = (Occ & 0x80u) != 0u;
+        if (bIsGlass)
+        {
+            float3 RawGlassT = saturate(TransmissionVolume.Load(int4(Ring, 0)).rgb);
+            Vis *= RawGlassT;
+            bHitGlass = true;
+            if (dot(Vis, LumaWeights) < 0.005)
+            {
+                return float3(0.0, 0.0, 0.0);
+            }
+        }
+        else if ((Occ & 0x40u) != 0u || (Occ & 0x3Fu) == 0x3Fu || (PendingEntryBit != 0u && (Occ & PendingEntryBit) != 0u))
+        {
+            return float3(0.0, 0.0, 0.0);
+        }
+
+        uint ExitBit = 0u;
+        if (TMax.x <= TMax.y && TMax.x <= TMax.z)
+        {
+            ExitBit = ExitBitX;
+            PendingEntryBit = EntryBitX;
+            BlockCoord.x += Step.x;
+            TMax.x += TDelta.x;
+        }
+        else if (TMax.y <= TMax.z)
+        {
+            ExitBit = ExitBitY;
+            PendingEntryBit = EntryBitY;
+            BlockCoord.y += Step.y;
+            TMax.y += TDelta.y;
+        }
+        else
+        {
+            ExitBit = ExitBitZ;
+            PendingEntryBit = EntryBitZ;
+            BlockCoord.z += Step.z;
+            TMax.z += TDelta.z;
+        }
+
+        if (!bIsGlass && (Occ & ExitBit) != 0u)
+        {
+            return float3(0.0, 0.0, 0.0);
+        }
+    }
+
+    if (bHitGlass)
+    {
+        Vis = ShapeGlassTransmission(Vis, Strength);
+        float MaxC = max(Vis.r, max(Vis.g, Vis.b));
+        float MinC = min(Vis.r, min(Vis.g, Vis.b));
+        GlassChroma = saturate(((MaxC - MinC) / max(MaxC, 1.0e-4)) * 1.15);
+    }
+
+    return Vis;
+}
+
+float ComputeVolumeWindowWeight(float3 WorldBlockPos, float DistM)
+{
+    if (bHasFloodfillVolume == 0u || VolumeSize <= 4)
+    {
+        return 0.0;
+    }
+    float3 Local = WorldBlockPos - float3(VolumeWindowMin3);
+    float3 EdgeLow = Local;
+    float EdgeLimit = float(VolumeSize - 1);
+    float3 EdgeHigh = float3(EdgeLimit, EdgeLimit, EdgeLimit) - Local;
+    float MinEdge = min(min(min(EdgeLow.x, EdgeHigh.x), min(EdgeLow.y, EdgeHigh.y)), min(EdgeLow.z, EdgeHigh.z));
+    float EdgeFade = smoothstep(1.0, 8.0, MinEdge);
+    float DistFade = 1.0 - smoothstep(FadeStartBlocks, FadeEndBlocks, DistM);
+    return EdgeFade * DistFade;
+}
+
+float4 RaymarchPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    if (UVAndScreenPos.x < 0.0 || AirMediaWeight <= 0.001)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    int2 HalfPixel = int2(SvPosition.xy);
+    int2 FullPixel = min(PixelMin + HalfPixel * 2, PixelMax);
+    float DeviceZ = OpaqueDepth.Load(int3(FullPixel, 0));
+
+    float2 PixelCenter = float2(FullPixel) + 0.5;
+    float3 RayUE = normalize(PointFromDepth(PixelCenter, 1.0));
+    float3 RayMC = UeDirToMcDir(RayUE);
+
+    bool bIsSky = (DeviceZ <= 0.0);
+    float SceneDistM = MaxRayDistM;
+    if (!bIsSky)
+    {
+        float3 RelCm = PointFromDepth(PixelCenter, DeviceZ);
+        SceneDistM = max(dot(RelCm, RayUE) * 0.01, 0.0);
+    }
+
+    float MaxDistM = min(SceneDistM, MaxRayDistM);
+    if (MaxDistM <= MinRayDistM + 0.001)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    uint Steps = clamp(VolumetricSteps, 6u, 16u);
+    float InvSteps = 1.0 / float(Steps);
+    float Ratio = MaxDistM / MinRayDistM;
+    float StepMul = pow(Ratio, InvSteps);
+    // Temporally-locked spatial IGN eliminates 60Hz volumetric sunbeam shimmer under open sky.
+    float Jitter01 = InterleavedGradientNoise(float2(HalfPixel) + 0.5);
+    float JitterMul = pow(StepMul, Jitter01);
+
+    float FogScale = clamp(FogDensityScale, 0.15, 2.0);
+    float Look = saturate(AtmosphereLook);
+    float PreExp = max(View.PreExposure, 1.0e-5);
+
+    // All scattering terms integrate in unified physical scene-linear radiance and multiply PreExposure once at exit.
+    bool bOverworld = (Dimension == 0u);
+    bool bNether = (Dimension == 1u);
+    float SunAlt = KeyLightDirUE.z;
+    float DayFactor = saturate(Daylight);
+    float GoldenHour = smoothstep(-0.08, 0.12, SunAlt) * (1.0 - smoothstep(0.18, 0.58, SunAlt));
+    float MoonFactor = (1.0 - DayFactor) * smoothstep(0.02, 0.30, SunAlt);
+    float ShaftTimeMask = max(DayFactor * smoothstep(-0.08, 0.08, SunAlt), MoonFactor * 0.42);
+
+    // Both directional lights use lux. A dim moon is not a normalized sun.
+    float3 KeyRadiancePhys = max(KeyLightColor, 0.0) * (clamp(KeyLightStrength, 0.0, 100000.0) * 0.145);
+
+    float CosTheta = dot(RayUE, KeyLightDirUE);
+    float G1 = lerp(0.72, 0.45, Overcast);
+    float Phase = min(0.78 * HenyeyGreenstein(CosTheta, G1) + 0.22 * HenyeyGreenstein(CosTheta, 0.18), 2.25);
+
+    float BaseSunSigma = 0.0085 * FogScale * KeyVisibility
+        * lerp(1.0, 2.35, GoldenHour)
+        * lerp(1.0, 0.65, Overcast * 0.85)
+        * lerp(1.0, 1.48, Look);
+
+    float EnvLpvWeight = bOverworld
+        ? lerp(1.0, lerp(0.24, 0.52, Overcast), saturate(DayFactor * CaveOutdoor))
+        : (bNether ? 1.25 : 0.95);
+    float BaseLpvSigma = 0.018 * FogScale * clamp(LpvFogStrength, 0.0, 3.0) * EnvLpvWeight;
+
+    float BaseHazeSigma = (bOverworld ? (0.00055 * FogScale * lerp(0.55, 1.45, Overcast) * lerp(1.0, 1.35, Look)) : 0.0);
+    float3 HorizonHazeColor = max(SkyHorizonColor, 0.0) * lerp(0.45, 0.72, Look) * ShaftTimeMask * KeyVisibility;
+
+    float BaseNetherSigma = bNether ? (0.0068 * FogScale * clamp(LpvFogStrength, 0.0, 3.0) * lerp(0.70, 1.30, Look)) : 0.0;
+    float3 SafeNetherColor = max(NetherFogColor, float3(0.03, 0.01, 0.01)) * 12.0;
+
+    float3 SunAccum = float3(0.0, 0.0, 0.0);
+    float3 LpvAccum = float3(0.0, 0.0, 0.0);
+    float3 NetherAccum = float3(0.0, 0.0, 0.0);
+    float3 HazeAccum = float3(0.0, 0.0, 0.0);
+    float Transmittance = 1.0;
+
+    float DistStart = MinRayDistM;
+    [loop]
+    for (uint I = 0u; I < Steps; ++I)
+    {
+        float DistEnd = (I + 1u == Steps) ? MaxDistM : min(DistStart * StepMul, MaxDistM);
+        float DeltaM = max(DistEnd - DistStart, 0.0);
+        float SampleDistM = min(DistStart * JitterMul, DistEnd);
+        DistStart = DistEnd;
+
+        float3 WorldBlockPos = CameraPositionMC + RayMC * SampleDistM;
+        float WindowW = ComputeVolumeWindowWeight(WorldBlockPos, SampleDistM);
+
+        // Approximate atmospheric extinction across the step for Beer-Lambert conservation,
+        // keeping near-field terrain crisp while extending smooth haze out to distant horizons.
+        float HeightAtten = exp(-max(WorldBlockPos.y - 62.0, 0.0) * 0.011);
+        float DistExtMask = bOverworld
+            ? smoothstep(18.0, 72.0, SampleDistM)
+            : smoothstep(10.0, 44.0, SampleDistM);
+        float StepExt = (bOverworld ? (0.0012 * FogScale * HeightAtten * lerp(0.75, 1.40, Overcast)) : 0.0019 * FogScale) * DistExtMask;
+        float StepT = exp(-StepExt * DeltaM);
+        float WeightM = Transmittance * ((StepExt > 1.0e-5) ? ((1.0 - StepT) / StepExt) : DeltaM);
+        Transmittance *= StepT;
+
+        bool bInSolid = false;
+        if (WindowW > 0.001)
+        {
+            bool bValidOcc = false;
+            uint OccHere = LoadOcclusionSafe(int3(floor(WorldBlockPos)), bValidOcc);
+            bInSolid = bValidOcc && (OccHere & 0x80u) == 0u && ((OccHere & 0x40u) != 0u || (OccHere & 0x3Fu) == 0x3Fu);
+        }
+
+        // 1. Overworld directional sun/moon god-rays + stained-glass colored beams.
+        if (bOverworld && KeyVisibility > 0.0 && KeyLightStrength > 0.0 && !bInSolid)
+        {
+            float GlassChroma = 0.0;
+            float3 SunVis = float3(CaveOutdoor, CaveOutdoor, CaveOutdoor);
+            if (WindowW > 0.001)
+            {
+                float3 VoxelVis = TraceVoxelSunVisibility(WorldBlockPos, KeyLightDirMC, ColorStrength, GlassChroma);
+                SunVis = lerp(SunVis, VoxelVis, WindowW);
+            }
+            if (dot(SunVis, LumaWeights) > 0.002)
+            {
+                float StrengthBoost = max(clamp(ColorStrength, 0.0, 2.5) - 1.0, 0.0);
+                float GlassBoost = 1.0 + (2.80 + 1.90 * StrengthBoost) * GlassChroma * lerp(1.0, 1.35, Look);
+                float EffectivePhase = max(Phase, 0.15 * GlassChroma);
+                float NearFade = smoothstep(0.75, 2.2, SampleDistM);
+                SunAccum += KeyRadiancePhys * SunVis * (BaseSunSigma * HeightAtten * EffectivePhase * GlassBoost * NearFade * WeightM);
+            }
+            // Restrained far aerial haze tinted by horizon sky (pushed farther to keep near/mid terrain crisp).
+            if (BaseHazeSigma > 0.00001 && CaveOutdoor > 0.02)
+            {
+                float FarAerial = smoothstep(38.0, 165.0, SampleDistM) * CaveOutdoor * HeightAtten;
+                HazeAccum += HorizonHazeColor * (BaseHazeSigma * FarAerial * WeightM);
+            }
+        }
+
+        // 2. 3D colored LPV local fog glow (all dimensions, ring-wrapped trilinear lookup in squared space).
+        float3 LocalLpvLinear = float3(0.0, 0.0, 0.0);
+        if (WindowW > 0.001 && (BaseLpvSigma > 0.0001 || BaseNetherSigma > 0.0001) && !bInSolid)
+        {
+            float3 RingUVW = (WorldBlockPos - float3(VolumeWindowMin3) + float3(VolumeRingWrap)) * InvVolumeSize;
+            float3 RawLpv = max(FloodfillVolume.SampleLevel(FloodfillSampler, RingUVW, 0.0).rgb, 0.0);
+            float3 LpvSq = ShapeColoredLpv(RawLpv * RawLpv, ColorStrength);
+            float LpvPeak = max(LpvSq.r, max(LpvSq.g, LpvSq.b));
+            float3 LpvTint = (LpvPeak > 1.0e-4) ? (LpvSq / LpvPeak) : float3(1.0, 1.0, 1.0);
+            float LpvTintLuma = max(0.26, dot(LpvTint, LumaWeights));
+            LocalLpvLinear = LpvSq * ((14.0 / LpvTintLuma) * FloodfillGain);
+
+            if (BaseLpvSigma > 0.0001 && dot(LocalLpvLinear, LumaWeights) > 0.005)
+            {
+                float Wispy = 1.0;
+                if (bLpvCloudyFog != 0u)
+                {
+                    float3 NPos = WorldBlockPos * 0.085 + float3(Clock * 0.075, -Clock * 0.042, Clock * 0.058);
+                    float N = ValueNoise3D(NPos) * 0.68 + ValueNoise3D(NPos * 2.13 + float3(11.3, 7.1, 19.7)) * 0.32;
+                    Wispy = lerp(0.50, 1.48, smoothstep(0.22, 0.84, N));
+                }
+                float3 Compressed = LocalLpvLinear / (1.0 + LocalLpvLinear * 0.045);
+                float NearGuard = smoothstep(0.75, 2.8, SampleDistM);
+                LpvAccum += Compressed * (Wispy * BaseLpvSigma * WindowW * NearGuard * WeightM);
+            }
+        }
+
+        // 3. Nether rising swirling ember/sulfur smoke (Dimension == 1 only).
+        if (bNether && BaseNetherSigma > 0.0001 && !bInSolid)
+        {
+            float DistBand = smoothstep(6.0, 28.0, SampleDistM) * (1.0 - smoothstep(145.0, 300.0, SampleDistM));
+            if (DistBand > 0.002)
+            {
+                float SeaBand = smoothstep(14.0, 32.0, WorldBlockPos.y) * (1.0 - smoothstep(68.0, 118.0, WorldBlockPos.y));
+                float HeightWeight = lerp(0.32, 1.15, SeaBand);
+                float SwirlX = sin(WorldBlockPos.y * 0.14 + Clock * 0.35) * 0.9;
+                float SwirlZ = cos(WorldBlockPos.y * 0.11 - Clock * 0.28) * 0.9;
+                float3 SmokeCoord = float3(WorldBlockPos.x + SwirlX, WorldBlockPos.y - Clock * 0.95, WorldBlockPos.z + SwirlZ) * 0.062;
+                float SmokeN = ValueNoise3D(SmokeCoord) * 0.66 + ValueNoise3D(SmokeCoord * 2.08 + float3(5.7, 13.4, 9.2)) * 0.34;
+                float Plume = smoothstep(0.26, 0.86, SmokeN);
+
+                float3 SmokeTint = SafeNetherColor + (LocalLpvLinear / (1.0 + LocalLpvLinear * 0.06)) * 0.35;
+                NetherAccum += SmokeTint * (BaseNetherSigma * DistBand * HeightWeight * Plume * WeightM);
+            }
+        }
+    }
+
+    // Convert unified physical scene-linear radiance into pre-exposed HDR space, then apply gentle highlight rolloff.
+    float3 SunPre = SunAccum * PreExp;
+    SunPre = SunPre / (1.0 + SunPre * 0.55);
+    float3 LpvPre = LpvAccum * PreExp;
+    LpvPre = LpvPre / (1.0 + LpvPre * 0.45);
+    float3 HazePre = HazeAccum * PreExp;
+    float3 NetherPre = NetherAccum * PreExp;
+    NetherPre = NetherPre / (1.0 + NetherPre * 0.55);
+
+    float3 TotalScatter = (SunPre + HazePre + LpvPre + NetherPre) * AirMediaWeight;
+    TotalScatter = SafeClampScatter(TotalScatter, 64.0);
+    float FinalTransmittance = lerp(1.0, clamp(Transmittance, 0.62, 1.0), AirMediaWeight);
+
+    return float4(TotalScatter, FinalTransmittance);
+}
+
+float4 UpsampleVolumetrics(int2 FullPixel, float CenterDeviceZ, float CenterDistCm)
+{
+    // 3x3 depth-aware Gaussian bilateral upsample smooths static IGN step dither while preserving sharp geometry edges.
+    float2 At = float2(FullPixel - PixelMin) * 0.5;
+    int2 CenterHalf = clamp(int2(round(At)), int2(0, 0), HalfMax);
+
+    float4 Sum = float4(0.0, 0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+    bool bCenterSky = (CenterDeviceZ <= 0.0);
+
+    [unroll]
+    for (int Dy = -1; Dy <= 1; ++Dy)
+    {
+        [unroll]
+        for (int Dx = -1; Dx <= 1; ++Dx)
+        {
+            int2 TapHalf = clamp(CenterHalf + int2(Dx, Dy), int2(0, 0), HalfMax);
+            int2 TapFull = clamp(PixelMin + TapHalf * 2, PixelMin, PixelMax);
+            float TapDeviceZ = OpaqueDepth.Load(int3(TapFull, 0));
+            bool bTapSky = (TapDeviceZ <= 0.0);
+
+            float2 DeltaHalf = float2(TapHalf) - At;
+            float SpatialW = exp(-dot(DeltaHalf, DeltaHalf) * 0.65);
+            float DepthW = 1.0;
+            if (bCenterSky != bTapSky)
+            {
+                DepthW = 0.002;
+            }
+            else if (!bCenterSky)
+            {
+                float TapDistCm = ConvertFromDeviceZ(TapDeviceZ);
+                float RelDiff = abs(TapDistCm - CenterDistCm) / max(CenterDistCm * 0.08, 25.0);
+                DepthW = exp(-RelDiff * RelDiff * 2.5);
+            }
+
+            float W = max(SpatialW * DepthW, 1.0e-5);
+            Sum += VolumetricTex.Load(int3(TapHalf, 0)) * W;
+            WeightSum += W;
+        }
+    }
+
+    return Sum / max(WeightSum, 1.0e-5);
+}
+
+float4 CompositePS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    if (UVAndScreenPos.x < 0.0)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    int2 Pixel = clamp(int2(SvPosition.xy), PixelMin, PixelMax);
+    float4 Scene = SceneColor.Load(int3(Pixel, 0));
+    float DeviceZ = OpaqueDepth.Load(int3(Pixel, 0));
+    float CenterDistCm = (DeviceZ > 0.0) ? ConvertFromDeviceZ(DeviceZ) : (MaxRayDistM * 100.0);
+
+    float4 Vol = (bHasVolumeTex != 0u) ? UpsampleVolumetrics(Pixel, DeviceZ, CenterDistCm) : float4(0.0, 0.0, 0.0, 1.0);
+
+    if (DebugView == 5u)
+    {
+        float3 Vis = max(Vol.rgb, 0.0);
+        Vis = Vis / (1.0 + Vis);
+        return float4(Vis, 1.0);
+    }
+
+    // Vol.rgb is already stored in pre-exposed linear HDR space matching SceneColor.
+    float3 Color = max(Scene.rgb, 0.0);
+    if (bHasVolumeTex != 0u)
+    {
+        float ExtinctionMix = 0.35;
+        Color = Color * lerp(1.0, clamp(Vol.a, 0.62, 1.0), ExtinctionMix) + max(Vol.rgb, 0.0);
+    }
+
+    // Optional clean linear-HDR atmosphere look grading (divide out PreExposure, apply scale-invariant tweaks, multiply back).
+    if (AtmosphereLook > 0.001)
+    {
+        float Look = saturate(AtmosphereLook);
+        float PreExp = max(View.PreExposure, 1.0e-5);
+        float3 Unexposed = max(Color / PreExp, 0.0);
+
+        // Compute perceptual factor in pre-exposed space (mid-grey anchored near 0.18 regardless of scene EV).
+        float LumaPre = dot(Color, LumaWeights);
+        float Percep = LumaPre / (0.18 + LumaPre);
+        float HiProtect = 1.0 / (1.0 + LumaPre * 1.4);
+
+        // Subtle highlight-safe vibrance on muted tones.
+        float MaxC = max(Unexposed.r, max(Unexposed.g, Unexposed.b));
+        float MinC = min(Unexposed.r, min(Unexposed.g, Unexposed.b));
+        float Sat = (MaxC - MinC) / max(MaxC, 1.0e-5);
+        float LumaUnexp = dot(Unexposed, LumaWeights);
+        float VibBoost = 0.18 * Look * (1.0 - Sat) * HiProtect;
+        float3 Graded = max(lerp(LumaUnexp.xxx, Unexposed, 1.0 + VibBoost), 0.0);
+
+        // Crisp subtle cool-shadow / warm-highlight separation (luminance-preserving).
+        float3 SplitTint = lerp(float3(0.95, 0.99, 1.06), float3(1.05, 1.01, 0.94), smoothstep(0.20, 0.78, Percep));
+        float3 Tinted = lerp(Graded, Graded * SplitTint, 0.32 * Look * HiProtect);
+        float TintedLuma = dot(Tinted, LumaWeights);
+        Graded = Tinted * (LumaUnexp / max(TintedLuma, 1.0e-5));
+
+        // Scale-invariant micro-contrast centered at Percep == 0.5 (mid-grey unchanged, highlights protected).
+        float ContrastScale = 1.0 + (Percep - 0.5) * 0.08 * Look * HiProtect;
+        Graded = max(Graded * ContrastScale, 0.0);
+
+        Color = max(Graded * PreExp, 0.0);
+    }
+
+    return float4(Color, Scene.a);
+}

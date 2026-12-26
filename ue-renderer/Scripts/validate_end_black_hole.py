@@ -347,11 +347,7 @@ def run(args, fixture, work, enabled, *, shots=False, measure=False, extra_cvars
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    engine_root = os.environ.get("UE_ROOT")
-    program_files = os.environ.get("ProgramFiles")
-    if not engine_root and program_files:
-        engine_root = Path(program_files) / "Epic Games" / "UE_5.8"
-    parser.add_argument("--engine", type=Path, default=engine_root, required=not engine_root)
+    parser.add_argument("--engine", type=Path, default=Path(r"D:\Program Files\Epic Games\UE_5.8"))
     parser.add_argument("--output", type=Path, default=PROJECT / "Saved/EndBlackHoleValidation")
     parser.add_argument("--width", type=int, default=2560)
     parser.add_argument("--height", type=int, default=1440)

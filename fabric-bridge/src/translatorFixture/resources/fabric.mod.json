@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "voxglint_fixture",
+  "version": "1.0.0",
+  "name": "VoxGlint Translator Fixture",
+  "description": "Placeable machine and barrel fixture for Translator v1 compatibility validation.",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["example.voxglint.fixture.LampMachineFixture"],
+    "voxglint": ["example.voxglint.fixture.MachineFixtureTranslator", "example.voxglint.BarrelIndicatorTranslator"]
+  },
+  "depends": {
+    "fabricloader": ">=${loaderVersion}",
+    "minecraft": "${minecraftVersion}",
+    "java": ">=${javaVersion}",
+    "fabric-registry-sync-v0": "*",
+    "minecraft_ue_bridge": "*"
+  }
+}

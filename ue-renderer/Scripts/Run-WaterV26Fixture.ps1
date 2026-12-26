@@ -10,11 +10,10 @@ param(
     [switch]$CheckV25,
     [ValidateSet(26,27,28)][int]$Protocol = 28,
     [switch]$RayTracing,
-    [ValidateSet('glass-fall','stacked-water')][string]$Fixture = 'glass-fall',
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' })
+    [ValidateSet('glass-fall','stacked-water')][string]$Fixture = 'glass-fall'
 )
 $ErrorActionPreference = 'Stop'
-$engine = $EngineRoot
+$engine = 'D:/Program Files/Epic Games/UE_5.8'
 $renderer = Join-Path $engine 'Engine/Binaries/Win64/UnrealEditor.exe'
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 $out = (New-Item -ItemType Directory -Path (Join-Path $Output $Name)).FullName

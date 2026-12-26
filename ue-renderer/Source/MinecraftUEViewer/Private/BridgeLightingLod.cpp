@@ -1,6 +1,7 @@
 #include "BridgeLightingLod.h"
 
 #include "BridgeQuality.h"
+#include "BridgeRasterCommon.h"
 #include "BridgeViewer.h"
 #include "Components/PointLightComponent.h"
 #include "Engine/VolumeTexture.h"
@@ -15,6 +16,10 @@
 #include "RenderingThread.h"
 #include "RHICommandList.h"
 #include "TextureResource.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogBridgeLightingLod, Log, All);
 
@@ -38,6 +43,10 @@ namespace
         TEXT("Block distance where the middle light fade starts. Negative uses the active path."));
     TAutoConsoleVariable<float> CVarFadeEnd(TEXT("mcue.LightingLod.FadeEnd"), -1.0f,
         TEXT("Last block distance for clustered lights. Negative uses the active path."));
+    TAutoConsoleVariable<int32> CVarClusterMegaLights(TEXT("mcue.LightingLod.ClusterMegaLights"), 1,
+        TEXT("Route mid-range clustered point lights through MegaLights with ray-traced shadows when MegaLights is active."));
+    TAutoConsoleVariable<float> CVarClusterMegaSourceRadius(TEXT("mcue.LightingLod.ClusterMegaSourceRadius"), 24.0f,
+        TEXT("Source radius in cm for mid-range clustered point lights when routed through MegaLights."));
 
     constexpr int32 ProbeEdge = 4;
     constexpr int32 TintReach = 4;
@@ -135,8 +144,9 @@ FBridgeLightingLod::FBridgeLightingLod()
 FBridgeLightingLod::~FBridgeLightingLod() = default;
 
 void FBridgeLightingLod::CommitSection(const FIntVector& Section, const McTerrain::FBlockLightingGeometry* Geometry,
-    TConstArrayView<BridgeWire::FSectionLight> Lights)
+    TConstArrayView<BridgeWire::FSectionLight> Lights, bool bClipTintUpdates)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CommitLightingLodSection);
     if (!Collection) return;
     const FIntVector SectionCell = Section * 4;
     TStaticArray<FSourceBin, 64> Bins;
@@ -173,10 +183,12 @@ void FBridgeLightingLod::CommitSection(const FIntVector& Section, const McTerrai
         const FSourceBin& Next = Bins[Index];
         if (Next.Power > 0.0f ? !Previous || !(*Previous == Next) : Previous != nullptr)
         {
+            if (bClipTintUpdates && (Next.Power > 0.0f) != (Previous != nullptr))
+                SetBucketCell(SourceBuckets, Cell, Next.Power > 0.0f);
             if (Next.Power > 0.0f) Sources.Add(Cell, Next);
             else Sources.Remove(Cell);
             ChangedClusters.Add(ClusterCell(Cell));
-            QueueTint(Cell);
+            QueueTint(Cell, nullptr, bClipTintUpdates);
         }
 
         const FBox* OldBarrier = Barriers.Find(Cell);
@@ -200,13 +212,34 @@ void FBridgeLightingLod::CommitSection(const FIntVector& Section, const McTerrai
 
     if (bBarrierChanged && bHasWindow)
     {
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_QueueBarrierTint);
         // A wall edit can change the tint on both sides even if its emitters did not move.
-        for (int32 Z = -TintReach; Z < 4 + TintReach; ++Z)
-        for (int32 Y = -TintReach; Y < 4 + TintReach; ++Y)
-        for (int32 X = -TintReach; X < 4 + TintReach; ++X)
+        FIntVector Min = SectionCell - FIntVector(TintReach);
+        FIntVector Max = SectionCell + FIntVector(4 + TintReach);
+        if (bClipTintUpdates)
         {
-            const FIntVector Cell = SectionCell + FIntVector(X, Y, Z);
-            if (Sources.Contains(Cell)) QueueTint(Cell);
+            // QueueTint rejects sources outside this expanded window. Clip the
+            // lookup itself so distant fly-outs do not probe 12^3 empty cells.
+            const FIntVector SourceMin = WindowMin - FIntVector(TintReach);
+            const FIntVector SourceMax = WindowMin + FIntVector(TextureEdge + TintReach);
+            Min = FIntVector(FMath::Max(Min.X, SourceMin.X), FMath::Max(Min.Y, SourceMin.Y), FMath::Max(Min.Z, SourceMin.Z));
+            Max = FIntVector(FMath::Min(Max.X, SourceMax.X), FMath::Min(Max.Y, SourceMax.Y), FMath::Min(Max.Z, SourceMax.Z));
+            if (Min.X >= Max.X || Min.Y >= Max.Y || Min.Z >= Max.Z) return;
+        }
+        if (bClipTintUpdates)
+        {
+            VisitIndexedSources({Min, Max}, [this](const FIntVector& Source, const FSourceBin&)
+            {
+                QueueIndexedTint(Source, TintWriteWindow());
+            });
+            return;
+        }
+        for (int32 Z = Min.Z; Z < Max.Z; ++Z)
+        for (int32 Y = Min.Y; Y < Max.Y; ++Y)
+        for (int32 X = Min.X; X < Max.X; ++X)
+        {
+            const FIntVector Cell(X, Y, Z);
+            if (Sources.Contains(Cell)) QueueTint(Cell, nullptr, bClipTintUpdates);
         }
     }
 }
@@ -216,9 +249,15 @@ bool FBridgeLightingLod::InWindow(const FIntVector& Cell) const
     return bHasWindow && Contains(WindowMin, Cell, TextureEdge);
 }
 
-void FBridgeLightingLod::QueueTint(const FIntVector& Source, const FIntVector* PreviousWindow)
+void FBridgeLightingLod::QueueTint(const FIntVector& Source, const FIntVector* PreviousWindow, bool bClipTintUpdates)
 {
-    if (!bHasWindow || !Contains(WindowMin - FIntVector(TintReach), Source, TextureEdge + 2 * TintReach)) return;
+    if (!bHasWindow) return;
+    if (bClipTintUpdates)
+    {
+        QueueIndexedTint(Source, TintWriteWindow());
+        return;
+    }
+    if (!Contains(WindowMin - FIntVector(TintReach), Source, TextureEdge + 2 * TintReach)) return;
     for (int32 Z = -TintReach; Z <= TintReach; ++Z)
     for (int32 Y = -TintReach; Y <= TintReach; ++Y)
     for (int32 X = -TintReach; X <= TintReach; ++X)
@@ -228,11 +267,259 @@ void FBridgeLightingLod::QueueTint(const FIntVector& Source, const FIntVector* P
     }
 }
 
-void FBridgeLightingLod::RefreshWindow(const FVector& Eye)
+bool FBridgeLightingLod::FCellBox::IsEmpty() const
 {
+    return Min.X >= Max.X || Min.Y >= Max.Y || Min.Z >= Max.Z;
+}
+
+bool FBridgeLightingLod::FCellBox::Contains(const FIntVector& Cell) const
+{
+    return Cell.X >= Min.X && Cell.Y >= Min.Y && Cell.Z >= Min.Z &&
+        Cell.X < Max.X && Cell.Y < Max.Y && Cell.Z < Max.Z;
+}
+
+FBridgeLightingLod::FCellBox FBridgeLightingLod::FCellBox::Intersect(const FCellBox& Other) const
+{
+    return {Min.ComponentMax(Other.Min), Max.ComponentMin(Other.Max)};
+}
+
+FIntVector FBridgeLightingLod::WindowBucket(const FIntVector& Cell)
+{
+    return FIntVector(Cell.X >> 2, Cell.Y >> 2, Cell.Z >> 2);
+}
+
+void FBridgeLightingLod::SetBucketCell(TMap<FIntVector, uint64>& Buckets, const FIntVector& Cell, bool bPresent)
+{
+    const FIntVector Bucket = WindowBucket(Cell);
+    const uint64 Bit = uint64(1) << ((Cell.X & 3) + 4 * (Cell.Y & 3) + 16 * (Cell.Z & 3));
+    if (bPresent)
+    {
+        Buckets.FindOrAdd(Bucket) |= Bit;
+    }
+    else if (uint64* Mask = Buckets.Find(Bucket))
+    {
+        *Mask &= ~Bit;
+        if (*Mask == 0) Buckets.Remove(Bucket);
+    }
+}
+
+void FBridgeLightingLod::FBoundaryCursor::Begin(FCellBox Area, const FCellBox& Exclude, int32 InPadding)
+{
+    Slabs.Reset();
+    Slab = 0;
+    Remaining = 0;
+    bStarted = false;
+    Padding = InPadding;
+    const FCellBox Shared = Area.Intersect(Exclude);
+    if (Shared.IsEmpty())
+    {
+        if (!Area.IsEmpty()) Slabs.Add(Area);
+        return;
+    }
+    // Trim each dimension before moving on, so corners belong to exactly one slab.
+    for (int32 Axis = 0; Axis < 3; ++Axis)
+    {
+        if (Area.Min[Axis] < Shared.Min[Axis])
+        {
+            FCellBox& Low = Slabs.Add_GetRef(Area);
+            Low.Max[Axis] = Shared.Min[Axis];
+            Area.Min[Axis] = Shared.Min[Axis];
+        }
+        if (Area.Max[Axis] > Shared.Max[Axis])
+        {
+            FCellBox& High = Slabs.Add_GetRef(Area);
+            High.Min[Axis] = Shared.Max[Axis];
+            Area.Max[Axis] = Shared.Max[Axis];
+        }
+    }
+}
+
+bool FBridgeLightingLod::FBoundaryCursor::Next(const TMap<FIntVector, uint64>& Buckets, double Deadline, FIntVector& Cell)
+{
+    // Check the clock at every returned cell, but amortize it across empty buckets.
+    constexpr int32 ClockMask = 7;
+    int32 Probes = 0;
+    while (!IsFinished() && ((Probes++ & ClockMask) != 0 || FPlatformTime::Seconds() < Deadline))
+    {
+        const FCellBox& Box = Slabs[Slab];
+        const FCellBox Padded{Box.Min - FIntVector(Padding), Box.Max + FIntVector(Padding)};
+        if (Remaining != 0)
+        {
+            const int32 Bit = FMath::CountTrailingZeros64(Remaining);
+            Remaining &= Remaining - 1;
+            Cell = Bucket * 4 + CellOffset(Bit);
+            if (Padded.Contains(Cell)) return true;
+            continue;
+        }
+        const FIntVector First = WindowBucket(Padded.Min);
+        const FIntVector Last = WindowBucket(Padded.Max - FIntVector(1));
+        if (!bStarted)
+        {
+            Bucket = First;
+            bStarted = true;
+        }
+        else if (++Bucket.X > Last.X)
+        {
+            Bucket.X = First.X;
+            if (++Bucket.Y > Last.Y)
+            {
+                Bucket.Y = First.Y;
+                if (++Bucket.Z > Last.Z)
+                {
+                    ++Slab;
+                    bStarted = false;
+                    continue;
+                }
+            }
+        }
+        Remaining = Buckets.FindRef(Bucket);
+    }
+    return false;
+}
+
+FIntVector FBridgeLightingLod::SelectWindowMin(const FVector& Eye, const FIntVector& Current, bool bHasWindow)
+{
+    constexpr double HysteresisBlocks = 4.0;
+    FIntVector NewMin = SourceCell(FloorPosition(Eye / ProbeEdge)) * 4 - FIntVector(TextureEdge / 2);
+    for (int32 Axis = 0; bHasWindow && Axis < 3; ++Axis)
+    {
+        const double Anchor = double(Current[Axis] + TextureEdge / 2) * ProbeEdge;
+        if (Eye[Axis] >= Anchor - HysteresisBlocks && Eye[Axis] < Anchor + 4 * ProbeEdge + HysteresisBlocks)
+            NewMin[Axis] = Current[Axis];
+    }
+    return NewMin;
+}
+
+FBridgeLightingLod::FCellBox FBridgeLightingLod::TintWriteWindow() const
+{
+    const FCellBox Published{WindowMin, WindowMin + FIntVector(TextureEdge)};
+    if (WindowPhase != EWindowPhase::Retiring) return Published;
+    // Until the old ring slots are cleared, evaluate tint only in the overlap.
+    return Published.Intersect({TargetWindowMin, TargetWindowMin + FIntVector(TextureEdge)});
+}
+
+void FBridgeLightingLod::QueueIndexedTint(const FIntVector& Source, const FCellBox& Slab)
+{
+    const FCellBox ReceiversInReach = Slab.Intersect({Source - FIntVector(TintReach), Source + FIntVector(TintReach + 1)});
+    if (ReceiversInReach.IsEmpty()) return;
+    // Bit x + 4*y + 16*z. Union overlapping emitter cubes a bucket at
+    // a time; resident, already evaluated cells must still be dirtied.
+    const FIntVector First = WindowBucket(ReceiversInReach.Min);
+    const FIntVector Last = WindowBucket(ReceiversInReach.Max - FIntVector(1));
+    const auto AxisMask = [](int32 Begin, int32 End, int32 Stride, uint64 Plane)
+    {
+        // Each span is nonempty inside an intersecting bucket, so the
+        // largest shift is 3 * 16. Replicate along the other two axes.
+        uint64 Mask = 0;
+        for (int32 I = Begin; I < End; ++I) Mask |= Plane << (Stride * I);
+        return Mask;
+    };
+    for (int32 Z = First.Z; Z <= Last.Z; ++Z)
+    for (int32 Y = First.Y; Y <= Last.Y; ++Y)
+    for (int32 X = First.X; X <= Last.X; ++X)
+    {
+        const FIntVector Bucket(X, Y, Z);
+        const FIntVector Base = Bucket * 4;
+        const FIntVector Lo = (ReceiversInReach.Min - Base).ComponentMax(FIntVector::ZeroValue);
+        const FIntVector Hi = (ReceiversInReach.Max - Base).ComponentMin(FIntVector(4));
+        const uint64 Mask = AxisMask(Lo.X, Hi.X, 1, 0x1111111111111111ull) &
+            AxisMask(Lo.Y, Hi.Y, 4, 0x000f000f000f000full) &
+            AxisMask(Lo.Z, Hi.Z, 16, 0x000000000000ffffull);
+        uint64& Queued = DirtyTintBuckets.FindOrAdd(Bucket);
+        uint64 Added = Mask & ~Queued;
+        if (!Added) continue;
+        Queued |= Added;
+        TintBuckets.FindOrAdd(Bucket) |= Added;
+        while (Added)
+        {
+            DirtyTint.Add(Base + CellOffset(FMath::CountTrailingZeros64(Added)));
+            Added &= Added - 1;
+        }
+    }
+}
+
+void FBridgeLightingLod::EraseIndexedTint(const FIntVector& Cell)
+{
+    if (DirtyTint.Remove(Cell)) SetBucketCell(DirtyTintBuckets, Cell, false);
+    FReceiver Old;
+    if (Receivers.RemoveAndCopyValue(Cell, Old))
+    {
+        ReceiversBySource.RemoveSingle(Old.Source, Cell);
+        WriteCell(Cell, EmptyTint);
+    }
+    SetBucketCell(TintBuckets, Cell, false);
+}
+
+void FBridgeLightingLod::VisitIndexedSources(const FCellBox& Area,
+    TFunctionRef<void(const FIntVector&, const FSourceBin&)> Visit) const
+{
+    const FIntVector First = WindowBucket(Area.Min);
+    const FIntVector Last = WindowBucket(Area.Max - FIntVector(1));
+    for (int32 Z = First.Z; Z <= Last.Z; ++Z)
+    for (int32 Y = First.Y; Y <= Last.Y; ++Y)
+    for (int32 X = First.X; X <= Last.X; ++X)
+    {
+        const FIntVector Bucket(X, Y, Z);
+        uint64 Occupied = SourceBuckets.FindRef(Bucket);
+        while (Occupied)
+        {
+            const FIntVector Source = Bucket * 4 + CellOffset(FMath::CountTrailingZeros64(Occupied));
+            Occupied &= Occupied - 1;
+            if (Area.Contains(Source)) Visit(Source, Sources.FindChecked(Source));
+        }
+    }
+}
+
+void FBridgeLightingLod::MoveIndexedWindow(const FVector& Eye)
+{
+    const FIntVector Desired = SelectWindowMin(Eye, WindowMin, bHasWindow);
+    if (WindowPhase == EWindowPhase::Idle && bHasWindow && Desired == WindowMin) return;
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_ShiftLightingWindow);
+    const double Deadline = FPlatformTime::Seconds() + 0.001;
+
+    if (!bHasWindow)
+    {
+        WindowMin = Desired;
+        bHasWindow = true;
+        Boundary.Begin(TintWriteWindow(), {}, TintReach);
+        WindowPhase = EWindowPhase::Entering;
+    }
+    else if (WindowPhase == EWindowPhase::Idle)
+    {
+        TargetWindowMin = Desired;
+        Boundary.Begin(TintWriteWindow(), {Desired, Desired + FIntVector(TextureEdge)}, 0);
+        WindowPhase = EWindowPhase::Retiring;
+    }
+
+    FIntVector Cell;
+    if (WindowPhase == EWindowPhase::Retiring)
+    {
+        while (Boundary.Next(TintBuckets, Deadline, Cell)) EraseIndexedTint(Cell);
+        if (!Boundary.IsFinished()) return;
+        // UploadVolume queues clears before PublishParameters moves the GPU ring.
+        const FCellBox Previous{WindowMin, WindowMin + FIntVector(TextureEdge)};
+        WindowMin = TargetWindowMin;
+        WindowPhase = EWindowPhase::Entering;
+        Boundary.Begin(TintWriteWindow(), Previous, TintReach);
+    }
+    while (Boundary.Next(SourceBuckets, Deadline, Cell))
+    {
+        if (Sources.Contains(Cell)) QueueIndexedTint(Cell, Boundary.Slabs[Boundary.Slab]);
+    }
+    if (Boundary.IsFinished()) WindowPhase = EWindowPhase::Idle;
+}
+
+void FBridgeLightingLod::RefreshWindow(const FVector& Eye, bool bClipTintUpdates)
+{
+    if (bClipTintUpdates)
+    {
+        MoveIndexedWindow(Eye);
+        return;
+    }
     const FIntVector Center = SourceCell(FloorPosition(Eye / 4.0)) * 4;
     const FIntVector NewMin = Center - FIntVector(TextureEdge / 2);
     if (bHasWindow && NewMin == WindowMin) return;
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_ShiftLightingWindow);
     const bool bPreviouslyValid = bHasWindow;
     const FIntVector Previous = WindowMin;
     WindowMin = NewMin;
@@ -256,6 +543,22 @@ void FBridgeLightingLod::RefreshWindow(const FVector& Eye)
     }
 }
 
+bool FBridgeLightingLod::IntersectsBarrier(const FBox& Bounds) const
+{
+    const FIntVector Min = SourceCell(FloorPosition(Bounds.Min));
+    const FIntVector Max = SourceCell(FloorPosition(Bounds.Max));
+    for (int32 Z = Min.Z; Z <= Max.Z; ++Z)
+    for (int32 Y = Min.Y; Y <= Max.Y; ++Y)
+    for (int32 X = Min.X; X <= Max.X; ++X)
+    {
+        if (const FBox* Barrier = Barriers.Find(FIntVector(X, Y, Z)); Barrier && Barrier->Intersect(Bounds))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool FBridgeLightingLod::IsTintOccluded(const FVector& Start, const FVector& End) const
 {
     const FVector Direction = End - Start;
@@ -272,7 +575,7 @@ bool FBridgeLightingLod::IsTintOccluded(const FVector& Start, const FVector& End
     return false;
 }
 
-void FBridgeLightingLod::UpdateTint()
+void FBridgeLightingLod::UpdateTint(bool bIndexedWindow)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(VoxGlintLightingLodTint);
     const double EndAt = FPlatformTime::Seconds() + 0.0008;
@@ -282,25 +585,42 @@ void FBridgeLightingLod::UpdateTint()
         auto It = DirtyTint.CreateIterator();
         const FIntVector Cell = *It;
         It.RemoveCurrent();
+        if (bIndexedWindow) SetBucketCell(DirtyTintBuckets, Cell, false);
+        if (bIndexedWindow && !TintWriteWindow().Contains(Cell))
+        {
+            if (!Receivers.Contains(Cell)) SetBucketCell(TintBuckets, Cell, false);
+            continue;
+        }
         const FVector At = FVector(Cell * ProbeEdge) + FVector(2.0);
         struct FCandidate { FIntVector Key; const FSourceBin* Source; float Score; };
         TArray<FCandidate, TInlineAllocator<4>> Best;
-        for (int32 Z = -TintReach; Z <= TintReach; ++Z)
-        for (int32 Y = -TintReach; Y <= TintReach; ++Y)
-        for (int32 X = -TintReach; X <= TintReach; ++X)
+        const auto Consider = [&](const FIntVector& Key, const FSourceBin& Source)
         {
-            const FIntVector Key = Cell + FIntVector(X, Y, Z);
-            const FSourceBin* Source = Sources.Find(Key);
-            if (!Source) continue;
-            const float Reach = float(Source->Level) + 2.0f;
-            const float Score = Reach - float(FVector::Dist(At, Source->Center()));
-            if (Score <= 0.0f) continue;
+            const float Reach = float(Source.Level) + 2.0f;
+            const float Score = Reach - float(FVector::Dist(At, Source.Center()));
+            if (Score <= 0.0f) return;
             int32 Rank = 0;
             while (Rank < Best.Num() && (Best[Rank].Score > Score ||
                 (Best[Rank].Score == Score && LexicalLess(Best[Rank].Key, Key)))) ++Rank;
-            if (Rank >= 4) continue;
+            if (Rank >= 4) return;
             if (Best.Num() == 4) Best.Pop(EAllowShrinking::No);
-            Best.Insert({Key, Source, Score}, Rank);
+            Best.Insert({Key, &Source, Score}, Rank);
+        };
+        if (bIndexedWindow)
+        {
+            // The same receiver cube, with one lookup per four-by-four-by-four
+            // bucket. Score and lexical tie-breaks keep the top four invariant.
+            VisitIndexedSources({Cell - FIntVector(TintReach), Cell + FIntVector(TintReach + 1)}, Consider);
+        }
+        else
+        {
+            for (int32 Z = -TintReach; Z <= TintReach; ++Z)
+            for (int32 Y = -TintReach; Y <= TintReach; ++Y)
+            for (int32 X = -TintReach; X <= TintReach; ++X)
+            {
+                const FIntVector Key = Cell + FIntVector(X, Y, Z);
+                if (const FSourceBin* Source = Sources.Find(Key)) Consider(Key, *Source);
+            }
         }
 
         const FCandidate* Selected = Best.FindByPredicate([&](const FCandidate& Candidate)
@@ -310,6 +630,7 @@ void FBridgeLightingLod::UpdateTint()
         FReceiver* Previous = Receivers.Find(Cell);
         if (!Selected)
         {
+            if (bIndexedWindow) SetBucketCell(TintBuckets, Cell, false);
             if (Previous)
             {
                 ReceiversBySource.RemoveSingle(Previous->Source, Cell);
@@ -373,35 +694,40 @@ void FBridgeLightingLod::RebuildCluster(const FIntVector& ClusterKey)
 
 float FBridgeLightingLod::SafeRadius(const ABridgeViewer& Viewer, const FCluster& Cluster) const
 {
-    if (!Viewer.Environment || Viewer.Environment->Dimension != BridgeWire::EDimension::Overworld) return 0.0f;
+    if (!Viewer.Environment) return 0.0f;
+    const BridgeWire::EDimension Dim = Viewer.Environment->Dimension;
+    if (Dim != BridgeWire::EDimension::Overworld && Dim != BridgeWire::EDimension::Nether) return 0.0f;
     const FVector& At = Cluster.Center;
-    const FIntVector Base = FloorPosition(Cluster.SourceBounds.Min);
-    const FIntVector Top = FloorPosition(Cluster.SourceBounds.Max);
-    for (int32 Z = Base.Z; Z <= Top.Z; ++Z)
-    for (int32 X = Base.X; X <= Top.X; ++X)
-    {
-        int32 Roof;
-        uint8 Kind;
-        if (!Viewer.SamplePrecipColumn(X, Z, Roof, Kind) || double(Roof) > Cluster.SourceBounds.Min.Y + 0.02) return 0.0f;
-    }
-    const FIntVector SkyCell = SourceCell(FloorPosition(At - FVector(0, 0.1, 0)));
-    const FIntVector Section(SkyCell.X >> 2, SkyCell.Y >> 2, SkyCell.Z >> 2);
-    const int32 SkyIndex = (SkyCell.X & 3) + 4 * (SkyCell.Y & 3) + 16 * (SkyCell.Z & 3);
-    if ((SectionSky.FindRef(Section) & (uint64(1) << SkyIndex)) == 0) return 0.0f;
-
     double Radius = FMath::Clamp(3.75 + 0.5 * Cluster.SourceBounds.GetExtent().Size(),
         double(MinClusterRadius), double(MaxClusterRadius));
     const FIntVector Lo = FloorPosition(At - FVector(Radius));
     const FIntVector Hi = FloorPosition(At + FVector(Radius));
-    for (int32 Z = Lo.Z; Z <= Hi.Z; ++Z)
-    for (int32 X = Lo.X; X <= Hi.X; ++X)
+    if (Dim == BridgeWire::EDimension::Overworld)
     {
-        int32 Roof;
-        uint8 Kind;
-        if (Viewer.SamplePrecipColumn(X, Z, Roof, Kind) && double(Roof) <= At.Y + 0.02) continue;
-        const double DX = FMath::Max3(0.0, X - At.X, At.X - X - 1.0);
-        const double DZ = FMath::Max3(0.0, Z - At.Z, At.Z - Z - 1.0);
-        Radius = FMath::Min(Radius, FMath::Sqrt(DX * DX + DZ * DZ) - 0.05);
+        const FIntVector Base = FloorPosition(Cluster.SourceBounds.Min);
+        const FIntVector Top = FloorPosition(Cluster.SourceBounds.Max);
+        for (int32 Z = Base.Z; Z <= Top.Z; ++Z)
+        for (int32 X = Base.X; X <= Top.X; ++X)
+        {
+            int32 Roof;
+            uint8 Kind;
+            if (!Viewer.SamplePrecipColumn(X, Z, Roof, Kind) || double(Roof) > Cluster.SourceBounds.Min.Y + 0.02) return 0.0f;
+        }
+        const FIntVector SkyCell = SourceCell(FloorPosition(At - FVector(0, 0.1, 0)));
+        const FIntVector Section(SkyCell.X >> 2, SkyCell.Y >> 2, SkyCell.Z >> 2);
+        const int32 SkyIndex = (SkyCell.X & 3) + 4 * (SkyCell.Y & 3) + 16 * (SkyCell.Z & 3);
+        if ((SectionSky.FindRef(Section) & (uint64(1) << SkyIndex)) == 0) return 0.0f;
+
+        for (int32 Z = Lo.Z; Z <= Hi.Z; ++Z)
+        for (int32 X = Lo.X; X <= Hi.X; ++X)
+        {
+            int32 Roof;
+            uint8 Kind;
+            if (Viewer.SamplePrecipColumn(X, Z, Roof, Kind) && double(Roof) <= At.Y + 0.02) continue;
+            const double DX = FMath::Max3(0.0, X - At.X, At.X - X - 1.0);
+            const double DZ = FMath::Max3(0.0, Z - At.Z, At.Z - Z - 1.0);
+            Radius = FMath::Min(Radius, FMath::Sqrt(DX * DX + DZ * DZ) - 0.05);
+        }
     }
 
     const FIntVector L = SourceCell(Lo) - FIntVector(1);
@@ -414,6 +740,24 @@ float FBridgeLightingLod::SafeRadius(const ABridgeViewer& Viewer, const FCluster
         if (Barrier) Radius = FMath::Min(Radius, FMath::Sqrt(Barrier->ComputeSquaredDistanceToPoint(At)) - 0.05);
     }
     return Radius >= MinClusterRadius ? float(Radius) : 0.0f;
+}
+
+void FBridgeLightingLod::ConfigureClusterLight(UPointLightComponent& Light, bool bClusterMega) const
+{
+    const float SourceRadius = bClusterMega ? FMath::Clamp(CVarClusterMegaSourceRadius.GetValueOnGameThread(), 0.0f, 96.0f) : 0.0f;
+    Light.MegaLightsShadowMethod = EMegaLightsShadowMethod::RayTracing;
+    Light.SetCastRaytracedShadows(ECastRayTracedShadow::Disabled);
+    Light.SetCastShadows(bClusterMega);
+    if (Light.bAllowMegaLights != bClusterMega)
+    {
+        Light.bAllowMegaLights = bClusterMega;
+        Light.MarkRenderStateDirty();
+    }
+    Light.SetSourceRadius(SourceRadius);
+    Light.SetSpecularScale(bClusterMega ? 0.14f : 0.04f);
+    Light.SetIndirectLightingIntensity(bClusterMega ? 0.50f : 0.0f);
+    Light.SetVolumetricScatteringIntensity(bClusterMega ? 0.28f : 0.0f);
+    Light.SetAffectTranslucentLighting(bClusterMega);
 }
 
 void FBridgeLightingLod::RecycleCluster(FActiveCluster& Cluster)
@@ -433,6 +777,17 @@ void FBridgeLightingLod::UpdateClusters(ABridgeViewer& Viewer, float DeltaSecond
     const int32 Cap = FMath::Min3(128, TotalBudget / 4, FMath::Max(0, TotalBudget - FMath::Max(NearSlots, NearDemand)));
     if (bCheckSafety) ++SafetyRevision;
     const float UnitIntensity = Level15Lumens * BridgeQuality::BlockLightScale();
+    const bool bClusterMega = BridgeQuality::MegaLights() && CVarClusterMegaLights.GetValueOnGameThread() != 0;
+    const float ClusterMegaRadius = bClusterMega ? FMath::Clamp(CVarClusterMegaSourceRadius.GetValueOnGameThread(), 0.0f, 96.0f) : 0.0f;
+    if (bClusterMega != bLastClusterMegaLights || !FMath::IsNearlyEqual(ClusterMegaRadius, LastClusterMegaSourceRadius, 0.05f))
+    {
+        bLastClusterMegaLights = bClusterMega;
+        LastClusterMegaSourceRadius = ClusterMegaRadius;
+        for (const TStrongObjectPtr<UPointLightComponent>& Pooled : ClusterPool)
+        {
+            if (Pooled) ConfigureClusterLight(*Pooled, bClusterMega);
+        }
+    }
     for (auto It = ActiveClusters.CreateIterator(); It; ++It)
     {
         FActiveCluster& Live = It.Value();
@@ -513,13 +868,7 @@ void FBridgeLightingLod::UpdateClusters(ABridgeViewer& Viewer, float DeltaSecond
                     Light->SetupAttachment(Viewer.GetRootComponent());
                     Light->SetMobility(EComponentMobility::Movable);
                     Light->SetIntensityUnits(ELightUnits::Lumens);
-                    Light->SetCastShadows(false);
-                    Light->SetCastRaytracedShadows(ECastRayTracedShadow::Disabled);
-                    Light->bAllowMegaLights = false;
-                    Light->SetIndirectLightingIntensity(0.0f);
-                    Light->SetVolumetricScatteringIntensity(0.0f);
-                    Light->SetAffectTranslucentLighting(false);
-                    Light->SetSpecularScale(0.04f);
+                    ConfigureClusterLight(*Light, bClusterMega);
                     Light->SetIntensity(0.0f);
                     Light->SetVisibility(false);
                     Light->RegisterComponent();
@@ -529,11 +878,14 @@ void FBridgeLightingLod::UpdateClusters(ABridgeViewer& Viewer, float DeltaSecond
             ++Selected;
             UPointLightComponent& Light = *ClusterPool[Live->Slot];
             const FCluster& Source = *Candidate.Source;
-            if (!Live->bSelected && Live->Source.Center != Source.Center)
+            if (!Live->bSelected && !Live->Source.Center.Equals(Source.Center, 1.e-4))
             {
                 Light.SetRelativeLocation(BridgeWire::ToUnreal(Source.Center.X, Source.Center.Y, Source.Center.Z) * BridgeWire::BlockSize);
             }
-            if (Live->Radius != Radius) Light.SetAttenuationRadius(Radius * BridgeWire::BlockSize);
+            if (!FMath::IsNearlyEqual(Live->Radius, Radius, 0.0025f))
+            {
+                Light.SetAttenuationRadius(FMath::RoundToFloat(Radius * BridgeWire::BlockSize * 4.0f) * 0.25f);
+            }
             if (Live->Source.Color != Source.Color || Live->Admission == 0.0f)
                 Light.SetLightColor(FLinearColor(Source.Color.X, Source.Color.Y, Source.Color.Z));
             Live->Radius = Radius;
@@ -584,7 +936,26 @@ void FBridgeLightingLod::UpdateCoverage(const ABridgeViewer& Viewer, float Delta
             const auto& Near = Pair.Value;
             float Intensity = Viewer.PointLightPool[Near.Slot]->Intensity;
             if (Near.AlternateSlot != INDEX_NONE) Intensity += Viewer.PointLightPool[Near.AlternateSlot]->Intensity;
-            if (Intensity > 0.0f) NearPower.FindOrAdd(SourceCell(Near.Block)) += Intensity / FullPower;
+            if (Intensity > 0.0f)
+            {
+                if (Near.MergedWidthX > 0 && Near.MergedWidthZ > 0)
+                {
+                    const FIntVector MinCell = SourceCell(Near.Block);
+                    const FIntVector MaxCell = SourceCell(Near.Block + FIntVector(Near.MergedWidthX - 1, 0, Near.MergedWidthZ - 1));
+                    const float AreaPower = float(Near.MergedWidthX * Near.MergedWidthZ) * FMath::Min(1.0f, Intensity / FullPower);
+                    const float CellCount = float((MaxCell.X - MinCell.X + 1) * (MaxCell.Z - MinCell.Z + 1));
+                    const float Share = AreaPower / FMath::Max(1.0f, CellCount);
+                    for (int32 CZ = MinCell.Z; CZ <= MaxCell.Z; ++CZ)
+                    for (int32 CX = MinCell.X; CX <= MaxCell.X; ++CX)
+                    {
+                        NearPower.FindOrAdd(FIntVector(CX, MinCell.Y, CZ)) += Share;
+                    }
+                }
+                else
+                {
+                    NearPower.FindOrAdd(SourceCell(Near.Block)) += Intensity / FullPower;
+                }
+            }
         }
     }
     for (const auto& Pair : NearPower) CoverageSources.Add(Pair.Key);
@@ -674,8 +1045,9 @@ void FBridgeLightingLod::BeginFrame(ABridgeViewer& Viewer, float DeltaSeconds)
 {
     const bool bWasEnabled = bEnabled;
     bEnabled = Collection && CVarEnabled.GetValueOnGameThread() != 0 && Viewer.Environment && Viewer.CameraFrames > 0;
-    const int32 NextMode = BridgeQuality::HardwareLighting() ? 1 : BridgeQuality::SoftwareLumen() ? 2 : 0;
-    if (Mode != NextMode || bWasEnabled != bEnabled)
+    const int32 NextMode = BridgeQuality::HardwareLighting() ? 1 : BridgeQuality::SoftwareTracing() ? 2 : 0;
+    const bool bNextClusterMega = BridgeQuality::MegaLights() && CVarClusterMegaLights.GetValueOnGameThread() != 0;
+    if (Mode != NextMode || bWasEnabled != bEnabled || bNextClusterMega != bLastClusterMegaLights)
     {
         Viewer.NextPointLightUpdate = 0.0;
         NextSelection = 0.0;
@@ -696,6 +1068,7 @@ void FBridgeLightingLod::BeginFrame(ABridgeViewer& Viewer, float DeltaSeconds)
 
 void FBridgeLightingLod::FinishFrame(ABridgeViewer& Viewer, float DeltaSeconds)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_FinishLightingFrame);
     DeltaSeconds = FMath::Min(DeltaSeconds, 0.05f);
     UpdateClusters(Viewer, DeltaSeconds);
     if (bEnabled)
@@ -718,8 +1091,8 @@ void FBridgeLightingLod::FinishFrame(ABridgeViewer& Viewer, float DeltaSeconds)
         }
         if (Volume)
         {
-            RefreshWindow(Viewer.CameraPositionMC);
-            UpdateTint();
+            RefreshWindow(Viewer.CameraPositionMC, Viewer.bOptimizeNearBridge);
+            UpdateTint(Viewer.bOptimizeNearBridge);
             CoverageSeconds += DeltaSeconds;
             if (CoverageSeconds >= 1.0f / 30.0f)
             {
@@ -768,9 +1141,14 @@ void FBridgeLightingLod::PublishParameters(ABridgeViewer& Viewer) const
     static const FName EyeHigh(TEXT("LightingLodEyeHigh")), EyeLow(TEXT("LightingLodEyeLow"));
     static const FName CacheMin(TEXT("LightingLodCacheMin")), CacheWrap(TEXT("LightingLodCacheWrap"));
     const float Energy = CVarFill.GetValueOnGameThread() != 0 ? FMath::Max(0.0f, CVarEnergy.GetValueOnGameThread()) * BridgeQuality::BlockLightScale() : 0.0f;
-    Parameters->SetVectorParameterValue(Settings, FLinearColor(bEnabled ? 1.0f : 0.0f, Distances.Y, Distances.Z, Energy));
+    const bool bRasterFloodfillHandoff = bEnabled && (Mode == 0) &&
+        BridgeRaster::IsPureRasterActive() && BridgeRaster::IsFloodfillEnabled();
+    const int32 FloodfillWindow = BridgeRaster::FloodfillSize();
+    const float HandoffCode = bRasterFloodfillHandoff ? (FloodfillWindow <= 64 ? 3.0f : 2.0f) : (bEnabled ? 1.0f : 0.0f);
+    const float HandoffCenter = bRasterFloodfillHandoff ? (FloodfillWindow <= 64 ? 26.0f : 52.0f) : 0.0f;
+    Parameters->SetVectorParameterValue(Settings, FLinearColor(HandoffCode, Distances.Y, Distances.Z, Energy));
     Parameters->SetVectorParameterValue(Peaks, FLinearColor(FMath::Max(0.0f, CVarSmallPeak.GetValueOnGameThread()),
-        FMath::Max(0.0f, CVarFullPeak.GetValueOnGameThread()), bEnabled && CVarClamping.GetValueOnGameThread() != 0 ? 1.0f : 0.0f, 0.0f));
+        FMath::Max(0.0f, CVarFullPeak.GetValueOnGameThread()), bEnabled && CVarClamping.GetValueOnGameThread() != 0 ? 1.0f : 0.0f, HandoffCenter));
     if (!bEnabled) return;
 
     const FVector& Eye = Viewer.CameraPositionMC;
@@ -794,12 +1172,19 @@ void FBridgeLightingLod::Reset(ABridgeViewer& Viewer)
     ReceiversBySource.Reset();
     CoverageSources.Reset();
     DirtyTint.Reset();
+    SourceBuckets.Reset();
+    TintBuckets.Reset();
+    DirtyTintBuckets.Reset();
+    Boundary = {};
+    WindowPhase = EWindowPhase::Idle;
     Pixels.Reset();
     for (FIntRect& Slice : DirtySlices) Slice = FIntRect(TextureEdge, TextureEdge, 0, 0);
     Volume.Reset();
     bHasWindow = false;
     bEnabled = false;
     bCheckSafety = false;
+    bLastClusterMegaLights = false;
+    LastClusterMegaSourceRadius = -1.0f;
     MiddleWeight = 0.0f;
     CoverageSeconds = 0.0f;
     NextSelection = 0.0;
@@ -807,3 +1192,100 @@ void FBridgeLightingLod::Reset(ABridgeViewer& Viewer)
     TotalBudget = 0;
     PublishParameters(Viewer);
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNearBridgeLightingWindowTest, "MinecraftUEViewer.NearBridge.IndexedLightingWindow",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNearBridgeLightingWindowTest::RunTest(const FString& Parameters)
+{
+    using FLighting = FBridgeLightingLod;
+    FLighting Lighting;
+    FLighting Packed;
+    TSet<FIntVector> ExpectedDirty;
+    const FLighting::FCellBox Clip{FIntVector(-7, -6, -5), FIntVector(9, 8, 7)};
+    for (FIntVector Source : {FIntVector(-4, -3, -2), FIntVector(-2, -1, 0), FIntVector(7, 6, 5), FIntVector(2, 2, 2)})
+    {
+        Packed.QueueIndexedTint(Source, Clip);
+        Packed.QueueIndexedTint(Source, Clip);
+        for (int32 Z = -TintReach; Z <= TintReach; ++Z)
+        for (int32 Y = -TintReach; Y <= TintReach; ++Y)
+        for (int32 X = -TintReach; X <= TintReach; ++X)
+        {
+            const FIntVector Cell = Source + FIntVector(X, Y, Z);
+            if (Clip.Contains(Cell)) ExpectedDirty.Add(Cell);
+        }
+    }
+    TestEqual(TEXT("Overlapping emitter cubes have no extra receivers"), Packed.DirtyTint.Num(), ExpectedDirty.Num());
+    for (const FIntVector& At : ExpectedDirty)
+    {
+        if (!Packed.DirtyTint.Contains(At)) AddError(TEXT("Missing clipped receiver"));
+        Packed.EraseIndexedTint(At);
+    }
+    TestTrue(TEXT("Retirement releases all bucket bits"), Packed.DirtyTintBuckets.IsEmpty() && Packed.TintBuckets.IsEmpty());
+    Packed.QueueIndexedTint(FIntVector::ZeroValue, Clip);
+    TestTrue(TEXT("Previously retired cells can be dirtied again"), Packed.DirtyTint.Contains(FIntVector::ZeroValue));
+
+    const FIntVector Origin(-64);
+    TestEqual(TEXT("Crossing one probe past the chunk boundary leaves the window stable"),
+        FLighting::SelectWindowMin(FVector(17, 0, 0), Origin, true), Origin);
+    TestEqual(TEXT("After hysteresis the window advances along only the moved axis"),
+        FLighting::SelectWindowMin(FVector(21, -1, 0), Origin, true), Origin + FIntVector(4, 0, 0));
+    TestEqual(TEXT("Movement back over the boundary does not immediately reverse the migration"),
+        FLighting::SelectWindowMin(FVector(15, 0, 0), Origin + FIntVector(4, 0, 0), true),
+        Origin + FIntVector(4, 0, 0));
+
+    FLighting::FBoundaryCursor Cursor;
+    const FLighting::FCellBox Whole{{-5, -4, -3}, {5, 4, 3}};
+    const FLighting::FCellBox Overlap{{-3, -6, -1}, {6, 2, 4}};
+    TMap<FIntVector, uint64> Occupied;
+    TSet<FIntVector> Expected;
+    for (int32 Z = Whole.Min.Z; Z < Whole.Max.Z; ++Z)
+    for (int32 Y = Whole.Min.Y; Y < Whole.Max.Y; ++Y)
+    for (int32 X = Whole.Min.X; X < Whole.Max.X; ++X)
+    {
+        const FIntVector Cell(X, Y, Z);
+        FLighting::SetBucketCell(Occupied, Cell, true);
+        if (!Overlap.Contains(Cell)) Expected.Add(Cell);
+    }
+    Cursor.Begin(Whole, Overlap, 0);
+    FIntVector Cell;
+    TestFalse(TEXT("When the time slice expires the cursor pauses"), Cursor.Next(Occupied, 0.0, Cell));
+    while (Cursor.Next(Occupied, TNumericLimits<double>::Max(), Cell))
+    {
+        TestEqual(TEXT("Each exiting cell appears exactly once"), Expected.Remove(Cell), 1);
+    }
+    TestTrue(TEXT("All exiting cells were visited"), Expected.IsEmpty());
+
+    const FIntVector Leaving(-64, 0, 0), Retained(-60, 0, 0), Incoming(64, 0, 0);
+    Lighting.Pixels.Init(EmptyTint, FMath::Cube(FLighting::TextureEdge));
+    Lighting.bHasWindow = true;
+    Lighting.WindowMin = Origin;
+    for (FIntVector At : {Leaving, Retained})
+    {
+        Lighting.Receivers.Add(At, {At, FColor::White, 1.0f});
+        Lighting.ReceiversBySource.Add(At, At);
+        FLighting::SetBucketCell(Lighting.TintBuckets, At, true);
+        Lighting.WriteCell(At, FColor::White);
+    }
+    Lighting.Sources.Add(Incoming);
+    FLighting::SetBucketCell(Lighting.SourceBuckets, Incoming, true);
+    Lighting.Sources.Add(Incoming + FIntVector(1, 0, 0));
+    FLighting::SetBucketCell(Lighting.SourceBuckets, Incoming + FIntVector(1, 0, 0), true);
+    TArray<FIntVector> QueriedSources;
+    Lighting.VisitIndexedSources({Incoming, Incoming + FIntVector(1)},
+        [&QueriedSources](const FIntVector& Source, const FLighting::FSourceBin&) { QueriedSources.Add(Source); });
+    TestTrue(TEXT("An occupied bucket returns exactly the requested emitter cells"),
+        QueriedSources.Num() == 1 && QueriedSources[0] == Incoming);
+    for (int32 Step = 0; Step < 128; ++Step)
+    {
+        Lighting.MoveIndexedWindow(FVector(21, 0, 0));
+        if (Lighting.WindowPhase == FLighting::EWindowPhase::Idle) break;
+    }
+    TestTrue(TEXT("Sliding the ring removes the outgoing receiver"), !Lighting.Receivers.Contains(Leaving));
+    TestTrue(TEXT("Overlapping receivers retain their coverage"), Lighting.Receivers.Contains(Retained));
+    TestTrue(TEXT("The entering boundary is scheduled from the source index"), Lighting.DirtyTint.Contains(Incoming));
+    TestEqual(TEXT("The aliased entering texel is clear before tint evaluation"), Lighting.Pixels[64], EmptyTint);
+    return !HasAnyErrors();
+}
+#endif

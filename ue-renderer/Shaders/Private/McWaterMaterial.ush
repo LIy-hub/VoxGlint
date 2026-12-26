@@ -1,3 +1,4 @@
+#include "/MinecraftUEViewer/Private/McBoundedTerrainAtlas.ush"
 #ifndef MC_WATER_MATERIAL
 #define MC_WATER_MATERIAL
 
@@ -32,9 +33,9 @@ float McWaterRainExposure(FMaterialPixelParameters P, Texture2D PrecipGrid, floa
     return Cell.b < 0.5 ? 1.0 : RainBiome * smoothstep(-22.0, -2.0, (World.High.z - Cell.r) + World.Low.z);
 }
 
-float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Texture2DArray Derivatives,
-    Texture2DArray Moments, float Ready, float Wind, float Exposed, Texture2D PackNormals,
-    SamplerState PackSampler, float2 AtlasUV, float PackWeight, float3 Waves, float3 Motion, float ExitFace, float2 RippleSlope)
+float4 McWaterFftSurface(FMaterialPixelParameters P, float3 RelativePosition, Texture2DArray Derivatives,
+    Texture2DArray Moments, float Ready, float Wind, float Exposed, float3 Waves, float3 Motion, float ExitFace,
+    float2 RippleSlope)
 {
     float Roughness = lerp(0.018, 0.025, Wind);
     float3 Flat = float3(0.0, 0.0, 1.0);
@@ -53,9 +54,9 @@ float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Textu
     float2 DpDx = ddx(RelativePosition.xy) * 0.01;
     float2 DpDy = ddy(RelativePosition.xy) * 0.01;
     float Footprint = max(length(DpDx), length(DpDy));
-    // The capillary band starts at k=23 rad/m (wavelength below 28 cm).
-    // When the pixel cannot resolve it, keep its slope energy in the BRDF.
-    const float CapillaryVisibility = 1.0 - smoothstep(0.10, 0.26, Footprint);
+    // Fade capillary normals before they alias. Their mip variance is fully active
+    // by 2.4 texels (1.4 cm), so the lost normal energy moves continuously into roughness.
+    const float CapillaryVisibility = 1.0 - smoothstep(0.016, 0.055, Footprint);
     float2 Slope = RippleSlope;
     float Variance = 0.0;
     [unroll]
@@ -72,10 +73,26 @@ float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Textu
         float3 UV = float3(McWaterUV(Position, Period, 0), Cascade);
         float2 Gx = DpDx / Period;
         float2 Gy = DpDy / Period;
-        float NormalVisibility = Cascade == 2 ? CapillaryVisibility : 1.0;
+        float NormalVisibility = Cascade == 2
+            ? CapillaryVisibility
+            : (Cascade == 1 ? (1.0 - smoothstep(0.35, 0.75, Footprint)) : 1.0);
         [branch] if (NormalVisibility <= 0.0)
         {
-            Variance += Moments.SampleGrad(GlobalTrilinearWrappedSampler, UV, Gx, Gy).x * Weight * Weight;
+            if (Cascade == 2 && Footprint >= 0.45)
+            {
+                Variance += 0.010 * Weight * Weight;
+                continue;
+            }
+            float4 SecondMoment = Moments.SampleGrad(GlobalTrilinearWrappedSampler, UV, Gx, Gy);
+            float MomentVar = Cascade == 2
+                ? lerp(SecondMoment.x, 0.010, smoothstep(0.25, 0.45, Footprint))
+                : SecondMoment.x;
+            Variance += MomentVar * Weight * Weight;
+            if (Cascade == 1 && Exposed > 0.0)
+            {
+                Slope += SecondMoment.gb * Exposed;
+                Variance += max(0.0, SecondMoment.a - dot(SecondMoment.gb, SecondMoment.gb)) * Exposed * Exposed;
+            }
             continue;
         }
         float4 Gradients = Derivatives.SampleGrad(GlobalTrilinearWrappedSampler, UV, Gx, Gy);
@@ -95,14 +112,6 @@ float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Textu
     }
     float3 WaveNormal = normalize(GeometricNormal - float3(Slope * Upward * Side, 0.0) + Motion);
     float3 TangentNormal = TransformWorldVectorToTangent(P.TangentToWorld, WaveNormal);
-    float2 PackDx = ddx(AtlasUV);
-    float2 PackDy = ddy(AtlasUV);
-    [branch] if (PackWeight > 0.001)
-    {
-        float3 Encoded = PackNormals.SampleGrad(PackSampler, AtlasUV, PackDx, PackDy).rgb;
-        float3 PackNormal = normalize(float3((Encoded.rg * 255.0 - 128.0) / 127.0, max(0.004, Encoded.b * 2.0 - 1.0)));
-        TangentNormal = normalize(TangentNormal + (PackNormal - Flat) * PackWeight);
-    }
     // UE's roughness is perceptual. Variance broadens the GGX alpha before conversion back.
     Roughness = sqrt(Roughness * Roughness + min(Variance * 0.68 * Upward, 0.25));
     return float4(TangentNormal, Roughness);
@@ -110,10 +119,20 @@ float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Textu
 
 float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Texture2DArray Derivatives,
     Texture2DArray Moments, float Ready, float Wind, float Exposed, Texture2D PackNormals,
-    SamplerState PackSampler, float2 AtlasUV, float PackWeight, float3 Waves, float3 Motion, float ExitFace)
+    SamplerState PackSampler, float2 AtlasUV, float3 AtlasInfo, float4 Rect, float Mode,
+    float PackWeight, float3 Waves, float3 Motion, float ExitFace, float2 RippleSlope)
 {
-    return McWaterSurface(P, RelativePosition, Derivatives, Moments, Ready, Wind, Exposed, PackNormals,
-        PackSampler, AtlasUV, PackWeight, Waves, Motion, ExitFace, 0.0);
+    float4 Surface = McWaterFftSurface(P, RelativePosition, Derivatives, Moments, Ready, Wind, Exposed,
+        Waves, Motion, ExitFace, RippleSlope);
+    float2 PackDx = ddx(AtlasUV);
+    float2 PackDy = ddy(AtlasUV);
+    [branch] if (PackWeight > 0.001 && Ready >= 0.5 && (max(max(Waves.x, Waves.y), Waves.z) + Exposed) >= 0.001)
+    {
+        float3 Encoded = McSpriteSample(PackNormals, PackSampler, AtlasUV, AtlasInfo, Rect, Mode, PackDx, PackDy).rgb;
+        float3 PackNormal = normalize(float3((Encoded.rg * 255.0 - 128.0) / 127.0, max(0.004, Encoded.b * 2.0 - 1.0)));
+        Surface.xyz = normalize(Surface.xyz + (PackNormal - float3(0.0, 0.0, 1.0)) * PackWeight);
+    }
+    return Surface;
 }
 
 float2 McWaterCrestData(FMaterialPixelParameters P, float3 RelativePosition, Texture2DArray Displacement, float Ready, float3 Waves)
@@ -123,12 +142,15 @@ float2 McWaterCrestData(FMaterialPixelParameters P, float3 RelativePosition, Tex
     FDFVector3 Position = WSToDF(GetWorldPosition_NoMaterialOffsets(P));
     float2 DpDx = ddx(RelativePosition.xy) * 0.01;
     float2 DpDy = ddy(RelativePosition.xy) * 0.01;
+    float Footprint = max(length(DpDx), length(DpDy));
     float2 CrestData = 0.0;
     [unroll]
     for (uint Cascade = 0; Cascade < MC_WATER_CASCADES; ++Cascade)
     {
         float Weight = Waves[Cascade];
         if (Weight <= 0.001) continue;
+        if (Cascade == 2 && Footprint >= 0.08) continue;
+        if (Cascade == 1 && Footprint >= 0.60) continue;
         float Period = McWaterPeriod[Cascade];
         float3 UV = float3(McWaterUV(Position, Period, 0), Cascade);
         float4 Displaced = Displacement.SampleGrad(GlobalTrilinearWrappedSampler, UV, DpDx / Period, DpDy / Period);
@@ -151,26 +173,74 @@ float McWaterVerticalDepth(FMaterialPixelParameters P, float SceneDepth)
 
 float McWaterTransmissionShadow(float3 SurfacePosition, float SurfaceDepth, float3 SunDirection)
 {
-#if VIRTUAL_SHADOW_MAP && MATERIAL_SHADINGMODEL_SINGLELAYERWATER && !SCENE_TEXTURES_DISABLED && !SHADING_PATH_MOBILE
+#if IS_BASE_PASS && MATERIAL_SHADINGMODEL_SINGLELAYERWATER && !SCENE_TEXTURES_DISABLED && !SHADING_PATH_MOBILE
+    const float3 SamplePosition = SurfacePosition + SunDirection * 2.0;
+#if VIRTUAL_SHADOW_MAP
     const int ShadowMapId = OpaqueBasePass.Shared.Forward.DirectionalLightVSM;
     if (ShadowMapId != INDEX_NONE)
     {
         FVirtualShadowMapSampleResult M = SampleVirtualShadowMapDirectional(
-            ShadowMapId, SurfacePosition + SunDirection * 2.0, 0.0, SurfaceDepth);
+            ShadowMapId, SamplePosition, 0.0, SurfaceDepth);
         return M.bValid ? M.ShadowFactor : 0.0;
     }
 #endif
+    const uint NumCascades = OpaqueBasePass.Shared.ForwardDirLightShadow.NumDirectionalLightCascades;
+    [branch] if (NumCascades > 0)
+    {
+        const float4 Count = float4(SurfaceDepth.xxxx >= OpaqueBasePass.Shared.ForwardDirLightShadow.CascadeEndDepths);
+        const uint CascadeIndex = uint(Count.x + Count.y + Count.z + Count.w);
+        if (CascadeIndex < NumCascades)
+        {
+            const float4 HomogeneousShadowPos = mul(
+                float4(SamplePosition, 1.0),
+                OpaqueBasePass.Shared.ForwardDirLightShadow.DirectionalLightTranslatedWorldToShadowMatrix[CascadeIndex]);
+            const float2 ShadowUV = HomogeneousShadowPos.xy / HomogeneousShadowPos.w;
+            const float4 ShadowMinMax = OpaqueBasePass.Shared.ForwardDirLightShadow.DirectionalLightShadowmapMinMax[CascadeIndex];
+            if (all(ShadowUV >= ShadowMinMax.xy) && all(ShadowUV <= ShadowMinMax.zw))
+            {
+                const float ShadowDepth = OpaqueBasePass.Shared.ForwardDirLightShadow.DirectionalLightShadowmapAtlas.SampleLevel(
+                    OpaqueBasePass.Shared.ForwardDirLightShadow.ShadowmapSampler, ShadowUV, 0).x;
+                return (1.0 - HomogeneousShadowPos.z < ShadowDepth - OpaqueBasePass.Shared.ForwardDirLightShadow.DirectionalLightDepthBias) ? 1.0 : 0.0;
+            }
+        }
+    }
+#endif
     return 0.0;
+}
+
+float McWaterRefraction(FMaterialPixelParameters P, float VerticalDepth, float SceneDepth, float SurfaceDepth,
+    float P1, float2 Mode, float Drop)
+{
+#if MATERIAL_SHADINGMODEL_SINGLELAYERWATER && !HIT_PROXY_SHADER && !SCENE_TEXTURES_DISABLED && !SHADING_PATH_MOBILE && REFRACTION_USE_PIXEL_NORMAL_OFFSET
+    if (P1 > 0.5 && Mode.x > 1.5)
+        return 1.0;
+
+    const bool Stream = P1 > 0.5 && (Mode.x > 0.5 || Drop > 0.5);
+    const float Depth = Stream ? SceneDepth - SurfaceDepth : VerticalDepth;
+    const float Strength = Stream ? 0.010 : 0.014;
+    const float ResolutionScale = 1280.0 / max(640.0, SingleLayerWater.DistortionParams.z);
+
+    // Soften near-camera refraction and attenuate distant, compressed wave detail.
+    const float2 Distance = SurfaceDepth / float2(220.0, 850.0);
+    const float DistanceFade = rsqrt((1.0 + Distance.x * Distance.x) * (1.0 + Distance.y * Distance.y));
+    const float Incidence = abs(dot(P.CameraVector, P.TangentToWorld[2]));
+    const float GrazingFade = smoothstep(0.10, 0.55, Incidence);
+    return 1.0 + Strength * saturate(Depth / 35.0) * ResolutionScale * DistanceFade * GrazingFade;
+#else
+    return 1.0;
+#endif
 }
 
 // XY is the accepted SLW background UV, Z is its linear view depth in cm.
 float3 McWaterBackgroundSample(FMaterialPixelParameters P, float SceneDepth, float SurfaceDepth, float Refraction)
 {
     float2 UV = P.ViewBufferUV;
-#if MATERIAL_SHADINGMODEL_SINGLELAYERWATER && !SCENE_TEXTURES_DISABLED && !SHADING_PATH_MOBILE && REFRACTION_USE_PIXEL_NORMAL_OFFSET
+#if MATERIAL_SHADINGMODEL_SINGLELAYERWATER && !HIT_PROXY_SHADER && !SCENE_TEXTURES_DISABLED && !SHADING_PATH_MOBILE && REFRACTION_USE_PIXEL_NORMAL_OFFSET
     float4 Bounds = GetSingleLayerWaterRefractionUVMinMax(SingleLayerWater.SceneWithoutSingleLayerWaterTextureSize,
         SingleLayerWater.SceneWithoutSingleLayerWaterInvTextureSize);
     UV = clamp(UV, Bounds.xy, Bounds.zw);
+    [branch] if (abs(Refraction - 1.0) < 1e-4)
+        return float3(UV, SceneDepth);
     float DeviceZ;
     float4 Weights, RefractionMask;
     SampleSceneDepthWithoutWaterBilateral(SingleLayerWater.SceneDepthWithoutSingleLayerWaterTexture,
@@ -185,9 +255,17 @@ float3 McWaterBackgroundSample(FMaterialPixelParameters P, float SceneDepth, flo
     half3 VertexNormal = TransformTangentVectorToView(P, float3(0, 0, 1));
     float2 Delta = (VertexNormal.xy - PixelNormal.xy) * (Refraction - 1.0);
     Delta *= ResolvedView.ViewSizeAndInvSize.xy * ResolvedView.BufferSizeAndInvSize.zw;
-    Delta *= Distortion.zw * float2(0.00023, -0.00023) * float2(Distortion.x, Distortion.x * Distortion.y);
-    Delta *= (4.0 / 30.0) * saturate(SceneDepth - SurfaceDepth)
-        * clamp(SceneDepth - SurfaceDepth, 0.0, 30.0);
+#if INSTANCED_STEREO
+    const float InvTanHalfFov = ResolvedView.ViewToClip[0][0];
+    const float Aspect = Distortion.z / Distortion.w;
+#else
+    const float InvTanHalfFov = Distortion.x;
+    const float Aspect = Distortion.y;
+#endif
+    Delta *= Distortion.zw * float2(0.00023, -0.00023) * InvTanHalfFov * float2(1.0, Aspect);
+    // Match DistortionCommon's zero material depth bias and SLW's 30 cm thickness fade.
+    Delta *= 4.0 * saturate(SceneDepth - P.ScreenPosition.w)
+        * saturate((SceneDepth - SurfaceDepth) / 30.0);
     float2 DistortedUV = clamp(UV + Delta, Bounds.xy, Bounds.zw);
     float RefractedDeviceZ, RefractedDepth;
     SampleSceneDepthWithoutWaterBilateral(SingleLayerWater.SceneDepthWithoutSingleLayerWaterTexture,
@@ -211,7 +289,8 @@ float3 McWaterCausticColor(FMaterialPixelParameters P, Texture2DArray Caustics, 
 {
     float3 Surface = GetTranslatedWorldPosition(P);
     float PixelWidth = max(length(ddx(Surface.xy)), length(ddy(Surface.xy))) * 0.01;
-    [branch] if (Ready < 0.5 || WaveEnergy <= 0.001 || SunPower <= 0.0 || SceneDepth <= SurfaceDepth || P.TangentToWorld[2].z < 0.35)
+    const float CausticDistFade = 1.0 - smoothstep(3200.0, 4400.0, SurfaceDepth);
+    [branch] if (CausticDistFade <= 0.0 || Ready < 0.5 || WaveEnergy <= 0.001 || SunPower <= 0.0 || SceneDepth <= SurfaceDepth || P.TangentToWorld[2].z < 0.35)
         return 1.0;
     float3 Sample = McWaterBackgroundSample(P, SceneDepth, SurfaceDepth, Refraction);
     float3 Bed = McWaterPositionAtDepth(Sample.xy, ConvertToDeviceZ(max(SurfaceDepth, Sample.z)));
@@ -234,7 +313,7 @@ float3 McWaterCausticColor(FMaterialPixelParameters P, Texture2DArray Caustics, 
         Caustics.SampleLevel(GlobalTrilinearWrappedSampler, float3(UV - Dispersion, 0), Mip).r,
         Caustics.SampleLevel(GlobalTrilinearWrappedSampler, float3(UV, 0), Mip).r,
         Caustics.SampleLevel(GlobalTrilinearWrappedSampler, float3(UV + Dispersion, 0), Mip).r);
-    return 1.0 + Focus * (0.52 * SunPower * Envelope * Shadow * WaveEnergy);
+    return 1.0 + Focus * (0.52 * SunPower * Envelope * Shadow * WaveEnergy * CausticDistFade);
 }
 
 float McWaterFoam(FMaterialPixelParameters P, Texture2D Lace, Texture2D Micro, float DepthCm, float2 FoamAndHeight)
@@ -298,6 +377,18 @@ void McWaterCoefficients(float3 Tint, float P2, out float3 Absorption, out float
 void McWaterCoefficients(float3 Tint, out float3 Absorption, out float3 Scattering)
 {
     McWaterCoefficients(Tint, 0.0, Absorption, Scattering);
+}
+
+void McWaterVolumeCoefficients(float3 Tint, float P2, float Storm, float4 Site, float Coverage,
+    float Ice, float2 Scale, out float3 Absorption, out float3 Scattering)
+{
+    McWaterCoefficients(Tint, P2, Absorption, Scattering);
+    const float Shallows = (1.0 - smoothstep(0.8, 4.0, Site.z)) * saturate(Site.w) * Coverage;
+    McWaterRainCoefficientsCm(Storm, Shallows, Absorption, Scattering);
+    const float OpticalIce = Ice * Coverage;
+    Absorption = lerp(Absorption, float3(0.0074, 0.0016, 0.00135), OpticalIce);
+    Scattering = lerp(Scattering, float3(0.000012, 0.000094, 0.000105), OpticalIce);
+    McWaterApplyOpticalScale(Scale, Absorption, Scattering);
 }
 
 #endif // MC_WATER_MATERIAL

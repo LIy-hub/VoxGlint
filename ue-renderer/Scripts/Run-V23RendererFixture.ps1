@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet(26, 27, 28)][int]$Protocol = 28,
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
+    [string]$EngineRoot = 'D:\Program Files\Epic Games\UE_5.8',
     [ValidateRange(1024, 65534)][int]$Port = 39682,
     [ValidateSet('Presets', 'Baseline', 'History100', 'Fixed70History100')][string]$Mode = 'Presets'
 )

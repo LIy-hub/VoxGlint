@@ -1,7 +1,7 @@
 package dev.minecraftue.bridge;
 
 import com.sun.jna.Platform;
-import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -13,6 +13,6 @@ interface SharedMemory extends AutoCloseable {
         return Win32SharedMemory.create("{" + id.toString().toUpperCase(Locale.ROOT) + "}", bytes);
     }
 
-    MemorySegment segment();
+    ByteBuffer buffer();
     @Override void close();
 }

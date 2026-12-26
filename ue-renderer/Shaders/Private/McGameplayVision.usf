@@ -1,28 +1,164 @@
 #include "/Engine/Private/Common.ush"
 
 Texture2D<float4> SceneColor;
+SamplerState SceneColorSampler;
 Texture2D<float> SceneDepth;
+Texture2D<float4> BlockAtlas;
+SamplerState BlockAtlasSampler;
 int2 SceneColorMin;
 int2 SceneColorSize;
-float4 Effects;
-float FogRangeBlocks;
-uint PowderSnow;
+float4 Effects;             // NightVision, Blindness, Darkness, BossFog
+float4 DistortionParams;    // PortalIntensity, NauseaIntensity, ScreenEffectScale, SpinningPhaseRad
+float4 ScreenOverlayParams; // VignetteDarkness, WorldBorderWarning, MenuBlurRadius, HurtFlash
+float4 FireParams;          // FireOpacity, EffectClock, Unused, Unused
+float4 FireUV;              // u0, v0, u1, v1
+float4 SuffocateUV;         // u0, v0, u1, v1
+float4 FluidAndFogParams;   // FogRangeBlocks, CustomFluidR, CustomFluidG, CustomFluidB
+uint FlagsMask;             // bit0=PowderSnow, bit1=HasBlockAtlas, bit2=HasFireUV, bit3=HasSuffocateUV, bit4=CustomFluidFog
+uint PostFilterId;          // 0=None, 1=Creeper, 2=Spider, 3=Invert
+
+static const float2 BlurOffsets[12] = {
+    float2( 1.000,  0.000), float2( 0.500,  0.866), float2(-0.500,  0.866),
+    float2(-1.000,  0.000), float2(-0.500, -0.866), float2( 0.500, -0.866),
+    float2( 0.500,  0.000), float2( 0.250,  0.433), float2(-0.250,  0.433),
+    float2(-0.500,  0.000), float2(-0.250, -0.433), float2( 0.250, -0.433)
+};
+
+float3 LinearToDisplayApprox(float3 LinearColor)
+{
+    return pow(saturate(LinearColor), 1.0 / 2.2);
+}
+
+float2 ViewUVToTextureUV(float2 ViewUV01, float2 ViewMin, float2 ViewSize, float2 InvTexSize)
+{
+    float2 PixelCoord = ViewMin + clamp(ViewUV01, 0.0, 1.0) * max(ViewSize - 1.0, 0.0) + 0.5;
+    return PixelCoord * InvTexSize;
+}
+
+float2 MirrorFoldUV(float2 UV)
+{
+    return abs(frac((UV + 1.0) * 0.5) * 2.0 - 1.0);
+}
+
+float4 SampleSceneBilinear(float2 ViewUV01, float2 ViewMin, float2 ViewSize, float2 InvTexSize)
+{
+    return SceneColor.SampleLevel(SceneColorSampler, ViewUVToTextureUV(ViewUV01, ViewMin, ViewSize, InvTexSize), 0);
+}
+
+float4 SampleFireSheet(float2 UV01, float OffsetX, float Tilt, float Clock, bool bHasAtlasFire)
+{
+    // Anchor fire sheet near bottom of screen, matching Minecraft ScreenEffectRenderer.submitFire placement.
+    float2 Local = UV01 - float2(0.5 + OffsetX, 1.05);
+    float cs = cos(Tilt);
+    float sn = sin(Tilt);
+    float2 Rotated = float2(Local.x * cs - Local.y * sn, Local.x * sn + Local.y * cs);
+    float2 SheetUV = float2(Rotated.x / 0.62 + 0.5, 1.0 + Rotated.y / 0.68);
+    if (SheetUV.x < 0.0 || SheetUV.x > 1.0 || SheetUV.y < 0.0 || SheetUV.y > 1.0)
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    if (bHasAtlasFire)
+    {
+        float2 AtlasUV = lerp(FireUV.xy, FireUV.zw, SheetUV);
+        float4 Tex = BlockAtlas.SampleLevel(BlockAtlasSampler, AtlasUV, 0);
+        return float4(LinearToDisplayApprox(Tex.rgb), Tex.a);
+    }
+    // Procedural fallback when the block atlas is not yet resident (SheetUV.y=1 is bottom base, 0 is flame tip).
+    float FromBottom = 1.0 - SheetUV.y;
+    float Wave = sin(SheetUV.x * 18.0 + Clock * 11.0 + OffsetX * 10.0) * 0.10
+        + sin(SheetUV.x * 31.0 - Clock * 17.0) * 0.05;
+    float EdgeX = smoothstep(0.0, 0.14, SheetUV.x) * (1.0 - smoothstep(0.86, 1.0, SheetUV.x));
+    float Alpha = saturate((1.0 - smoothstep(0.32, 0.96, FromBottom + Wave)) * EdgeX);
+    float3 FlameCol = lerp(float3(1.0, 0.88, 0.30), float3(0.95, 0.26, 0.04), saturate(FromBottom));
+    return float4(FlameCol, Alpha);
+}
 
 float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
     float4 SvPosition : SV_POSITION) : SV_Target0
 {
     uint ColorWidth, ColorHeight;
     SceneColor.GetDimensions(ColorWidth, ColorHeight);
+    float2 InvTexSize = 1.0 / max(float2(ColorWidth, ColorHeight), 1.0);
+    float2 ViewMin = float2(SceneColorMin);
+    float2 ViewSize = max(float2(SceneColorSize), 1.0);
     float2 ColorSv = UVAndScreenPos.xy * float2(ColorWidth, ColorHeight);
-    int2 ColorPixel = clamp(int2(ColorSv), SceneColorMin, SceneColorMin + SceneColorSize - 1);
-    float4 Scene = SceneColor.Load(int3(ColorPixel, 0));
-    // At the tonemap hook, the scene color may already have been upscaled. Depth remains in the render view rect.
-    float2 Normalized = saturate((ColorSv - SceneColorMin) / SceneColorSize);
+    float2 UV01 = saturate((ColorSv - ViewMin) / ViewSize);
+    float Aspect = ViewSize.x / max(ViewSize.y, 1.0);
+
+    // 1. Portal / Nausea screen-space warp (post-TSR so temporal history and water optics stay intact).
+    float2 SampleUV = UV01;
+    float WarpStrength = max(DistortionParams.x, DistortionParams.y) * DistortionParams.z * DistortionParams.z;
+    bool bWarped = WarpStrength > 1e-4;
+    if (bWarped)
+    {
+        float S = 5.0 / (WarpStrength * WarpStrength + 5.0) - WarpStrength * 0.04;
+        S = clamp(S * S, 0.38, 1.0);
+        float Angle = DistortionParams.w;
+        float ca = cos(Angle);
+        float sa = sin(Angle);
+
+        float2 Centered = (UV01 * 2.0 - 1.0);
+        Centered.x *= Aspect;
+
+        // Slight inward zoom hides mirror boundaries while preserving MC's pulsing tilted stretch.
+        float Radius = length(Centered);
+        float Pulse = 1.0 + 0.045 * WarpStrength * sin(Angle * 2.0 + Radius * 3.0);
+        float2 R = float2(Centered.x * ca + Centered.y * sa, -Centered.x * sa + Centered.y * ca);
+        R.x *= S * Pulse;
+        R.y *= (1.0 / max(Pulse, 0.75));
+        float2 Unrot = float2(R.x * ca - R.y * sa, R.x * sa + R.y * ca);
+        Unrot.x /= max(Aspect, 0.1);
+        Unrot *= lerp(1.0, 0.90, saturate(WarpStrength));
+        SampleUV = MirrorFoldUV(Unrot * 0.5 + 0.5);
+    }
+
+    // 2. Spectator Spider compound-eye tiling / Creeper low-res pixel grid.
+    if (PostFilterId == 2u)
+    {
+        float2 Grid = float2(3.0, 2.0);
+        float2 TileUV = frac(SampleUV * Grid);
+        SampleUV = lerp(SampleUV, TileUV, 0.85);
+    }
+    else if (PostFilterId == 1u)
+    {
+        float2 Grid = float2(280.0, max(120.0, 280.0 / max(Aspect, 0.5)));
+        SampleUV = (floor(SampleUV * Grid) + 0.5) / Grid;
+    }
+
+    // 3. Scene color sampling (with optional lightweight disk blur for MC menuBackgroundBlurriness).
+    float4 Scene;
+    float BlurRadius = ScreenOverlayParams.z;
+    if (BlurRadius > 0.01)
+    {
+        float2 StepUV = (BlurRadius * 1.45) / ViewSize;
+        Scene = SampleSceneBilinear(SampleUV, ViewMin, ViewSize, InvTexSize) * 2.0;
+        float WeightSum = 2.0;
+        [unroll]
+        for (int i = 0; i < 12; ++i)
+        {
+            float w = i < 6 ? 0.85 : 1.15;
+            Scene += SampleSceneBilinear(SampleUV + BlurOffsets[i] * StepUV, ViewMin, ViewSize, InvTexSize) * w;
+            WeightSum += w;
+        }
+        Scene /= WeightSum;
+    }
+    else if (bWarped || PostFilterId == 1u || PostFilterId == 2u)
+    {
+        Scene = SampleSceneBilinear(SampleUV, ViewMin, ViewSize, InvTexSize);
+    }
+    else
+    {
+        int2 ColorPixel = clamp(int2(ColorSv), SceneColorMin, SceneColorMin + SceneColorSize - 1);
+        Scene = SceneColor.Load(int3(ColorPixel, 0));
+    }
+
+    // 4. Depth-based gameplay vision (at SampleUV so fog tracks warped geometry).
     int2 DepthMin = int2(View.ViewRectMinAndSize.xy);
     int2 DepthSize = int2(View.ViewRectMinAndSize.zw);
-    int2 DepthPixel = DepthMin + clamp(int2(Normalized * DepthSize), 0, DepthSize - 1);
+    int2 DepthPixel = DepthMin + clamp(int2(SampleUV * DepthSize), 0, max(DepthSize - 1, 0));
     float Depth = SceneDepth.Load(int3(DepthPixel, 0));
     bool IsSky = Depth <= 0.0;
+    float FogRangeBlocks = max(FluidAndFogParams.x, 1.0);
     float Distance = FogRangeBlocks;
     if (!IsSky)
     {
@@ -31,10 +167,15 @@ float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput
     }
 
     float3 Color = Scene.rgb;
-    if (PowderSnow != 0)
+    if ((FlagsMask & 1u) != 0u)
     {
         float SnowOpacity = 1.0 - exp(-2.2 * Distance);
         Color = lerp(Color, float3(0.79, 0.87, 0.93), SnowOpacity);
+    }
+    if ((FlagsMask & 16u) != 0u)
+    {
+        float FluidOpacity = 1.0 - exp(-0.35 * Distance);
+        Color = lerp(Color, FluidAndFogParams.yzw, saturate(FluidOpacity * 0.85));
     }
     if (Effects.w > 0.0)
     {
@@ -50,5 +191,77 @@ float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput
         Color *= 1.0 - max(Blind, Dark);
     }
 
-    return float4(Color, Scene.a);
+    // 5. Spectator color filters (Creeper phosphor green, Spider slight tint, Enderman invert).
+    if (PostFilterId == 1u)
+    {
+        float Luma = dot(Color, float3(0.299, 0.587, 0.114));
+        Luma = floor(saturate(Luma) * 5.0 + 0.5) / 5.0;
+        Color = float3(0.24, 0.95, 0.28) * (0.12 + 0.88 * Luma);
+    }
+    else if (PostFilterId == 2u)
+    {
+        Color *= float3(1.04, 0.94, 0.96);
+    }
+    else if (PostFilterId == 3u)
+    {
+        Color = saturate(1.0 - Color);
+    }
+
+    // 6. Accessibility Nausea green edge glow when screenEffectScale < 1.0 (fixes opaque green HUD bug).
+    if (DistortionParams.y > 1e-4 && DistortionParams.z < 0.999)
+    {
+        float GreenStrength = DistortionParams.y * (1.0 - DistortionParams.z);
+        float Edge = smoothstep(0.15, 1.05, length((UV01 - 0.5) * 1.65));
+        Color += float3(0.09, 0.26, 0.09) * GreenStrength * (0.20 + 0.80 * Edge);
+    }
+
+    // 7. Suffocation block overlay (MC ScreenEffectRenderer.submitBlockSprite: 0x19/0xFF ~= 0.098 darken).
+    if ((FlagsMask & 8u) != 0u)
+    {
+        if ((FlagsMask & 2u) != 0u)
+        {
+            float2 TileUV = frac(UV01 * float2(max(Aspect, 1.0), 1.0));
+            float2 AtlasUV = lerp(SuffocateUV.xy, SuffocateUV.zw, TileUV);
+            float3 BlockTex = LinearToDisplayApprox(BlockAtlas.SampleLevel(BlockAtlasSampler, AtlasUV, 0).rgb);
+            Color = BlockTex * 0.10;
+        }
+        else
+        {
+            Color *= 0.08;
+        }
+    }
+
+    // 8. First-person fire overlay (rendered post-tonemap before HUD so FG HUD coverage is not polluted).
+    if (FireParams.x > 1e-4)
+    {
+        bool bHasAtlasFire = (FlagsMask & 6u) == 6u;
+        float Clock = FireParams.y;
+        float Sway = sin(Clock * 6.5) * 0.025;
+        float4 LeftFlame = SampleFireSheet(UV01, -0.22 + Sway, 0.10, Clock, bHasAtlasFire);
+        float4 RightFlame = SampleFireSheet(UV01, 0.22 - Sway, -0.10, Clock + 1.3, bHasAtlasFire);
+        float LeftA = saturate(LeftFlame.a * FireParams.x);
+        float RightA = saturate(RightFlame.a * FireParams.x);
+        Color = lerp(Color, LeftFlame.rgb, LeftA);
+        Color = lerp(Color, RightFlame.rgb, RightA);
+    }
+
+    // 9. Vignette, World Border red warning, and subtle combat hurt edge pulse.
+    float Radial = length((UV01 - 0.5) * 2.0);
+    float VigMask = smoothstep(0.42, 1.45, Radial);
+    if (ScreenOverlayParams.y > 1e-4)
+    {
+        float Border = saturate(ScreenOverlayParams.y);
+        Color *= lerp(float3(1.0, 1.0, 1.0), float3(1.0, 1.0 - 0.82 * Border, 1.0 - 0.82 * Border), VigMask);
+        Color += float3(0.22, 0.02, 0.02) * Border * VigMask * VigMask;
+    }
+    else if (ScreenOverlayParams.x > 1e-4)
+    {
+        Color *= 1.0 - saturate(ScreenOverlayParams.x) * 0.52 * VigMask;
+    }
+    if (ScreenOverlayParams.w > 1e-4)
+    {
+        Color += float3(0.22, 0.015, 0.015) * saturate(ScreenOverlayParams.w) * VigMask * VigMask;
+    }
+
+    return float4(saturate(Color), Scene.a);
 }

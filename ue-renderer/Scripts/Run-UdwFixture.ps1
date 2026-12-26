@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Project,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
+    [string]$EngineRoot = 'D:\Program Files\Epic Games\UE_5.8',
     [ValidateRange(1024, 65531)][int]$Port = 40692,
     [ValidateSet('active', 'missing', 'disabled', 'declined')][string[]]$Mode = @('active', 'missing', 'disabled', 'declined')
 )

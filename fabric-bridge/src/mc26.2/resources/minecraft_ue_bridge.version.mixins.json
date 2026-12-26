@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "package": "dev.minecraftue.bridge.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "BridgeStartupMixin", "DebugScreenOverlayMixin", "WindowMixin", "InputConstantsMixin", "CameraMixin", "FrameVersionMixin",
+    "GameRendererAccessor", "ScreenEffectRendererAccessor", "GpuDeviceAccessor", "VulkanHudDeviceMixin",
+    "ItemInHandRendererMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

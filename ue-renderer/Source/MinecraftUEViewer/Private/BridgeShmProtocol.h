@@ -51,6 +51,51 @@ namespace BridgeShm
     constexpr uint64 CapTerrainEditBatch = 1ull << 13;
     constexpr uint64 CapWorldSave = 1ull << 14;
     constexpr uint64 CapClipmapSettings = 1ull << 15;
+    constexpr uint64 CapNetherAtmosphere = 1ull << 16;
+    constexpr uint64 CapVisualEffectsShm = 1ull << 17;
+    constexpr uint64 CapCameraBobRigid = 1ull << 18;
+    constexpr uint64 CapScreenEffectsV1 = 1ull << 19;
+    constexpr uint64 CapLodContract = 1ull << 20;
+    constexpr uint64 CapDirtyChunks = 1ull << 21;
+    constexpr uint64 CapExtendedAtlas = 1ull << 22;
+    constexpr uint64 CapRuntimePresentation = 1ull << 23;
+    constexpr uint64 CapClipmapMaterialLookup = 1ull << 24;
+    constexpr uint64 CapApiLights = 1ull << 25;
+    constexpr uint64 CapPerfCaptureControl = 1ull << 26;
+    constexpr uint64 CapExtendedDynamicLimits = 1ull << 27;
+    constexpr uint64 CapExternalLodShm = 1ull << 28;
+    constexpr uint64 CapExternalLodFluidCorners = 1ull << 29;
+    constexpr uint64 CapExternalLodVoxyModels = 1ull << 30;
+    constexpr uint64 CapFrameTiming = 1ull << 31;
+    constexpr uint64 CapWaterBodies = 1ull << 32;
+    constexpr uint64 CapAtlasSpriteBounds = 1ull << 33;
+    constexpr uint64 CapVoxelLighting = 1ull << 34;
+    constexpr uint64 CapLava = 1ull << 35;
+    constexpr uint64 CapLavaFlow = 1ull << 36;
+
+    constexpr uint32 VfxFlagForceAuthoritative = 1u << 0;
+    constexpr uint32 VfxFlagHandsVisible = 1u << 1;
+    constexpr uint32 VfxFlagScoping = 1u << 2;
+    constexpr uint32 VfxFlagShowLocalPlayerFp = 1u << 3;
+    constexpr uint32 VfxFlagOnFire = 1u << 4;
+    constexpr uint32 VfxFlagSuffocating = 1u << 5;
+    constexpr uint32 VfxFlagRender3dCrosshair = 1u << 6;
+    constexpr uint32 VfxFlagBobValid = 1u << 7;
+    constexpr uint32 VfxFlagCamDeltaValid = 1u << 8;
+    constexpr uint32 VfxFlagHudVignetteSuppressed = 1u << 9;
+    constexpr uint32 VfxFlagIsPaused = 1u << 10;
+    constexpr uint32 VfxFlagCustomFluidFog = 1u << 11;
+    constexpr uint32 VfxFlagItemActivationActive = 1u << 12;
+
+    constexpr uint32 PostFilterNone = 0;
+    constexpr uint32 PostFilterCreeper = 1;
+    constexpr uint32 PostFilterSpider = 2;
+    constexpr uint32 PostFilterInvert = 3;
+    constexpr uint32 PostFilterCustomUnsupported = 255;
+
+    constexpr uint32 VisualEffectsStructVersion = 1;
+    constexpr uint32 VisualEffectsPayloadBytes = 256;
+    constexpr uint64 VisualEffectsMinMappingBytes = 512;
 
     struct alignas(64) FShmHeader
     {
@@ -292,6 +337,193 @@ namespace BridgeShm
         OutForwardUE = FVector(CosY * CosP, SinY * CosP, -SinP);
         OutUpUE = FVector(CosY * SinP, SinY * SinP, CosP);
     }
+
+    inline FVector McCameraPosToUnreal(double X, double Y, double Z)
+    {
+        // Minecraft OpenGL camera basis (+X right, +Y up, -Z forward) -> UE camera basis (+X forward, +Y right, +Z up).
+        return FVector(-Z, X, Y) * BridgeWire::BlockSize;
+    }
+
+    inline FQuat McCameraQuatToUnreal(float Qx, float Qy, float Qz, float Qw)
+    {
+        // Basis change C(x, y, z) = (-z, x, y) has det(C) = -1; quaternion vector part transforms as an axial vector (-C * q.xyz).
+        return FQuat(double(Qz), double(-Qx), double(-Qy), double(Qw)).GetNormalized();
+    }
+
+    struct alignas(64) FVisualEffectsHeader
+    {
+        uint32 Magic;
+        uint32 Version;
+        uint64 Nonce;
+        uint64 MappingBytes;
+        uint32 StructVersion;
+        uint32 PayloadBytes;
+        uint64 Reserved[4];
+    };
+
+    struct FVisualEffectsState
+    {
+        uint32 WorldSerial;
+        uint32 Flags;
+        uint32 FrameTag;
+        uint32 CameraEntityEpoch;
+        double CamPosDeltaX;
+        double CamPosDeltaY;
+        double CamPosDeltaZ;
+        double EffectiveMouseFactor;
+        float CamRotDeltaQx;
+        float CamRotDeltaQy;
+        float CamRotDeltaQz;
+        float CamRotDeltaQw;
+        float BobTransX;
+        float BobTransY;
+        float BobTransZ;
+        float BobRotQx;
+        float BobRotQy;
+        float BobRotQz;
+        float BobRotQw;
+        float HandVerticalFov;
+        float VignetteDarkness;
+        float WorldBorderWarning;
+        float PortalIntensity;
+        float NauseaIntensity;
+        float ScreenEffectScale;
+        float SpinningPhaseRad;
+        float MenuBlurRadius;
+        float HurtFlash;
+        float FireOpacity;
+        float FireU0;
+        float FireV0;
+        float FireU1;
+        float FireV1;
+        float SuffocateU0;
+        float SuffocateV0;
+        float SuffocateU1;
+        float SuffocateV1;
+        float DarknessFrame;
+        float NightVisionFrame;
+        float BlindnessFrame;
+        float BossFogFrame;
+        uint32 PostFilterId;
+        uint32 ViewportGeneration;
+        float BobScaleX;
+        uint64 Reserved[8];
+    };
+
+    struct alignas(64) FVisualEffectsSharedMemory
+    {
+        FVisualEffectsHeader Header;
+        FSequenceBlock<sizeof(FVisualEffectsState)> State;
+    };
+
+    static_assert(sizeof(FVisualEffectsHeader) == 64);
+    static_assert(offsetof(FVisualEffectsHeader, MappingBytes) == 16);
+    static_assert(offsetof(FVisualEffectsHeader, StructVersion) == 24);
+    static_assert(offsetof(FVisualEffectsHeader, PayloadBytes) == 28);
+    static_assert(offsetof(FSequenceBlock<sizeof(FVisualEffectsState)>, Words) == 64);
+    static_assert(sizeof(FVisualEffectsState) == 256);
+    static_assert(offsetof(FVisualEffectsState, CamPosDeltaX) == 16);
+    static_assert(offsetof(FVisualEffectsState, EffectiveMouseFactor) == 40);
+    static_assert(offsetof(FVisualEffectsState, CamRotDeltaQx) == 48);
+    static_assert(offsetof(FVisualEffectsState, BobTransX) == 64);
+    static_assert(offsetof(FVisualEffectsState, BobRotQx) == 76);
+    static_assert(offsetof(FVisualEffectsState, HandVerticalFov) == 92);
+    static_assert(offsetof(FVisualEffectsState, VignetteDarkness) == 96);
+    static_assert(offsetof(FVisualEffectsState, PortalIntensity) == 104);
+    static_assert(offsetof(FVisualEffectsState, FireOpacity) == 128);
+    static_assert(offsetof(FVisualEffectsState, SuffocateU0) == 148);
+    static_assert(offsetof(FVisualEffectsState, DarknessFrame) == 164);
+    static_assert(offsetof(FVisualEffectsState, PostFilterId) == 180);
+    static_assert(offsetof(FVisualEffectsState, BobScaleX) == 188);
+    static_assert(offsetof(FVisualEffectsState, Reserved) == 192);
+    static_assert(offsetof(FVisualEffectsSharedMemory, State) == 64);
+    static_assert(sizeof(FVisualEffectsSharedMemory) == 384);
+
+    class FVisualEffectsShmClient
+    {
+    public:
+        ~FVisualEffectsShmClient() { Unmap(); }
+
+        bool Map(const FGuid& Id, uint64 Nonce, uint64 RequestedBytes)
+        {
+            Unmap();
+            if (!Id.IsValid() || RequestedBytes < VisualEffectsMinMappingBytes || RequestedBytes > 1024 * 1024)
+            {
+                return false;
+            }
+            Region = FPlatformMemory::MapNamedSharedMemoryRegion(
+                MappingName(Id), false, FPlatformMemory::ESharedMemoryAccess::Read, RequestedBytes);
+            if (!Region)
+            {
+                return false;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            auto* Candidate = static_cast<FVisualEffectsSharedMemory*>(Region->GetAddress());
+            if (!Candidate || Candidate->Header.Magic != BridgeWire::Magic ||
+                Candidate->Header.Version != BridgeWire::Version || Candidate->Header.Nonce != Nonce ||
+                Candidate->Header.MappingBytes < VisualEffectsMinMappingBytes ||
+                Candidate->Header.MappingBytes > RequestedBytes ||
+                Candidate->Header.StructVersion < VisualEffectsStructVersion ||
+                Candidate->Header.PayloadBytes < VisualEffectsPayloadBytes)
+            {
+                Unmap();
+                return false;
+            }
+            Memory = Candidate;
+            return true;
+        }
+
+        void Unmap()
+        {
+            Memory = nullptr;
+            if (Region)
+            {
+                FPlatformMemory::UnmapNamedSharedMemoryRegion(Region);
+                Region = nullptr;
+            }
+        }
+
+        bool IsMapped() const { return Memory != nullptr; }
+
+        bool PollState(FVisualEffectsState& OutState, uint64& LastSeq) const
+        {
+            if (!Memory)
+            {
+                return false;
+            }
+            auto& Block = Memory->State;
+            FSharedWordRef Seq(Block.Seq);
+            for (int32 Retry = 0; Retry < 4; ++Retry)
+            {
+                const uint64 Before = Seq.load(std::memory_order_acquire);
+                if (Before == 0 || (Before & 1) != 0)
+                {
+                    continue;
+                }
+                if (Before == LastSeq)
+                {
+                    return false;
+                }
+                uint64 Words[sizeof(FVisualEffectsState) / sizeof(uint64)];
+                for (int32 Index = 0; Index < UE_ARRAY_COUNT(Words); ++Index)
+                {
+                    Words[Index] = FSharedWordRef(Block.Words[Index]).load(std::memory_order_relaxed);
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (Before == Seq.load(std::memory_order_relaxed))
+                {
+                    FMemory::Memcpy(&OutState, Words, sizeof(FVisualEffectsState));
+                    LastSeq = Before;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+    private:
+        FPlatformMemory::FSharedMemoryRegion* Region = nullptr;
+        FVisualEffectsSharedMemory* Memory = nullptr;
+    };
 
     class FControlShmClient
     {

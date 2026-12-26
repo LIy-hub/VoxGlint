@@ -1,0 +1,63 @@
+#pragma once
+
+uint McScramble(uint V)
+{
+    V ^= V >> 16;
+    V *= 0x7feb352du;
+    V ^= V >> 15;
+    V *= 0x846ca68bu;
+    return V ^ (V >> 16);
+}
+
+float2 McSequence(uint Seed, uint Index)
+{
+    return frac(float2(Seed & 65535u, Seed >> 16) * (1.0 / 65536.0) +
+        float(Index & 4095u) * float2(0.754877666, 0.569840291));
+}
+
+// Each aligned 8x8 screen tile visits every stratum of the square once, in a
+// permuted order. Jitter within the stratum and rotate the set each frame.
+float2 McDiffuseXi(uint2 Pixel, uint Seed, uint Index)
+{
+    uint2 Stratum = uint2(Pixel.x + 3u * Pixel.y, Pixel.y + 2u * Pixel.x) & 7u;
+    float2 Jitter = float2(Seed & 65535u, Seed >> 16) * (1.0 / 65536.0);
+    return frac((float2(Stratum) + Jitter) * .125 + float(Index & 4095u) * float2(.754877666, .569840291));
+}
+
+// Four adjacent rows and columns cover the full lobe before reconstruction.
+// A per-tile phase avoids repeating a highlight at a fixed offset every 4 px.
+float2 McGlossyXi(uint2 Pixel, uint Seed, uint Index)
+{
+    uint2 Tile = Pixel >> 2;
+    uint TileSeed = McScramble(Tile.x + Tile.y * 65537u + 0x87c386a9u);
+    uint2 Stratum = uint2(Pixel.x + 2u * Pixel.y, Pixel.y + 2u * Pixel.x) & 3u;
+    float2 Jitter = float2(Seed & 65535u, Seed >> 16) * (1.0 / 65536.0);
+    return frac((float2(Stratum) + Jitter) * .25 + McSequence(TileSeed, Index));
+}
+
+float3 McCircle(float Y, float Phi)
+{
+    float S, C;
+    sincos(Phi * 6.283185307, S, C);
+    return float3(C * sqrt(saturate(1 - Y * Y)), Y, S * sqrt(saturate(1 - Y * Y)));
+}
+
+float3 McHemisphere(float3 N, float2 Xi)
+{
+    float3 T = normalize(cross(abs(N.y) < .99 ? float3(0,1,0) : float3(1,0,0), N));
+    float3 V = McCircle(sqrt(Xi.x), Xi.y);
+    return T * V.x + N * V.y + cross(N, T) * V.z;
+}
+
+// Cosine density on the hemisphere is independent of the azimuth.
+// In the three-ray path, neighboring lanes traverse the same angular stratum
+// together. Each stratum carries one third of the integral.
+float2 McDiffuseSample(uint2 Pixel, uint Seed, uint Frame, uint Rays, uint I)
+{
+    float2 Xi = McDiffuseXi(Pixel, Seed, Frame * Rays + I);
+    if (Rays == 3u)
+    {
+        Xi.y = (Xi.y + float(I)) / 3.0;
+    }
+    return Xi;
+}

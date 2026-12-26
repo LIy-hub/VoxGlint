@@ -1,0 +1,27 @@
+accessWidener v2 named
+
+accessible class net/minecraft/client/multiplayer/ClientChunkCache$Storage
+accessible field net/minecraft/client/multiplayer/ClientChunkCache storage Lnet/minecraft/client/multiplayer/ClientChunkCache$Storage;
+accessible field net/minecraft/client/multiplayer/ClientChunkCache$Storage chunks Ljava/util/concurrent/atomic/AtomicReferenceArray;
+accessible field net/minecraft/client/multiplayer/ClientPacketListener serverChunkRadius I
+accessible class net/minecraft/client/OptionInstance$ValueSet
+accessible method net/minecraft/world/level/chunk/storage/RegionFileStorage write (Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/nbt/CompoundTag;)V
+accessible method net/minecraft/client/renderer/texture/SpriteContents getFrameCount ()I
+
+accessible class net/minecraft/client/renderer/RenderType$CompositeRenderType
+accessible field net/minecraft/client/renderer/RenderType$CompositeRenderType state Lnet/minecraft/client/renderer/RenderType$CompositeState;
+accessible field net/minecraft/client/renderer/RenderType$CompositeState textureState Lnet/minecraft/client/renderer/RenderStateShard$EmptyTextureStateShard;
+accessible field net/minecraft/client/renderer/RenderType$CompositeState transparencyState Lnet/minecraft/client/renderer/RenderStateShard$TransparencyStateShard;
+accessible class net/minecraft/client/renderer/RenderStateShard$EmptyTextureStateShard
+accessible class net/minecraft/client/renderer/RenderStateShard$TransparencyStateShard
+accessible field net/minecraft/client/renderer/RenderStateShard name Ljava/lang/String;
+accessible method net/minecraft/client/renderer/RenderStateShard$EmptyTextureStateShard cutoutTexture ()Ljava/util/Optional;
+accessible field net/minecraft/client/particle/ParticleEngine particles Ljava/util/Map;
+accessible field com/mojang/blaze3d/platform/NativeImage pixels J
+
+# 1.20.1 exposes Builder.of, but hides its functional argument from Java callers.
+accessible class net/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier
+
+accessible field net/minecraft/client/server/IntegratedServer paused Z
+accessible method net/minecraft/client/gui/components/OptionsList$Entry <init> (Ljava/util/Map;)V
+accessible field com/mojang/blaze3d/vertex/BufferBuilder buffer Ljava/nio/ByteBuffer;

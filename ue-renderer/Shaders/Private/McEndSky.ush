@@ -68,18 +68,18 @@ float3 McEndBackgroundLensed(Texture2D Galaxy, SamplerState GalaxySampler, float
     sky += wideHalo * float3(0.016, 0.032, 0.088) * (0.35 + 1.15 * clouds) * transmission;
 
     float illum = max(0.0, NebulaIllum);
-    [branch] if (illum > 0.001)
+    [branch] if (illum > 0.001 && wideHalo > 0.015)
     {
         // Shockwave-lit deep-space nebulae: royal End violet and electric sapphire filaments
-        // reusing existing galaxy samples while preserving silhouetted dark dust rifts.
+        // concentrated in the real galactic band so empty obsidian deep space stays pure black (zero flat fog & lower TSR work).
         float colorShift = smoothstep(-0.018, 0.018, veil.b - veil.r);
         float3 nebulaViolet = lerp(float3(0.62, 0.09, 1.48), float3(0.10, 0.62, 1.65), colorShift);
         float3 nebulaCyan = lerp(float3(0.12, 0.78, 1.74), float3(0.76, 0.16, 1.52), 1.0 - colorShift);
-        float broadCloud = saturate(clouds * 2.4 + knots * 4.2);
-        float3 litLane = lane * (nebulaViolet * (22.0 * clouds * transmission) +
-                                 nebulaCyan * (10.5 * knots / (1.0 + 5.0 * knots)));
-        float3 litVeil = (0.28 + 0.72 * wideHalo) * nebulaViolet * (0.18 + 1.35 * broadCloud) * transmission;
-        sky += (litLane + litVeil * 0.38) * illum * (Capture ? 0.50 : 1.0);
+        float broadCloud = saturate(clouds * 2.5 + knots * 4.4);
+        float3 litLane = lane * (nebulaViolet * (23.0 * clouds * transmission) +
+                                 nebulaCyan * (11.0 * knots / (1.0 + 5.0 * knots)));
+        float3 litVeil = wideHalo * nebulaViolet * (0.08 + 1.45 * broadCloud) * transmission;
+        sky += (litLane + litVeil * 0.44) * illum * (Capture ? 0.50 : 1.0);
     }
 
     float starWeight = saturate(StarLensingWeight);
@@ -95,9 +95,14 @@ float3 McEndBackgroundLensed(Texture2D Galaxy, SamplerState GalaxySampler, float
                 0.042, 0.0, 0.0, 0.0, 0.0, true, false, 0.0, 0.0, 0.0, dim, hero);
         }
         // Preserve crisp pinprick white and ice-blue stars across deep space while keeping Einstein rings clean.
+        // Scintillate hero stars only right as the shockwave crest passes (illum > 0.55) so steady background stars
+        // stay temporally stable for TSR outside the narrow blast ring.
+        float crestGlint = smoothstep(0.55, 1.25, illum);
+        float starGlint = 1.0 + 0.36 * crestGlint;
         float3 dimCol = lerp(float3(0.92, 0.94, 1.00) * dot(dim, McNightLuma), dim, 0.58);
         float3 heroCol = lerp(float3(1.00, 0.96, 0.92) * dot(hero, McNightLuma), hero, 0.65);
-        sky += (dimCol * 8.5 + heroCol * (22.0 * starWeight)) * lerp(0.35, 1.0, starWeight);
+        heroCol = lerp(heroCol, heroCol * float3(0.76, 1.08, 1.38), crestGlint * 0.65);
+        sky += (dimCol * 8.5 + heroCol * (22.0 * starWeight * starGlint)) * lerp(0.35, 1.0, starWeight);
     }
 
     return sky;

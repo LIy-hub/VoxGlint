@@ -1,10 +1,10 @@
 package dev.minecraftue.bridge;
 
 import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.block.BlockStateModelSet;
-import net.minecraft.client.resources.model.ModelBakery;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
@@ -16,8 +16,10 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.slf4j.Logger;
 
 final class SceneEffectsStream {
+    private static final Logger LOGGER = LogUtils.getLogger();
     private static final int MAX_CRACKS = 32;
     private static final double MAX_CRACK_DISTANCE_SQUARED = 32 * 32;
     private final Map<BlockPos, SentCrack> sentCracks = new HashMap<>();
@@ -44,12 +46,13 @@ final class SceneEffectsStream {
 
     private void flushCracks(LocalTransport.Connection connection, int scene, ClientLevel level,
                              BlockStateModelSet models, Vec3 eye) {
-        if (sentCracks.isEmpty() && level.destructionProgress().isEmpty()) {
+        var destruction = McTerrain.destruction(level);
+        if (sentCracks.isEmpty() && destruction.isEmpty()) {
             return;
         }
         Map<BlockPos, Crack> current = new LinkedHashMap<>();
         // Use the same nearest-stage selection and range as LevelExtractor.
-        level.destructionProgress().values().stream().filter(progress -> !progress.isEmpty())
+        destruction.values().stream().filter(progress -> !progress.isEmpty())
                 .map(progress -> progress.last())
                 .filter(progress -> progress.getPos().distToCenterSqr(eye.x, eye.y, eye.z)
                         <= MAX_CRACK_DISTANCE_SQUARED)
@@ -84,7 +87,7 @@ final class SceneEffectsStream {
             if (!connection.canQueueTerrain()) {
                 return;
             }
-            ByteBuffer frame = CrackMesh.build(scene, pos, crack.sourceId(), crack.stage(), crack.state(), models);
+            ByteBuffer frame = CrackMesh.build(scene, pos, crack.sourceId(), crack.stage(), crack.state(), models, level);
             boolean visible = frame != null;
             if (!visible && previous != null && previous.visible()) {
                 frame = CrackMesh.clear(scene, pos, previous.crack().sourceId());
@@ -100,20 +103,26 @@ final class SceneEffectsStream {
         int edge = BridgeWire.CRACK_TILE_EDGE;
         ByteBuffer frame = BridgeWire.frame(BridgeWire.CRACK_ATLAS,
                 Integer.BYTES + BridgeWire.CRACK_STAGES * edge * edge * Integer.BYTES).putInt(scene);
-        for (var location : ModelBakery.BREAKING_LOCATIONS) {
+        for (var location : McScene.CRACK_TEXTURES) {
             try (var resource = minecraft.getResourceManager().open(location);
                  var image = NativeImage.read(resource)) {
+                if (image.getWidth() <= 0 || image.getHeight() <= 0) {
+                    throw new IOException("Invalid crack texture dimensions " + image.getWidth() + "x" + image.getHeight());
+                }
                 for (int y = 0; y < edge; y++) {
-                    int sourceY = (2 * y + 1) * image.getHeight() / (2 * edge);
+                    int sourceY = BridgeMath.clamp((2 * y + 1) * image.getHeight() / (2 * edge), 0, image.getHeight() - 1);
                     for (int x = 0; x < edge; x++) {
-                        int sourceX = (2 * x + 1) * image.getWidth() / (2 * edge);
-                        int argb = image.getPixel(sourceX, sourceY);
+                        int sourceX = BridgeMath.clamp((2 * x + 1) * image.getWidth() / (2 * edge), 0, image.getWidth() - 1);
+                        int argb = McAtlas.pixel(image, sourceX, sourceY);
                         frame.put((byte) argb).put((byte) (argb >>> 8))
                                 .put((byte) (argb >>> 16)).put((byte) (argb >>> 24));
                     }
                 }
-            } catch (IOException e) {
-                throw new IllegalStateException("Could not read Minecraft crack texture " + location, e);
+            } catch (IOException | RuntimeException e) {
+                LOGGER.warn("Could not read Minecraft crack texture {}; using transparent stage fallback", location, e);
+                for (int i = 0; i < edge * edge; i++) {
+                    frame.putInt(0);
+                }
             }
         }
         return frame.flip();

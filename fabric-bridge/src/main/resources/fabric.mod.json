@@ -7,11 +7,11 @@
   "description": "Renders Minecraft Java Edition in real time with Unreal Engine while preserving Minecraft gameplay and UI.",
   "environment": "client",
   "accessWidener": "minecraft_ue_bridge.accesswidener",
-  "mixins": ["minecraft_ue_bridge.mixins.json"],
+  "mixins": ["minecraft_ue_bridge.mixins.json", "minecraft_ue_bridge.version.mixins.json", "minecraft_ue_bridge.iris.mixins.json", "minecraft_ue_bridge.lod.mixins.json"],
   "depends": {
-    "fabricloader": ">=0.19.5",
-    "minecraft": "26.2",
-    "java": ">=25"
+    "fabricloader": ">=${loaderMinimum}",
+    "minecraft": "${minecraftVersion}",
+    "java": ">=${javaVersion}"
   },
   "suggests": {
     "sodium": "*"

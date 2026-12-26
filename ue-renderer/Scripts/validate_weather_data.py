@@ -160,9 +160,13 @@ def parse_probe(text):
             report.setdefault("texels", {})[values[0]] = tuple(map(float, values[1:]))
         elif label == "wet-history":
             report[label] = fields(WET_HISTORY_KEYS, values, {0, 2, 3, 4, 5})
+        elif label == "terrain-weather-bindings":
+            report[label] = fields(("materials", "applied", "ready", "fab", "snow", "droplets"), values, set(range(6)))
         elif label == "gpu-wet-history":
             report[label] = tuple(map(int, values))
-        elif label in {"moisture", "wet-texel"}:
+        elif label == "vsm-capture":
+            report[label] = (*map(int, values[:3]), values[3])
+        elif label in {"moisture", "wet-texel", "snow-moisture", "snow-texel"}:
             report.setdefault(label, {})[values[0]] = tuple(map(float, values[1:]))
         elif label == "puddle-impact":
             report.setdefault("puddle-impacts", []).append(tuple(map(float, values)))
@@ -182,11 +186,12 @@ class WeatherProbe:
         self.serial = time.monotonic_ns()
         self.results = {}
 
-    def query(self, points, read_gpu):
+    def query(self, points, read_gpu, *, mode=None):
         self.serial += 1
         query = self.directory / "weather-query.tsv"
         pending = query.with_suffix(".tmp")
-        lines = [f"{self.serial}\tgpu" if self.read_gpu and read_gpu else str(self.serial)]
+        request_mode = mode or ("gpu" if self.read_gpu and read_gpu else "")
+        lines = [f"{self.serial}\t{request_mode}" if request_mode else str(self.serial)]
         for label, point in points.items():
             coordinates = "\t".join(f"{value:.17g}" for value in ue_position(point))
             lines.append(f"{label}\t{coordinates}")

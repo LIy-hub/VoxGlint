@@ -34,8 +34,10 @@ float McWaterNearWeight(float2 OffsetM)
 
 float McWaterPixelNearWeight(FMaterialPixelParameters P)
 {
-    return McWaterNearWeight((GetTranslatedWorldPosition_NoMaterialOffsets(P) -
-        ResolvedView.TranslatedWorldCameraOrigin).xy * 0.01);
+    const float2 Position = GetTranslatedWorldPosition_NoMaterialOffsets(P).xy;
+    const float FootprintM = max(length(ddx(Position)), length(ddy(Position))) * 0.01;
+    const float LocalDetail = 1.0 - smoothstep(0.035, 0.18, FootprintM);
+    return LocalDetail * McWaterNearWeight((Position - ResolvedView.TranslatedWorldCameraOrigin.xy) * 0.01);
 }
 
 float3 McWaterRelativeMC(FMaterialPixelParameters P, float3 Origin)
@@ -102,17 +104,16 @@ float3 McWaterP1Waves(float4 Site, float Coverage, float P1, float2 Mode, float 
     if (P1 < 0.5) return 1.0;
     if (Mode.x > 0.5) return 0.0;
     const bool Falling = Mode.y > 1.5;
-    // Only the local damping depends on the column grid. The periodic FFT bands
-    // also describe open water outside the grid, at their original amplitude.
-    const float3 OpenWater = Falling ? float3(0.0, 0.12, 0.16) : 1.0.xxx;
+    // Match the fully exposed wave weights outside the column grid.
+    const float3 OpenWater = Falling ? float3(0.0, 0.12, 0.16) : float3(1.0, 1.0, 0.78);
     [branch] if (Coverage <= 0.0) return OpenWater;
     const float Open = saturate(Site.w);
     const float Width = smoothstep(0.4, 6.0, Site.x);
     const float Fetch = smoothstep(1.0, 19.0, Site.y);
     const float Depth = smoothstep(1.0, 4.0, Site.z);
     const float Long = saturate(Width * Fetch * Open * Depth);
-    const float Middle = lerp(0.12, 1.0, saturate((0.46 * Width + 0.54 * Fetch) * Open)) * lerp(0.68, 1.0, Depth);
-    const float Fine = lerp(0.43, 1.0, max(Open * saturate(Fetch * 1.6), Width * 0.55));
+    const float Middle = lerp(0.18, 1.0, saturate((0.46 * Width + 0.54 * Fetch) * Open)) * lerp(0.68, 1.0, Depth);
+    const float Fine = lerp(0.10, 0.78, Open * (0.25 * Width + 0.75 * Fetch));
     const float3 Local = Falling ? float3(0.0, 0.12, Fine * 0.8) : float3(Long, Middle, Fine);
     return lerp(OpenWater, Local * lerp(1.0, 0.35, Ice), Coverage);
 }

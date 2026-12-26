@@ -1,0 +1,349 @@
+#include "/Engine/Private/Common.ush"
+
+Texture2D<float4> SceneColor;
+SamplerState SceneColorSampler;
+Texture2D<float> SceneDepth;
+int2 SceneColorMin;
+int2 SceneColorSize;
+float3 CameraWorldMC;
+float Clock;
+float MiddleGrey;
+float PsychedelicStrength;
+float VibranceAmount;
+float HeatHazeStrength;
+float RoofSkyWeight;
+float InLavaWeight;
+float FireResistance;
+float FogRangeBlocks;
+float3 ShadowSplitColor;
+float3 HighlightSplitColor;
+float3 HeatGlowColor;
+float3 FarGlowColor;
+
+static const float3 Rec709Luma = float3(0.2126, 0.7152, 0.0722);
+
+float NetherHash21(float2 P)
+{
+    float3 P3 = frac(float3(P.xyx) * 0.1031);
+    P3 += dot(P3, P3.yzx + 33.33);
+    return frac((P3.x + P3.y) * P3.z);
+}
+
+float NetherValueNoise(float2 P)
+{
+    float2 I = floor(P);
+    float2 F = frac(P);
+    float2 U = F * F * (3.0 - 2.0 * F);
+    float A = NetherHash21(I);
+    float B = NetherHash21(I + float2(1.0, 0.0));
+    float C = NetherHash21(I + float2(0.0, 1.0));
+    float D = NetherHash21(I + float2(1.0, 1.0));
+    return lerp(lerp(A, B, U.x), lerp(C, D, U.x), U.y);
+}
+
+float NetherFbm3(float2 P)
+{
+    const float2x2 Rot = float2x2(0.80, -0.60, 0.60, 0.80);
+    float Value = 0.0;
+    float Amp = 0.54;
+    Value += Amp * NetherValueNoise(P);
+    P = mul(Rot, P) * 2.03 + float2(17.1, 31.7);
+    Amp *= 0.5;
+    Value += Amp * NetherValueNoise(P);
+    P = mul(Rot, P) * 2.05 + float2(11.3, 47.9);
+    Amp *= 0.5;
+    Value += Amp * NetherValueNoise(P);
+    return Value;
+}
+
+float NetherFbm4(float2 P)
+{
+    const float2x2 Rot = float2x2(0.80, -0.60, 0.60, 0.80);
+    float Value = 0.0;
+    float Amp = 0.52;
+    [unroll]
+    for (int Octave = 0; Octave < 4; ++Octave)
+    {
+        Value += Amp * NetherValueNoise(P);
+        P = mul(Rot, P) * 2.04 + float2(19.7, 37.3);
+        Amp *= 0.5;
+    }
+    return Value;
+}
+
+float NetherSeamlessDirectionFbm(float3 Dir, float Scale, float2 Drift)
+{
+    // Blend orthogonal directional projections by squared axis weights to avoid any 360-degree atan2 seam.
+    float3 W = Dir * Dir;
+    W /= max(W.x + W.y + W.z, 1.0e-4);
+    float Nx = NetherFbm3(Dir.yz * Scale + Drift + float2(3.1, 7.4));
+    float Ny = NetherFbm3(Dir.xz * Scale + Drift + float2(11.7, 2.9));
+    float Nz = NetherFbm3(Dir.xy * Scale + Drift + float2(5.3, 13.1));
+    return Nx * W.x + Ny * W.y + Nz * W.z;
+}
+
+float3 EvaluateRoofStormSky(float3 WorldDirUE, float TimeSec)
+{
+    float Up = WorldDirUE.z;
+    float UpPos = max(Up, 0.0);
+
+    // Horizon lava glow band transitioning into a deep psychedelic violet zenith.
+    float HorizonBand = exp(-abs(Up) * 7.2);
+    float LowerHaze = smoothstep(0.08, -0.28, Up);
+    float3 ZenithDeep = lerp(float3(0.045, 0.010, 0.115), max(FarGlowColor, float3(0.03, 0.01, 0.05)) * 0.24, 0.45);
+    float3 MidViolet = lerp(float3(0.32, 0.038, 0.28), max(FarGlowColor, float3(0.05, 0.02, 0.06)) * 0.68, 0.42);
+    float3 HorizonFire = lerp(float3(1.55, 0.26, 0.09), max(HeatGlowColor, float3(0.2, 0.05, 0.02)) * 1.15, 0.40);
+    float3 Sky = lerp(MidViolet, ZenithDeep, smoothstep(0.02, 0.68, UpPos));
+    Sky += HorizonFire * (HorizonBand * 0.88);
+    Sky = lerp(Sky, float3(0.14, 0.018, 0.055) + HorizonFire * 0.22, LowerHaze);
+
+    // Multi-layer swirling domain-warped storm cloud canopy above the horizon.
+    float CloudMask = smoothstep(-0.04, 0.16, Up);
+    if (CloudMask > 0.001)
+    {
+        float2 BaseUv = WorldDirUE.xy / (UpPos + 0.30);
+        float Angle = TimeSec * 0.014;
+        float SinA = sin(Angle);
+        float CosA = cos(Angle);
+        float2 RotUv = float2(CosA * BaseUv.x - SinA * BaseUv.y, SinA * BaseUv.x + CosA * BaseUv.y);
+
+        // Domain warping creates turbulent swirling storm tendrils.
+        float2 WarpA = float2(
+            NetherFbm3(RotUv * 0.48 + float2(TimeSec * 0.024, -TimeSec * 0.017)),
+            NetherFbm3(RotUv * 0.48 + float2(-TimeSec * 0.019 + 4.7, TimeSec * 0.022 + 9.1)));
+        float2 WarpB = float2(
+            NetherFbm3(RotUv * 0.92 + WarpA * 1.85 + float2(-TimeSec * 0.032, TimeSec * 0.026)),
+            NetherFbm3(RotUv * 0.92 + WarpA * 1.85 + float2(TimeSec * 0.028 + 6.3, TimeSec * 0.021 + 2.4)));
+
+        float PrimaryCloud = NetherFbm4(RotUv * 0.72 + WarpB * 1.55 + float2(TimeSec * 0.018, -TimeSec * 0.012));
+        float SecondaryCloud = NetherFbm3(RotUv * 1.55 - WarpA * 1.15 + float2(-TimeSec * 0.036, TimeSec * 0.029));
+
+        float CloudDensity = smoothstep(0.32, 0.80, PrimaryCloud * 0.72 + SecondaryCloud * 0.28);
+        float CloudRim = smoothstep(0.40, 0.66, PrimaryCloud) * (1.0 - smoothstep(0.66, 0.88, PrimaryCloud));
+        float VortexFilament = pow(saturate(SecondaryCloud * 1.15 - 0.25), 2.2) * CloudDensity;
+
+        float3 CloudCore = lerp(float3(0.08, 0.014, 0.16), ShadowSplitColor * 0.36, 0.50);
+        float3 CloudBelly = lerp(float3(0.62, 0.055, 0.42), FarGlowColor * 0.85, 0.38);
+        float3 CloudEdge = lerp(float3(1.45, 0.32, 0.14), HighlightSplitColor * 1.10, 0.42);
+
+        float3 StormColor = lerp(CloudCore, CloudBelly, smoothstep(0.15, 0.78, SecondaryCloud));
+        StormColor += CloudEdge * (CloudRim * 0.85 + VortexFilament * 0.45);
+        Sky = lerp(Sky, StormColor, CloudDensity * CloudMask * 0.92);
+
+        // Occasional distant magenta-violet heat-lightning pulses inside deep storm cells.
+        float2 CellId = floor(RotUv * 0.55);
+        float CellRand = NetherHash21(CellId);
+        float PulsePeriod = 5.5 + CellRand * 7.5;
+        float PulsePhase = frac(TimeSec / PulsePeriod + CellRand * 13.7);
+        float PulseEnv = exp(-pow((PulsePhase - 0.08) * 26.0, 2.0))
+            + 0.55 * exp(-pow((PulsePhase - 0.145) * 34.0, 2.0));
+        float2 CellLocal = frac(RotUv * 0.55) - 0.5;
+        float FlashSpot = exp(-dot(CellLocal, CellLocal) * 14.0);
+        float FlashMask = step(0.62, CellRand) * smoothstep(0.28, 0.75, CloudDensity) * CloudMask;
+        Sky += float3(1.15, 0.24, 1.45) * (PulseEnv * FlashSpot * FlashMask * 0.85);
+
+        // Subtle otherworldly stardust peeking through thin cloud gaps near zenith.
+        float GapMask = (1.0 - CloudDensity) * smoothstep(0.14, 0.58, UpPos);
+        if (GapMask > 0.02)
+        {
+            float2 StarUv = WorldDirUE.xy / (UpPos + 0.42) * 58.0;
+            float2 StarCell = floor(StarUv);
+            float2 StarFrac = frac(StarUv) - 0.5;
+            float StarSeed = NetherHash21(StarCell);
+            if (StarSeed > 0.968)
+            {
+                float2 StarOffset = float2(NetherHash21(StarCell + 19.3), NetherHash21(StarCell + 73.1)) - 0.5;
+                float StarDist = length(StarFrac - StarOffset * 0.55);
+                float Twinkle = 0.65 + 0.35 * sin(TimeSec * (2.5 + StarSeed * 4.0) + StarSeed * 91.0);
+                float StarCore = smoothstep(0.20, 0.02, StarDist) * Twinkle;
+                float3 StarHue = lerp(float3(0.95, 0.55, 1.25), float3(0.45, 1.05, 1.20), frac(StarSeed * 41.7));
+                Sky += StarHue * (StarCore * GapMask * 0.95);
+            }
+        }
+    }
+
+    return max(Sky, 0.0);
+}
+
+float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    uint ColorWidth, ColorHeight;
+    SceneColor.GetDimensions(ColorWidth, ColorHeight);
+    float2 ColorDims = float2(ColorWidth, ColorHeight);
+    float2 ColorSv = UVAndScreenPos.xy * ColorDims;
+    int2 ColorMax = SceneColorMin + SceneColorSize - 1;
+    int2 ColorPixel = clamp(int2(ColorSv), SceneColorMin, ColorMax);
+
+    float2 Normalized = saturate((ColorSv - float2(SceneColorMin)) / max(float2(SceneColorSize), float2(1.0, 1.0)));
+    int2 DepthMin = int2(View.ViewRectMinAndSize.xy);
+    int2 DepthSize = int2(View.ViewRectMinAndSize.zw);
+    int2 DepthPixel = DepthMin + clamp(int2(Normalized * float2(DepthSize)), int2(0, 0), DepthSize - int2(1, 1));
+    float Depth = SceneDepth.Load(int3(DepthPixel, 0));
+    bool IsSky = Depth <= 0.0;
+
+    float3 WorldOffset;
+    float DistanceBlocks = FogRangeBlocks;
+    float PixelWorldYMC = CameraWorldMC.y;
+    if (!IsSky)
+    {
+        WorldOffset = SvPositionToTranslatedWorld(float4(float2(DepthPixel) + 0.5, Depth, 1.0)) - View.TranslatedWorldCameraOrigin;
+        DistanceBlocks = min(length(WorldOffset) * 0.01, FogRangeBlocks);
+        PixelWorldYMC = CameraWorldMC.y + WorldOffset.z * 0.01;
+    }
+    else
+    {
+        WorldOffset = SvPositionToTranslatedWorld(float4(float2(DepthPixel) + 0.5, 0.0005, 1.0)) - View.TranslatedWorldCameraOrigin;
+    }
+    float3 WorldDirUE = normalize(WorldOffset);
+
+    // 1. Subtle low-altitude lava heat haze (depth-protected so foreground hand/blocks never bleed).
+    float4 Scene = SceneColor.Load(int3(ColorPixel, 0));
+    if (HeatHazeStrength > 0.001 && InLavaWeight < 0.5 && RoofSkyWeight < 0.95)
+    {
+        float DistMask = IsSky ? 0.45 : smoothstep(6.5, 26.0, DistanceBlocks);
+        float CamLowMask = 1.0 - smoothstep(40.0, 62.0, CameraWorldMC.y);
+        float PixelLavaBand = IsSky
+            ? (1.0 - smoothstep(0.05, 0.35, abs(WorldDirUE.z))) * CamLowMask
+            : smoothstep(23.0, 31.0, PixelWorldYMC) * (1.0 - smoothstep(37.0, 54.0, PixelWorldYMC));
+        float HazeMask = saturate(max(PixelLavaBand, CamLowMask * 0.42)) * DistMask * (1.0 - RoofSkyWeight) * (1.0 - InLavaWeight);
+
+        if (HazeMask > 0.01)
+        {
+            float2 HazeCoord = Normalized * float2(14.0, 9.0) + float2(0.0, Clock * 1.45);
+            float WaveA = NetherValueNoise(HazeCoord) * 2.0 - 1.0;
+            float WaveB = sin(Normalized.y * 54.0 + Clock * 5.2 + WaveA * 2.6);
+            float2 PixelOffset = float2(WaveB * 0.72 + WaveA * 0.45, WaveA * 0.38) * (min(HeatHazeStrength, 2.0) * 1.25 * HazeMask);
+
+            float2 ShiftedSv = clamp(ColorSv + PixelOffset, float2(SceneColorMin) + 0.5, float2(ColorMax) + 0.5);
+            float2 ShiftedNorm = saturate((ShiftedSv - float2(SceneColorMin)) / max(float2(SceneColorSize), float2(1.0, 1.0)));
+            int2 ShiftedDepthPixel = DepthMin + clamp(int2(ShiftedNorm * float2(DepthSize)), int2(0, 0), DepthSize - int2(1, 1));
+            float ShiftedDepth = SceneDepth.Load(int3(ShiftedDepthPixel, 0));
+
+            // Reversed-Z: larger depth is closer to camera. Reject shifts that sample foreground geometry.
+            if (IsSky ? (ShiftedDepth <= 0.0) : (ShiftedDepth <= Depth + 0.00025))
+            {
+                Scene = SceneColor.SampleLevel(SceneColorSampler, ShiftedSv / ColorDims, 0.0);
+            }
+        }
+    }
+
+    float PreExp = max(View.PreExposure, 1.0e-4);
+    float RefGrey = max(MiddleGrey, 0.05);
+    float3 Exposed = max(Scene.rgb / (PreExp * RefGrey), 0.0);
+
+    // 2. Bedrock roof psychedelic storm sky (Y >= 126.5 -> 130.0).
+    if (RoofSkyWeight > 0.001 && IsSky && InLavaWeight < 0.99)
+    {
+        float3 RoofSky = EvaluateRoofStormSky(WorldDirUE, Clock);
+        Exposed = lerp(Exposed, RoofSky, RoofSkyWeight * (1.0 - InLavaWeight));
+    }
+
+    // 3. Depth + world-height coupled psychedelic thermal glow & distant spore-cloud haze.
+    if (InLavaWeight < 0.99)
+    {
+        float AirWeight = 1.0 - InLavaWeight;
+        float PsyScale = saturate(PsychedelicStrength);
+
+        if (!IsSky && DistanceBlocks > 8.0)
+        {
+            // Rising warm/psychedelic shimmer band above the Y=31 lava sea (Y=25..48).
+            float LavaHeightBand = smoothstep(24.0, 31.5, PixelWorldYMC) * (1.0 - smoothstep(37.0, 49.0, PixelWorldYMC));
+            float LavaDist = smoothstep(10.0, 58.0, DistanceBlocks);
+            float2 ThermalUv = float2(WorldDirUE.x + WorldDirUE.y, PixelWorldYMC * 0.14 - Clock * 0.28) * 1.4;
+            float ThermalFlow = 0.65 + 0.35 * NetherFbm3(ThermalUv);
+            float ThermalAmount = LavaHeightBand * LavaDist * (1.0 - RoofSkyWeight) * AirWeight * lerp(0.10, 0.24, PsyScale);
+            Exposed += HeatGlowColor * (ThermalAmount * ThermalFlow * 0.34);
+
+            // Far cavern psychedelic spore-cloud depth layer (40..135 blocks).
+            float FarDist = smoothstep(38.0, max(96.0, FogRangeBlocks * 0.85), DistanceBlocks);
+            if (FarDist > 0.001 && RoofSkyWeight < 0.99)
+            {
+                float SporeCloud = 0.55 + 0.45 * NetherSeamlessDirectionFbm(WorldDirUE, 2.8, float2(Clock * 0.018, -Clock * 0.012));
+                float FarMix = FarDist * (1.0 - RoofSkyWeight) * AirWeight * lerp(0.12, 0.28, PsyScale);
+                Exposed = lerp(Exposed, FarGlowColor * (0.42 * SporeCloud) + Exposed * 0.72, FarMix);
+            }
+        }
+        else if (IsSky && RoofSkyWeight < 0.99)
+        {
+            // Subterranean far horizon beyond loaded chunks blends gently into distant psychedelic haze.
+            float SkyVeil = 0.62 + 0.38 * NetherSeamlessDirectionFbm(WorldDirUE, 2.4, float2(Clock * 0.015, -Clock * 0.010));
+            float3 CavernBackdrop = lerp(FarGlowColor * 0.46, HeatGlowColor * 0.36, exp(-abs(WorldDirUE.z) * 5.0)) * SkyVeil;
+            Exposed = lerp(Exposed, max(Exposed, CavernBackdrop), (1.0 - RoofSkyWeight) * AirWeight * lerp(0.20, 0.52, PsyScale));
+        }
+    }
+
+    // 4. Psychedelic Vibrance & Split-Toning (luminance-preserving, highlight-safe).
+    if (PsychedelicStrength > 0.001)
+    {
+        float Strength = clamp(PsychedelicStrength, 0.0, 2.0);
+        float Luma = dot(Exposed, Rec709Luma);
+        float MaxC = max(Exposed.r, max(Exposed.g, Exposed.b));
+        float MinC = min(Exposed.r, min(Exposed.g, Exposed.b));
+        float Saturation = (MaxC - MinC) / max(MaxC, 1.0e-4);
+
+        // Vibrance selectively lifts muted tones while protecting already saturated emissives.
+        float HighlightProtect = 1.0 / (1.0 + 0.38 * Luma);
+        float VibBoost = VibranceAmount * Strength * (1.0 - Saturation) * HighlightProtect;
+        Exposed = max(lerp(Luma.xxx, Exposed, 1.0 + VibBoost), 0.0);
+
+        // Split-Toning: cool/psychedelic violet-indigo-magenta shadows, vibrant warm/electric highlights.
+        float Perceptual = Luma / (1.0 + Luma);
+        float ShadowW = pow(saturate(1.0 - Perceptual), 1.85) * saturate(0.20 * Strength);
+        float HighlightW = pow(saturate(Perceptual), 1.45) * saturate(0.16 * Strength);
+
+        float ShadowNorm = max(dot(ShadowSplitColor, Rec709Luma), 0.15);
+        float3 ShadowTint = ShadowSplitColor / ShadowNorm;
+        float HighNorm = max(dot(HighlightSplitColor, Rec709Luma), 0.15);
+        float3 HighTint = HighlightSplitColor / HighNorm;
+
+        float3 Graded = Exposed;
+        // Soft multiplicative + gentle additive shadow lift so deep blacks acquire subtle psychedelic hue without crushing.
+        Graded = lerp(Graded, Graded * lerp(float3(1.0, 1.0, 1.0), ShadowTint, 0.65), ShadowW);
+        Graded += ShadowSplitColor * (ShadowW * 0.018 * (1.0 - InLavaWeight));
+        Graded = lerp(Graded, Graded * lerp(float3(1.0, 1.0, 1.0), HighTint, 0.55), HighlightW);
+
+        // Re-anchor overall luminance gently so exposure metering never drifts.
+        float GradedLuma = dot(Graded, Rec709Luma);
+        float TargetLuma = lerp(GradedLuma, Luma, 0.65);
+        Exposed = Graded * (TargetLuma / max(GradedLuma, 1.0e-4));
+    }
+
+    // 5. Fire-Resistance-aware InLava molten optical medium.
+    if (InLavaWeight > 0.001)
+    {
+        float FireRes = saturate(FireResistance);
+        float2 ScreenCentered = Normalized * 2.0 - 1.0;
+        float VignetteDist = length(ScreenCentered * float2(1.0, 0.85));
+
+        // Animated molten convection currents and incandescent veins.
+        float2 FlowA = Normalized * float2(3.6, 2.4) + float2(Clock * 0.16, -Clock * 0.24);
+        float2 Warp = float2(NetherFbm3(FlowA), NetherFbm3(FlowA + float2(5.2, 1.7)));
+        float MoltenPattern = NetherFbm3(Normalized * float2(5.2, 3.8) + Warp * 1.65 + float2(-Clock * 0.14, -Clock * 0.30));
+        float HotVeins = smoothstep(0.46, 0.84, MoltenPattern);
+        float DarkCrust = 1.0 - smoothstep(0.18, 0.52, MoltenPattern);
+
+        float DepthFactor = IsSky ? 1.0 : (1.0 - exp(-DistanceBlocks * lerp(0.55, 0.065, FireRes)));
+        float3 DeepMolten = lerp(float3(0.45, 0.05, 0.008), float3(0.85, 0.22, 0.04), FireRes);
+        float3 BrightMagma = lerp(float3(1.95, 0.48, 0.06), float3(1.65, 0.72, 0.16), FireRes);
+        float3 MoltenColor = lerp(DeepMolten, BrightMagma, HotVeins) * (1.0 - DarkCrust * lerp(0.48, 0.18, FireRes));
+
+        // Without Fire Resistance: dense turbulent magma obscures distance; with Fire Resistance: golden-amber clarity.
+        float MediumMix = DepthFactor * lerp(0.72, 0.26, FireRes);
+        float3 LavaLook = lerp(Exposed * lerp(float3(1.12, 0.52, 0.22), float3(1.10, 0.82, 0.52), FireRes),
+            MoltenColor, MediumMix);
+
+        // Glowing caustic veins softly shimmering over visible submerged terrain when Fire Resistance is active.
+        float CausticGlow = HotVeins * (1.0 - DepthFactor * 0.55) * lerp(0.14, 0.22, FireRes);
+        LavaLook += BrightMagma * CausticGlow;
+
+        // Edge magma vignette: dramatic heat rim without FireRes, gentle translucent rim with FireRes.
+        float Vignette = smoothstep(lerp(0.45, 0.72, FireRes), 1.38, VignetteDist);
+        LavaLook = lerp(LavaLook, DeepMolten * 0.62 + BrightMagma * (HotVeins * 0.24), Vignette * lerp(0.68, 0.26, FireRes));
+
+        Exposed = lerp(Exposed, max(LavaLook, 0.0), InLavaWeight);
+    }
+
+    float3 FinalColor = max(Exposed, 0.0) * (PreExp * RefGrey);
+    return float4(FinalColor, Scene.a);
+}

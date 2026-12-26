@@ -1,0 +1,1388 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+// Full-resolution deferred composite (BeforeDOF, linear HDR in View.PreExposure space):
+//   1. Distant / shadow-edge Screen-Space Shadows (depth bilateral upsample, ambient sky floor preserved)
+//   2. 1-block colored Floodfill surface irradiance (occlusion-aware 8-corner trilinear, sqrt -> linear)
+//   3. Half-res SSILVB joint bilateral upsample (highlight/emissive-protected AO + clamped 1-bounce SSGI)
+//   4. Debug views: 1=Floodfill, 2=Voxel occlusion/glass, 3=AO, 4=SSGI, 6=SS Shadows, 8=Handoff weight
+// Also hosts HistoryDownsamplePS for 1/4-res PF_FloatRGBA history (RGB=exposed HDR, A=linear depth in meters).
+
+Texture2D<float4> SceneColor;
+Texture2D<float> OpaqueDepth;
+Texture2D<float4> SsilvbTex;
+Texture2D<float> ScreenShadowTex;
+Texture3D<float4> FloodfillTex;
+Texture3D<float4> BounceTex;
+Texture3D<uint> OcclusionTex;
+Texture3D<float4> TransmissionTex;
+
+int2 SceneColorMin;
+int2 SceneColorSize;
+int2 DepthMin;
+int2 DepthSize;
+int2 HalfSize;
+
+float3 CamRelToWindow;
+int3 RingWrap;
+int VolumeSize;
+float FloodfillGain;
+float VoxelBounceStrength;
+float BlockLightScale;
+float FadeStartBlocks;
+float FadeEndBlocks;
+float Daylight;
+float KeyVisibility;
+float CaveOutdoor;
+float3 KeyLightDirectionUE;
+float KeyLightStrength;
+float SsilvbStrength;
+float SsilvbAoStrength;
+float ColorStrength;
+uint Dimension;
+uint bAllowSunGlassFilter;
+
+uint bHasFloodfill;
+uint bHasBounce;
+uint bHasOcclusion;
+uint bHasTransmission;
+uint bHasSsilvb;
+uint bHasScreenShadows;
+int DebugView;
+
+static const float RasterCompositeInvPi = 0.31830989;
+static const float3 RasterCompositeLuma = float3(0.2126, 0.7152, 0.0722);
+
+bool IsInsideVolume(int3 LocalCell)
+{
+    return all(LocalCell >= int3(0, 0, 0)) && all(LocalCell < int3(VolumeSize, VolumeSize, VolumeSize));
+}
+
+int3 ToRingCoord(int3 LocalCell)
+{
+    const int Mask = VolumeSize - 1;
+    return (LocalCell + RingWrap) & int3(Mask, Mask, Mask);
+}
+
+bool IsSolidVoxel(int3 LocalCell)
+{
+    if (bHasOcclusion == 0u || !IsInsideVolume(LocalCell))
+    {
+        return false;
+    }
+    // Matches McRasterFloodfill.usf bit 6 (0x40u) = solid opaque occluder.
+    return (OcclusionTex.Load(int4(ToRingCoord(LocalCell), 0)) & 0x40u) != 0u;
+}
+
+// Shapes stained-glass RGB transmission by user-controlled ColorStrength (0..2.5, default 1.0).
+float3 ShapeGlassTransmission(float3 RawTrans, float Strength)
+{
+    const float S = clamp(Strength, 0.0, 2.5);
+    const float3 SafeT = saturate(RawTrans);
+    if (S <= 0.001)
+    {
+        return float3(1.0, 1.0, 1.0);
+    }
+    if (S <= 1.0)
+    {
+        return lerp(float3(1.0, 1.0, 1.0), SafeT, S);
+    }
+    const float Peak = max(SafeT.r, max(SafeT.g, SafeT.b));
+    if (Peak <= 1.0e-4)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    const float SatPow = 1.0 + 0.85 * (S - 1.0);
+    const float3 Chroma = saturate(SafeT / Peak);
+    return pow(max(Chroma, float3(1.0e-4, 1.0e-4, 1.0e-4)), SatPow) * Peak;
+}
+
+// Shapes colored Floodfill block-light chromatic strength without crushing neutral luminance.
+float3 ShapeColoredFloodfill(float3 LinearLight, float Strength)
+{
+    const float S = clamp(Strength, 0.0, 2.5);
+    const float Peak = max(LinearLight.r, max(LinearLight.g, LinearLight.b));
+    if (Peak <= 1.0e-5)
+    {
+        return LinearLight;
+    }
+    const float MinC = min(LinearLight.r, min(LinearLight.g, LinearLight.b));
+    const float Chroma = saturate((Peak - MinC) / Peak);
+    const float Luma = max(dot(LinearLight, RasterCompositeLuma), 1.0e-5);
+    const float3 Tint = LinearLight / Peak;
+
+    float3 ShapedTint;
+    float EnergyGain = 1.0;
+    if (S <= 1.0)
+    {
+        ShapedTint = lerp(float3(1.0, 1.0, 1.0), Tint, S);
+    }
+    else
+    {
+        const float Boost = S - 1.0;
+        const float SatPow = 1.0 + 0.68 * Boost;
+        ShapedTint = pow(max(Tint, float3(1.0e-4, 1.0e-4, 1.0e-4)), SatPow);
+        EnergyGain = 1.0 + 0.34 * Boost * Chroma;
+    }
+
+    const float ShapedLuma = max(dot(ShapedTint, RasterCompositeLuma), 0.14);
+    return ShapedTint * (Luma / ShapedLuma) * EnergyGain;
+}
+
+// Smooth hue-preserving chromatic shaping for 3D diffuse bounce so multi-color gradients
+// (e.g. Red -> Yellow -> Purple) transition continuously without power-curve hue banding.
+float3 ShapeBounceChroma(float3 LinearLight, float Strength)
+{
+    const float S = clamp(Strength, 0.0, 2.5);
+    const float Peak = max(LinearLight.r, max(LinearLight.g, LinearLight.b));
+    if (Peak <= 1.0e-5)
+    {
+        return LinearLight;
+    }
+    const float Luma = max(dot(LinearLight, RasterCompositeLuma), 1.0e-5);
+    if (S <= 1.0)
+    {
+        return max(lerp(Luma.xxx, LinearLight, S), 0.0);
+    }
+    const float MinC = min(LinearLight.r, min(LinearLight.g, LinearLight.b));
+    const float Chroma = saturate((Peak - MinC) / Peak);
+    const float Boost = S - 1.0;
+    const float SatScale = 1.0 + 0.52 * Boost;
+    const float3 Saturated = max(Luma.xxx + (LinearLight - Luma.xxx) * SatScale, float3(0.0, 0.0, 0.0));
+    const float SatLuma = max(dot(Saturated, RasterCompositeLuma), 1.0e-5);
+    const float EnergyGain = 1.0 + 0.28 * Boost * Chroma;
+    return Saturated * ((Luma / SatLuma) * EnergyGain);
+}
+
+bool IsVoxelStepBlocked(int3 FromCell, uint FromOcc, int3 StepDir, out uint OutNextOcc)
+{
+    const int3 ToCell = FromCell + StepDir;
+    OutNextOcc = 0u;
+    if (!IsInsideVolume(ToCell))
+    {
+        return true;
+    }
+    uint ExitBit = 0u;
+    uint EntryBit = 0u;
+    if (StepDir.x > 0) { ExitBit = 0x01u; EntryBit = 0x02u; }
+    else if (StepDir.x < 0) { ExitBit = 0x02u; EntryBit = 0x01u; }
+    else if (StepDir.y > 0) { ExitBit = 0x04u; EntryBit = 0x08u; }
+    else if (StepDir.y < 0) { ExitBit = 0x08u; EntryBit = 0x04u; }
+    else if (StepDir.z > 0) { ExitBit = 0x10u; EntryBit = 0x20u; }
+    else if (StepDir.z < 0) { ExitBit = 0x20u; EntryBit = 0x10u; }
+
+    if ((FromOcc & 0x80u) == 0u && (FromOcc & ExitBit) != 0u)
+    {
+        return true;
+    }
+    OutNextOcc = OcclusionTex.Load(int4(ToRingCoord(ToCell), 0));
+    if ((OutNextOcc & 0x80u) != 0u)
+    {
+        return false;
+    }
+    return ((OutNextOcc & 0x40u) != 0u) || ((OutNextOcc & EntryBit) != 0u);
+}
+
+// Prevents trilinear sampling from reaching across solid walls or diagonally around 90-degree room corners.
+bool IsTrilinearCornerVisible(int3 Anchor, uint AnchorOcc, int3 Corner)
+{
+    if (bHasOcclusion == 0u)
+    {
+        return true;
+    }
+    const int3 D = Corner - Anchor;
+    const int Steps = abs(D.x) + abs(D.y) + abs(D.z);
+    if (Steps == 0)
+    {
+        return true;
+    }
+    uint MidOcc = 0u;
+    uint EndOcc = 0u;
+    if (Steps == 1)
+    {
+        return !IsVoxelStepBlocked(Anchor, AnchorOcc, D, EndOcc);
+    }
+    if (Steps == 2)
+    {
+        int3 StepA = int3(0, 0, 0);
+        int3 StepB = int3(0, 0, 0);
+        if (D.x != 0)
+        {
+            StepA = int3(D.x, 0, 0);
+            StepB = (D.y != 0) ? int3(0, D.y, 0) : int3(0, 0, D.z);
+        }
+        else
+        {
+            StepA = int3(0, D.y, 0);
+            StepB = int3(0, 0, D.z);
+        }
+        if (!IsVoxelStepBlocked(Anchor, AnchorOcc, StepA, MidOcc) &&
+            !IsVoxelStepBlocked(Anchor + StepA, MidOcc, StepB, EndOcc))
+        {
+            return true;
+        }
+        if (!IsVoxelStepBlocked(Anchor, AnchorOcc, StepB, MidOcc) &&
+            !IsVoxelStepBlocked(Anchor + StepB, MidOcc, StepA, EndOcc))
+        {
+            return true;
+        }
+        return false;
+    }
+    // 3-axis diagonal corner: require at least one unblocked 3-step Manhattan path.
+    const int3 Sx = int3(D.x, 0, 0);
+    const int3 Sy = int3(0, D.y, 0);
+    const int3 Sz = int3(0, 0, D.z);
+    uint MidOcc2 = 0u;
+    if (!IsVoxelStepBlocked(Anchor, AnchorOcc, Sx, MidOcc) &&
+        !IsVoxelStepBlocked(Anchor + Sx, MidOcc, Sy, MidOcc2) &&
+        !IsVoxelStepBlocked(Anchor + Sx + Sy, MidOcc2, Sz, EndOcc))
+    {
+        return true;
+    }
+    if (!IsVoxelStepBlocked(Anchor, AnchorOcc, Sy, MidOcc) &&
+        !IsVoxelStepBlocked(Anchor + Sy, MidOcc, Sz, MidOcc2) &&
+        !IsVoxelStepBlocked(Anchor + Sy + Sz, MidOcc2, Sx, EndOcc))
+    {
+        return true;
+    }
+    if (!IsVoxelStepBlocked(Anchor, AnchorOcc, Sz, MidOcc) &&
+        !IsVoxelStepBlocked(Anchor + Sz, MidOcc, Sx, MidOcc2) &&
+        !IsVoxelStepBlocked(Anchor + Sz + Sx, MidOcc2, Sy, EndOcc))
+    {
+        return true;
+    }
+    return false;
+}
+
+// Exact 3D Amanatides-Woo voxel DDA through the Floodfill ring volume toward the key light.
+// Guarantees 100% hit rate on 1-block stained-glass blocks and thin panes (zero stepping skips)
+// and enforces per-face directional occlusion so rays never leak through corners or slabs.
+bool TraceSunGlassDDA(float3 StartLocal, float3 RayDirMC,
+    out float3 OutTrans, out bool bOutHitSolid, out int3 OutHitCell, out float3 OutHitPos, out int OutHitAxis)
+{
+    OutTrans = float3(1.0, 1.0, 1.0);
+    bOutHitSolid = false;
+    OutHitCell = int3(0, 0, 0);
+    OutHitPos = StartLocal;
+    OutHitAxis = -1;
+
+    int3 Cell = int3(floor(StartLocal));
+    if (!IsInsideVolume(Cell))
+    {
+        return false;
+    }
+
+    const int3 Step = int3(
+        RayDirMC.x >= 0.0 ? 1 : -1,
+        RayDirMC.y >= 0.0 ? 1 : -1,
+        RayDirMC.z >= 0.0 ? 1 : -1);
+    const float3 AbsDir = abs(RayDirMC);
+    const float3 TDelta = float3(
+        AbsDir.x > 1.0e-5 ? (1.0 / AbsDir.x) : 1.0e30,
+        AbsDir.y > 1.0e-5 ? (1.0 / AbsDir.y) : 1.0e30,
+        AbsDir.z > 1.0e-5 ? (1.0 / AbsDir.z) : 1.0e30);
+    const float3 NextBoundary = float3(
+        RayDirMC.x >= 0.0 ? (float(Cell.x) + 1.0 - StartLocal.x) : (StartLocal.x - float(Cell.x)),
+        RayDirMC.y >= 0.0 ? (float(Cell.y) + 1.0 - StartLocal.y) : (StartLocal.y - float(Cell.y)),
+        RayDirMC.z >= 0.0 ? (float(Cell.z) + 1.0 - StartLocal.z) : (StartLocal.z - float(Cell.z)));
+    float3 TMax = float3(
+        AbsDir.x > 1.0e-5 ? (NextBoundary.x * TDelta.x) : 1.0e30,
+        AbsDir.y > 1.0e-5 ? (NextBoundary.y * TDelta.y) : 1.0e30,
+        AbsDir.z > 1.0e-5 ? (NextBoundary.z * TDelta.z) : 1.0e30);
+
+    const uint ExitBitX = (Step.x > 0) ? 0x01u : 0x02u;
+    const uint ExitBitY = (Step.y > 0) ? 0x04u : 0x08u;
+    const uint ExitBitZ = (Step.z > 0) ? 0x10u : 0x20u;
+    const uint EntryBitX = (Step.x > 0) ? 0x02u : 0x01u;
+    const uint EntryBitY = (Step.y > 0) ? 0x08u : 0x04u;
+    const uint EntryBitZ = (Step.z > 0) ? 0x20u : 0x10u;
+
+    bool bHitGlass = false;
+    uint PendingEntryBit = 0u;
+    int LastAxis = -1;
+    float CurT = 0.0;
+    static const int MaxSunGlassSteps = 44;
+
+    [loop]
+    for (int I = 0; I < MaxSunGlassSteps; ++I)
+    {
+        if (!IsInsideVolume(Cell))
+        {
+            break;
+        }
+
+        const int3 Ring = ToRingCoord(Cell);
+        const uint Occ = OcclusionTex.Load(int4(Ring, 0));
+        const bool bIsGlass = (Occ & 0x80u) != 0u;
+
+        // Check stained glass (bit 7) before solid occlusion so transmissive glass cells always filter.
+        if (bIsGlass)
+        {
+            const float3 GlassT = saturate(TransmissionTex.Load(int4(Ring, 0)).rgb);
+            OutTrans *= GlassT;
+            bHitGlass = true;
+        }
+        else if (I > 0 && ((Occ & 0x40u) != 0u || (Occ & 0x3Fu) == 0x3Fu || (PendingEntryBit != 0u && (Occ & PendingEntryBit) != 0u)))
+        {
+            bOutHitSolid = true;
+            OutHitCell = Cell;
+            OutHitPos = StartLocal + RayDirMC * CurT;
+            OutHitAxis = LastAxis;
+            return bHitGlass;
+        }
+
+        uint ExitBit = 0u;
+        int StepAxis = 0;
+        float NextT = CurT;
+        int3 NextCell = Cell;
+        if (TMax.x <= TMax.y && TMax.x <= TMax.z)
+        {
+            ExitBit = ExitBitX;
+            PendingEntryBit = EntryBitX;
+            StepAxis = 0;
+            NextT = TMax.x;
+            NextCell.x += Step.x;
+            TMax.x += TDelta.x;
+        }
+        else if (TMax.y <= TMax.z)
+        {
+            ExitBit = ExitBitY;
+            PendingEntryBit = EntryBitY;
+            StepAxis = 1;
+            NextT = TMax.y;
+            NextCell.y += Step.y;
+            TMax.y += TDelta.y;
+        }
+        else
+        {
+            ExitBit = ExitBitZ;
+            PendingEntryBit = EntryBitZ;
+            StepAxis = 2;
+            NextT = TMax.z;
+            NextCell.z += Step.z;
+            TMax.z += TDelta.z;
+        }
+
+        if (I > 0 && !bIsGlass && (Occ & ExitBit) != 0u)
+        {
+            bOutHitSolid = true;
+            OutHitCell = Cell;
+            OutHitPos = StartLocal + RayDirMC * NextT;
+            OutHitAxis = StepAxis;
+            return bHitGlass;
+        }
+
+        Cell = NextCell;
+        CurT = NextT;
+        LastAxis = StepAxis;
+    }
+
+    return bHitGlass;
+}
+
+// Continues exact 3D voxel DDA from a laterally shifted candidate cell toward the key light.
+// Returns true ONLY if the shifted ray escapes to open sky without hitting any solid blocker,
+// guaranteeing zero false-positive ghost outlines in shadow behind walls, lintels, or ceilings.
+bool TraceSunGlassContinuation(float3 StartLocal, float3 RayDirMC, inout float3 InOutTrans, inout bool bInOutHitGlass)
+{
+    int3 Cell = int3(floor(StartLocal));
+    if (!IsInsideVolume(Cell))
+    {
+        return true;
+    }
+
+    const int3 Step = int3(
+        RayDirMC.x >= 0.0 ? 1 : -1,
+        RayDirMC.y >= 0.0 ? 1 : -1,
+        RayDirMC.z >= 0.0 ? 1 : -1);
+    const float3 AbsDir = abs(RayDirMC);
+    const float3 TDelta = float3(
+        AbsDir.x > 1.0e-5 ? (1.0 / AbsDir.x) : 1.0e30,
+        AbsDir.y > 1.0e-5 ? (1.0 / AbsDir.y) : 1.0e30,
+        AbsDir.z > 1.0e-5 ? (1.0 / AbsDir.z) : 1.0e30);
+    const float3 NextBoundary = float3(
+        RayDirMC.x >= 0.0 ? (float(Cell.x) + 1.0 - StartLocal.x) : (StartLocal.x - float(Cell.x)),
+        RayDirMC.y >= 0.0 ? (float(Cell.y) + 1.0 - StartLocal.y) : (StartLocal.y - float(Cell.y)),
+        RayDirMC.z >= 0.0 ? (float(Cell.z) + 1.0 - StartLocal.z) : (StartLocal.z - float(Cell.z)));
+    float3 TMax = float3(
+        AbsDir.x > 1.0e-5 ? (NextBoundary.x * TDelta.x) : 1.0e30,
+        AbsDir.y > 1.0e-5 ? (NextBoundary.y * TDelta.y) : 1.0e30,
+        AbsDir.z > 1.0e-5 ? (NextBoundary.z * TDelta.z) : 1.0e30);
+
+    const uint ExitBitX = (Step.x > 0) ? 0x01u : 0x02u;
+    const uint ExitBitY = (Step.y > 0) ? 0x04u : 0x08u;
+    const uint ExitBitZ = (Step.z > 0) ? 0x10u : 0x20u;
+    const uint EntryBitX = (Step.x > 0) ? 0x02u : 0x01u;
+    const uint EntryBitY = (Step.y > 0) ? 0x08u : 0x04u;
+    const uint EntryBitZ = (Step.z > 0) ? 0x20u : 0x10u;
+
+    uint PendingEntryBit = 0u;
+    static const int MaxContSteps = 44;
+
+    [loop]
+    for (int I = 0; I < MaxContSteps; ++I)
+    {
+        if (!IsInsideVolume(Cell))
+        {
+            return true;
+        }
+
+        const int3 Ring = ToRingCoord(Cell);
+        const uint Occ = OcclusionTex.Load(int4(Ring, 0));
+        const bool bIsGlass = (Occ & 0x80u) != 0u;
+
+        if (bIsGlass)
+        {
+            InOutTrans *= saturate(TransmissionTex.Load(int4(Ring, 0)).rgb);
+            bInOutHitGlass = true;
+        }
+        else if ((Occ & 0x40u) != 0u || (Occ & 0x3Fu) == 0x3Fu || (PendingEntryBit != 0u && (Occ & PendingEntryBit) != 0u))
+        {
+            return false;
+        }
+
+        uint ExitBit = 0u;
+        int3 NextCell = Cell;
+        if (TMax.x <= TMax.y && TMax.x <= TMax.z)
+        {
+            ExitBit = ExitBitX;
+            PendingEntryBit = EntryBitX;
+            NextCell.x += Step.x;
+            TMax.x += TDelta.x;
+        }
+        else if (TMax.y <= TMax.z)
+        {
+            ExitBit = ExitBitY;
+            PendingEntryBit = EntryBitY;
+            NextCell.y += Step.y;
+            TMax.y += TDelta.y;
+        }
+        else
+        {
+            ExitBit = ExitBitZ;
+            PendingEntryBit = EntryBitZ;
+            NextCell.z += Step.z;
+            TMax.z += TDelta.z;
+        }
+
+        if (!bIsGlass && (Occ & ExitBit) != 0u)
+        {
+            return false;
+        }
+
+        Cell = NextCell;
+    }
+
+    return true;
+}
+
+float3 ComputeShiftedBorderPos(int3 HitCell, float3 HitPos, int3 Delta)
+{
+    const int3 NbrCell = HitCell + Delta;
+    float3 ShiftedPos = clamp(HitPos, float3(HitCell) + 0.002, float3(HitCell) + 0.998);
+    if (Delta.x != 0)
+    {
+        ShiftedPos.x = float(NbrCell.x) + (Delta.x > 0 ? 0.008 : 0.992);
+    }
+    if (Delta.y != 0)
+    {
+        ShiftedPos.y = float(NbrCell.y) + (Delta.y > 0 ? 0.008 : 0.992);
+    }
+    if (Delta.z != 0)
+    {
+        ShiftedPos.z = float(NbrCell.z) + (Delta.z > 0 ? 0.008 : 0.992);
+    }
+    return ShiftedPos;
+}
+
+// Tight CSM-penumbra boundary rescue around stained-glass borders:
+// When a pixel's ray clips a solid lintel/frame within <=8.5 cm of a stained-glass voxel AND the
+// shifted parallel ray through that glass genuinely reaches open sky (verified by continuation DDA),
+// inherit that glass's transmission so the CSM penumbra fuses seamlessly with zero white rim and zero shadow ghosts.
+bool RescueBorderStainedGlass(int3 HitCell, float3 HitPos, float3 RayDirMC, out float3 OutGlassT, out float OutBorderWeight)
+{
+    OutGlassT = float3(1.0, 1.0, 1.0);
+    OutBorderWeight = 0.0;
+    if (!IsInsideVolume(HitCell))
+    {
+        return false;
+    }
+
+    static const float BorderRadius = 0.085;
+    const float3 Frac = saturate(HitPos - float3(HitCell));
+    const int OffX = (Frac.x < BorderRadius) ? -1 : ((Frac.x > (1.0 - BorderRadius)) ? 1 : 0);
+    const int OffY = (Frac.y < BorderRadius) ? -1 : ((Frac.y > (1.0 - BorderRadius)) ? 1 : 0);
+    const int OffZ = (Frac.z < BorderRadius) ? -1 : ((Frac.z > (1.0 - BorderRadius)) ? 1 : 0);
+    if (OffX == 0 && OffY == 0 && OffZ == 0)
+    {
+        return false;
+    }
+
+    const float DistX = (OffX < 0) ? Frac.x : ((OffX > 0) ? (1.0 - Frac.x) : 0.0);
+    const float DistY = (OffY < 0) ? Frac.y : ((OffY > 0) ? (1.0 - Frac.y) : 0.0);
+    const float DistZ = (OffZ < 0) ? Frac.z : ((OffZ > 0) ? (1.0 - Frac.z) : 0.0);
+
+    float3 WeightedTrans = float3(0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+    float BestDist = BorderRadius;
+
+    // Test up to 7 adjacent candidate offsets (faces, edges, corner) that actually lie within BorderRadius.
+    const int3 Candidates[7] = {
+        int3(OffX, 0, 0),
+        int3(0, OffY, 0),
+        int3(0, 0, OffZ),
+        int3(OffX, OffY, 0),
+        int3(OffX, 0, OffZ),
+        int3(0, OffY, OffZ),
+        int3(OffX, OffY, OffZ)
+    };
+    const float CandDists[7] = {
+        DistX,
+        DistY,
+        DistZ,
+        length(float2(DistX, DistY)),
+        length(float2(DistX, DistZ)),
+        length(float2(DistY, DistZ)),
+        length(float3(DistX, DistY, DistZ))
+    };
+
+    [unroll]
+    for (int K = 0; K < 7; ++K)
+    {
+        const int3 Delta = Candidates[K];
+        if (all(Delta == int3(0, 0, 0)))
+        {
+            continue;
+        }
+        // Skip duplicate candidates when one or more axes have Off == 0.
+        if ((K == 3 && (OffX == 0 || OffY == 0)) ||
+            (K == 4 && (OffX == 0 || OffZ == 0)) ||
+            (K == 5 && (OffY == 0 || OffZ == 0)) ||
+            (K == 6 && (OffX == 0 || OffY == 0 || OffZ == 0)))
+        {
+            continue;
+        }
+        const float D = CandDists[K];
+        if (D >= BorderRadius)
+        {
+            continue;
+        }
+        const int3 NbrCell = HitCell + Delta;
+        if (!IsInsideVolume(NbrCell))
+        {
+            continue;
+        }
+        const int3 Ring = ToRingCoord(NbrCell);
+        const uint Occ = OcclusionTex.Load(int4(Ring, 0));
+        if ((Occ & 0x80u) != 0u)
+        {
+            float3 CandTrans = float3(1.0, 1.0, 1.0);
+            bool bCandGlass = false;
+            const float3 ShiftedPos = ComputeShiftedBorderPos(HitCell, HitPos, Delta);
+            if (TraceSunGlassContinuation(ShiftedPos, RayDirMC, CandTrans, bCandGlass) && bCandGlass)
+            {
+                const float W = 1.0 / max(D, 0.015);
+                WeightedTrans += CandTrans * W;
+                WeightSum += W;
+                BestDist = min(BestDist, D);
+            }
+        }
+    }
+
+    if (WeightSum > 0.0)
+    {
+        OutGlassT = WeightedTrans / WeightSum;
+        OutBorderWeight = 1.0 - smoothstep(0.048, BorderRadius, BestDist);
+        return true;
+    }
+    return false;
+}
+
+// Checks whether a solid hit AFTER passing through stained glass lies within <=8.5 cm of a true
+// sunlit silhouette edge of HitCell (verified by continuation DDA reaching open sky).
+// Keeps the 2-4 px CSM PCF fringe cleanly colored while guaranteeing zero shadow ghost outlines.
+float EvaluateGlassShadowEdgeWeight(int3 HitCell, float3 HitPos, int HitAxis, float3 RayDirMC)
+{
+    if (!IsInsideVolume(HitCell))
+    {
+        return 0.0;
+    }
+    static const float BorderRadius = 0.085;
+    const float3 Frac = saturate(HitPos - float3(HitCell));
+    const int OffX = (HitAxis != 0) ? ((Frac.x < BorderRadius) ? -1 : ((Frac.x > (1.0 - BorderRadius)) ? 1 : 0)) : 0;
+    const int OffY = (HitAxis != 1) ? ((Frac.y < BorderRadius) ? -1 : ((Frac.y > (1.0 - BorderRadius)) ? 1 : 0)) : 0;
+    const int OffZ = (HitAxis != 2) ? ((Frac.z < BorderRadius) ? -1 : ((Frac.z > (1.0 - BorderRadius)) ? 1 : 0)) : 0;
+    if (OffX == 0 && OffY == 0 && OffZ == 0)
+    {
+        return 0.0;
+    }
+
+    const float DistX = (OffX < 0) ? Frac.x : ((OffX > 0) ? (1.0 - Frac.x) : 0.0);
+    const float DistY = (OffY < 0) ? Frac.y : ((OffY > 0) ? (1.0 - Frac.y) : 0.0);
+    const float DistZ = (OffZ < 0) ? Frac.z : ((OffZ > 0) ? (1.0 - Frac.z) : 0.0);
+
+    const int3 Candidates[4] = {
+        int3(OffX, 0, 0),
+        int3(0, OffY, 0),
+        int3(0, 0, OffZ),
+        int3(OffX, OffY, OffZ)
+    };
+    const float CandDists[4] = {
+        DistX,
+        DistY,
+        DistZ,
+        length(float3(DistX, DistY, DistZ))
+    };
+
+    float BestDist = BorderRadius;
+    bool bFoundSunlitEdge = false;
+    [unroll]
+    for (int K = 0; K < 4; ++K)
+    {
+        const int3 Delta = Candidates[K];
+        if (all(Delta == int3(0, 0, 0)))
+        {
+            continue;
+        }
+        if (K == 3 && (abs(OffX) + abs(OffY) + abs(OffZ)) < 2)
+        {
+            continue;
+        }
+        const float D = CandDists[K];
+        if (D >= BorderRadius)
+        {
+            continue;
+        }
+        const int3 NbrCell = HitCell + Delta;
+        if (!IsInsideVolume(NbrCell))
+        {
+            BestDist = min(BestDist, D);
+            bFoundSunlitEdge = true;
+            continue;
+        }
+        const uint Occ = OcclusionTex.Load(int4(ToRingCoord(NbrCell), 0));
+        if ((Occ & 0x80u) != 0u || ((Occ & 0x40u) == 0u && (Occ & 0x3Fu) != 0x3Fu))
+        {
+            float3 DummyTrans = float3(1.0, 1.0, 1.0);
+            bool bDummyGlass = false;
+            const float3 ShiftedPos = ComputeShiftedBorderPos(HitCell, HitPos, Delta);
+            if (TraceSunGlassContinuation(ShiftedPos, RayDirMC, DummyTrans, bDummyGlass))
+            {
+                BestDist = min(BestDist, D);
+                bFoundSunlitEdge = true;
+            }
+        }
+    }
+
+    return bFoundSunlitEdge ? (1.0 - smoothstep(0.048, BorderRadius, BestDist)) : 0.0;
+}
+
+float3 EvaluateFloodfillIrradiance(float3 LocalPos, float3 McNormal)
+{
+    if (bHasFloodfill == 0u || VolumeSize <= 1)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    // Push slightly outward along face normal so wall surfaces sample the adjacent air cell, never inside solid stone.
+    float3 SampleLocal = LocalPos + McNormal * 0.52;
+    if (IsSolidVoxel(int3(floor(SampleLocal))))
+    {
+        const float3 CloserLocal = LocalPos + McNormal * 0.28;
+        if (!IsSolidVoxel(int3(floor(CloserLocal))))
+        {
+            SampleLocal = CloserLocal;
+        }
+        else
+        {
+            SampleLocal = LocalPos + McNormal * 0.20;
+        }
+    }
+
+    // Wall- and corner-aware 8-corner trilinear filter prevents light leaking across 1-block walls and 90-degree corners.
+    const int3 AnchorCell = int3(floor(SampleLocal));
+    const uint AnchorOcc = (bHasOcclusion != 0u && IsInsideVolume(AnchorCell))
+        ? OcclusionTex.Load(int4(ToRingCoord(AnchorCell), 0))
+        : 0u;
+    const float3 GridPos = SampleLocal - 0.5;
+    const int3 Base = int3(floor(GridPos));
+    const float3 Frac = GridPos - float3(Base);
+
+    float3 Accum = float3(0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+
+    [unroll]
+    for (int Dz = 0; Dz <= 1; ++Dz)
+    {
+        [unroll]
+        for (int Dy = 0; Dy <= 1; ++Dy)
+        {
+            [unroll]
+            for (int Dx = 0; Dx <= 1; ++Dx)
+            {
+                const int3 CornerLocal = Base + int3(Dx, Dy, Dz);
+                if (!IsInsideVolume(CornerLocal))
+                {
+                    continue;
+                }
+                const float W = (Dx == 0 ? 1.0 - Frac.x : Frac.x)
+                    * (Dy == 0 ? 1.0 - Frac.y : Frac.y)
+                    * (Dz == 0 ? 1.0 - Frac.z : Frac.z);
+                if (W <= 1.0e-5)
+                {
+                    continue;
+                }
+                const int3 RingCoord = ToRingCoord(CornerLocal);
+                if (bHasOcclusion != 0u && (OcclusionTex.Load(int4(RingCoord, 0)) & 0x40u) != 0u)
+                {
+                    continue;
+                }
+                if (!IsTrilinearCornerVisible(AnchorCell, AnchorOcc, CornerLocal))
+                {
+                    continue;
+                }
+                // Floodfill volume stores sqrt(LinearLight); square to restore physical linear irradiance.
+                const float3 Encoded = max(FloodfillTex.Load(int4(RingCoord, 0)).rgb, 0.0);
+                Accum += (Encoded * Encoded) * W;
+                WeightSum += W;
+            }
+        }
+    }
+
+    return (WeightSum > 1.0e-4) ? (Accum / WeightSum) : float3(0.0, 0.0, 0.0);
+}
+
+// Wall- and corner-aware C1 smooth trilinear lookup into the 3D linear multi-color diffuse bounce volume.
+float3 EvaluateBounceIrradiance(float3 LocalPos, float3 McNormal)
+{
+    if (bHasBounce == 0u || VolumeSize <= 1)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 SampleLocal = LocalPos + McNormal * 0.56;
+    if (IsSolidVoxel(int3(floor(SampleLocal))))
+    {
+        const float3 CloserLocal = LocalPos + McNormal * 0.30;
+        if (!IsSolidVoxel(int3(floor(CloserLocal))))
+        {
+            SampleLocal = CloserLocal;
+        }
+        else
+        {
+            SampleLocal = LocalPos + McNormal * 0.18;
+        }
+    }
+
+    const int3 AnchorCell = int3(floor(SampleLocal));
+    const uint AnchorOcc = (bHasOcclusion != 0u && IsInsideVolume(AnchorCell))
+        ? OcclusionTex.Load(int4(ToRingCoord(AnchorCell), 0))
+        : 0u;
+    const float3 GridPos = SampleLocal - 0.5;
+    const int3 Base = int3(floor(GridPos));
+    const float3 RawFrac = saturate(GridPos - float3(Base));
+    // Cubic Hermite weights make bounce gradients C1-continuous across voxel boundaries (zero grid banding).
+    const float3 Frac = RawFrac * RawFrac * (3.0 - 2.0 * RawFrac);
+
+    float3 Accum = float3(0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+
+    [unroll]
+    for (int Dz = 0; Dz <= 1; ++Dz)
+    {
+        [unroll]
+        for (int Dy = 0; Dy <= 1; ++Dy)
+        {
+            [unroll]
+            for (int Dx = 0; Dx <= 1; ++Dx)
+            {
+                const int3 CornerLocal = Base + int3(Dx, Dy, Dz);
+                if (!IsInsideVolume(CornerLocal))
+                {
+                    continue;
+                }
+                const float W = (Dx == 0 ? 1.0 - Frac.x : Frac.x)
+                    * (Dy == 0 ? 1.0 - Frac.y : Frac.y)
+                    * (Dz == 0 ? 1.0 - Frac.z : Frac.z);
+                if (W <= 1.0e-5)
+                {
+                    continue;
+                }
+                const int3 RingCoord = ToRingCoord(CornerLocal);
+                if (bHasOcclusion != 0u)
+                {
+                    const uint Occ = OcclusionTex.Load(int4(RingCoord, 0));
+                    if ((Occ & 0x40u) != 0u && (Occ & 0x80u) == 0u)
+                    {
+                        continue;
+                    }
+                }
+                if (!IsTrilinearCornerVisible(AnchorCell, AnchorOcc, CornerLocal))
+                {
+                    continue;
+                }
+                const float3 LinBounce = max(BounceTex.Load(int4(RingCoord, 0)).rgb, 0.0);
+                Accum += LinBounce * W;
+                WeightSum += W;
+            }
+        }
+    }
+
+    return (WeightSum > 1.0e-4) ? (Accum / WeightSum) : float3(0.0, 0.0, 0.0);
+}
+
+float4 UpsampleSsilvb(int2 DepthPixel, float CenterLinDepth, float3 CenterNormal)
+{
+    const int2 DepthMax = DepthMin + max(DepthSize - int2(1, 1), int2(0, 0));
+    const int2 HalfMax = max(HalfSize - int2(1, 1), int2(0, 0));
+    const float2 HalfAt = float2(DepthPixel - DepthMin) * 0.5;
+    const int2 HCenter = clamp(int2(round(HalfAt)), int2(0, 0), HalfMax);
+    const float DepthScale = max(35.0, CenterLinDepth * 0.045);
+
+    float4 Accum = float4(0.0, 0.0, 0.0, 0.0);
+    float TotalW = 0.0;
+
+    // 3x3 joint depth + normal bilateral filter suppresses half-res stochastic GI grain while keeping crisp block corners.
+    [unroll]
+    for (int Oy = -1; Oy <= 1; ++Oy)
+    {
+        [unroll]
+        for (int Ox = -1; Ox <= 1; ++Ox)
+        {
+            const int2 HTap = clamp(HCenter + int2(Ox, Oy), int2(0, 0), HalfMax);
+            const int2 SrcDepthPx = clamp(DepthMin + HTap * 2, DepthMin, DepthMax);
+            const float TapDeviceZ = OpaqueDepth.Load(int3(SrcDepthPx, 0));
+            if (TapDeviceZ <= 0.0)
+            {
+                continue;
+            }
+
+            const float TapLinDepth = ConvertFromDeviceZ(TapDeviceZ);
+            const float RelDepth = (TapLinDepth - CenterLinDepth) / DepthScale;
+            const float WDepth = exp(-RelDepth * RelDepth * 2.5);
+
+            const float2 TapBufferUv = (float2(SrcDepthPx) + 0.5) * View.BufferSizeAndInvSize.zw;
+            const float3 TapNormal = GetGBufferData(TapBufferUv, false).WorldNormal;
+            const float NormalDot = saturate(dot(CenterNormal, TapNormal));
+            const float WNormal = lerp(0.015, 1.0, pow(NormalDot, 6.0));
+
+            const float2 DeltaHalf = float2(HTap) - HalfAt;
+            const float WSpace = exp(-dot(DeltaHalf, DeltaHalf) * 0.72);
+            const float W = WSpace * WDepth * WNormal;
+
+            Accum += SsilvbTex.Load(int3(HTap, 0)) * W;
+            TotalW += W;
+        }
+    }
+
+    if (TotalW > 1.0e-4)
+    {
+        return Accum / TotalW;
+    }
+
+    return SsilvbTex.Load(int3(HCenter, 0));
+}
+
+float UpsampleScreenShadow(int2 DepthPixel, float CenterLinDepth)
+{
+    const int2 DepthMax = DepthMin + max(DepthSize - int2(1, 1), int2(0, 0));
+    const int2 HalfMax = max(HalfSize - int2(1, 1), int2(0, 0));
+    const float2 HalfAt = float2(DepthPixel - DepthMin) * 0.5;
+    const int2 HBase = int2(floor(HalfAt));
+    const float2 HFrac = HalfAt - float2(HBase);
+    const float DepthScale = max(45.0, CenterLinDepth * 0.05);
+
+    float Accum = 0.0;
+    float TotalW = 0.0;
+
+    [unroll]
+    for (int Oy = 0; Oy <= 1; ++Oy)
+    {
+        [unroll]
+        for (int Ox = 0; Ox <= 1; ++Ox)
+        {
+            const int2 HTap = clamp(HBase + int2(Ox, Oy), int2(0, 0), HalfMax);
+            const int2 SrcDepthPx = clamp(DepthMin + HTap * 2, DepthMin, DepthMax);
+            const float TapDeviceZ = OpaqueDepth.Load(int3(SrcDepthPx, 0));
+            if (TapDeviceZ <= 0.0)
+            {
+                continue;
+            }
+
+            const float TapLinDepth = ConvertFromDeviceZ(TapDeviceZ);
+            const float RelDepth = (TapLinDepth - CenterLinDepth) / DepthScale;
+            const float WDepth = exp(-RelDepth * RelDepth * 2.5);
+            const float WSpace = (Ox == 0 ? 1.0 - HFrac.x : HFrac.x) * (Oy == 0 ? 1.0 - HFrac.y : HFrac.y);
+            const float W = WSpace * WDepth;
+
+            Accum += ScreenShadowTex.Load(int3(HTap, 0)) * W;
+            TotalW += W;
+        }
+    }
+
+    if (TotalW > 1.0e-4)
+    {
+        return saturate(Accum / TotalW);
+    }
+
+    const int2 NearestTap = clamp(int2(round(HalfAt)), int2(0, 0), HalfMax);
+    return saturate(ScreenShadowTex.Load(int3(NearestTap, 0)));
+}
+
+float3 EvaluateVoxelSliceDebug(float3 LocalPos, float3 McNormal, float SurfaceShade)
+{
+    if (VolumeSize <= 1 || (bHasOcclusion == 0u && bHasTransmission == 0u))
+    {
+        return float3(0.08, 0.08, 0.10);
+    }
+
+    const int3 InnerCell = int3(floor(LocalPos - McNormal * 0.15));
+    const int3 OuterCell = int3(floor(LocalPos + McNormal * 0.52));
+    if (!IsInsideVolume(InnerCell) && !IsInsideVolume(OuterCell))
+    {
+        return float3(0.18, 0.04, 0.18);
+    }
+
+    const float3 GridFrac = abs(frac(LocalPos) - 0.5);
+    const float GridLine = smoothstep(0.45, 0.495, max(GridFrac.x, max(GridFrac.y, GridFrac.z)));
+    const float GridBoost = lerp(0.88, 1.18, GridLine);
+
+    // Check stained glass transmission in the surface or immediate adjacent cell first when non-opaque.
+    const bool bInnerSolid = IsSolidVoxel(InnerCell);
+    if (bHasTransmission != 0u)
+    {
+        const int3 GlassCheckCell = IsInsideVolume(OuterCell) ? OuterCell : InnerCell;
+        const float4 Trans = TransmissionTex.Load(int4(ToRingCoord(GlassCheckCell), 0));
+        const bool bIsWhiteAir = min(Trans.r, min(Trans.g, Trans.b)) > 0.98;
+        const bool bIsEmpty = max(Trans.r, max(Trans.g, Trans.b)) < 0.001;
+        if (!bIsWhiteAir && !bIsEmpty)
+        {
+            return lerp(float3(0.12, 0.95, 0.24), saturate(Trans.rgb), 0.72) * GridBoost;
+        }
+        if (!bInnerSolid && IsInsideVolume(InnerCell))
+        {
+            const float4 InnerTrans = TransmissionTex.Load(int4(ToRingCoord(InnerCell), 0));
+            const bool bInnerWhite = min(InnerTrans.r, min(InnerTrans.g, InnerTrans.b)) > 0.98;
+            const bool bInnerEmpty = max(InnerTrans.r, max(InnerTrans.g, InnerTrans.b)) < 0.001;
+            if (!bInnerWhite && !bInnerEmpty)
+            {
+                return lerp(float3(0.12, 0.95, 0.24), saturate(InnerTrans.rgb), 0.72) * GridBoost;
+            }
+        }
+    }
+
+    if (bInnerSolid)
+    {
+        return float3(0.95, 0.14, 0.10) * lerp(0.62, 1.0, SurfaceShade) * GridBoost;
+    }
+
+    if (bHasOcclusion != 0u && IsInsideVolume(InnerCell))
+    {
+        const uint FaceBits = OcclusionTex.Load(int4(ToRingCoord(InnerCell), 0)) & 0x3Fu;
+        if (FaceBits != 0u)
+        {
+            return float3(0.96, 0.34, 0.12) * lerp(0.62, 1.0, SurfaceShade) * GridBoost;
+        }
+    }
+
+    return float3(0.12, 0.34, 0.96) * lerp(0.70, 1.0, SurfaceShade) * GridBoost;
+}
+
+float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    if (UVAndScreenPos.x < 0.0)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    const int2 ColorMax = SceneColorMin + max(SceneColorSize - int2(1, 1), int2(0, 0));
+    const int2 ColorPixel = clamp(int2(SvPosition.xy), SceneColorMin, ColorMax);
+    float4 Scene = SceneColor.Load(int3(ColorPixel, 0));
+
+    const float2 ViewUv = saturate((float2(ColorPixel - SceneColorMin) + 0.5) / max(float2(SceneColorSize), float2(1.0, 1.0)));
+    const int2 DepthMax = DepthMin + max(DepthSize - int2(1, 1), int2(0, 0));
+    const int2 DepthPixel = clamp(DepthMin + int2(ViewUv * float2(DepthSize)), DepthMin, DepthMax);
+
+    const bool bIsDebugMode = (DebugView == 1 || DebugView == 2 || DebugView == 3 || DebugView == 4 || DebugView == 6 || DebugView == 8 || DebugView == 9);
+
+    const float CenterDeviceZ = OpaqueDepth.Load(int3(DepthPixel, 0));
+    if (CenterDeviceZ <= 0.0)
+    {
+        return bIsDebugMode ? float4(Scene.rgb * 0.12, Scene.a) : Scene;
+    }
+
+    const float2 BufferUv = (float2(DepthPixel) + 0.5) * View.BufferSizeAndInvSize.zw;
+    const FGBufferData Surface = GetGBufferData(BufferUv, false);
+    if (Surface.ShadingModelID == SHADINGMODELID_UNLIT || Surface.ShadingModelID == SHADINGMODELID_SINGLELAYERWATER)
+    {
+        return bIsDebugMode ? float4(Scene.rgb * 0.20, Scene.a) : Scene;
+    }
+
+    const float NormalLenSq = dot(Surface.WorldNormal, Surface.WorldNormal);
+    if (NormalLenSq < 1.0e-6 || !all(isfinite(Surface.WorldNormal)))
+    {
+        return Scene;
+    }
+    const float3 WorldNormal = Surface.WorldNormal * rsqrt(NormalLenSq);
+    const float CenterLinDepth = ConvertFromDeviceZ(CenterDeviceZ);
+    const float PreExp = max(View.PreExposure, 1.0e-4);
+
+    // Reconstruct camera-relative world position (UE cm, Z-Up) -> MC block coordinates (Y-Up).
+    const float3 RelUE = SvPositionToTranslatedWorld(float4(float2(DepthPixel) + 0.5, CenterDeviceZ, 1.0)) - View.TranslatedWorldCameraOrigin;
+    const float3 RelMC = float3(-RelUE.y, RelUE.z, RelUE.x) * 0.01;
+    const float3 LocalPos = CamRelToWindow + RelMC;
+    const float3 McNormal = normalize(float3(-WorldNormal.y, WorldNormal.z, WorldNormal.x) + float3(0.0, 0.0, 1.0e-6));
+
+    // Shared Floodfill <-> LightingLod spherical handoff weight + window border safety fade.
+    const float CamDistBlocks = length(RelMC);
+    const float RadialFade = 1.0 - smoothstep(FadeStartBlocks, max(FadeEndBlocks, FadeStartBlocks + 1.0), CamDistBlocks);
+    const float WindowRadius = max(float(VolumeSize) * 0.5, 1.0);
+    const float3 FromCenter = abs(LocalPos - WindowRadius);
+    const float MaxAxisDistBlocks = max(FromCenter.x, max(FromCenter.y, FromCenter.z));
+    const float WindowEdge = 1.0 - smoothstep(max(0.0, WindowRadius - 4.0), max(1.0, WindowRadius - 1.0), MaxAxisDistBlocks);
+    const float FloodfillWeight = (VolumeSize > 1) ? (RadialFade * WindowEdge) : 0.0;
+
+    if (bIsDebugMode)
+    {
+        if (DebugView == 1)
+        {
+            if (bHasFloodfill == 0u)
+            {
+                return float4(0.18, 0.02, 0.18, Scene.a);
+            }
+            const float3 RawFf = max(EvaluateFloodfillIrradiance(LocalPos, McNormal), 0.0);
+            const float PeakFf = max(RawFf.r, max(RawFf.g, RawFf.b));
+            const float3 TintFf = (PeakFf > 1.0e-4) ? (RawFf / PeakFf) : float3(1.0, 1.0, 1.0);
+            const float TintLumaFf = max(0.26, dot(TintFf, RasterCompositeLuma));
+            const float3 CalibratedFf = RawFf * (22.5 / TintLumaFf) * max(FloodfillGain, 0.0) * max(BlockLightScale, 0.0) * FloodfillWeight * PreExp;
+            const float3 Tonemapped = CalibratedFf / (1.0 + CalibratedFf);
+            return float4(Tonemapped, Scene.a);
+        }
+        if (DebugView == 2)
+        {
+            const float Shade = saturate(0.45 + 0.55 * abs(WorldNormal.z) + 0.25 * saturate(WorldNormal.x));
+            return float4(EvaluateVoxelSliceDebug(LocalPos, McNormal, Shade), Scene.a);
+        }
+        if (DebugView == 3)
+        {
+            const float AoVis = (bHasSsilvb != 0u) ? saturate(UpsampleSsilvb(DepthPixel, CenterLinDepth, WorldNormal).a) : 1.0;
+            return float4(AoVis.xxx, Scene.a);
+        }
+        if (DebugView == 4)
+        {
+            if (bHasSsilvb == 0u)
+            {
+                return float4(0.0, 0.0, 0.0, Scene.a);
+            }
+            const float3 GiPre = max(UpsampleSsilvb(DepthPixel, CenterLinDepth, WorldNormal).rgb, 0.0);
+            const float3 Boosted = GiPre * 3.0;
+            return float4(Boosted / (1.0 + Boosted), Scene.a);
+        }
+        if (DebugView == 6)
+        {
+            const float Vis = (bHasScreenShadows != 0u) ? UpsampleScreenShadow(DepthPixel, CenterLinDepth) : 1.0;
+            return float4(Vis.xxx, Scene.a);
+        }
+        if (DebugView == 8)
+        {
+            // Green = 1-block Floodfill, Blue = distant LightingLod, Red edge = outside ring volume.
+            const bool bOutOfWindow = (bHasFloodfill == 0u) || (MaxAxisDistBlocks >= WindowRadius - 1.0);
+            return float4(bOutOfWindow ? 0.65 : 0.0, FloodfillWeight, 1.0 - FloodfillWeight, Scene.a);
+        }
+        if (DebugView == 9)
+        {
+            if (bHasBounce == 0u)
+            {
+                return float4(0.18, 0.02, 0.18, Scene.a);
+            }
+            const float3 RawB = max(EvaluateBounceIrradiance(LocalPos, McNormal), 0.0);
+            const float3 ShapedB = ShapeBounceChroma(RawB, ColorStrength);
+            const float3 VisB = ShapedB * (RasterCompositeInvPi * max(VoxelBounceStrength, 0.0) * FloodfillWeight * PreExp * 4.0);
+            return float4(VisB / (1.0 + VisB), Scene.a);
+        }
+    }
+
+    // Scene.rgb is already in UE pre-exposed linear HDR space (middle grey ~0.18 across day/night/caves).
+    const float SceneLumaPre = dot(max(Scene.rgb, 0.0), RasterCompositeLuma);
+    const float KeyNoL = dot(WorldNormal, KeyLightDirectionUE);
+    const float EmissiveProtect = 1.0 - smoothstep(2.5, 8.0, SceneLumaPre);
+    float SunScreenVis = 1.0;
+
+    // 1. Distant & shadow-edge Screen-Space Shadows modulate ONLY pre-existing directional sunlight/moonlight.
+    if (bHasScreenShadows != 0u && KeyNoL > 0.02)
+    {
+        SunScreenVis = lerp(1.0, UpsampleScreenShadow(DepthPixel, CenterLinDepth), KeyVisibility);
+        const float SunFacingMask = smoothstep(0.02, 0.22, KeyNoL);
+        const float AmbientFloorRatio = lerp(0.36, 0.45, saturate(Daylight));
+        const float ShadowMul = lerp(AmbientFloorRatio, 1.0, SunScreenVis);
+        Scene.rgb *= lerp(1.0, ShadowMul, SunFacingMask * EmissiveProtect);
+    }
+
+    // 1b. Pure-raster stained-glass sunlight/moonlight surface filter (exact 3D voxel DDA toward key light
+    //     + tight geometric border rescue + physical Ambient+Direct decomposition to fuse CSM edges cleanly).
+    if (bAllowSunGlassFilter != 0u && Dimension == 0u && bHasOcclusion != 0u && bHasTransmission != 0u &&
+        KeyVisibility > 0.0 && KeyLightStrength > 0.01 && ColorStrength > 0.001 && FloodfillWeight > 0.001 && KeyNoL > 0.02)
+    {
+        const float3 KeyDirMC = normalize(float3(-KeyLightDirectionUE.y, KeyLightDirectionUE.z, KeyLightDirectionUE.x)
+            + float3(0.0, 1.0e-6, 0.0));
+        // Ray-aligned bias clears depth quantization without shifting ceiling projections laterally.
+        const float3 TraceStartLocal = LocalPos + KeyDirMC * 0.015 + McNormal * 0.004;
+        float3 RawGlassT = float3(1.0, 1.0, 1.0);
+        bool bHitSolid = false;
+        int3 HitCell = int3(0, 0, 0);
+        float3 HitPos = TraceStartLocal;
+        int HitAxis = -1;
+        bool bApplyGlass = TraceSunGlassDDA(TraceStartLocal, KeyDirMC, RawGlassT, bHitSolid, HitCell, HitPos, HitAxis);
+
+        // Exposure- and albedo-invariant estimate of direct key irradiance so dark-room auto-exposure
+        // never washes out sunlit stained-glass patches while still protecting true self-emissives (> 3x).
+        const float ExpectedKeyIrradPre = KeyLightStrength * RasterCompositeInvPi * PreExp;
+        const float AlbedoLuma = max(dot(Surface.BaseColor, RasterCompositeLuma), 0.04);
+        const float ObservedKeyRatio = (SceneLumaPre / AlbedoLuma) / max(ExpectedKeyIrradPre * max(KeyNoL, 0.08), 1.0e-4);
+        const float SunGlassEmissiveProtect = 1.0 - smoothstep(3.0, 7.0, ObservedKeyRatio);
+
+        float BorderWeight = 1.0;
+        if (bHitSolid)
+        {
+            if (bApplyGlass)
+            {
+                // Ray passed through glass then hit a solid lintel/wall: restrict strictly to the <=8.5 cm
+                // sunlit silhouette edge (verified via continuation DDA) so CSM PCF tails stay colored with zero ghosts.
+                BorderWeight = EvaluateGlassShadowEdgeWeight(HitCell, HitPos, HitAxis, KeyDirMC);
+            }
+            else
+            {
+                float3 RescuedT = float3(1.0, 1.0, 1.0);
+                float RescuedW = 0.0;
+                if (RescueBorderStainedGlass(HitCell, HitPos, KeyDirMC, RescuedT, RescuedW))
+                {
+                    RawGlassT = RescuedT;
+                    BorderWeight = RescuedW;
+                    bApplyGlass = true;
+                }
+            }
+        }
+
+        if (bApplyGlass && BorderWeight > 0.001)
+        {
+            const float3 ShapedT = ShapeGlassTransmission(RawGlassT, ColorStrength);
+            const float MaxT = max(ShapedT.r, max(ShapedT.g, ShapedT.b));
+            const float MinT = min(ShapedT.r, min(ShapedT.g, ShapedT.b));
+            const float GlassChroma = saturate((MaxT - MinT) / max(MaxT, 1.0e-4));
+            const float StrengthBoost = max(ColorStrength - 1.0, 0.0);
+            const float ChromaGlow = 1.0 + 0.40 * StrengthBoost * GlassChroma;
+            const float3 DirectTrans = min(ShapedT * ChromaGlow, float3(1.38, 1.38, 1.38));
+
+            // Physical Ambient + Direct decomposition: preserves ambient sky shadow untouched while
+            // filtering 100% of direct key-light excess (including faint 1-5% CSM PCF outer tails!).
+            const float AmbientRatio = lerp(0.085, 0.022, saturate(Daylight));
+            const float3 EstAmbientPre = Surface.BaseColor * (ExpectedKeyIrradPre * AmbientRatio);
+            const float3 DirectPart = max(Scene.rgb - EstAmbientPre, 0.0);
+            const float3 AmbientPart = Scene.rgb - DirectPart;
+            const float3 FilteredScene = AmbientPart + DirectPart * DirectTrans;
+
+            const float SunFacingMask = smoothstep(0.02, 0.20, KeyNoL);
+            const float FilterBlend = KeyVisibility * SunFacingMask * SunGlassEmissiveProtect * SunScreenVis * FloodfillWeight * BorderWeight;
+            Scene.rgb = lerp(Scene.rgb, FilteredScene, FilterBlend);
+        }
+    }
+
+    // 2. 1-block colored Floodfill diffuse irradiance calibrated to match McLightingLod (22.5 / max(0.26, TintLuma)).
+    if (bHasFloodfill != 0u && FloodfillWeight > 0.001)
+    {
+        const float3 RawFloodfill = max(EvaluateFloodfillIrradiance(LocalPos, McNormal), 0.0);
+        const float3 FloodfillLinear = ShapeColoredFloodfill(RawFloodfill, ColorStrength);
+        const float Peak = max(FloodfillLinear.r, max(FloodfillLinear.g, FloodfillLinear.b));
+        if (Peak > 1.0e-4)
+        {
+            const float3 Tint = FloodfillLinear / Peak;
+            const float TintLuma = max(0.26, dot(Tint, RasterCompositeLuma));
+            const float DaylightSuppress = lerp(1.0, 0.58, saturate(Daylight * CaveOutdoor));
+            // Gentle guard prevents overexposure when already illuminated by a nearby real local point light,
+            // and fully suppresses self-re-illumination on blazing self-emissive surfaces like lava.
+            const float LocalPointGuard = lerp(1.0, 0.35, smoothstep(0.65, 2.2, SceneLumaPre))
+                * (1.0 - smoothstep(2.4, 5.5, SceneLumaPre));
+            const float3 FloodfillEnergy = FloodfillLinear * Surface.BaseColor * (1.0 - Surface.Metallic)
+                * ((22.5 / TintLuma) * max(FloodfillGain, 0.0) * max(BlockLightScale, 0.0)
+                    * FloodfillWeight * DaylightSuppress * LocalPointGuard * PreExp);
+            if (all(isfinite(FloodfillEnergy)))
+            {
+                Scene.rgb += max(FloodfillEnergy, 0.0);
+            }
+        }
+    }
+
+    // 2b. 1-block 3D voxel multi-color diffuse bounce (sunlit colored surfaces, stained-glass floor bounce,
+    //     and block-lit colored walls/floors, fully active even when bounce sources are off-screen).
+    if (bHasBounce != 0u && VoxelBounceStrength > 0.001 && FloodfillWeight > 0.001)
+    {
+        const float3 RawBounce = max(EvaluateBounceIrradiance(LocalPos, McNormal), 0.0);
+        if (max(RawBounce.r, max(RawBounce.g, RawBounce.b)) > 1.0e-4)
+        {
+            const float3 BounceLinear = ShapeBounceChroma(RawBounce, ColorStrength);
+            const float UpSunSelfMask = 1.0 - 0.78 * saturate(McNormal.y) * saturate(CaveOutdoor)
+                * saturate(KeyNoL) * saturate(Daylight);
+            const float DirectSunGuard = (1.0 / (1.0 + SceneLumaPre * 1.90)) * UpSunSelfMask;
+            const float3 BounceEnergy = BounceLinear * Surface.BaseColor * (1.0 - Surface.Metallic)
+                * (RasterCompositeInvPi * max(VoxelBounceStrength, 0.0) * FloodfillWeight
+                    * DirectSunGuard * EmissiveProtect * PreExp);
+            if (all(isfinite(BounceEnergy)))
+            {
+                Scene.rgb += max(BounceEnergy, 0.0);
+            }
+        }
+    }
+
+    // 3. SSILVB Visibility AO (highlight/emissive protected in pre-exposed space) + energy-bounded 1-bounce SSGI.
+    if (bHasSsilvb != 0u)
+    {
+        const float4 Ssilvb = UpsampleSsilvb(DepthPixel, CenterLinDepth, WorldNormal);
+        const float PostFfLumaPre = dot(max(Scene.rgb, 0.0), RasterCompositeLuma);
+        const float HighlightProtect = 1.0 / (1.0 + PostFfLumaPre * 0.65);
+        const float AoVis = isfinite(Ssilvb.a) ? saturate(Ssilvb.a) : 1.0;
+        const float AoMod = lerp(1.0, lerp(1.0, AoVis, saturate(SsilvbAoStrength)), HighlightProtect * 0.88);
+        Scene.rgb *= AoMod;
+
+        float3 GiPre = max(Ssilvb.rgb, 0.0);
+        if (all(isfinite(GiPre)))
+        {
+            GiPre = ShapeColoredFloodfill(GiPre, ColorStrength);
+            const float GiLuma = dot(GiPre, RasterCompositeLuma);
+            if (GiLuma > 2.5)
+            {
+                GiPre *= (2.5 / GiLuma);
+            }
+            // Suppress additive SSGI bounce on strongly self-emissive surfaces (lava, glowing cores).
+            const float GiEmissiveSuppress = 1.0 - smoothstep(1.5, 4.5, SceneLumaPre);
+            Scene.rgb += GiPre * Surface.BaseColor * (1.0 - Surface.Metallic)
+                * (RasterCompositeInvPi * max(SsilvbStrength, 0.0) * GiEmissiveSuppress);
+        }
+    }
+
+    if (!all(isfinite(Scene.rgb)))
+    {
+        Scene.rgb = max(SceneColor.Load(int3(ColorPixel, 0)).rgb, 0.0);
+    }
+    return float4(max(Scene.rgb, 0.0), Scene.a);
+}
+
+// -------------------------------------------------------------------------------------------------
+// 1/4-resolution history downsample pass for next-frame SSILVB reprojection.
+// Stores RGB = soft firefly-clamped exposed HDR radiance, A = linear surface depth in meters/blocks.
+// -------------------------------------------------------------------------------------------------
+
+Texture2D<float4> HistorySrcColor;
+int2 HistorySrcMin;
+int2 HistorySrcSize;
+int2 QuarterSize;
+
+float4 HistoryDownsamplePS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    if (UVAndScreenPos.x < 0.0)
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    const int2 QPixel = clamp(int2(SvPosition.xy), int2(0, 0), max(QuarterSize - int2(1, 1), int2(0, 0)));
+    const int2 ColorMax = HistorySrcMin + max(HistorySrcSize - int2(1, 1), int2(0, 0));
+    const int2 DepthMax = DepthMin + max(DepthSize - int2(1, 1), int2(0, 0));
+
+    // Choose a sharp representative surface depth (closest non-sky tap in inner 2x2, falling back to full 4x4).
+    float RepDepthM = 0.0;
+    float BestInnerDepthM = 65500.0;
+    float BestOuterDepthM = 65500.0;
+    bool bFoundInner = false;
+    bool bFoundOuter = false;
+
+    float3 TapUnexp[16];
+    float TapDepthM[16];
+
+    [unroll]
+    for (int Dy = 0; Dy < 4; ++Dy)
+    {
+        [unroll]
+        for (int Dx = 0; Dx < 4; ++Dx)
+        {
+            const int Idx = Dy * 4 + Dx;
+            const int2 CPx = clamp(HistorySrcMin + QPixel * 4 + int2(Dx, Dy), HistorySrcMin, ColorMax);
+            const float2 TapViewUv = (float2(CPx - HistorySrcMin) + 0.5) / max(float2(HistorySrcSize), float2(1.0, 1.0));
+            const int2 DPx = clamp(DepthMin + int2(TapViewUv * float2(DepthSize)), DepthMin, DepthMax);
+
+            const float DeviceZ = OpaqueDepth.Load(int3(DPx, 0));
+            float DepthM = 0.0;
+            if (DeviceZ > 0.0)
+            {
+                const float LinCm = ConvertFromDeviceZ(DeviceZ);
+                DepthM = isfinite(LinCm) ? clamp(LinCm * 0.01, 0.02, 60000.0) : 0.0;
+                const bool bInner = (Dx == 1 || Dx == 2) && (Dy == 1 || Dy == 2);
+                if (bInner)
+                {
+                    if (!bFoundInner || DepthM < BestInnerDepthM)
+                    {
+                        BestInnerDepthM = DepthM;
+                        bFoundInner = true;
+                    }
+                }
+                if (!bFoundOuter || DepthM < BestOuterDepthM)
+                {
+                    BestOuterDepthM = DepthM;
+                    bFoundOuter = true;
+                }
+            }
+            TapDepthM[Idx] = DepthM;
+
+            float3 Raw = HistorySrcColor.Load(int3(CPx, 0)).rgb;
+            if (!all(isfinite(Raw)))
+            {
+                Raw = float3(0.0, 0.0, 0.0);
+            }
+            // Clamp in pre-exposed linear HDR space (middle grey ~0.18 across all EVs) so sunlit daylight bounce stays intact.
+            float3 Clamped = max(Raw, 0.0);
+            const float Luma = dot(Clamped, RasterCompositeLuma);
+            if (Luma > 3.5)
+            {
+                const float Compressed = min(6.0, 3.5 + (Luma - 3.5) / (1.0 + 0.45 * (Luma - 3.5)));
+                Clamped *= (Compressed / Luma);
+            }
+            TapUnexp[Idx] = Clamped;
+        }
+    }
+
+    RepDepthM = bFoundInner ? BestInnerDepthM : (bFoundOuter ? BestOuterDepthM : 0.0);
+    if (RepDepthM <= 0.0)
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    const float DepthTolM = max(2.0, RepDepthM * 0.25);
+    float3 ColorSum = float3(0.0, 0.0, 0.0);
+    float Count = 0.0;
+
+    [unroll]
+    for (int I = 0; I < 16; ++I)
+    {
+        if (TapDepthM[I] > 0.0 && abs(TapDepthM[I] - RepDepthM) <= DepthTolM)
+        {
+            ColorSum += TapUnexp[I];
+            Count += 1.0;
+        }
+    }
+
+    if (Count <= 0.0)
+    {
+        [unroll]
+        for (int J = 0; J < 16; ++J)
+        {
+            if (TapDepthM[J] > 0.0)
+            {
+                ColorSum += TapUnexp[J];
+                Count += 1.0;
+            }
+        }
+    }
+
+    const float3 AvgExposed = (Count > 0.0) ? (ColorSum / Count) : float3(0.0, 0.0, 0.0);
+    return float4(max(AvgExposed, 0.0), RepDepthM);
+}

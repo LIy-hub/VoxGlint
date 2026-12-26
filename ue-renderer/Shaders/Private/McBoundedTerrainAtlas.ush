@@ -1,0 +1,110 @@
+#pragma once
+
+#include "/MinecraftUEViewer/Private/McTerrainAtlasSampling.ush"
+
+// A nearest, non-sRGB UNORM16 lookup shared by all three maps. AF == 0 denotes
+// a recording/peer predating the optional sprite table, never a missing sprite.
+float4 McSpriteRect(Texture2D Bounds, float2 UV, float3 Info)
+{
+    if (Info.z == 0.0) return -1.0;
+    uint W, H;
+    Bounds.GetDimensions(W, H);
+    float4 Box = round(Bounds.Load(int3(clamp(UV * float2(W, H), 0.0, float2(W, H) - 1.0), 0)) * 65535.0);
+    if (Box.z != 0.0) return Box;
+    float2 P = clamp(floor(UV * Info.xy), 0.0, Info.xy - 1.0);
+    return float4(P, P + 1.0);
+}
+
+float2 McSpriteClamp(float2 UV, float2 Size, float4 Rect, float Level)
+{
+    // Match the encoder's integer shifts of both endpoints, including gutters.
+    float Scale = exp2(-Level);
+    float4 Edges = floor(Rect * Scale);
+    float2 MipSize = max(1.0, floor(Size * Scale));
+    return clamp(UV * MipSize, Edges.xy + 0.5, Edges.zw - 0.5) / MipSize;
+}
+
+float4 McSpriteRaySample(Texture2D Atlas, SamplerState AtlasSampler, float2 UV, float2 Size, float4 Rect)
+{
+    if (Rect.x < 0.0) return Texture2DSampleLevel(Atlas, AtlasSampler, UV, 0);
+    if (Rect.z == 0.0) return Texture2DSampleLevel(Atlas, GlobalPointClampedSampler, UV, 0);
+    return Texture2DSampleLevel(Atlas, GlobalTrilinearClampedSampler, McSpriteClamp(UV, Size, Rect, 0), 0);
+}
+
+// A single clamp at mip zero is insufficient: the bilinear footprint doubles
+// per level. Clamp both mip samples independently and blend in linear space.
+float4 McSpriteTap(Texture2D Atlas, float2 UV, float2 Size, float4 Rect, float Lod)
+{
+    float Level = floor(Lod);
+    float2 A = McSpriteClamp(UV, Size, Rect, Level);
+    float4 First = Texture2DSampleLevel(Atlas, GlobalTrilinearClampedSampler, A, Level);
+    [branch] if (frac(Lod) == 0.0) return First;
+    float2 B = McSpriteClamp(UV, Size, Rect, Level + 1.0);
+    float4 Second = Texture2DSampleLevel(Atlas, GlobalTrilinearClampedSampler, B, Level + 1.0);
+    return lerp(First, Second, frac(Lod));
+}
+
+float4 McSpriteSample(Texture2D Atlas, SamplerState AtlasSampler, float2 UV,
+    float3 Info, float4 Rect, float Mode, float2 Dx, float2 Dy)
+{
+    float2 Size = Info.xy;
+    [branch] if (Rect.x < 0.0) return McSampleTerrainAtlas(Atlas, AtlasSampler, UV, Size, Mode, Dx, Dy);
+    if (Rect.z == 0.0) return Texture2DSampleLevel(Atlas, GlobalPointClampedSampler, UV, 0);
+    if (Mode > 2.5)
+        return Texture2DSampleLevel(Atlas, GlobalPointClampedSampler, McSpriteClamp(UV, Size, Rect, 0), 0);
+
+    float2 X = Dx * Size, Y = Dy * Size;
+    float2 Footprint = sqrt(X * X + Y * Y);
+    float2 Center = UV * Size - 0.5;
+    float2 Edge = (frac(Center) - 0.5) / clamp(Footprint, 1.e-5, 1.0);
+    float2 Sharp = (floor(Center) + 0.5 + saturate(Edge + 0.5)) / Size;
+    float Span = sqrt(max(dot(X, X), dot(Y, Y)));
+    [branch] if (Span <= 1.0) return McSpriteTap(Atlas, Sharp, Size, Rect, 0);
+
+    uint Width, Height, Levels;
+    Atlas.GetDimensions(0, Width, Height, Levels);
+    float2 Extent = Rect.zw - Rect.xy;
+    float Last = min(float(Levels - 1u), floor(log2(min(Extent.x, Extent.y))));
+    float Cell = exp2(Last);
+    // Also fade out long AF taps on padded atlases: at grazing angles
+    // sampling their repeated gutters causes shimmer. The bounded last
+    // mip still filters *inside* high-resolution and non-square sprites.
+    float Coarse = Last >= 4.0 ? smoothstep(Cell * 0.5, Cell, Span) : 0.0;
+    [branch] if (Coarse >= 1.0) return McSpriteTap(Atlas, UV, Size, Rect, Last);
+
+    float Lod = min(Last, log2(Span));
+    float4 Filtered = 0;
+    [branch] if (Mode > 1.5)
+    {
+        // Hardware AF has implementation-defined tap positions. Resolve the
+        // major axis explicitly so even the outer taps obey the same rectangle.
+        float2 Axis = dot(X, X) >= dot(Y, Y) ? Dx : Dy;
+        float Minor = max(1.0, abs(X.x * Y.y - X.y * Y.x) / Span);
+        uint Count = uint(clamp(ceil(Span / Minor), 1.0, Info.z));
+        Lod = min(Last, log2(max(Minor, Span / float(Count))));
+        [loop] for (uint I = 0; I < Count; ++I)
+        {
+            float T = (float(I) + 0.5) / float(Count) - 0.5;
+            Filtered += McSpriteTap(Atlas, Sharp + Axis * T, Size, Rect, Lod);
+        }
+        Filtered /= float(Count);
+    }
+    else
+    {
+        float Weight = Mode < 0.5 ? 0.0 : smoothstep(1.0, 2.0, Span);
+        [branch] if (Weight < 1.0) Filtered = McSpriteTap(Atlas, Sharp, Size, Rect, Lod);
+        [branch] if (Weight > 0.0)
+        {
+            const float2 Taps[4] = {
+                float2(0.125, 0.375), float2(-0.125, -0.375),
+                float2(0.375, -0.125), float2(-0.375, 0.125)
+            };
+            float4 Sum = 0;
+            [unroll] for (int I = 0; I < 4; ++I)
+                Sum += McSpriteTap(Atlas, UV + Taps[I] / Size, Size, Rect, Lod);
+            Filtered = lerp(Filtered, Sum * 0.25, Weight);
+        }
+    }
+    [branch] if (Coarse <= 0.0) return Filtered;
+    return lerp(Filtered, McSpriteTap(Atlas, UV, Size, Rect, Last), Coarse);
+}

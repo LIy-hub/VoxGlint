@@ -1,0 +1,540 @@
+#pragma once
+
+#define FVertexFactoryInput FClipmapQuadDecodedInput
+#define FPositionOnlyVertexFactoryInput FClipmapQuadDecodedPositionInput
+#define FPositionAndNormalOnlyVertexFactoryInput FClipmapQuadDecodedPositionNormalInput
+#include "/Engine/Private/LocalVertexFactory.ush"
+#undef FVertexFactoryInput
+#undef FPositionOnlyVertexFactoryInput
+#undef FPositionAndNormalOnlyVertexFactoryInput
+
+StructuredBuffer<uint2> ClipmapQuadBuffer;
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 5 && !POSITION_ONLY
+StructuredBuffer<uint2> ClipmapBlockLightBuffer;
+#endif
+StructuredBuffer<int4> ClipmapBrickMetadata;
+StructuredBuffer<uint2> ClipmapMaterialLut;
+StructuredBuffer<uint4> ClipmapRing0FaceLut;
+int4 ClipmapOriginAndBrick;
+Buffer<uint> ClipmapVisibleBlocks;
+uint ClipmapFirstVisibleBlock;
+
+struct FVertexFactoryInput
+{
+    uint VertexID : SV_VertexID;
+    VF_GPUSCENE_DECLARE_INPUT_BLOCK(13)
+    VF_INSTANCED_STEREO_DECLARE_INPUT_BLOCK()
+};
+
+struct FPositionOnlyVertexFactoryInput
+{
+    uint VertexID : SV_VertexID;
+    VF_GPUSCENE_DECLARE_INPUT_BLOCK(1)
+    VF_INSTANCED_STEREO_DECLARE_INPUT_BLOCK()
+};
+
+typedef FPositionOnlyVertexFactoryInput FPositionAndNormalOnlyVertexFactoryInput;
+
+#if VF_USE_PRIMITIVE_SCENE_DATA
+    #if SHADER_USES_PRIMITIVE_UBO
+        #define CLIPMAP_COPY_INSTANCE(Out, In) Out.DrawInstanceId = In.DrawInstanceId
+    #else
+        #define CLIPMAP_COPY_INSTANCE(Out, In) Out.InstanceIdOffset = In.InstanceIdOffset; Out.DrawInstanceId = In.DrawInstanceId
+    #endif
+#elif INSTANCED_STEREO
+    #define CLIPMAP_COPY_INSTANCE(Out, In) Out.InstanceId = In.InstanceId
+#else
+    #define CLIPMAP_COPY_INSTANCE(Out, In)
+#endif
+
+uint ClipmapQuadFace(uint Word)
+{
+    return (Word >> 25u) & 7u;
+}
+
+uint ClipmapQuadCorner(uint Ao, uint Face, uint Slot)
+{
+    const uint4 Corners = (Ao >> uint4(0, 2, 4, 6)) & 3u;
+    const uint Rotate = Corners.x + Corners.z <= Corners.y + Corners.w;
+    Slot ^= (Face & 1u) != 0u && (Slot == 1u || Slot == 2u) ? 3u : 0u;
+    return ((((0xB4u >> (Slot * 2u)) & 3u) + Rotate) & 3u);
+}
+
+struct FClipmapVisibleQuad
+{
+    uint2 Words;
+    int4 Brick;
+    uint CornerIndex;
+    uint SourceQuad;
+};
+
+static const uint ClipmapWaterReceiverStepCode = 3u;
+// Brick-word and uint2 strides match ClipmapPackedData.h.
+static const int ClipmapNativeWideBrick = 0;
+static const int ClipmapNativeDhSolidBrick = 64;
+
+bool ClipmapIsNativeBrick(int Word)
+{
+    return Word == ClipmapNativeWideBrick || Word == ClipmapNativeDhSolidBrick;
+}
+
+uint ClipmapQuadWordsPerFace(int Word)
+{
+    return Word == ClipmapNativeDhSolidBrick ? 2u : Word == ClipmapNativeWideBrick ? 4u : 1u;
+}
+
+int ClipmapBrickSignedStep(int4 Brick)
+{
+    const uint StepCode = uint(Brick.w) & 63u;
+    return StepCode == ClipmapWaterReceiverStepCode ? 1 : int(StepCode ^ 32u) - 32;
+}
+
+FClipmapVisibleQuad ClipmapReadVisibleQuad(uint VertexId)
+{
+    FClipmapVisibleQuad Result;
+    const uint Quad = VertexId >> 2u;
+    const uint Address = 2u * (ClipmapFirstVisibleBlock + (Quad >> 6u));
+    const uint First = ClipmapVisibleBlocks[Address];
+    const uint Packed = ClipmapVisibleBlocks[Address + 1u];
+    const uint Local = Quad & 63u;
+    const bool Valid = Local <= (Packed >> 26u);
+    Result.Brick = ClipmapBrickMetadata[Packed & 0x03ffffffu];
+    const uint Stride = ClipmapQuadWordsPerFace(Result.Brick.w);
+    const uint SourceQuad = First + (Valid ? Local * Stride : 0u);
+    Result.CornerIndex = Valid ? VertexId & 3u : 0u;
+    Result.Words = ClipmapQuadBuffer[SourceQuad];
+    Result.SourceQuad = SourceQuad;
+    return Result;
+}
+
+float4 ClipmapQuadPosition(uint2 Quad, uint Face, uint Corner, int4 Brick, out float2 FaceUV)
+{
+    const uint PositionWord = Quad.x;
+    const uint Axis = Face >> 1u;
+    const uint U = (Axis + 1u) % 3u;
+    const uint V = (Axis + 2u) % 3u;
+    int3 Position = int3((PositionWord >> uint3(0, 5, 10)) & 31u);
+    Position[Axis] += 1u - (Face & 1u);
+    const bool HighU = Corner == 1u || Corner == 2u;
+    const bool HighV = Corner >= 2u;
+    Position[U] += HighU ? 1u + ((PositionWord >> 15u) & 31u) : 0u;
+    Position[V] += HighV ? 1u + ((PositionWord >> 20u) & 31u) : 0u;
+    const int SignedStep = ClipmapBrickSignedStep(Brick);
+    const int Step = abs(SignedStep);
+    // All bricks in the layout share one GPU Scene transform. Subtract in integers
+    // before float conversion so negative or distant world coordinates stay exact.
+    float3 Relative = float3(Brick.xyz - ClipmapOriginAndBrick.xyz + Position * Step);
+    if (SignedStep < 0)
+    {
+        const bool Upper = Face == 2u || (Axis == 0u && HighU) || (Axis == 2u && HighV);
+        const uint TopDrop = (Quad.y >> 24u) & 31u;
+        const uint BottomRise = (Quad.y >> 29u) | (((Quad.y >> 6u) & 3u) << 3u);
+        if (Upper && TopDrop != 0u) Relative.y -= float(TopDrop) - 0.875;
+        if (!Upper && Axis != 1u && BottomRise != 0u) Relative.y += float(BottomRise) - 0.125;
+    }
+    if (Axis == 1u)
+    {
+        FaceUV = float2(Relative.x, Relative.z);
+    }
+    else if (Axis == 0u)
+    {
+        FaceUV = float2(Relative.z, -Relative.y);
+    }
+    else
+    {
+        FaceUV = float2(Relative.x, -Relative.y);
+    }
+    const float3 Local = float3(Relative.z, -Relative.x, Relative.y);
+    return float4(Local * 100.0, 1.0);
+}
+
+float3 ClipmapQuadNormal(uint Face)
+{
+    const uint Axis = Face >> 1u;
+    return float3(Axis == 2u, -(int)(Axis == 0u), Axis == 1u) * ((Face & 1u) ? -1.0 : 1.0);
+}
+
+uint2 ClipmapNativeVisual(FClipmapVisibleQuad Visible)
+{
+    return ClipmapQuadBuffer[Visible.SourceQuad + ClipmapQuadWordsPerFace(Visible.Brick.w) - 1u];
+}
+
+static const uint ClipmapNativeWaterHeights = 1u << 24u;
+static const uint ClipmapNativeWaterReceiver = 1u << 25u;
+static const uint ClipmapNativeVoxyModel = 1u << 26u;
+static const uint ClipmapNativeVoxyShaded = 1u << 27u;
+static const uint ClipmapNativeVoxyDoubleSided = 1u << 28u;
+static const uint ClipmapNativeVoxyMergedCutout = 1u << 30u;
+
+uint4 ClipmapUnpackWaterHeights(uint2 Packed)
+{
+    return uint4(Packed.x, Packed.x >> 13u, Packed.y, Packed.y >> 13u) & 8191u;
+}
+
+float4 ClipmapVoxyQuadPosition(FClipmapVisibleQuad Visible, uint Info, out float2 FaceUV)
+{
+    const uint Face = Info & 7u;
+    const uint Axis = Face >> 1u;
+    const uint U = (Axis + 1u) % 3u;
+    const uint V = (Axis + 2u) % 3u;
+    const uint Corner = ClipmapQuadCorner(255u, Face, Visible.CornerIndex);
+    const uint PackedY = ClipmapQuadBuffer[Visible.SourceQuad + 1u].x;
+    const uint3 Min = uint3(Visible.Words.x & 65535u, PackedY & 65535u, Visible.Words.x >> 16u);
+    const uint3 Max = uint3(Visible.Words.y & 65535u, PackedY >> 16u, Visible.Words.y >> 16u);
+    uint3 Position = Min;
+    Position[U] = Corner == 1u || Corner == 2u ? Max[U] : Min[U];
+    Position[V] = Corner >= 2u ? Max[V] : Min[V];
+    const float3 Local = float3(Position) / 64.0;
+    const float Scale = float(1u << ((Info >> 28u) & 7u));
+    FaceUV = (Axis == 0u ? Local.yz : Axis == 1u ? Local.xz : Local.xy) / Scale;
+    const float3 Relative = float3(Visible.Brick.xyz - ClipmapOriginAndBrick.xyz) + Local;
+    return float4(float3(Relative.z, -Relative.x, Relative.y) * 100.0, 1.0);
+}
+
+float4 ClipmapNativeQuadPosition(FClipmapVisibleQuad Visible, uint2 Visual, out float2 FaceUV)
+{
+    [branch] if ((Visual.x & ClipmapNativeVoxyModel) != 0u)
+        return ClipmapVoxyQuadPosition(Visible, Visual.y, FaceUV);
+    const uint Face = Visual.y & 7u;
+    const uint Axis = Face >> 1u;
+    const uint U = (Axis + 1u) % 3u;
+    const uint V = (Axis + 2u) % 3u;
+    const bool bWaterHeights = (Visual.x & ClipmapNativeWaterHeights) != 0u;
+    // The liquid tessellator triangulates NW to SE.
+    const uint Corner = ClipmapQuadCorner(bWaterHeights ? 3u : 255u, Face, Visible.CornerIndex);
+    const bool bHighU = Corner == 1u || Corner == 2u;
+    const bool bHighV = Corner >= 2u;
+    uint2 MinMaxY;
+    int3 Min, Max;
+    [branch] if (Visible.Brick.w == ClipmapNativeDhSolidBrick)
+    {
+        const uint XZ = Visible.Words.x;
+        const uint Y = Visible.Words.y;
+        MinMaxY = uint2(Y & 65535u, Y >> 16u) << 12u;
+        Min = int3(XZ & 255u, MinMaxY.x, (XZ >> 8u) & 255u);
+        Max = int3((XZ >> 16u) & 255u, MinMaxY.y, XZ >> 24u);
+    }
+    else
+    {
+        const uint2 MaxXZ = ClipmapQuadBuffer[Visible.SourceQuad + 1u];
+        MinMaxY = ClipmapQuadBuffer[Visible.SourceQuad + 2u];
+        Min = int3(Visible.Words.x, MinMaxY.x, Visible.Words.y);
+        Max = int3(MaxXZ.x, MinMaxY.y, MaxXZ.y);
+    }
+    int3 Chosen = Min;
+    Chosen[U] = bHighU ? Max[U] : Min[U];
+    Chosen[V] = bHighV ? Max[V] : Min[V];
+    if (bWaterHeights)
+    {
+        const uint WaterCorner = Axis == 2u ? uint(bHighU) + 2u * uint(bHighV) : uint(bHighV) + 2u * uint(bHighU);
+        const uint BaseY = (MinMaxY.x >> 26u) | ((MinMaxY.y >> 26u) << 6u);
+        Chosen.y = int(BaseY * 4096u + ClipmapUnpackWaterHeights(MinMaxY)[WaterCorner]);
+    }
+    const int3 Base = Visible.Brick.xyz - ClipmapOriginAndBrick.xyz;
+    const float3 Relative = float3(Base.x + Chosen.x, float(Base.y) + float(Chosen.y) / 4096.0, Base.z + Chosen.z);
+    FaceUV = Axis == 1u ? Relative.xz : Axis == 0u ? float2(Relative.z, -Relative.y) : float2(Relative.x, -Relative.y);
+    return float4(float3(Relative.z, -Relative.x, Relative.y) * 100.0, 1.0);
+}
+
+float3 ClipmapNativeQuadNormal(FClipmapVisibleQuad Visible, uint2 Visual)
+{
+    const uint Face = Visual.y & 7u;
+    if (Face == 2u && (Visual.x & ClipmapNativeWaterHeights) != 0u)
+    {
+        const float4 Y = ClipmapUnpackWaterHeights(ClipmapQuadBuffer[Visible.SourceQuad + 2u]) / 4096.0;
+        const int2 Span = int2(ClipmapQuadBuffer[Visible.SourceQuad + 1u]) - int2(Visible.Words);
+        const float Dx = ((Y.y - Y.x) + (Y.w - Y.z)) * 0.5 / max(Span.x, 1);
+        const float Dz = ((Y.z - Y.x) + (Y.w - Y.y)) * 0.5 / max(Span.y, 1);
+        return normalize(float3(-Dz, Dx, 1.0));
+    }
+    return ClipmapQuadNormal(Face);
+}
+
+float2 ClipmapNativeTerrainMeta(uint MaterialId, uint Face)
+{
+    uint Slice = 0xFFFFu, Overlay = 0xFFFFu, bTinted = 0u;
+    [branch] if (MaterialId < 512u)
+    {
+        const uint4 Lut = ClipmapRing0FaceLut[MaterialId];
+        Slice = Face == 2u ? (Lut.x & 0xFFFFu) : Face == 3u ? (Lut.y & 0xFFFFu) : (Lut.x >> 16u);
+        Overlay = (Face != 2u && Face != 3u && (Lut.z & 32u)) ? Lut.y >> 16u : 0xFFFFu;
+        const uint TintBit = Face == 2u ? 1u : Face == 3u ? 4u : 2u;
+        bTinted = (Lut.z & TintBit) != 0u ? 1u : 0u;
+    }
+    return float2(float(Slice), float(Overlay * 2u + bTinted));
+}
+
+FClipmapQuadDecodedInput ClipmapDecodeVoxyQuadVertex(FVertexFactoryInput Input, FClipmapVisibleQuad Visible, uint2 Visual)
+{
+    const uint Info = Visual.y;
+    const uint Face = Info & 7u;
+    const uint Tint = ClipmapQuadBuffer[Visible.SourceQuad + 1u].y;
+    FClipmapQuadDecodedInput Decoded = (FClipmapQuadDecodedInput)0;
+    CLIPMAP_COPY_INSTANCE(Decoded, Input);
+    float2 FaceUV;
+    Decoded.Position = ClipmapVoxyQuadPosition(Visible, Info, FaceUV);
+    const float3 Normal = ClipmapQuadNormal(Face);
+    Decoded.TangentX = abs(Normal.x) > 0.5 ? float3(0, 1, 0) : float3(1, 0, 0);
+    Decoded.TangentZ = float4(Normal, 1);
+    Decoded.Color = float4(float3((Tint >> uint3(16, 8, 0)) & 255u) / 255.0, 1.0);
+#if NUM_MATERIAL_TEXCOORDS_VERTEX || USE_PARTICLE_SUBUVS
+    Decoded.TexCoords0.xy = float2(1.0, float((Info >> 3u) & 15u) / 15.0);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
+    const uint FaceData = ClipmapQuadBuffer[Visible.SourceQuad + 2u].x;
+    const bool bCutout = (FaceData & (1u << 22u)) != 0u || (Visual.x & ClipmapNativeVoxyMergedCutout) != 0u;
+    const uint Flags = uint(bCutout) | (uint((Visual.x & ClipmapNativeVoxyShaded) != 0u) << 1u)
+        | (uint((Visual.x & ClipmapNativeVoxyDoubleSided) != 0u) << 2u);
+    Decoded.TexCoords1.xy = float2(float((FaceData >> 24u) & 3u), float(Flags));
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 3
+    Decoded.TexCoords1.zw = FaceUV;
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 4
+    const uint Slot = (Info >> 11u) & 65535u;
+    Decoded.TexCoords2.xy = float2(float(Slot & 255u), float(Slot >> 8u));
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 5 && !POSITION_ONLY
+    Decoded.TexCoords2.z = float((Info >> 7u) & 15u) / 15.0;
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
+    const uint VoxyFace = Face < 2u ? 5u - Face : Face < 4u ? 3u - Face : 7u - Face;
+    Decoded.TexCoords3.xy = float2(float((Visual.x & ClipmapNativeWaterReceiver) != 0u), float(VoxyFace));
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 7
+    Decoded.TexCoords3.zw = ClipmapNativeTerrainMeta(ClipmapQuadBuffer[Visible.SourceQuad + 2u].y, Face);
+#endif
+    return Decoded;
+}
+
+FClipmapQuadDecodedInput ClipmapDecodeNativeQuadVertex(FVertexFactoryInput Input, FClipmapVisibleQuad Visible)
+{
+    const uint2 Visual = ClipmapNativeVisual(Visible);
+    [branch] if ((Visual.x & ClipmapNativeVoxyModel) != 0u)
+        return ClipmapDecodeVoxyQuadVertex(Input, Visible, Visual);
+    const uint Info = Visual.y;
+    const uint Face = Info & 7u;
+    FClipmapQuadDecodedInput Decoded = (FClipmapQuadDecodedInput)0;
+    CLIPMAP_COPY_INSTANCE(Decoded, Input);
+    float2 FaceUV;
+    Decoded.Position = ClipmapNativeQuadPosition(Visible, Visual, FaceUV);
+    const float3 Normal = ClipmapNativeQuadNormal(Visible, Visual);
+    const float3 Tangent = abs(Normal.x) > 0.5 ? float3(0, 1, 0) : float3(1, 0, 0);
+    Decoded.TangentX = Face == 2u && (Visual.x & ClipmapNativeWaterHeights) != 0u
+        ? normalize(Tangent - Normal * dot(Tangent, Normal)) : Tangent;
+    Decoded.TangentZ = float4(Normal, 1);
+    Decoded.Color = float4(float3((Visual.x >> uint3(0, 8, 16)) & 255u) / 255.0, 1.0);
+#if NUM_MATERIAL_TEXCOORDS_VERTEX || USE_PARTICLE_SUBUVS
+    Decoded.TexCoords0.xy = float2(1.0, float((Info >> 3u) & 15u) / 15.0);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 1
+    Decoded.TexCoords0.zw = float2(float((Info >> 21u) & 255u) / 255.0, float(Info >> 31u));
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
+    Decoded.TexCoords1.xy = float2(float((Info >> 30u) & 1u), float((Info >> 29u) & 1u));
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 3
+    Decoded.TexCoords1.zw = FaceUV;
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 4
+    const uint MaterialId = (Info >> 11u) & 1023u;
+    Decoded.TexCoords2.xy = ClipmapNativeTerrainMeta(MaterialId, Face);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 5 && !POSITION_ONLY
+    Decoded.TexCoords2.z = float((Info >> 7u) & 15u) / 15.0;
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
+    Decoded.TexCoords3.x = (Visual.x & ClipmapNativeWaterReceiver) != 0u ? 1.0 : 0.0;
+#endif
+    return Decoded;
+}
+
+FClipmapQuadDecodedInput ClipmapDecodeQuadVertex(FVertexFactoryInput Input)
+{
+    const FClipmapVisibleQuad Visible = ClipmapReadVisibleQuad(Input.VertexID);
+    [branch] if (ClipmapIsNativeBrick(Visible.Brick.w)) return ClipmapDecodeNativeQuadVertex(Input, Visible);
+    const uint2 Quad = Visible.Words;
+    const int4 Brick = Visible.Brick;
+    const uint Face = ClipmapQuadFace(Quad.x);
+    const bool SavedWater = (uint(Brick.w) & 32u) != 0u;
+    const uint Ao = SavedWater ? 255u : Quad.y >> 24u;
+    const uint Corner = ClipmapQuadCorner(Ao, Face, Visible.CornerIndex);
+    const float AmbientOcclusion = float((Ao >> (Corner * 2u)) & 3u) / 3.0;
+    const float Sky = float(Quad.x >> 28u) / 15.0;
+    const uint MaterialId = SavedWater ? (Quad.y & 63u) | 512u : Quad.y & 4095u;
+    const uint2 Material = ClipmapMaterialLut[MaterialId];
+    const uint Flags = Material.y >> 16u;
+    const float Variation = float((Material.y >> 8u) & 255u) / 255.0;
+    const float Water = float(Flags & 1u);
+    const float Vegetation = float((Flags >> 1u) & 1u);
+    const float3 Albedo = float3((Material.x >> uint3(0, 8, 16)) & 255u) / 255.0;
+    const float3 Tint = float3((Quad.y >> uint3(12, 16, 20)) & 15u) / 15.0;
+    FClipmapQuadDecodedInput Decoded = (FClipmapQuadDecodedInput)0;
+    CLIPMAP_COPY_INSTANCE(Decoded, Input);
+    float2 FaceUV;
+    Decoded.Position = ClipmapQuadPosition(Quad, Face, Corner, Brick, FaceUV);
+    const float3 Normal = ClipmapQuadNormal(Face);
+    Decoded.TangentX = abs(Normal.x) > 0.5 ? float3(0, 1, 0) : float3(1, 0, 0);
+    Decoded.TangentZ = float4(Normal, 1);
+
+    uint Slice = 0xFFFFu;
+    uint OverlaySlice = 0xFFFFu;
+    uint bFaceTinted = 0u;
+    if (MaterialId >= 1536u && MaterialId < 2048u)
+    {
+        const uint4 Lut = ClipmapRing0FaceLut[MaterialId - 1536u];
+        Slice = (Face == 2u) ? (Lut.x & 0xFFFFu) : (Face == 3u) ? (Lut.y & 0xFFFFu) : (Lut.x >> 16u);
+        OverlaySlice = (Face != 2u && Face != 3u && ((Lut.z & 32u) != 0u)) ? (Lut.y >> 16u) : 0xFFFFu;
+        const uint FaceTintBit = (Face == 2u) ? 1u : (Face == 3u) ? 4u : 2u;
+        bFaceTinted = (Lut.z & FaceTintBit) != 0u ? 1u : 0u;
+    }
+
+    if (Slice < 0xFFFFu)
+    {
+        Decoded.Color = float4(Tint * Tint, 1.0);
+    }
+    else
+    {
+        Decoded.Color = float4(Albedo * Tint * Tint * (1.0 + Water * Variation * (Sky - 0.5)), 1.0);
+    }
+
+#if NUM_MATERIAL_TEXCOORDS_VERTEX || USE_PARTICLE_SUBUVS
+    Decoded.TexCoords0.xy = float2(AmbientOcclusion, Sky);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 1
+    const float Roughness = float(Material.y & 255u) / 255.0;
+    Decoded.TexCoords0.zw = float2(saturate(Roughness + Variation * (AmbientOcclusion - 0.5)), Water);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
+    Decoded.TexCoords1.xy = float2(float((Flags >> 2u) & 1u), Vegetation);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 3
+    Decoded.TexCoords1.zw = FaceUV;
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 4
+    Decoded.TexCoords2.xy = (Slice < 0xFFFFu)
+        ? float2(float(Slice), float(OverlaySlice * 2u + bFaceTinted))
+        : float2(65535.0, 131070.0);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 5 && !POSITION_ONLY
+    const uint LightWordDelta = uint(Brick.w) >> 6u;
+    [branch] if (LightWordDelta != 0u)
+    {
+        const uint LightWord = LightWordDelta + (Visible.SourceQuad >> 2u);
+        const uint2 Pair = ClipmapBlockLightBuffer[LightWord >> 1u];
+        const uint Word = (LightWord & 1u) != 0u ? Pair.y : Pair.x;
+        const uint Code = (Word >> ((Visible.SourceQuad & 3u) << 3u)) & 255u;
+        const uint SlopeU = (Code >> 4u) & 3u;
+        const uint SlopeV = Code >> 6u;
+        const bool HighU = Corner == 1u || Corner == 2u;
+        const bool HighV = Corner >= 2u;
+        const float SpanU = 1u + ((Quad.x >> 15u) & 31u);
+        const float SpanV = 1u + ((Quad.x >> 20u) & 31u);
+        const float LossU = SlopeU == 0u ? 0.0 : ((HighU == (SlopeU == 3u) ? SpanU : 0.0) - 0.5);
+        const float LossV = SlopeV == 0u ? 0.0 : ((HighV == (SlopeV == 3u) ? SpanV : 0.0) - 0.5);
+        // Interpolate the affine profile before clipping its dark tail in the pixel shader.
+        Decoded.TexCoords2.z = (float(Code & 15u) - LossU - LossV) / 15.0;
+    }
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
+    Decoded.TexCoords3.x = (uint(Brick.w) & 63u) == ClipmapWaterReceiverStepCode ? 1.0 : 0.0;
+#endif
+    return Decoded;
+}
+
+FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput Input)
+{
+    return GetVertexFactoryIntermediates(ClipmapDecodeQuadVertex(Input));
+}
+
+half3x3 VertexFactoryGetTangentToLocal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return Intermediates.TangentToLocal;
+}
+
+float4 VertexFactoryGetWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    const FDFMatrix LocalToWorld = GetInstanceData(Intermediates).LocalToWorld;
+    return TransformLocalToTranslatedWorld(Intermediates.PreSkinPosition, LocalToWorld) * Intermediates.IsVisible;
+}
+
+float4 VertexFactoryGetPreviousWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return VertexFactoryGetPreviousWorldPosition(ClipmapDecodeQuadVertex(Input), Intermediates);
+}
+
+float4 VertexFactoryGetRasterizedWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float4 Position)
+{
+    return Position;
+}
+
+float3 VertexFactoryGetPositionForVertexLighting(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float3 Position)
+{
+    return Position;
+}
+
+float3 VertexFactoryGetWorldNormal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return Intermediates.TangentToWorld[2];
+}
+
+FMaterialVertexParameters GetMaterialVertexParameters(FVertexFactoryInput Input,
+    FVertexFactoryIntermediates Intermediates, float3 Position, half3x3 TangentToLocal, bool bIsPreviousFrame = false)
+{
+    return GetMaterialVertexParameters(ClipmapDecodeQuadVertex(Input), Intermediates, Position, TangentToLocal, bIsPreviousFrame);
+}
+
+FVertexFactoryInterpolantsVSToPS VertexFactoryGetInterpolantsVSToPS(FVertexFactoryInput Input,
+    FVertexFactoryIntermediates Intermediates, FMaterialVertexParameters Parameters)
+{
+    return VertexFactoryGetInterpolantsVSToPS(ClipmapDecodeQuadVertex(Input), Intermediates, Parameters);
+}
+
+float4 VertexFactoryGetInstanceHitProxyId(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+    return VertexFactoryGetInstanceHitProxyId((FClipmapQuadDecodedInput)0, Intermediates);
+}
+
+float4 VertexFactoryGetWorldPosition(FPositionOnlyVertexFactoryInput Input)
+{
+    const FClipmapVisibleQuad Visible = ClipmapReadVisibleQuad(Input.VertexID);
+    float2 UnusedUV;
+    float4 Position;
+    [branch] if (ClipmapIsNativeBrick(Visible.Brick.w))
+    {
+        Position = ClipmapNativeQuadPosition(Visible, ClipmapNativeVisual(Visible), UnusedUV);
+    }
+    else
+    {
+        const uint Face = ClipmapQuadFace(Visible.Words.x);
+        const uint Ao = (uint(Visible.Brick.w) & 32u) != 0u ? 255u : Visible.Words.y >> 24u;
+        const uint Corner = ClipmapQuadCorner(Ao, Face, Visible.CornerIndex);
+        Position = ClipmapQuadPosition(Visible.Words, Face, Corner, Visible.Brick, UnusedUV);
+    }
+    return TransformLocalToTranslatedWorld(Position.xyz,
+        VF_GPUSCENE_GET_INTERMEDIATES(Input).InstanceData.LocalToWorld);
+}
+
+float3 VertexFactoryGetWorldNormal(FPositionAndNormalOnlyVertexFactoryInput Input)
+{
+    const FInstanceSceneData Instance = VF_GPUSCENE_GET_INTERMEDIATES(Input).InstanceData;
+    const FClipmapVisibleQuad Visible = ClipmapReadVisibleQuad(Input.VertexID);
+    const float3 Normal = ClipmapIsNativeBrick(Visible.Brick.w)
+        ? ClipmapNativeQuadNormal(Visible, ClipmapNativeVisual(Visible))
+        : ClipmapQuadNormal(ClipmapQuadFace(Visible.Words.x));
+    return RotateLocalToWorld(Normal, Instance.LocalToWorld, Instance.InvNonUniformScale);
+}
+
+#if POSITION_ONLY
+uint VertexFactoryGetViewIndex(FPositionOnlyVertexFactoryInput Input)
+{
+    return VF_GPUSCENE_GET_INTERMEDIATES(Input).ViewIndex;
+}
+
+uint VertexFactoryGetInstanceIdLoadIndex(FPositionOnlyVertexFactoryInput Input)
+{
+    return VF_GPUSCENE_GET_INTERMEDIATES(Input).InstanceIdLoadIndex;
+}
+#endif
+
+#undef CLIPMAP_COPY_INSTANCE

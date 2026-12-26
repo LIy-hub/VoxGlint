@@ -91,7 +91,7 @@ def site():
     return bytes(world + precip + frame(15, struct.pack(">I", SCENE))), bytes(precip), bytes(roof_override)
 
 
-def dynamic_box(mesh, half):
+def dynamic_box(mesh, half, *, blend=0, color=(210, 162, 103, 255), texture=1, shader=0):
     x, y, z = half
     faces = (
         ((0, 1, 0), [(-x, y, -z), (-x, y, z), (x, y, z), (x, y, -z)]),
@@ -103,18 +103,31 @@ def dynamic_box(mesh, half):
     data = bytearray()
     for normal, positions in faces:
         for p, uv in zip(positions, ((0.05, 0), (0.05, 0.2), (0.25, 0.2), (0.25, 0))):
-            data += struct.pack(">5f4B3bB", *p, *uv, 210, 162, 103, 255, *(n * 127 for n in normal), 0xF0)
-    return frame(30, struct.pack(">IBIIBBI", SCENE, 0, mesh, 1, 0, 4, len(faces) * 4) + data)
+            data += struct.pack(">5f4B3b3B", *p, *uv, *color, *(n * 127 for n in normal), 0xF0, 0xA0, 0)
+    header = struct.pack(">IBIIBBI", SCENE, 0, mesh, texture, blend, 4, len(faces) * 4)
+    if shader:
+        header += struct.pack(">BI", shader, 0)
+    return frame(30, header + data)
 
 
 def instances(boat, item=None, dx=0, dz=0):
     values = [(1, 0x80000011, boat)]
     if item:
         values.append((2, 0x15, item))
+    return encode_instances(values, dx, dz)
+
+
+def encode_instances(values, dx=0, dz=0):
     data = bytearray(struct.pack(">IBfH", SCENE, 0, 0.0, len(values)))
     for mesh, part, p in values:
         data += struct.pack(">II3d5f", mesh, part, p[0] + dx, p[1], p[2] + dz, 0, 0, 0, 1, 1)
     return frame(31, data)
+
+
+def water_bodies(values, dx=0, dz=0):
+    return frame(57, struct.pack(">IH", SCENE, len(values)) + b"".join(
+        struct.pack(">I3d2fB", entity, x + dx, y, z + dz, radius, height, kind)
+        for entity, x, y, z, radius, height, kind in values))
 
 
 def weather(storm=False, flash=0.0):
@@ -149,8 +162,8 @@ def run(args):
         replay.sendall(world)
         replay.wait_until(lambda: replay.ready_scene == SCENE and not replay.terrain_leases, timeout=160)
         log.wait(r"WaterP3 .*falls=(?:[1-9]|1[0-2])", timeout=30)
-        replay.sendall(dynamic_box(1, (0.61, 0.28, 0.88)) + dynamic_box(2, (0.12, 0.12, 0.12)))
         if args.scenario == "motion":
+            replay.sendall(dynamic_box(1, (0.61, 0.28, 0.88)) + dynamic_box(2, (0.12, 0.12, 0.12)))
             camera((0.2, 84.6, 0.25), motion_direction)
             start = time.monotonic()
             while (elapsed := time.monotonic() - start) < 4.4:
@@ -171,6 +184,53 @@ def run(args):
             camera((4.8, 83.2, 9.7), (0.79, -0.31, 0.57))
             time.sleep(0.8)
             shot("waterfall")
+        elif args.scenario == "entities":
+            camera((0.0, 83.2, 0.25), (0.0, -0.48, 1.0))
+            def contacts(drop, mob_x, z):
+                replay.sendall(water_bodies([
+                    (1, -1.2, drop, 3.8, 0.125, 0.25, 1),
+                    (2, mob_x, PLANE - 0.45, 7.5, 0.44, 1.35, 0),
+                    (3, 1.2, PLANE + 0.04, z, 0.65, 0.57, 2),
+                ], args.x_offset, args.z_offset))
+            # The neighboring dry column contains a bridge support.
+            contacts(PLANE + 0.85, -3.5, 1.8)
+            time.sleep(0.15)
+            before = log.end()
+            contacts(PLANE - 1.25, -2.8, 2.1)
+            log.wait(r"WaterP3 body id=1 kind=1 impact=\d.* submerged=1", after=before, timeout=5)
+            log.wait(r"WaterP3 body id=2 kind=0 impact=\d.* submerged=0", after=before, timeout=5)
+            # The mob can disturb the surface with its chest even with its feet well below it.
+            for step in range(20):
+                contacts(PLANE - 1.25, -2.8 + 0.10 * step, 2.2 + 0.14 * step)
+                time.sleep(0.035)
+            log.wait(r"WaterP3 .*hulls=1", after=before, timeout=5)
+            shot("entity-ripples")
+        elif args.scenario == "submerged-items":
+            from PIL import Image
+
+            camera((0.0, 82.6, -1.4), (0.0, -0.52, 1.0))
+            time.sleep(0.8)
+            shot("water-empty")
+            red_pixels = {}
+            for name, blend, shader in (("masked", 0, 0), ("translucent", 1, 0), ("submerged-item", 16, 5)):
+                mesh = 10
+                replay.sendall(dynamic_box(mesh, (0.20, 0.20, 0.20), blend=blend, texture=0,
+                                           color=(255, 20, 20, 175), shader=shader))
+                for position, y in (("air", PLANE + 0.4), ("submerged", PLANE - 0.38)):
+                    replay.sendall(encode_instances([(mesh, 5, (-1.25, y, 2.0))], args.x_offset, args.z_offset))
+                    time.sleep(0.4)
+                    label = f"{name}-{position}"
+                    shot(label)
+                    with Image.open(output / (label + ".png")) as image:
+                        region = image.convert("RGB").crop((905, 305, 1070, 550))
+                        red_pixels[label] = sum(r > 42 and r > 1.35 * g and r > 1.28 * b
+                                                for r, g, b in region.getdata())
+                replay.sendall(encode_instances([]))
+            print(f"Visible marker pixels: {red_pixels}", flush=True)
+            assert red_pixels["translucent-air"] > 1000
+            assert red_pixels["translucent-submerged"] < 50
+            assert red_pixels["masked-submerged"] > 1000
+            assert red_pixels["submerged-item-submerged"] > 1000
         else:
             camera((0.1, 84.0, -1.5), (0.0, -0.19, 1.0))
             replay.sendall(weather(True))
@@ -199,7 +259,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--port", type=int, default=39844)
     parser.add_argument("--protocol", type=int, required=True)
-    parser.add_argument("--scenario", choices=("motion", "storm"), default="motion")
+    parser.add_argument("--scenario", choices=("motion", "storm", "entities", "submerged-items"), default="motion")
     parser.add_argument("--x-offset", type=int, default=0)
     parser.add_argument("--z-offset", type=int, default=0)
     parser.add_argument("--perf-seconds", type=float, default=0)

@@ -7,3 +7,18 @@ pluginManagement {
 }
 
 rootProject.name = 'minecraft-ue-bridge'
+
+// Use -Pminecraft_version=all for a complete matrix, or select a single supported version.
+def selected = providers.gradleProperty('minecraft_version').get()
+def supported = file('targets').listFiles().findAll {
+    it.isDirectory() && it.name ==~ /[0-9]+\.[0-9]+(\.[0-9]+)?/ &&
+            new File(it, 'gradle.properties').isFile()
+}.sort { it.name }
+if (supported.empty || selected != 'all' && !supported.any { it.name == selected }) {
+    throw new GradleException("Unsupported Minecraft version $selected. Available: " +
+            supported*.name.join(', '))
+}
+supported.findAll { selected == 'all' || it.name == selected }.each { target ->
+    include("mc$target.name")
+    project(":mc$target.name").projectDir = target
+}

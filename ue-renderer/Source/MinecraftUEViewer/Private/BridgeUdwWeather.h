@@ -17,6 +17,8 @@ public:
     ~FBridgeUdwWeather();
 
     bool IsReady() const;
+    bool IsFab() const;
+    bool ProvidesLocalLightningFlash() const;
     bool Apply(const FVoxGlintUdwFrame& Frame);
     bool RenderLightning(const FMinecraftLightningEvent& Event);
 

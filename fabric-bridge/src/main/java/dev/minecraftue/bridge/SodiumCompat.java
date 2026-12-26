@@ -1,15 +1,17 @@
 package dev.minecraftue.bridge;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.logging.LogUtils;
+import dev.minecraftue.bridge.diag.JsonWriter;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
-import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
 
 import java.lang.reflect.Method;
+import java.util.Map;
 
 /**
  * Optional compatibility layer for Sodium's video settings screen.
@@ -21,8 +23,22 @@ public final class SodiumCompat {
     private static final int BTN_MARGIN_RIGHT = 8;
     private static final int BTN_MARGIN_TOP = 6;
     private static Boolean sodiumLoaded;
+    private static volatile String observedScreen;
+    private static volatile String settingsAction = "not-observed";
 
     private SodiumCompat() {}
+
+    static Map<String, Object> adaptationStatus() {
+        String version = FabricLoader.getInstance().getModContainer("sodium")
+                .map(container -> container.getMetadata().getVersion().getFriendlyString()).orElse("");
+        return JsonWriter.object("id", "sodium", "installedVersion", version,
+                "requiredCapabilities", java.util.List.of("recognized video settings screen", "screen overlay hook", "mouse dispatch"),
+                "optionalCapabilities", java.util.List.of("apply pending Sodium settings before opening VoxGlint settings"),
+                "observedVideoScreen", observedScreen, "settingsAction", settingsAction,
+                "state", version.isEmpty() ? "not-installed"
+                        : observedScreen == null ? "settings-screen-not-observed" : "settings-overlay-observed",
+                "ownsPipeline", false, "screenValidation", "unverified", "recovery", "Minecraft video settings");
+    }
 
     public static boolean isSodiumLoaded() {
         if (sodiumLoaded == null) {
@@ -68,6 +84,7 @@ public final class SodiumCompat {
         if (!isSodiumVideoScreen(screen)) {
             return;
         }
+        observedScreen = screen.getClass().getName();
         Minecraft mc = Minecraft.getInstance();
         Font font = mc.font;
         boolean zh = mc.getLanguageManager().getSelected().equals("zh_cn");
@@ -75,6 +92,19 @@ public final class SodiumCompat {
         int btnW = buttonWidth(font, label, screen.width);
         int x = screen.width - btnW - BTN_MARGIN_RIGHT;
         int y = BTN_MARGIN_TOP;
+        var renderer = RenderModeController.INSTANCE;
+        if (renderer.available()) {
+            String toggle = renderer.label(zh).getString();
+            int toggleW = buttonWidth(font, toggle, screen.width);
+            int toggleX = toggleX(x, toggleW);
+            int toggleY = toggleY(x, toggleW);
+            boolean hot = !renderer.busy() && mouseX >= toggleX && mouseX < toggleX + toggleW
+                    && mouseY >= toggleY && mouseY < toggleY + BTN_HEIGHT;
+            graphics.fill(toggleX, toggleY, toggleX + toggleW, toggleY + BTN_HEIGHT, hot ? 0xEE2B6DC4 : 0xDE162338);
+            graphics.outline(toggleX, toggleY, toggleW, BTN_HEIGHT, hot ? 0xFF70B8FF : 0xFF3E78C4);
+            graphics.centeredText(font, font.plainSubstrByWidth(toggle, toggleW - 10), toggleX + toggleW / 2,
+                    toggleY + (BTN_HEIGHT - font.lineHeight) / 2, renderer.busy() ? 0xFFACB6C5 : 0xFFF0F5FC);
+        }
         boolean hovered = mouseX >= x && mouseX < x + btnW && mouseY >= y && mouseY < y + BTN_HEIGHT;
 
         int bg = hovered ? 0xEE2B6DC4 : 0xDE162338;
@@ -90,7 +120,7 @@ public final class SodiumCompat {
             String tip = zh ? "打开 VoxGlint (UE5) 完整图形与光追设置" : "Open VoxGlint (UE5) Graphics & Ray-Tracing Settings";
             int tipW = font.width(tip) + 12;
             int tipX = Math.max(4, screen.width - tipW - BTN_MARGIN_RIGHT);
-            int tipY = y + BTN_HEIGHT + 4;
+            int tipY = y + (renderer.available() ? 2 : 1) * (BTN_HEIGHT + 4);
             graphics.fill(tipX, tipY, tipX + tipW, tipY + 16, 0xEC0E141F);
             graphics.outline(tipX, tipY, tipW, 16, 0xFF3E78C4);
             graphics.text(font, tip, tipX + 6, tipY + 4, 0xFFD9E6F7);
@@ -98,7 +128,7 @@ public final class SodiumCompat {
     }
 
     public static boolean handleMouseClick(Screen screen, double mouseX, double mouseY, int button) {
-        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || !isSodiumVideoScreen(screen)) {
+        if (button != InputConstants.MOUSE_BUTTON_LEFT || !isSodiumVideoScreen(screen)) {
             return false;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -108,17 +138,34 @@ public final class SodiumCompat {
         int btnW = buttonWidth(font, label, screen.width);
         int x = screen.width - btnW - BTN_MARGIN_RIGHT;
         int y = BTN_MARGIN_TOP;
+        var renderer = RenderModeController.INSTANCE;
+        int toggleW = buttonWidth(font, renderer.label(zh).getString(), screen.width);
+        int toggleX = toggleX(x, toggleW);
+        int toggleY = toggleY(x, toggleW);
+        if (renderer.available() && mouseX >= toggleX && mouseX < toggleX + toggleW
+                && mouseY >= toggleY && mouseY < toggleY + BTN_HEIGHT) {
+            renderer.toggle();
+            return true;
+        }
         if (mouseX < x || mouseX >= x + btnW || mouseY < y || mouseY >= y + BTN_HEIGHT) {
             return false;
         }
         tryApplySodiumChanges(screen);
-        mc.gui.setScreen(UnrealSettingsScreen.create(screen));
+        McClient.setScreen(mc, UnrealSettingsScreen.create(screen));
         return true;
     }
 
     private static int buttonWidth(Font font, String label, int screenWidth) {
         int desired = font.width(label) + 16;
-        return Math.clamp(desired, 118, Math.max(120, Math.min(220, screenWidth / 3)));
+        return BridgeMath.clamp(desired, 118, Math.max(120, Math.min(220, screenWidth / 3)));
+    }
+
+    private static int toggleX(int settingsX, int width) {
+        return settingsX - width >= 10 ? settingsX - width - 6 : settingsX;
+    }
+
+    private static int toggleY(int settingsX, int width) {
+        return BTN_MARGIN_TOP + (settingsX - width >= 10 ? 0 : BTN_HEIGHT + 4);
     }
 
     private static void tryApplySodiumChanges(Screen screen) {
@@ -127,13 +174,16 @@ public final class SodiumCompat {
                 Method m = screen.getClass().getDeclaredMethod(methodName);
                 m.setAccessible(true);
                 m.invoke(screen);
+                settingsAction = "pending-settings-applied";
                 return;
             } catch (NoSuchMethodException ignored) {
                 // Try next candidate name
-            } catch (Throwable t) {
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError t) {
+                settingsAction = "apply-failed: " + t.getClass().getSimpleName();
                 LOGGER.debug("Could not invoke Sodium {} before opening VoxGlint settings", methodName, t);
                 return;
             }
         }
+        settingsAction = "apply-method-unavailable";
     }
 }

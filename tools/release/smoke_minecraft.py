@@ -1,8 +1,9 @@
-"""Run the real release JAR with a fresh game directory and its installed Shipping renderer."""
+"""Run the real release JAR with a fresh game directory and an installed or shared Shipping renderer."""
 
 import argparse
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import os
 import platform
@@ -12,21 +13,95 @@ import shutil
 import subprocess
 import time
 import uuid
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 from PIL import ImageGrab
 import psutil
 
 from loading_capture import LoadingCapture, LoadingScreenMatcher
-from minecraft_fixture import DISCONNECT_WORLD, END_MARKER, FEATURE_WORLD, OVERWORLD_MARKER, copy_world, prepare_feature_world
+from minecraft_fixture import (DATA_FORMAT_1201, DISCONNECT_WORLD, END_MARKER, FEATURE_WORLD, OVERWORLD_MARKER,
+                               copy_world, last_played_ms, level_data, prepare_feature_world, verify_legacy_item)
+from package_renderer import MANIFEST, SHIPPING_EXE, sha256
 from runtime_status import FEATURE_DEFAULTS, matches_status, read_status, require
 
 
-def game_command(args, game, save_name=FEATURE_WORLD):
+def client_profile(args):
     profile_file = args.minecraft / "versions" / args.profile / (args.profile + ".json")
     profile = json.loads(profile_file.read_text(encoding="utf-8-sig"))
     if profile.get("inheritsFrom") or profile.get("mainClass") != "net.fabricmc.loader.impl.launch.knot.KnotClient":
         raise ValueError("Supply an installed, merged Fabric client profile")
+    client = profile.get("jar", args.profile)
+    return profile, (args.minecraft / "versions" / client / (client + ".jar")).resolve(strict=True)
+
+
+def verify_target(args):
+    _, client = client_profile(args)
+    with ZipFile(client) as game, ZipFile(args.jar) as bridge:
+        version = json.loads(game.read("version.json"))
+        target = json.loads(bridge.read("fabric.mod.json"))["depends"]["minecraft"]
+    if version["id"] != target:
+        raise ValueError(f"Fabric profile runs Minecraft {version['id']}, bridge requires {target}")
+    if getattr(args, "save", None) is not None:
+        data_version = level_data(args.save)["DataVersion"][1]
+        if data_version > version["world_version"]:
+            raise ValueError(f"Save DataVersion {data_version} is newer than Minecraft {target}")
+    pack = version["pack_version"]
+    if "data" in pack:
+        return pack["data"]
+    return [pack["data_major"], pack["data_minor"]]
+
+
+def verify_shared_renderer(args):
+    # A manual directory bypasses the in-game installer. Check the same pairing metadata
+    # and record the Shipping binary identity so independent runs can be compared.
+    def fields(raw):
+        return dict(line.split("=", 1) for line in raw.decode("ascii").splitlines() if "=" in line)
+
+    with ZipFile(args.jar) as bridge:
+        release = bridge.read("assets/minecraft_ue_bridge/renderer-release.properties")
+    manifest = (args.renderer / MANIFEST).read_bytes()
+    pair, package = fields(release), fields(manifest)
+    digest = hashlib.sha256(manifest).hexdigest()
+    if (package.get("schema") != "1" or package.get("platform") != "windows-x64"
+            or args.version != pair.get("rendererVersion", pair["version"]) or package["version"] != args.version
+            or package["protocol"] != pair["protocol"] or pair.get("manifestSha256", digest) != digest):
+        raise ValueError("Shared renderer manifest does not match the bridge release")
+    exe = (args.renderer / SHIPPING_EXE).resolve(strict=True)
+    binary = sha256(exe)
+    if package["file." + SHIPPING_EXE] != f"{exe.stat().st_size}:{binary}":
+        raise ValueError("Shared renderer executable differs from its manifest")
+    return {"executable": str(exe), "sha256": binary, "manifestSha256": digest}
+
+
+def client_jvm_options(profile, tmp):
+    """Use the installed client's JVM contract, keeping the test classpath and working tree isolated."""
+    options = ["--enable-native-access=ALL-UNNAMED"]
+    declared = profile.get("arguments", {}).get("jvm", [])
+    major = profile.get("javaVersion", {}).get("majorVersion", 0)
+    export = "java.base/jdk.internal.misc=ALL-UNNAMED"
+    # Only forward the native runtime settings. Never execute arbitrary profile options or agents.
+    for index, option in enumerate(declared):
+        if not isinstance(option, str):
+            continue
+        if option == "--sun-misc-unsafe-memory-access=allow" and major >= 23:
+            options.append(option)
+        elif re.fullmatch(r"-XX:StackShadowPages=\d+", option):
+            options.append(option)
+        elif (option == "--add-exports=" + export or
+              option == "--add-exports" and declared[index + 1:index + 2] == [export]):
+            options.extend(["--add-exports", export])
+        else:
+            path = re.fullmatch(r"-D(java\.library\.path|jna\.tmpdir|org\.lwjgl\.system\.SharedLibraryExtractPath|"
+                                r"io\.netty\.native\.workdir)=\$\{natives_directory\}(?:/(java|jna|lwjgl|netty))?", option)
+            if path:
+                directory = tmp / (path[2] or "")
+                directory.mkdir(parents=True, exist_ok=True)
+                options.append(f"-D{path[1]}={directory}")
+    return options
+
+
+def game_command(args, game, save_name=FEATURE_WORLD):
+    profile, client = client_profile(args)
     libraries = []
     for library in profile["libraries"]:
         rules = library.get("rules")
@@ -48,15 +123,17 @@ def game_command(args, game, save_name=FEATURE_WORLD):
         default = "/".join([group.replace(".", "/"), artifact, version, name])
         location = library.get("downloads", {}).get("artifact", {}).get("path", default)
         libraries.append(str((args.minecraft / "libraries" / location).resolve(strict=True)))
-    client = profile.get("jar", args.profile)
-    libraries.append(str((args.minecraft / "versions" / client / (client + ".jar")).resolve(strict=True)))
+    libraries.append(str(client))
     assets = (args.minecraft / "assets").resolve(strict=True)
     asset_index = profile["assetIndex"]["id"]
     (assets / "indexes" / (asset_index + ".json")).resolve(strict=True)
     tmp = game / "temp"
     tmp.mkdir(exist_ok=True)
-    command = [str(args.java), "-Xmx3G", "--enable-native-access=ALL-UNNAMED",
-            "--sun-misc-unsafe-memory-access=allow", "-Djava.io.tmpdir=" + str(tmp),
+    options = client_jvm_options(profile, tmp)
+    if getattr(args, "renderer", None) is not None:
+        options.append("-Dminecraftue.renderer.directory=" + str(args.renderer.resolve(strict=True)))
+    command = [str(args.java), "-Xmx3G", "-Dfile.encoding=UTF-8", *options,
+            "-Djava.io.tmpdir=" + str(tmp),
             "-cp", os.pathsep.join(libraries), profile["mainClass"], "--username", "VoxGlintQA",
             "--uuid", uuid.uuid4().hex, "--accessToken", "0", "--userType", "legacy",
             "--version", args.profile, "--versionType", "release", "--gameDir", str(game),
@@ -234,10 +311,12 @@ def verify_world_features(client, child, windows, args, log):
         raise RuntimeError("Missing clipmap cache counters")
 
     wait_for(client, lambda: logged(END_MARKER), "real server teleport to the End", timeout=125)
+    # Both 1.20.1 and 1.21.1 predate native End flashes. The isolated server triggers real lightning there.
+    lightning = args.end_lightning
     end = runtime_evidence(
-        client, child, effective, args.output, "end-natural-flash",
+        client, child, effective, args.output, "end-lightning" if lightning else "end-natural-flash",
         lambda fields: fields.get("SceneDimension") == "2" and positive_count(fields, "EndFlashBursts"),
-        "a natural End sky flash in the renderer", timeout=90)
+        "an End lightning flash" if lightning else "a natural End sky flash in the renderer", timeout=90)
     require(end, **defaults)
     lit, capture_status, capture_error = capture_renderer(
         client, child, windows, args.output / "end-renderer.png", minimum_lit=0.002)
@@ -249,16 +328,39 @@ def verify_world_features(client, child, windows, args, log):
             "residentBytes": int(overworld["ClipmapResidentBytes"]), "defaults": {key: overworld[key] for key in FEATURE_DEFAULTS},
         },
         "end": {
-            "dimension": end["SceneDimension"], "serverTeleport": True, "naturalFlashBursts": int(end["EndFlashBursts"]),
+            "dimension": end["SceneDimension"], "serverTeleport": True,
+            ("lightningBursts" if lightning else "naturalFlashBursts"): int(end["EndFlashBursts"]),
             "screenLitFraction": lit, "screenCaptureStatus": capture_status, "screenCaptureError": capture_error,
         },
     }
 
 
+def verify_shutdown(log, client_jar, save, close_requested_ms):
+    _, stopped, shutdown = log.rpartition("Stopping!")
+    if not stopped:
+        raise RuntimeError("Minecraft shutdown was not observed")
+    marker = "All dimensions are saved"
+    # 26.3 removed the aggregate message. Keep it mandatory on clients which still emit it.
+    with ZipFile(client_jar) as client:
+        has_marker = marker.encode("ascii") in client.read("net/minecraft/server/MinecraftServer.class")
+    if has_marker:
+        if marker not in shutdown:
+            raise RuntimeError("Minecraft closed before the single-player world finished saving")
+        return {"allDimensionsSaved": True}
+    dimensions = set(re.findall(r"Saving chunks for level [^\n]+/(minecraft:[a-z_]+)", shutdown))
+    if "Saving worlds" not in shutdown or not {"minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"} <= dimensions:
+        raise RuntimeError(f"Incomplete dimension save log on shutdown: {sorted(dimensions)}")
+    last_played = last_played_ms(save)
+    if last_played < close_requested_ms:
+        raise RuntimeError("The copied world's level.dat was not updated during shutdown")
+    return {"savedDimensions": sorted(dimensions), "closeRequestedMs": close_requested_ms, "lastPlayedMs": last_played}
+
+
 def run_case(args, windows, phase):
     game = args.game
-    exe = (game / f"voxglint-renderers/{args.version}" /
-           "MinecraftUEViewer/Binaries/Win64/MinecraftUEViewer-Win64-Shipping.exe").resolve(strict=True)
+    shared = verify_shared_renderer(args) if getattr(args, "renderer", None) is not None else None
+    exe = (Path(shared["executable"]) if shared else
+           (game / "voxglint-renderers" / args.version / SHIPPING_EXE).resolve(strict=True))
     child = None
     log = args.output / f"{phase}.log"
     title_startup = phase == "startup-title"
@@ -275,13 +377,18 @@ def run_case(args, windows, phase):
                     loader.poll(windows, client.pid)
                 match = re.search(r"launched renderer PID (\d+)", text, re.I)
                 return int(match.group(1)) if match else None
-            child = psutil.Process(wait_for(client, renderer_pid, "managed renderer launch", interval=interval))
-            if Path(child.exe()).resolve() != exe or child.ppid() != client.pid:
-                raise RuntimeError("Renderer was not launched from this test game's verified installation")
+            launched = psutil.Process(wait_for(client, renderer_pid, "managed renderer launch", interval=interval))
+            if Path(launched.exe()).resolve() != exe or launched.ppid() != client.pid:
+                raise RuntimeError("Renderer was not launched from the specified installation by this test game")
+            child = launched
 
             def handoff():
                 text = log.read_text(encoding="utf-8", errors="replace")
                 presenting = windows.visible(child.pid)
+                if re.search(r"phase=(?:PREPARE_SCENE|WAIT_FOREGROUND) .*focus=RENDERER\b", text):
+                    raise RuntimeError("UE took foreground before the Minecraft window grant")
+                if "phase=DETACH " in text:
+                    raise RuntimeError("Window handoff was withdrawn before completion. See " + str(log))
                 if "handed off presentation" in text:
                     if not windows.visible(client.pid) and len(presenting) == 1:
                         return presenting[0]
@@ -292,12 +399,16 @@ def run_case(args, windows, phase):
             hwnd, bounds = wait_for(client, handoff, "UE window handoff", interval=interval)
             result = {"minecraftPid": client.pid, "rendererPid": child.pid, "visibleRendererWindows": 1,
                       "visibleMinecraftWindowsDuringHandoff": 0, "rendererBounds": bounds}
+            if shared:
+                result["sharedRenderer"] = shared
             if loader:
                 loading = loader.result()
                 (args.output / f"{phase}-loading-credits.json").write_text(
                     json.dumps(loading, indent=2) + "\n", encoding="utf-8")
                 print(f"{phase} loading credits: {loading['status']}", flush=True)
                 result["loadingScreen"] = loading
+                if loading["status"] != "verified":
+                    raise RuntimeError(f"Title startup did not verify the VoxGlint loading screen: {loading['status']}")
                 # Let the user-operable title frame settle before treating WM_CLOSE as a normal exit.
                 time.sleep(2)
             else:
@@ -327,10 +438,12 @@ def run_case(args, windows, phase):
                     raise RuntimeError(f"Expected one restored Minecraft window, found {len(native)}")
                 result["restoredMinecraftWindows"] = 1
                 result["restoredMinecraftBounds"] = native[0][1]
+                close_requested_ms = time.time_ns() // 1_000_000
                 windows.close(native[0][0])
             else:
                 if not title_startup:
                     result["worldFeatures"] = verify_world_features(client, child, windows, args, log)
+                close_requested_ms = time.time_ns() // 1_000_000
                 windows.close(hwnd)
                 result["rendererExitCode"] = int(child.wait(timeout=50))
                 if result["rendererExitCode"] != 0:
@@ -339,8 +452,11 @@ def run_case(args, windows, phase):
             final_log = log.read_text(encoding="utf-8", errors="replace")
             if result["minecraftExitCode"] != 0:
                 raise RuntimeError(f"Minecraft did not close normally ({result['minecraftExitCode']})")
-            if not title_startup and "All dimensions are saved" not in final_log.partition("Stopping!")[2]:
-                raise RuntimeError("Minecraft closed before the single-player world finished saving")
+            if not title_startup:
+                _, client_jar = client_profile(args)
+                result["shutdown"] = verify_shutdown(final_log, client_jar, game / "saves" / save, close_requested_ms)
+                if phase == "graceful-exit" and args.data_format == DATA_FORMAT_1201:
+                    result["legacyItem"] = verify_legacy_item(game / "saves" / save)
             if phase != "unexpected-disconnect" and "restored the native Minecraft window" in final_log:
                 raise RuntimeError("Minecraft restored its native window during graceful renderer shutdown")
             return result
@@ -359,7 +475,11 @@ def main():
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--profile", required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--renderer", type=Path, help="Shared extracted renderer directory with Shipping manifest")
     args = parser.parse_args()
+    args.game = args.game.resolve()
+    args.data_format = verify_target(args)
+    args.end_lightning = isinstance(args.data_format, int)
     try:
         args.loading_matcher = LoadingScreenMatcher(args.jar)
     except (BadZipFile, OSError, KeyError) as error:
@@ -369,14 +489,16 @@ def main():
         if (args.game / config).exists():
             raise ValueError(f"Use a new game directory, found {config}")
     args.output.mkdir()
+    args.game.mkdir(exist_ok=True)
     mods = args.game / "mods"
     mods.mkdir()
     shutil.copy2(args.jar, mods / args.jar.name)
     saves = args.game / "saves"
-    prepare_feature_world(args.save, saves / FEATURE_WORLD)
+    prepare_feature_world(args.save, saves / FEATURE_WORLD, args.data_format)
     copy_world(args.save, saves / DISCONNECT_WORLD)
     (args.game / "options.txt").write_text(
-        "fullscreen:false\nrenderDistance:6\nsimulationDistance:5\npauseOnLostFocus:false\n", encoding="ascii")
+        "fullscreen:false\nrenderDistance:6\nsimulationDistance:5\npauseOnLostFocus:false\nonboardAccessibility:false\n",
+        encoding="ascii")
     windows = Windows()
     results = {}
     for phase in ("graceful-exit", "unexpected-disconnect", "startup-title"):

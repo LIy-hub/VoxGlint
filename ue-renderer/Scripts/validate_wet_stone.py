@@ -1,12 +1,15 @@
 """Capture a fixed stone-brick courtyard with an exposed path, a roof and a reflection pool."""
 
 import argparse
+import csv
 import hashlib
 from io import BytesIO
 import json
 import math
 from pathlib import Path
 import re
+import shutil
+import statistics
 import struct
 import time
 from zipfile import ZipFile
@@ -14,12 +17,13 @@ from zipfile import ZipFile
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 
 from bench_sky_lake import (
-    TILE_GRASS, TILE_LANTERN, TILE_STONE, TILE_WOOD, box_quads, build_atlases,
+    TILE_GLASS, TILE_GRASS, TILE_LANTERN, TILE_STONE, TILE_WOOD, box_quads, build_atlases,
     encode_chunk_precip, encode_env_v24, encode_lights, encode_section, encode_water_grid, tile_uv, water_column,
 )
 from bridge_v27_replay import BridgeReplay, frame, frames
 from validate_water_p2 import pose, request_capture, wait_image
 from validate_water_v26 import Fixture, MIN_Y, SCENE
+from validate_weather_data import WeatherProbe
 
 
 STONE = "assets/minecraft/textures/block/stone_bricks.png"
@@ -35,6 +39,17 @@ FLAT_EYE = (0.45, 65.35, -4.6)
 FLAT_LOOK = (0.85, 64.0, 3.2)
 FLAT_CLOSE_EYE = (0.22, 64.72, 1.2)
 FLAT_CLOSE_LOOK = (0.82, 64.0, 3.22)
+SNOW_POINTS = {
+    "snow-west": (-0.02, 64.0, 4.45), "snow-east": (0.02, 64.0, 4.45),
+    "covered-snow": (-4.5, 64.0, 0.5), "rain-column": (2.5, 64.0, 4.45),
+}
+WEATHER_VIEWS = {
+    "wall": ((0.6, 64.93, 7.0), (2.0, 64.93, 7.0)),
+    "glass": ((4.95, 65.45, 1.9), (6.5, 65.45, 1.9)),
+    "foliage": ((3.6, 65.15, 0.1), (3.6, 65.15, 2.5)),
+}
+VSM_EYE = (0.2, 70.2, 8.3)
+VSM_LOOK = (0.2, 65.4, 19.5)
 
 
 def atlases(jar):
@@ -76,8 +91,8 @@ def atlases(jar):
     return b"".join(frame(kind, payload) for kind, payload in textures.items()), hashlib.sha256(stone_png).hexdigest()
 
 
-def environment(rain, clock, sun):
-    message = bytearray(encode_env_v24(SCENE, sun, rain, 0.0, rain, 0.0, 0.0,
+def environment(rain, clock, sun, *, snow=0.0):
+    message = bytearray(encode_env_v24(SCENE, sun, rain, 0.0, rain * (1.0 - snow), rain * snow, 0.0,
                                        0x92B7E0, (0.67, 0.78, 0.91), game_time=clock))
     message[12] = 3 | (4 if rain > 0 else 0)
     return bytes(message)
@@ -113,7 +128,7 @@ def add_depression_surface(scene, x, z):
                                               u0 + (u1 - u0) * u, v0 + (v1 - v0) * v, 255, 255, 255, 255, 0xF0))
 
 
-def courtyard(jar, sun, flat=False):
+def courtyard(jar, sun, flat=False, terrain_weather=False, vsm_foliage=False):
     scene = Fixture()
     tops = {}
     lights = {}
@@ -163,6 +178,39 @@ def courtyard(jar, sun, flat=False):
         box(x + 0.215, 65.2, z + 0.215, 0.77, 0.57, lamp)
         lights.setdefault((x >> 4, 4, z >> 4), []).append((x & 15, 1, z & 15, *color, 12, 0))
 
+    snow_columns = set()
+    if terrain_weather:
+        snow_columns = {(x, z) for x in (-1, 0) for z in range(3, 7)} | {(-5, 0)}
+        for z in (6, 7):
+            box(2, 64, z, 1.9, 1, TILE_STONE)
+        for z in (1, 2):
+            for x in (4, 5, 6):
+                box(x, 67, z, 1.0, 1, TILE_WOOD)
+            buckets, _, _ = scene.sections[0, 4, 0]
+            # Interior is on the west side. The east probe reaches the unroofed column at x=7.
+            buckets[5].extend(box_quads(6.5, 1, z, 6.5, 2, z + 1, TILE_GLASS, TILE_GLASS, faces="W"))
+            box(9, 64, z, 2.0, 1, TILE_STONE)
+        for x, z in ((3, 2), (4, 3), (4, 2)):
+            scene.box(x, 65, z, "UDNSWE", TILE_GRASS, layer=3)
+            tops[x, z] = 66
+        # Crossed grass blades whose two lowest vertices stay precisely at the terrain surface.
+        buckets, _, _ = scene.sections[0, 4, 0]
+        for x, z in ((3, 1), (4, 1)):
+            for a, b in (((0.2, 0.2), (0.8, 0.8)), ((0.8, 0.2), (0.2, 0.8))):
+                buckets[2].append(0x80 | 6)
+                corners = ((a, 0.0), (a, 0.93), (b, 0.93), (b, 0.0))
+                for ((dx, dz), y), (u, v) in zip(corners, tile_uv(TILE_GRASS)):
+                    buckets[2].extend(struct.pack(">5f5B", x + dx, y, z + dz, u, v, 255, 255, 255, 255, 0xF0))
+
+    if vsm_foliage:
+        for x in range(-9, 10, 3):
+            for z in range(15, 26, 3):
+                box(x + 0.3, 64, z + 0.3, 1.7, 0.4, TILE_WOOD)
+                crown = 65 + ((x + z) // 3 & 1)
+                for dx, dz in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)):
+                    scene.box(x + dx, crown, z + dz, "UDNSWE", TILE_GRASS, layer=3)
+                scene.box(x, crown + 1, z, "UDNSWE", TILE_GRASS, layer=3)
+
     texture_data, digest = atlases(jar)
     binary = bytearray(frame(11, struct.pack(">Iii", SCENE, MIN_Y, 384)) + texture_data)
     binary.extend(frame(16, struct.pack(">BHBBB", 10, 0, 0, 2, 4)))
@@ -175,7 +223,7 @@ def courtyard(jar, sun, flat=False):
         for i in range(256):
             position = cx * 16 + i % 16, cz * 16 + i // 16
             if position in tops:
-                biome_bits = (1 << 11) if position in dry_edge else (1 << 12)
+                biome_bits = (2 << 12) if position in snow_columns else (1 << 11) if position in dry_edge else (1 << 12)
                 precip.append((1 << 14) | biome_bits | (tops[position] - MIN_Y))
             else:
                 precip.append(0)
@@ -238,11 +286,15 @@ def capture_steps(stream, camera_pose, output, prefix="step", flat=False):
 
 
 def push_flat_settings(directory, *, depression, waves):
+    push_graphics_settings(directory, {"puddleDepressions": ("PuddleDepressions", int(depression)),
+                                      "waterWaves": ("WaterWaves", int(waves))})
+
+
+def push_graphics_settings(directory, settings):
     path = directory / "minecraftue-graphics.txt"
-    setting_names = {"puddleDepressions", "waterWaves"}
     lines = [line for line in path.read_text(encoding="utf-8-sig").splitlines()
-             if line.partition("=")[0] not in setting_names]
-    lines.extend((f"puddleDepressions={int(depression)}", f"waterWaves={int(waves)}"))
+             if line.partition("=")[0] not in settings]
+    lines.extend(f"{key}={value}" for key, (_, value) in settings.items())
     pending = path.with_suffix(".wet.tmp")
     pending.write_text("\n".join(lines) + "\n", encoding="ascii")
     until = time.monotonic() + 8.0
@@ -257,7 +309,7 @@ def push_flat_settings(directory, *, depression, waves):
     effective = directory / "quality.txt.effective"
     status = ""
     until = time.monotonic() + 8.0
-    words = (f"PuddleDepressions={int(depression)}", f"WaterWaves={int(waves)}")
+    words = tuple(f"{key}={value}" for key, value in settings.values())
     while time.monotonic() < until:
         try:
             status = effective.read_text(encoding="utf-8")
@@ -268,6 +320,169 @@ def push_flat_settings(directory, *, depression, waves):
             pass
         time.sleep(0.035)
     raise TimeoutError(f"Missing effective values {words}: {status}")
+
+
+def capture_surface_weather(stream, args, evidence, camera_pose):
+    output = args.output
+    shots = evidence["captures"]
+    probe = WeatherProbe(output, read_gpu=True)
+    push_graphics_settings(output, {"dynamicSnow": ("DynamicSnow", 1), "weatherLensFx": ("WeatherLensFx", 0),
+                                    "precipDensity": ("PrecipDensity", 0)})
+
+    def sample(label, test):
+        def valid(reply):
+            values = reply["snow-moisture"]
+            texels = reply.get("snow-texel", {})
+            assert values["covered-snow"] == values["rain-column"] == (0.0, 0.0), reply
+            return (test(values, reply["wet-history"]["rain_rate"]) and SNOW_POINTS.keys() == texels.keys()
+                    and all(max(abs(a - b) for a, b in zip(value, texels[name])) < 0.024
+                            for name, value in values.items() if name != "covered-snow"))
+
+        report = probe.wait(label, stream, points=SNOW_POINTS, check=valid, read_gpu=True)
+        left, right = (report["snow-texel"][name] for name in ("snow-west", "snow-east"))
+        assert max(abs(a - b) for a, b in zip(left, right)) < 0.015, report
+        assert report["snow-texel"]["rain-column"] == (0.0, 0.0), report
+        return report["snow-moisture"]["snow-west"]
+
+    sample("snow-clear", lambda values, rain: rain == 0.0 and values["snow-west"] == (0.0, 0.0))
+    shots["snow-clear"] = capture(output, "snow-clear")
+    stream.sendall(environment(1.0, 110.0, args.sun, snow=1.0))
+    early, _ = sample("snow-accumulating", lambda values, rain: rain > 0.0 and values["snow-west"][0] >= 0.08)
+    shots["snow-accumulating"] = capture(output, "snow-accumulating")
+    peak, _ = sample("snow-cover", lambda values, rain: rain > 0.0 and values["snow-west"][0] >= early + 0.18)
+    shots["snow-cover"] = capture(output, "snow-cover")
+    stream.sendall(environment(0.0, 111.0, args.sun))
+    melted, film = sample("snow-melt", lambda values, rain: rain == 0.0 and
+                          values["snow-west"][0] <= peak - 0.034 and values["snow-west"][1] >= 0.015)
+    shots["snow-melt"] = capture(output, "snow-melt")
+    evidence["snow"] = {"early": early, "peak": peak, "after_melt": melted, "melt_film": film,
+                        "probe_points": SNOW_POINTS, "readback": "weather-replay.json"}
+    assert len({shots[name] for name in ("snow-clear", "snow-accumulating", "snow-cover", "snow-melt")}) == 4
+
+    def move(view):
+        eye, look = WEATHER_VIEWS[view]
+        stream.publish_camera(pose(eye, tuple(b - a for a, b in zip(eye, look)), 42.0))
+        time.sleep(0.35)
+
+    stream.sendall(environment(1.0, 120.0, args.sun))
+    rain_effects = {"rainWetness": ("RainWetness", 2)}
+    push_graphics_settings(output, rain_effects)
+    for surface in ("wall", "glass"):
+        move(surface)
+        push_graphics_settings(output, {"rainWetness": ("RainWetness", 0)})
+        label = surface + "-rain-off"
+        shots[label] = capture(output, label)
+        push_graphics_settings(output, rain_effects)
+        for suffix in ("-rain-a", "-rain-b"):
+            label = surface + suffix
+            shots[label] = capture(output, label)
+
+    move("foliage")
+    for enabled in (0, 1):
+        push_graphics_settings(output, {"foliageWind": ("FoliageWind", enabled)})
+        for number in (0, 1):
+            label = f"foliage-wind-{enabled}-{number}"
+            shots[label] = capture(output, label)
+    stream.publish_camera(camera_pose)
+    stream.sendall(environment(0.0, 121.0, args.sun))
+    evidence["weather_views"] = WEATHER_VIEWS
+    evidence["glass_refraction"] = check_glass_edge(output)
+
+
+def check_glass_edge(output):
+    """Measure the back wall silhouette through the pane, excluding its vertical mullion."""
+    edges = []
+    for suffix in ("off", "a", "b"):
+        with Image.open(output / f"glass-rain-{suffix}.png") as source:
+            w, h = source.size
+            pixels = source.convert("L").load()
+            band = range(round(h * .285), round(h * .355))
+            edges.append([max(band, key=lambda y: pixels[x, y] - pixels[x, y + 1])
+                          for x in range(round(w * .37), round(w * .63)) if abs(x / w - .545) > .012])
+    baseline = edges[0]
+    threshold = max(1, round(h / 480))
+    def deflections(edge):
+        center = statistics.median(edge)
+        return sum(abs(y - center) >= threshold for y in edge)
+    dry, a, b = map(deflections, edges)
+    # A uniform change in exposure or camera jitter cannot move only parts of the edge.
+    assert max(a, b) > dry + .01 * len(baseline), (dry, a, b)
+    assert edges[1] != edges[2], "Rain on glass is static"
+    return {"columns": len(baseline), "pixel_threshold": threshold, "dry": dry, "rain_a": a, "rain_b": b}
+
+
+def compare_vsm(directory, paths):
+    def read(path):
+        with path.open(newline="", encoding="ascii") as source:
+            rows = list(csv.DictReader(source))
+        if len(rows) < 240:
+            raise ValueError(f"At least 240 VSM stat frames are required in {path}, got {len(rows)}")
+        tail = rows[-240:]
+        names = ("REQUESTED_THIS_FRAME_PAGES", "STATIC_INVALIDATED_PAGES", "DYNAMIC_INVALIDATED_PAGES",
+                 "NUM_PAGES_TO_CLEAR", "ALLOCATED_NEW")
+        result = {name: statistics.fmean(int(row[name]) for row in tail) for name in names}
+        assert result["REQUESTED_THIS_FRAME_PAGES"] > 0.0, (path, result)
+        return result
+
+    off, on = (read(path) for path in paths)
+    key = "NUM_PAGES_TO_CLEAR"
+    directory.mkdir(parents=True, exist_ok=True)
+    # Fully cached static views can have no pages to clear in either run.
+    # Check invalidations as well, including the non-zero dynamic workload.
+    metrics = (key, "STATIC_INVALIDATED_PAGES", "DYNAMIC_INVALIDATED_PAGES")
+    passes = all(on[name] <= 1.05 * off[name] for name in metrics)
+    result = {"source": [str(path) for path in paths], "frames_per_run": 240, "foliage_off": off, "foliage_on": on,
+              "mean_pages_to_clear_limit": 1.05 * off[key], "passed": passes}
+    (directory / "vsm-foliage-wind.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    assert passes, (off, on)
+    print(f"VSM_FOLIAGE_WIND_PASS pages_to_clear {off[key]:.2f} -> {on[key]:.2f}", flush=True)
+
+
+def capture_vsm_foliage(stream, output, evidence):
+    probe = WeatherProbe(output, read_gpu=False)
+    stats = []
+    for enabled in (0, 1):
+        push_graphics_settings(output, {"foliageWind": ("FoliageWind", enabled)})
+        time.sleep(2.0)
+        evidence["captures"][f"vsm-foliage-{enabled}"] = capture(output, f"vsm-foliage-{enabled}")
+        _, ready, wind, engine_path = probe.query({}, False, mode="vsm=0")["vsm-capture"]
+        assert ready and wind == enabled, (ready, wind, enabled)
+        profiling_dir = Path(engine_path)
+        seen = {entry: entry.stat().st_mtime_ns for entry in profiling_dir.glob("VSMStats(*).csv")}
+        started, ready, observed, _ = probe.query({}, False, mode="vsm=320")["vsm-capture"]
+        assert started and ready and observed == enabled, (started, ready, observed, enabled)
+        deadline = time.monotonic() + 75.0
+        while time.monotonic() < deadline:
+            stream.receive()
+            for path in profiling_dir.glob("VSMStats(*).csv"):
+                if seen.get(path, 0) >= path.stat().st_mtime_ns:
+                    continue
+                try:
+                    with path.open(newline="", encoding="ascii") as source:
+                        rows = list(csv.DictReader(source))
+                    if len(rows) < 300 or not all(value is not None for value in rows[-1].values()):
+                        continue
+                    fixture_csv = output / f"vsm-wind-{enabled}.csv"
+                    shutil.copyfile(path, fixture_csv)
+                except (PermissionError, FileNotFoundError):
+                    continue
+                stats.append(fixture_csv)
+                break
+            else:
+                time.sleep(0.12)
+                continue
+            break
+        if len(stats) <= enabled:
+            raise TimeoutError(f"UE did not write its VSM stats in {profiling_dir} for foliageWind={enabled}")
+    masks = []
+    for enabled in (0, 1):
+        with Image.open(output / f"vsm-foliage-{enabled}.png") as source:
+            _, green, blue = source.convert("RGB").crop((0, 0, source.width, source.height // 3)).split()
+            masks.append(ImageChops.subtract(green, blue).point(lambda value: 255 if value > 8 else 0))
+    changed_silhouette = ImageChops.difference(*masks).histogram()[-1]
+    assert changed_silhouette > 16, changed_silhouette
+    evidence["changed_foliage_silhouette_pixels"] = changed_silhouette
+    compare_vsm(output, stats)
 
 
 def flat_screen_coord(world, size, fov, eye, look):
@@ -486,7 +701,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--port", type=int, default=40716)
-    parser.add_argument("--jar", type=Path, required=True)
+    parser.add_argument("--jar", type=Path)
     parser.add_argument("--dry-only", action="store_true")
     parser.add_argument("--footsteps", action="store_true")
     parser.add_argument("--edge-view", action="store_true")
@@ -498,10 +713,25 @@ def main():
     parser.add_argument("--fov", type=float, default=FOV)
     parser.add_argument("--sun", type=float, default=0.93)
     parser.add_argument("--rain-seconds", type=float, default=8.0)
+    parser.add_argument("--terrain-weather", action="store_true")
+    parser.add_argument("--vsm-foliage", action="store_true")
+    parser.add_argument("--vsm-stats", type=Path, nargs=2, metavar=("WIND_OFF", "WIND_ON"))
     args = parser.parse_args()
+    if args.vsm_stats:
+        compare_vsm(args.output, args.vsm_stats)
+        return
+    if args.jar is None:
+        parser.error("--jar is required for the renderer replay")
+    if args.terrain_weather and (args.flat_toggle or args.dry_only or args.footsteps or args.edge_view):
+        parser.error("--terrain-weather runs its own replay and capture sequence")
+    if args.vsm_foliage and (args.terrain_weather or args.flat_toggle or args.dry_only or args.footsteps or args.edge_view):
+        parser.error("--vsm-foliage uses a clear, fixed-camera scene")
     if args.flat_toggle:
         args.eye, args.look = FLAT_EYE, FLAT_LOOK
-    world, stone_hash = courtyard(args.jar, args.sun, flat=args.flat_toggle)
+    if args.vsm_foliage:
+        args.eye, args.look = VSM_EYE, VSM_LOOK
+    world, stone_hash = courtyard(args.jar, args.sun, flat=args.flat_toggle, terrain_weather=args.terrain_weather,
+                                  vsm_foliage=args.vsm_foliage)
     if args.flat_toggle:
         verify_flat_source(world)
     direction = tuple(b - a for a, b in zip(args.eye, args.look))
@@ -515,6 +745,15 @@ def main():
         stream.sendall(world)
         stream.wait_until(lambda: stream.ready_scene == SCENE and not stream.terrain_leases)
         time.sleep(1.4)
+        if args.vsm_foliage:
+            capture_vsm_foliage(stream, args.output, evidence)
+            (args.output / "wet-stone-captures.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+            return
+        if args.terrain_weather:
+            capture_surface_weather(stream, args, evidence, camera_pose)
+            (args.output / "wet-stone-captures.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+            print("WET_STONE_TERRAIN_WEATHER_TRACE_PASS", flush=True)
+            return
         if args.flat_toggle:
             if args.perf_batches:
                 motion_timing(stream, camera_pose, args.output, args.sun, args.rain_seconds, args.perf_batches,

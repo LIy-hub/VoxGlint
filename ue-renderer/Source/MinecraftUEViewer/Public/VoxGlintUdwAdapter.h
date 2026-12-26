@@ -47,6 +47,32 @@ struct MINECRAFTUEVIEWER_API FVoxGlintUdwFrame
 
     UPROPERTY(BlueprintReadOnly, Category="VoxGlint|Weather")
     bool bClockPaused = false;
+
+    /** Sine of the rendered sun's altitude. */
+    UPROPERTY(BlueprintReadOnly, Category="VoxGlint|Weather")
+    float SunHeight = 1.0f;
+
+    FMinecraftClimateWeights Climate;
+    FVector2f WindDirection{1.0f, 0.0f};
+    FVector3f SunDirection{0.0f, 0.0f, 1.0f};
+    FVector LightningLocation = FVector::ZeroVector;
+    float GustFactor = 1.0f;
+    float EnvBaseEV = 10.5f;
+    float GoldenHour = 0.0f;
+    float MoonPhase = 0.0f;
+    float SkyFlash = 0.0f;
+    float LightningIntensity = 0.0f;
+    float CloudBaseCm = 160000.0f;
+    float WeatherFade = 1.0f;
+    float RecentRainEnergy = 0.0f;
+    float TimeSinceRainStop = 1000.0f;
+    float Dust = 0.0f;
+    float Debris = 0.0f;
+    float Rainbow = 0.0f;
+    float DeltaSeconds = 0.0f;
+    int32 QualityTier = 0;
+    bool bSheetLightning = false;
+    bool bPhoto = false;
 };
 
 /** Implement in a local Blueprint that supplies Ultra Dynamic Weather effects. */
@@ -66,8 +92,10 @@ public:
     bool ApplyMinecraftWeather(const FVoxGlintUdwFrame& Frame);
     virtual bool ApplyMinecraftWeather_Implementation(const FVoxGlintUdwFrame& Frame);
 
-    /** Return true if the adapter rendered the bolt and local flash. VoxGlint still updates the sky flash. */
+    /** Return true if the adapter rendered the bolt. By default it also takes ownership of the local flash. */
     UFUNCTION(BlueprintNativeEvent, Category="VoxGlint|Weather")
     bool RenderMinecraftLightning(const FMinecraftLightningEvent& Event);
     virtual bool RenderMinecraftLightning_Implementation(const FMinecraftLightningEvent& Event);
+
+    virtual bool ProvidesLocalLightningFlash() const { return true; }
 };

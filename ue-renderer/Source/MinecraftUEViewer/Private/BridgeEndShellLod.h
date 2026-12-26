@@ -26,6 +26,14 @@ class FBridgeEndShellLod final
 public:
     static constexpr int32 TileBlocks = 64;
 
+    struct FKeyLighting
+    {
+        FLinearColor DirectionAndIlluminance;
+        FLinearColor Color;
+    };
+
+    static FKeyLighting ReadKeyLighting(const UDirectionalLightComponent& Light);
+
     explicit FBridgeEndShellLod(AActor& Owner);
     ~FBridgeEndShellLod();
 

@@ -8,7 +8,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogMinecraftInput, Log, All);
 
 void ABridgeViewer::CloseMinecraft()
 {
-    if (!Client || !bSingleWindow || bCloseSent)
+    if (!Client || !bSingleWindow || bCloseSent || bPresentationDetaching)
     {
         return;
     }
@@ -22,6 +22,7 @@ void ABridgeViewer::CloseMinecraft()
     {
         return;
     }
+    if (InputOffset > 0) RecordCandidateSent();
     InputOffset = 0;
     bInputPending = false;
     constexpr uint8 CloseFrame[] = {0, 0, 0, 1, uint8(BridgeWire::EMessage::Close)};
@@ -39,11 +40,17 @@ bool ABridgeViewer::ApplyInputAvailability(BridgeWire::FReader Reader, int32 Siz
     {
         return false;
     }
+    if (bPresentationDetaching)
+    {
+        return true;
+    }
     InputMode = static_cast<BridgeWire::EInputMode>(Mode);
     if (!IsGameplayInput())
     {
         InputLook = FVector2f::ZeroVector;
         PendingLookInputAt = 0;
+        PendingRemoteLookCounter = 0;
+        PerfCapture.ResolveLocalLook(false);
         bInputDirty |= InputCapture != 0;
     }
     UE_CLOG(bTrace, LogMinecraftInput, Display, TEXT("Minecraft input mode %u."), uint32(Mode));
@@ -51,7 +58,9 @@ bool ABridgeViewer::ApplyInputAvailability(BridgeWire::FReader Reader, int32 Siz
     {
         if (UBridgeViewportClient* Viewport = InputViewport.Get())
         {
-            Viewport->ReleaseControl(TEXT("Minecraft gameplay unavailable"));
+            // A delayed unavailable can arrive after the viewport regained focus.
+            // Re-arm only for a live managed capture; Detach disables auto-capture.
+            Viewport->ReleaseControl(TEXT("Minecraft gameplay unavailable"), bRuntimePresentation);
         }
     }
     return true;
@@ -59,7 +68,8 @@ bool ABridgeViewer::ApplyInputAvailability(BridgeWire::FReader Reader, int32 Siz
 
 bool ABridgeViewer::StartControl()
 {
-    if (!Client || !bReady || (bSingleWindow && !PresentingWindow) || InputMode == BridgeWire::EInputMode::Unavailable ||
+    if (!Client || !bReady || bPresentationDetaching || (bSingleWindow && !PresentingWindow) ||
+        InputMode == BridgeWire::EInputMode::Unavailable ||
         (IsGameplayInput() ? CameraFrames == 0 && Height != 0 : !UiTexture))
     {
         return false;
@@ -94,6 +104,8 @@ void ABridgeViewer::StopControl(const TCHAR* Reason)
     PublishLocalLook(0, false);
     InputLook = FVector2f::ZeroVector;
     PendingLookInputAt = 0;
+    PendingRemoteLookCounter = 0;
+    PerfCapture.ResolveLocalLook(false);
     InputEvents.Reset();
     // A partially written frame must finish before its release, but an unsent one can be discarded.
     if (bInputPending && InputOffset == 0)
@@ -112,7 +124,8 @@ void ABridgeViewer::AddControlLook(float DX, float DY)
     }
     using namespace BridgeWire;
     const double Now = FPlatformTime::Seconds();
-    if (bTrace)
+    const uint64 Counter = PerfCapture.IsCapturing() ? FPlatformTime::Cycles64() : 0;
+    if (bTrace || PerfCapture.IsCapturing())
     {
         LastLookInputAt = Now;
         if (PendingLookInputAt == 0)
@@ -121,10 +134,13 @@ void ABridgeViewer::AddControlLook(float DX, float DY)
         }
     }
     PollControlShm();
+    PollVisualEffectsShm();
     if (IsZeroLatencyLookReady())
     {
         // Exact match to Minecraft 26.2 MouseHandler::turnPlayer + Entity::turn (including GCD step size).
-        const double Factor = McState.MouseFactor;
+        const double Factor = (bHasVisualEffects && VisualEffects.WorldSerial == SceneSerial &&
+            VisualEffects.EffectiveMouseFactor > 0.0 && FMath::IsFinite(VisualEffects.EffectiveMouseFactor))
+            ? VisualEffects.EffectiveMouseFactor : McState.MouseFactor;
         const double DeltaX = double(DX) * Factor * ((McState.Flags & BridgeShm::FlagInvertX) ? -1.0 : 1.0);
         const double DeltaY = double(DY) * Factor * ((McState.Flags & BridgeShm::FlagInvertY) ? -1.0 : 1.0);
         LocalYawDeg += float(DeltaX) * 0.15f;
@@ -134,14 +150,19 @@ void ABridgeViewer::AddControlLook(float DX, float DY)
         {
             ++NextLookSerial;
         }
-        if (bTrace)
+        if (bTrace || PerfCapture.IsCapturing())
         {
             LookStamps[NextLookSerial % UE_ARRAY_COUNT(LookStamps)] = {NextLookSerial, Now};
             PendingLookInputAt = 0;
         }
         PublishLocalLook(NextLookSerial, true);
+        if (Counter)
+        {
+            PerfCapture.Mark(FBridgePerfCommand::EStage::LookInputLocal, SceneSerial, NextLookSerial, InputCapture, Counter);
+        }
         return;
     }
+    if (PendingRemoteLookCounter == 0) PendingRemoteLookCounter = Counter;
     InputLook.X = FMath::Clamp(InputLook.X + DX, -MaxMouseDelta, MaxMouseDelta);
     InputLook.Y = FMath::Clamp(InputLook.Y + DY, -MaxMouseDelta, MaxMouseDelta);
     bInputDirty = true;
@@ -164,6 +185,16 @@ bool ABridgeViewer::AddControlEvent(const BridgeWire::FInputEvent& Event)
     }
     InputEvents.Add(Event);
     bInputDirty = true;
+    // A gameplay edge can still catch the next MC tick while Slate is dispatching
+    // input. Don't fragment pointer motion, overtake partial writes or re-enter
+    // viewport teardown from an input callback. Tick handles fatal send errors.
+    const bool bEdge = Event.Action == EInputAction::Press || Event.Action == EInputAction::Release ||
+        Event.Action == EInputAction::GameplayDown || Event.Action == EInputAction::GameplayUp;
+    if (bEdge && IsGameplayInput() && IsInGameThread() && !bInputWriteFailed &&
+        !bAuxClosePending && CanStartOutboundFrame())
+    {
+        bInputWriteFailed = !FlushInput(true);
+    }
     UE_CLOG(bTrace && IsGameplayInput() && Event.Action < EInputAction::Character, LogMinecraftInput,
         Display, TEXT("Key scan=0x%03x action=%u modifiers=0x%02x."),
         Event.Value, uint32(Event.Action), uint32(Event.Flags));
@@ -214,7 +245,7 @@ bool ABridgeViewer::FlushInput(bool bControlOnly)
     {
         return false;
     }
-    if (bSessionReplyPending || !bReady || !bWindowReceived)
+    if (bSessionReplyPending || !bReady)
     {
         return true;
     }
@@ -229,10 +260,19 @@ bool ABridgeViewer::FlushInput(bool bControlOnly)
             return true;
         }
     }
+    if (bPresentationDetaching && InputOffset == 0)
+    {
+        return FlushPresentationReply();
+    }
+    if (!bWindowReceived)
+    {
+        return true;
+    }
     const double Now = FPlatformTime::Seconds();
     if (!bControlOnly)
     {
-        if (UBridgeViewportClient* Viewport = InputViewport.Get(); bSingleWindow && !PresentingWindow && Viewport)
+        if (UBridgeViewportClient* Viewport = InputViewport.Get(); bSingleWindow && !PresentingWindow && Viewport &&
+            (!bRuntimePresentation || bPresentationGranted) && !bPresentationDetaching)
         {
             PresentingWindow = Viewport->PollMinecraftPresentation();
             bInputDirty |= PresentingWindow != 0;
@@ -265,9 +305,11 @@ bool ABridgeViewer::FlushInput(bool bControlOnly)
         {
             return true;
         }
-        if (bTrace && EncodedLookSerial != 0 && EncodedLookInputAt > 0)
+        RecordCandidateSent();
+        if ((bTrace || PerfCapture.IsCapturing()) && EncodedLookSerial != 0 && EncodedLookInputAt > 0)
         {
             LookStamps[EncodedLookSerial % UE_ARRAY_COUNT(LookStamps)] = {EncodedLookSerial, EncodedLookInputAt};
+            PerfCapture.Mark(FBridgePerfCommand::EStage::LookRemoteSent, SceneSerial, EncodedLookSerial);
         }
         if (EncodedTerrainReleaseCount > 0)
         {
@@ -276,8 +318,124 @@ bool ABridgeViewer::FlushInput(bool bControlOnly)
         }
         bInputPending = false;
         InputOffset = 0;
+        if (bPresentationDetaching)
+        {
+            return FlushPresentationReply();
+        }
     }
     return true;
+}
+
+bool ABridgeViewer::ApplyRuntimePresentation(BridgeWire::FReader Reader, int32 Size)
+{
+    using namespace BridgeWire;
+    if (Size != RuntimePresentationBytes)
+    {
+        return false;
+    }
+    const auto Command = static_cast<EPresentationCommand>(Reader.Byte());
+    const uint32 Transition = Reader.U32();
+    if (Transition == 0)
+    {
+        return false;
+    }
+    UBridgeViewportClient* Viewport = InputViewport.Get();
+    switch (Command)
+    {
+        case EPresentationCommand::Prepare:
+            if (bRuntimePresentation || bWindowReceived)
+            {
+                return false;
+            }
+            bRuntimePresentation = true;
+            PresentationTransition = Transition;
+            bCandidateEncoded = bCandidateSent = false;
+            EncodedCandidateTransition = 0;
+            UE_LOG(LogMinecraftInput, Display, TEXT("VoxGlint handoff prepareReceived transition=%u scene=%u viewport=%u qpc=%llu"),
+                Transition, SceneSerial, ViewportGeneration, FPlatformTime::Cycles64());
+            if (Viewport)
+            {
+                Viewport->HoldMinecraftWorld(true);
+            }
+            return true;
+        case EPresentationCommand::Grant:
+            if (!bRuntimePresentation || bPresentationDetaching || Transition != PresentationTransition)
+            {
+                return false;
+            }
+            bPresentationGranted = true;
+            UE_LOG(LogMinecraftInput, Display, TEXT("VoxGlint handoff grantReceived transition=%u scene=%u viewport=%u readyScene=%u qpc=%llu"),
+                Transition, SceneSerial, ViewportGeneration, ReadyScene, FPlatformTime::Cycles64());
+            if (Viewport)
+            {
+                Viewport->HoldMinecraftWorld(false);
+            }
+            return true;
+        case EPresentationCommand::Detach:
+            if (!bRuntimePresentation || bPresentationDetaching || Transition == PresentationTransition)
+            {
+                return false;
+            }
+            bPresentationDetaching = true;
+            PresentationTransition = Transition;
+            UE_LOG(LogMinecraftInput, Display, TEXT("VoxGlint handoff detachReceived transition=%u scene=%u viewport=%u qpc=%llu"),
+                Transition, SceneSerial, ViewportGeneration, FPlatformTime::Cycles64());
+            if (Viewport)
+            {
+                Viewport->ReleaseMinecraftPresentation();
+            }
+            StopControl(TEXT("VoxGlint mode switch"));
+            InputMode = EInputMode::Unavailable;
+            ResetGpuUi();
+            PresentationReply[3] = 1 + RuntimePresentationBytes;
+            PresentationReply[4] = uint8(EMessage::RuntimePresentation);
+            PresentationReply[5] = uint8(EPresentationCommand::Released);
+            PresentationReply[6] = uint8(Transition >> 24);
+            PresentationReply[7] = uint8(Transition >> 16);
+            PresentationReply[8] = uint8(Transition >> 8);
+            PresentationReply[9] = uint8(Transition);
+            PresentationReplyOffset = 0;
+            return true;
+        case EPresentationCommand::Exit:
+            if (!bPresentationDetaching || Transition != PresentationTransition)
+            {
+                return false;
+            }
+            UE_LOG(LogMinecraftInput, Display, TEXT("VoxGlint handoff exitReceived transition=%u scene=%u viewport=%u qpc=%llu"),
+                Transition, SceneSerial, ViewportGeneration, FPlatformTime::Cycles64());
+            RequestEngineExit(TEXT("VoxGlint mode switch"));
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool ABridgeViewer::FlushPresentationReply()
+{
+    if (PresentationReplyOffset < int32(sizeof(PresentationReply)))
+    {
+        int32 Sent = 0;
+        if (!Client->Send(PresentationReply + PresentationReplyOffset,
+                sizeof(PresentationReply) - PresentationReplyOffset, Sent))
+        {
+            return ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->GetLastErrorCode() == SE_EWOULDBLOCK;
+        }
+        PresentationReplyOffset += Sent;
+        if (PresentationReplyOffset == int32(sizeof(PresentationReply)))
+        {
+            UE_LOG(LogMinecraftInput, Display, TEXT("VoxGlint handoff releasedSent transition=%u scene=%u viewport=%u qpc=%llu"),
+                PresentationTransition, SceneSerial, ViewportGeneration, FPlatformTime::Cycles64());
+        }
+    }
+    return true;
+}
+
+void ABridgeViewer::RecordCandidateSent()
+{
+    if (!EncodedCandidateTransition || bCandidateSent) return;
+    bCandidateSent = true;
+    UE_LOG(LogMinecraftInput, Display, TEXT("VoxGlint handoff candidateSent transition=%u scene=%u viewport=%u readyScene=%u qpc=%llu"),
+        EncodedCandidateTransition, EncodedCandidateScene, EncodedCandidateViewport, EncodedCandidateReadyScene, FPlatformTime::Cycles64());
 }
 
 bool ABridgeViewer::AddDroppedFiles(const TArray<FString>& Files)
@@ -366,6 +524,8 @@ void ABridgeViewer::EncodeInput(double Now)
             ++NextLookSerial;
         }
         EncodedLookSerial = NextLookSerial;
+        if (PerfCapture.ContainsCounter(PendingRemoteLookCounter))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::LookInputRemote, SceneSerial, EncodedLookSerial, InputCapture, PendingRemoteLookCounter);
     }
     EncodedLookInputAt = PendingLookInputAt;
     WriteBigEndian(InputBytes + 51, EncodedLookSerial);
@@ -375,6 +535,20 @@ void ABridgeViewer::EncodeInput(double Now)
     InputBytes[67] = uint8(AtlasReplyStatus);
     InputBytes[68] = uint8(EncodedTerrainReleaseCount);
     WriteBigEndian(InputBytes + InputViewportGenerationOffset, ReportedViewport != 0 ? ViewportGeneration : 0);
+    EncodedCandidateTransition = 0;
+    if (bRuntimePresentation && bPresentationGranted && !bPresentationDetaching && PresentingWindow && !bCandidateSent)
+    {
+        EncodedCandidateTransition = PresentationTransition;
+        EncodedCandidateScene = SceneSerial;
+        EncodedCandidateReadyScene = ReadyScene;
+        EncodedCandidateViewport = ReportedViewport != 0 ? ViewportGeneration : 0;
+        if (!bCandidateEncoded)
+        {
+            bCandidateEncoded = true;
+            UE_LOG(LogMinecraftInput, Display, TEXT("VoxGlint handoff candidateEncoded transition=%u scene=%u viewport=%u readyScene=%u qpc=%llu"),
+                EncodedCandidateTransition, EncodedCandidateScene, EncodedCandidateViewport, EncodedCandidateReadyScene, FPlatformTime::Cycles64());
+        }
+    }
     uint8* Cursor = InputBytes + 4 + InputBaseSize;
     for (int32 I = 0; I < EventCount; ++I)
     {
@@ -398,6 +572,7 @@ void ABridgeViewer::EncodeInput(double Now)
     ReleasedUiSlots = 0;
     InputLook = FVector2f::ZeroVector;
     PendingLookInputAt = 0;
+    PendingRemoteLookCounter = 0;
     bInputDirty = !InputEvents.IsEmpty();
     bInputPending = true;
     NextInputHeartbeat = Now + 0.1;

@@ -1,4 +1,5 @@
 #include "BridgeFrameGeneration.h"
+#include "BridgeFrameGenerationHud.h"
 
 #include "DynamicRHI.h"
 #include "Engine/Engine.h"
@@ -16,6 +17,7 @@
 #include "Rendering/SlateRenderer.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
+#include "UnrealClient.h"
 
 #if PLATFORM_WINDOWS
 #include "Windows/IDXGISwapchainProvider.h"
@@ -23,16 +25,20 @@
 
 #if MCUE_WITH_XESS
 #include "XeFGBlueprintLibrary.h"
+#include "XeFGModule.h"
 #include "XeFGRHI.h"
 #endif
 
 #if MCUE_WITH_FSR
 #include "FFXFrameInterpolationModule.h"
+#include "FFXFrameInterpolationUi.h"
+#include "FFXSharedBackend.h"
 #include "IFFXFrameInterpolation.h"
 #include "Modules/ModuleObserver.h"
 #endif
 
 #if MCUE_WITH_DLSSG
+#include "StreamlineCore.h"
 #include "StreamlineLibraryDLSSG.h"
 #include "StreamlineLibraryReflex.h"
 #endif
@@ -48,7 +54,6 @@ namespace BridgeFrameGeneration
         int32 StartupBackend = FSR;
         int32 ActiveMultiplier = 0;
         int32 AppliedMultiplier = INDEX_NONE;
-        bool bFsrSwapchainAvailable = false;
 
 #if MCUE_WITH_DLSSG
         constexpr EStreamlineDLSSGMode DlssModes[] = {
@@ -118,16 +123,27 @@ namespace BridgeFrameGeneration
         int32 SupportedModes()
         {
             if (!GDynamicRHI || GDynamicRHI->GetInterfaceType() != ERHIInterfaceType::D3D12 ||
-                GMaxRHIFeatureLevel < ERHIFeatureLevel::SM6 || !GetGameSwapchain())
+                GMaxRHIFeatureLevel < ERHIFeatureLevel::SM6)
             {
                 return 0;
             }
+            void* GameSwapchain = GetGameSwapchain();
+            if (!GameSwapchain)
+            {
+                return 0;
+            }
+#if MCUE_WITH_XESS || MCUE_WITH_DLSSG
+            const UGameViewportClient* ViewportClient = GEngine->GameViewport;
+            const FViewport* Viewport = ViewportClient ? ViewportClient->Viewport : nullptr;
+            const bool bHDR = Viewport && Viewport->GetSceneHDREnabled();
+#endif
             int32 Mask = 0;
             switch (StartupBackend)
             {
 #if MCUE_WITH_XESS
             case XeSS:
-                if (FModuleManager::Get().IsModuleLoaded(TEXT("XeFGCore")) && UXeFGBlueprintLibrary::IsXeFGSupported())
+                // XeFG's HDR10 UI tag has the same RGB10A2 format as the swap chain.
+                if (!bHDR && FModuleManager::Get().IsModuleLoaded(TEXT("XeFGCore")) && UXeFGBlueprintLibrary::IsXeFGSupported())
                 {
                     for (EXeFGMode Mode : UXeFGBlueprintLibrary::GetSupportedXeFGModes())
                     {
@@ -141,14 +157,18 @@ namespace BridgeFrameGeneration
                 break;
 #endif
             case FSR:
-                if (bFsrSwapchainAvailable && FModuleManager::Get().IsModuleLoaded(TEXT("FFXFrameInterpolation")))
+#if MCUE_WITH_FSR
+                if (auto* Backend = FModuleManager::GetModulePtr<IFFXSharedBackendModule>(TEXT("FFXD3D12Backend"));
+                    Backend && Backend->GetBackend()->GetSwapchain(GameSwapchain))
                 {
                     Mask = 1 << 2;
                 }
+#endif
                 break;
 #if MCUE_WITH_DLSSG
             case DLSS:
-                if (FModuleManager::Get().IsModuleLoaded(TEXT("StreamlineDLSSGBlueprint")) &&
+                if ((!bHDR || !IsScRGB(Viewport->GetDisplayOutputFormat())) &&
+                    FModuleManager::Get().IsModuleLoaded(TEXT("StreamlineDLSSGBlueprint")) &&
                     UStreamlineLibraryDLSSG::IsDLSSGSupported())
                 {
                     for (int32 Mode = 2; Mode <= Automatic; ++Mode)
@@ -225,6 +245,26 @@ namespace BridgeFrameGeneration
         }
         const FString Section = FString::Printf(TEXT("MCUE.FrameGeneration.%s"), Name(StartupBackend));
         UE::ConfigUtilities::ApplyCVarSettingsFromIni(*Section, *GEngineIni, ECVF_SetByGameOverride);
+        switch (StartupBackend)
+        {
+        case FSR:
+#if MCUE_WITH_FSR
+            FFXFrameInterpolationUi::SetGameUiTextureProvider(&RenderFsrHud);
+#endif
+            break;
+#if MCUE_WITH_XESS
+        case XeSS:
+            FXeFGModule::SetGameUiTextureProvider(&RenderXeSSHud);
+            break;
+#endif
+#if MCUE_WITH_DLSSG
+        case DLSS:
+            FStreamlineCoreModule::SetGameUiTextureProvider(&RenderStreamlineHud);
+            break;
+#endif
+        default:
+            break;
+        }
     }
 
     void PrepareGameViewport()
@@ -232,13 +272,11 @@ namespace BridgeFrameGeneration
 #if PLATFORM_WINDOWS
         auto& Features = IModularFeatures::Get();
         const FName Type = IDXGISwapchainProvider::GetModularFeatureName();
-        bFsrSwapchainAvailable = false;
         // AMD registers its provider even with swapchain override disabled. UE uses the first compatible provider.
         for (IDXGISwapchainProvider* Provider : Features.GetModularFeatureImplementations<IDXGISwapchainProvider>(Type))
         {
             const FStringView ProviderName(Provider->GetProviderName());
             const bool bFsr = ProviderName.Equals(TEXT("FSRSwapchainProvider"));
-            bFsrSwapchainAvailable |= bFsr && StartupBackend == FSR;
             if ((StartupBackend != FSR && bFsr) ||
                 (StartupBackend != XeSS && ProviderName.Equals(TEXT("FXeFGDXGISwapChainProvider"))) ||
                 (StartupBackend != DLSS && ProviderName.Equals(TEXT("FStreamlineD3D12DXGISwapchainProvider"))))
@@ -251,6 +289,7 @@ namespace BridgeFrameGeneration
 
     FStatus Update(int32 RequestedBackend, int32 RequestedMultiplier)
     {
+        const bool bWasIsolated = UsesIsolatedHud();
         const int32 Mask = SupportedModes();
         const int32 Requested = RequestedMultiplier == INDEX_NONE ? 2 : RequestedMultiplier;
         const int32 Mode = (Mask & (1 << Requested)) != 0 ? Requested : (Requested != 0 && (Mask & (1 << 2)) ? 2 : 0);
@@ -274,12 +313,16 @@ namespace BridgeFrameGeneration
             bNeedsRestart = true;
         }
 #endif
+        if (!UsesIsolatedHud() && bWasIsolated)
+        {
+            ReleaseHudOutput();
+        }
         return {StartupBackend, Mask, ActiveMultiplier, bNeedsRestart};
     }
 
-    bool WritesHudCoverage()
+    bool UsesIsolatedHud()
     {
-        return ActiveMultiplier != 0 && StartupBackend != FSR;
+        return ActiveMultiplier != 0;
     }
 
     namespace

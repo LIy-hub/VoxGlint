@@ -7,9 +7,10 @@ import math
 from pathlib import Path
 import struct
 
+from bridge_contracts import contract_root
 from bridge_v27_replay import frames
 
-DEFAULT_CONTRACTS = Path(__file__).resolve().parents[2] / "fabric-bridge/build/tmp/verifySectionGlass"
+DEFAULT_CONTRACTS = contract_root() / "verifySectionGlass"
 HEADER = struct.Struct(">I3i4H")
 MATERIAL = struct.Struct(">4f")
 BOX = struct.Struct(">2H6f")

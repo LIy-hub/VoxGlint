@@ -21,11 +21,12 @@ struct FVertexFactoryInput
 struct FPositionOnlyVertexFactoryInput
 {
     uint Word0 : ATTRIBUTE0;
+    uint Word1 : ATTRIBUTE2;
     VF_GPUSCENE_DECLARE_INPUT_BLOCK(1)
     VF_INSTANCED_STEREO_DECLARE_INPUT_BLOCK()
 };
 
-// Both depth variants read the same word. The optional normal comes from its face bits.
+// Both depth variants use the same geometry. The optional normal comes from the face bits.
 typedef FPositionOnlyVertexFactoryInput FPositionAndNormalOnlyVertexFactoryInput;
 
 #if VF_USE_PRIMITIVE_SCENE_DATA
@@ -40,13 +41,19 @@ typedef FPositionOnlyVertexFactoryInput FPositionAndNormalOnlyVertexFactoryInput
     #define CLIPMAP_COPY_INSTANCE(Out, In)
 #endif
 
-float4 ClipmapDecodePosition(uint Word)
+float4 ClipmapDecodePosition(uint Word, uint MaterialWord)
 {
     uint3 Whole = (Word >> uint3(0, 6, 12)) & 63u;
     uint3 Half = (Word >> uint3(27, 28, 29)) & 1u;
     float3 Minecraft = float3(Whole) + float3(Half) * 0.5;
-    // A full interior Minecraft water source is rendered at 8/9 of its block.
-    Minecraft.y -= (Word >> 31) * (1.0 / 9.0);
+    if ((Word >> 31u) != 0u)
+    {
+        const uint Code = MaterialWord >> 24u;
+        const uint Magnitude = Code & 127u;
+        const uint Step = 1u << firstbithigh(Magnitude);
+        const float Fraction = (float(Magnitude - Step) + 0.125) / float(Step);
+        Minecraft.y += (Code & 128u) != 0u ? 1.0 - Fraction : -Fraction;
+    }
     // Local position stays small. The GPU Scene transform supplies voxel size, tile
     // origin and the LWC camera-relative translation. Match the live bridge's axes.
     return float4(Minecraft.z, -Minecraft.x, Minecraft.y, 1);
@@ -75,18 +82,26 @@ FClipmapDecodedInput ClipmapDecodeVertex(FVertexFactoryInput Input, float4 Posit
     Decoded.TexCoords0.xy = float2(float((Input.Word0 >> 21) & 3u) / 3.0, float((Input.Word0 >> 23) & 15u) / 15.0);
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 1
-    Decoded.TexCoords0.zw = float2(float((Input.Word1 >> 24) & 31u) / 31.0, float((Input.Word1 >> 29) & 1u));
+    Decoded.TexCoords0.zw = (Input.Word0 >> 31u) != 0u ? float2(0.0, 1.0)
+        : float2(float((Input.Word1 >> 24u) & 31u) / 31.0, float((Input.Word1 >> 29u) & 1u));
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
     // UV2: emissive and skirt flags.
-    Decoded.TexCoords1.xy = float2(float(Input.Word1 >> 31), float((Input.Word0 >> 30) & 1u));
+    Decoded.TexCoords1.xy = float2(float((Input.Word1 >> 31u) & ~(Input.Word0 >> 31u)), float((Input.Word0 >> 30u) & 1u));
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 5
+    // Legacy retains its eight-byte vertex ABI and provides a neutral receiver.
+    Decoded.TexCoords2.zw = float2(0.0, 0.0);
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
+    Decoded.TexCoords3.x = (Input.Word0 & (1u << 31u)) == 0u ? float((Input.Word1 >> 30u) & 1u) : 0.0;
 #endif
     return Decoded;
 }
 
 FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput Input)
 {
-    return GetVertexFactoryIntermediates(ClipmapDecodeVertex(Input, ClipmapDecodePosition(Input.Word0)));
+    return GetVertexFactoryIntermediates(ClipmapDecodeVertex(Input, ClipmapDecodePosition(Input.Word0, Input.Word1)));
 }
 
 half3x3 VertexFactoryGetTangentToLocal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
@@ -142,7 +157,7 @@ float4 VertexFactoryGetInstanceHitProxyId(FVertexFactoryInput Input, FVertexFact
 
 float4 VertexFactoryGetWorldPosition(FPositionOnlyVertexFactoryInput Input)
 {
-    return TransformLocalToTranslatedWorld(ClipmapDecodePosition(Input.Word0).xyz,
+    return TransformLocalToTranslatedWorld(ClipmapDecodePosition(Input.Word0, Input.Word1).xyz,
         VF_GPUSCENE_GET_INTERMEDIATES(Input).InstanceData.LocalToWorld);
 }
 

@@ -1,0 +1,31 @@
+#pragma once
+
+#include "/Plugin/MinecraftVoxelClipmap/Private/ClipmapLoadedSections.ush"
+
+float McWaterHandoffWeight(Texture2D LoadedChunks, float3 Position, int Edge)
+{
+    if (Edge <= 0) return 1.0;
+
+    const float FeatherBlocks = 4.0;
+    const float2 ChunkPosition = Position.xy * (1.0 / 16.0);
+    const float2 InChunk = frac(ChunkPosition) * 16.0;
+    const float2 Distance = min(InChunk, 16.0 - InChunk);
+    if (all(Distance >= FeatherBlocks)) return 1.0;
+
+    // Use the same inward bias and section bit as the far water top's coverage test.
+    const uint SectionBit = 1u << uint(clamp(int(floor((Position.z - 0.0025) / 16.0)), 0, 31));
+    const int2 Chunk = int2(floor(ChunkPosition));
+    if (!ClipmapIsSectionLoaded(LoadedChunks, Chunk, Edge, SectionBit)) return 0.0;
+
+    const int2 Step = int2(InChunk.x < 8.0 ? -1 : 1, InChunk.y < 8.0 ? -1 : 1);
+    float Clearance = FeatherBlocks;
+    if (Distance.x < FeatherBlocks && !ClipmapIsSectionLoaded(LoadedChunks, Chunk + int2(Step.x, 0), Edge, SectionBit))
+        Clearance = Distance.x;
+    if (Distance.y < FeatherBlocks && !ClipmapIsSectionLoaded(LoadedChunks, Chunk + int2(0, Step.y), Edge, SectionBit))
+        Clearance = min(Clearance, Distance.y);
+    if (max(Distance.x, Distance.y) < Clearance &&
+        !ClipmapIsSectionLoaded(LoadedChunks, Chunk + Step, Edge, SectionBit))
+        Clearance = max(Distance.x, Distance.y);
+
+    return smoothstep(0.0, FeatherBlocks, Clearance);
+}

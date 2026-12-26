@@ -1,0 +1,27 @@
+{
+  "required": true,
+  "package": "dev.minecraftue.bridge.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "LoadStatusAccessor",
+    "LevelLoadStatusMixin",
+    "ChunkMapMixin",
+    "ServerChunkCacheAccessor",
+    "UpdatingChunkAccessor",
+    "SectionCompilerMixin",
+    "TerrainModelRendererMixin",
+    "ClientPacketListenerMixin",
+    "TitleScreenMixin",
+    "LoadingOverlayMixin",
+    "VideoSettingsScreenMixin",
+    "HudMixin",
+    "GameRendererMixin",
+    "GameRendererAccessor",
+    "ScreenEffectRendererAccessor",
+    "FogColorAccessor",
+    "TerrainAtlasPreparationMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

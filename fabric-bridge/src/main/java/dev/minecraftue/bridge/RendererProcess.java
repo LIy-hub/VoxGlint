@@ -9,6 +9,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.ClosedWatchServiceException;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchService;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -17,23 +20,38 @@ import java.util.concurrent.TimeUnit;
 final class RendererProcess {
     private static final Logger LOGGER = LogUtils.getLogger();
     static final Duration STARTUP_TIMEOUT = Duration.ofMinutes(3);
-    private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(15);
     private static final String DIRECTORY_PROPERTY = "minecraftue.renderer.directory";
     private static final int STATUS_DLL_NOT_FOUND = 0xC0000135;
     static final boolean OFFSCREEN = Boolean.getBoolean("minecraftue.offscreen");
-    static final RendererProcess INSTANCE = new RendererProcess();
+    private static final String DEV_COMMAND = "VOXGLINT_DEV_RENDERER_COMMAND";
 
     enum StartupFailure { FAILED, MISSING_DLL, DISCONNECTED }
 
-    private final Path executable = findExecutable();
+    private final List<String> devCommand = readDevelopmentCommand();
+    private final Path executable = devCommand.isEmpty() ? findExecutable() : Path.of(devCommand.get(0));
     private volatile boolean closed;
+    private volatile boolean startupFinished;
+    private volatile WatchService startupWatcher;
     private volatile Process process;
-    private volatile boolean listening;
     private volatile StartupFailure startupFailure;
     private volatile BridgeWire.ProtocolMismatch protocolMismatch;
 
     boolean enabled() {
         return executable != null;
+    }
+
+    static boolean installed() {
+        return new RendererProcess().enabled();
+    }
+
+    long pid() {
+        Process child = process;
+        return child == null ? 0 : child.pid();
+    }
+
+    boolean stopped() {
+        Process child = process;
+        return startupFinished && (child == null || !child.isAlive());
     }
 
     String incompatibleProtocol() {
@@ -60,17 +78,10 @@ final class RendererProcess {
         return failure;
     }
 
-    boolean isListening() {
-        return listening;
-    }
-
     boolean isRunning() {
         Process child = process;
         if (child == null || child.isAlive()) {
             return child != null;
-        }
-        if (!closed) {
-            LOGGER.info("Minecraft UE Bridge renderer PID {} exited with code {}", child.pid(), child.exitValue());
         }
         return false;
     }
@@ -81,40 +92,64 @@ final class RendererProcess {
         try {
             directory = Files.createTempDirectory("minecraftue-");
             ready = directory.resolve("ports");
-            Process child = launch(ready);
-            if (child == null) {
-                return 0;
-            }
-            long deadline = System.nanoTime() + STARTUP_TIMEOUT.toNanos();
-            while (!closed && child.isAlive() && System.nanoTime() - deadline < 0) {
-                if (Files.isRegularFile(ready)) {
-                    int port = BridgeWire.readRendererPort(Files.readString(ready), child.pid());
-                    listening = true;
-                    return port;
+            try (WatchService watcher = directory.getFileSystem().newWatchService()) {
+                startupWatcher = watcher;
+                directory.register(watcher, StandardWatchEventKinds.ENTRY_CREATE, StandardWatchEventKinds.ENTRY_MODIFY);
+                Process child = launch(ready);
+                if (child == null) {
+                    return 0;
                 }
-                TimeUnit.MILLISECONDS.sleep(100);
-            }
-            if (!closed) {
-                if (isRunning()) {
-                    throw new IOException("Renderer did not start listening within " + STARTUP_TIMEOUT.toSeconds() + " seconds");
+                Thread exitMonitor = BridgeThreads.startDaemon("VoxGlint renderer startup exit", () -> {
+                    try {
+                        child.waitFor();
+                        closeWatcher(watcher);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                try {
+                    long deadline = System.nanoTime() + STARTUP_TIMEOUT.toNanos();
+                    while (!closed && child.isAlive()) {
+                        if (Files.isRegularFile(ready)) {
+                            return BridgeWire.readRendererPort(Files.readString(ready), child.pid());
+                        }
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0) {
+                            throw new IOException("Renderer did not start listening within " + STARTUP_TIMEOUT.toSeconds() + " seconds");
+                        }
+                        var key = watcher.poll(remaining, TimeUnit.NANOSECONDS);
+                        if (key != null) {
+                            key.pollEvents();
+                            key.reset();
+                        }
+                    }
+                } finally {
+                    exitMonitor.interrupt();
                 }
-                startupFailure = exitFailure(child);
+                if (!closed && !child.isAlive()) {
+                    startupFailure = exitFailure(child);
+                }
+            } catch (ClosedWatchServiceException e) {
+                Process child = process;
+                if (!closed && child != null && !child.isAlive()) {
+                    startupFailure = exitFailure(child);
+                }
             }
         } catch (BridgeWire.ProtocolMismatch e) {
             if (!closed) {
                 rejectProtocol(e);
-                close();
+                forceStop();
             }
         } catch (IOException | IllegalArgumentException e) {
             if (!closed) {
                 startupFailure = StartupFailure.FAILED;
                 LOGGER.warn("Minecraft UE Bridge could not start the packaged renderer at {}", executable, e);
-                close();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            close();
         } finally {
+            startupWatcher = null;
+            startupFinished = true;
             if (directory != null) {
                 try {
                     Files.deleteIfExists(ready);
@@ -132,11 +167,12 @@ final class RendererProcess {
         if (closed) {
             return null;
         }
-        List<String> command = new ArrayList<>(List.of(executable.toString(), "MinecraftUEViewer",
-                "-windowed", "-NoSplash", "-NoLoadingScreen", "-NoCrashDialog"));
-        if (BridgePresentation.REQUESTED) {
-            command.add("-BridgeWaitForMinecraft");
-        }
+        List<String> command = devCommand.isEmpty()
+                ? new ArrayList<>(List.of(executable.toString(), "MinecraftUEViewer", "-windowed",
+                        "-NoSplash", "-NoLoadingScreen", "-NoCrashDialog"))
+                : new ArrayList<>(devCommand);
+        command.add("-BridgeWaitForMinecraft");
+        command.add("-BridgeRuntimePresentation");
         Path instance = FabricLoader.getInstance().getGameDir().toRealPath();
         String quality = System.getProperty("minecraftue.quality");
         if (quality != null && !quality.isBlank()) {
@@ -157,13 +193,6 @@ final class RendererProcess {
             }
         }
         BridgeSettings settings = BridgeSettings.read();
-        int hudMaxFps = settings.hudMaxFps();
-        if (hudMaxFps == 0) {
-            hudMaxFps = BridgeSettings.hudLimit(Integer.getInteger("minecraftue.hudMaxFps", 0));
-        }
-        if (hudMaxFps > 0) {
-            command.add("-BridgeHudMaxFps=" + hudMaxFps);
-        }
         if (settings.debugPanel() == BridgeSettings.Toggle.OFF) {
             command.add("-BridgeHideDebugPanel");
         }
@@ -171,46 +200,39 @@ final class RendererProcess {
             command.add("-noraytracing");
             command.add("-ini:Engine:[/Script/Engine.RendererSettings]:r.RayTracing=0");
         }
-        ProcessBuilder builder = new ProcessBuilder(command)
-                .directory(executable.getParent().toFile())
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD);
+        ProcessBuilder builder = new ProcessBuilder(command).directory(executable.getParent().toFile())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
         builder.environment().put("MCUE_ATLAS_CACHE_ROOT", instance.resolve(TerrainAtlasCache.DIRECTORY).toString());
         builder.environment().put("MCUE_QUALITY_FILE", instance.resolve(BridgeSettings.QUALITY_FILE).toString());
         builder.environment().put("MCUE_PARENT_PID", Long.toString(ProcessHandle.current().pid()));
         builder.environment().put("MCUE_READY_FILE", ready.toString());
-        Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(this::close));
         process = builder.start();
         LOGGER.info("Minecraft UE Bridge launched renderer PID {} from {}", process.pid(), executable);
         return process;
     }
 
-    void close() {
-        close(false);
+    synchronized void cancelStartup() {
+        closed = true;
+        closeWatcher(startupWatcher);
     }
 
-    synchronized void close(boolean waitForRenderer) {
-        if (closed) {
-            return;
-        }
-        startupFailure = startupFailure();
-        closed = true;
+    synchronized void forceStop() {
+        cancelStartup();
         Process child = process;
-        if (child == null || !child.isAlive()) {
-            return;
+        if (child != null && child.isAlive()) {
+            LOGGER.warn("VoxGlint renderer PID {} did not finish exiting; terminating it", child.pid());
+            child.destroyForcibly();
         }
-        if (waitForRenderer) {
+    }
+
+    private static void closeWatcher(WatchService watcher) {
+        if (watcher != null) {
             try {
-                if (child.waitFor(SHUTDOWN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
-                    return;
-                }
-                LOGGER.warn("VoxGlint renderer PID {} did not exit within {} seconds; stopping it",
-                        child.pid(), SHUTDOWN_TIMEOUT.toSeconds());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                watcher.close();
+            } catch (IOException e) {
+                LOGGER.debug("Could not close renderer startup watcher", e);
             }
         }
-        child.destroy();
     }
 
     private static StartupFailure exitFailure(Process child) {
@@ -227,9 +249,26 @@ final class RendererProcess {
         return release != null && release.protocol() == BridgeWire.VERSION ? release : null;
     }
 
-    private static boolean autostartEnabled() {
+    static boolean autostartEnabled() {
         return Platform.isWindows() && !OFFSCREEN
                 && Boolean.parseBoolean(System.getProperty("minecraftue.renderer.autostart", "true"));
+    }
+
+    private static List<String> readDevelopmentCommand() {
+        String config = System.getenv(DEV_COMMAND);
+        if (config == null || !autostartEnabled()) {
+            return List.of();
+        }
+        try {
+            List<String> command = Files.readAllLines(Path.of(config));
+            if (!command.isEmpty() && Files.isRegularFile(Path.of(command.get(0)))) {
+                return List.copyOf(command);
+            }
+            LOGGER.warn("VoxGlint development renderer command is incomplete");
+        } catch (IOException | InvalidPathException e) {
+            LOGGER.warn("Could not read VoxGlint development renderer command", e);
+        }
+        return List.of();
     }
 
     private static Path findExecutable() {

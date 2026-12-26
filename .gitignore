@@ -1,11 +1,15 @@
 /fabric-bridge/.gradle/
 /fabric-bridge/build/
+/fabric-bridge/build-mc*/
+/fabric-bridge/targets/*/.gradle/
+/fabric-bridge/run-mc*/
 /fabric-bridge/logs/
 /fabric-bridge/run/
 /ue-renderer/Binaries/
 /ue-renderer/Build/*/FileOpenOrder/CookerOpenOrder.log
 /ue-renderer/Build/*/FileOpenOrder/EditorOpenOrder.log
 /ue-renderer/Content/UltraDynamicSky/
+/ue-renderer/Build/Mac/
 /ue-renderer/DerivedDataCache/
 /ue-renderer/Intermediate/
 /ue-renderer/Plugins/Upscalers/
@@ -15,6 +19,11 @@
 /release-staging/
 /logs/
 /tools/prism_foundry/qa_previews/
+/promo/curseforge/.edge_tmp/
+/banned-ips.json
+/banned-players.json
+/ops.json
+/whitelist.json
 __pycache__/
 
 # Renderer assets generated from the local Unreal Engine install.

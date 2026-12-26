@@ -1,0 +1,248 @@
+#pragma once
+
+// Continuous oblique slice through the world. A vertical metre covers less texture
+// than a horizontal metre, stretching sheets without a UV cut at the lip.
+// All spatial bases repeat on 1024 m boundaries. Reduce before demoting LWC.
+float2 McLavaDomain(FMaterialPixelParameters Parameters)
+{
+    FDFVector3 World = WSToDF(GetWorldPosition(Parameters));
+    float3 P = ((World.High - round(World.High / 102400.0) * 102400.0) + World.Low) * .01;
+    return P.xy + P.z * float2(.15625, .125);
+}
+
+// Shared slow thermal cells. Lumen captures this band rather than aliasing
+// sub-texel hot filaments into the surface cache.
+float2 McLavaConvection(Texture2D Field, SamplerState S, float2 P, float Time)
+{
+    float2 UV = P / 32.0;
+    float2 Rate = Time * float2(1, -2) / 512.0;
+    float A = Texture2DSampleLevel(Field, S, UV + Rate, 3).a;
+    float B = Texture2DSampleLevel(Field, S, float2(-UV.y, UV.x) - Rate.yx + .37, 3).a;
+    return float2(A, B) - .5;
+}
+
+float3 McLavaCard(FMaterialPixelParameters Parameters, Texture2D Field, SamplerState S, float Clock)
+{
+    Clock = frac(Clock / 512.0) * 512.0;
+    float2 Currents = McLavaConvection(Field, S, McLavaDomain(Parameters), Clock);
+    float Heat = clamp(dot(Currents, float2(.62, -.45)), -.28, .28);
+    return 1.0 + float3(.67, .96, 1.12) * Heat;
+}
+
+// Wien approximation to Planck ratios (610/550/460 nm), artistically extended
+// to white-hot cracks. Radiance is mapped separately for the scene exposure.
+float3 McLavaSpectrum(float Heat)
+{
+    float Kelvin = 790.0 + Heat * (540.0 + 1700.0 * Heat * Heat * Heat * Heat);
+    float2 Ratio = float2(1.68, 4.10) * exp2(float2(-3713, -11097) / Kelvin);
+    return float3(1, Ratio.x * lerp(.49, 1.0, smoothstep(.60, .96, Heat)), Ratio.y);
+}
+
+float4 McLavaRead(Texture2D Field, SamplerState S, float2 UV, float2 Dx, float2 Dy)
+{
+#if RAYHITGROUPSHADER || !PIXELSHADER
+    return Texture2DSampleLevel(Field, S, UV, 2);
+#else
+    return Texture2DSampleGrad(Field, S, UV, Dx, Dy);
+#endif
+}
+
+// Coordinates wrap with the same period as the LWC surface domain. Separate
+// elevation prevents an eruption from illuminating a second pool on another floor.
+float McVentHeat(float3 P, float4 Site)
+{
+    float3 D = P - Site.xyz;
+    D.xy -= round(D.xy / 1024.) * 1024.;
+    return Site.w * saturate(1 - dot(D, D * float3(.083, .083, 1.6)));
+}
+
+float3 McLavaSurface(FMaterialPixelParameters Parameters, Texture2D Field, SamplerState S,
+    float4 Motion, float3 N, float Clock, float Gain, float Day, float Sky,
+    float3 Pigment, float Mask, float4 VentA, float4 VentB)
+{
+    // Every transport period divides 512 s. Bound the offsets before adding them
+    // to the spatial coordinates even in old saves with large world time.
+    Clock = frac(Clock / 512.0) * 512.0;
+    float2 P = McLavaDomain(Parameters);
+    float3 ViewDelta = (GetTranslatedWorldPosition(Parameters) - ResolvedView.TranslatedWorldCameraOrigin) * .01;
+    float2 Dx = 0, Dy = 0;
+#if PIXELSHADER && !RAYHITGROUPSHADER
+    float3 Dpx = ddx(ViewDelta), Dpy = ddy(ViewDelta);
+    Dx = Dpx.xy + Dpx.z * float2(.15625, .125);
+    Dy = Dpy.xy + Dpy.z * float2(.15625, .125);
+#endif
+    float Foot = max(dot(Dx, Dx), dot(Dy, Dy));
+    float Detail = 1.0 - smoothstep(.0004, .0064, Foot);
+    float2 Flow = (Motion.rg * 255.0 - 128.0) / 127.0;
+    float Depth = Motion.b * (255.0 / 21.0);
+    // A vertical face can straddle two independently rebuilt section snapshots.
+    // Use an absolute falling coordinate there. Contact agitation belongs to the
+    // receiving pool, not the adjacent tile's last row of falling vertices.
+    bool Sheet = abs(N.z) < .12;
+    float Impact = Sheet ? 0.0 : Motion.a;
+    float Jet = Sheet ? 1.0 : smoothstep(0, 1.25, Depth);
+    float2 Cells = McLavaConvection(Field, S, P, Clock);
+    float Thermal = dot(Cells, float2(.74, -.56));
+
+    // Two overlapping material histories keep advection bounded in converging flows.
+    // The unloaded history resets at zero weight. Local phase decorrelates the handoff.
+    float Phase = frac(Clock * .25 + .42 * Cells.y);
+    float Other = frac(Phase + .5);
+    float Blend = smoothstep(.0, .5, abs(Phase - .5));
+    float2 Fall = float2(.15625, .125) * Jet * (.65 + .69 * smoothstep(.0, 5.0, Depth));
+    float2 Travel = Sheet ? float2(0, 0) : 4.0 * (Flow * (.26 * (1.0 - Jet)) - Fall);
+    float2 Drift = float2(-3, 2) * (Clock / 512.0);
+    float2 Fold = P + Cells * 1.05;
+    // Map depth to travel time: decreasing slope gives acceleration for the
+    // first three metres, then a constant terminal speed. Integer winding keeps
+    // the time wrap continuous, without cross-fading two incompatible sheets.
+    float Lip = saturate(1.0 - Depth / 3.0);
+    float2 U = Fold / 8.0 + Drift;
+    if (Sheet)
+        U = Fold / 8.0 + float2(10, 8) * ((Clock + 1.35 * Lip * Lip) / 512.0);
+    float2 Twist = float2(
+        Texture2DSampleLevel(Field, S, U + Clock / 512.0, 2).a,
+        Texture2DSampleLevel(Field, S, U.yx - 2.0 * Clock / 512.0 + .23, 2).a) - .5;
+    U += Twist * (.043 + Impact * .052);
+    float2 BackA = U - Travel * ((Phase - .5) / 8.0);
+    float2 BackB = U - Travel * ((Other - .5) / 8.0);
+    float4 Plates = McLavaRead(Field, S, BackA, Dx / 8, Dy / 8);
+    [branch] if (dot(Travel, Travel) > .0001)
+    {
+        float4 Next = McLavaRead(Field, S, BackB, Dx / 8, Dy / 8);
+        Plates = lerp(Plates, Next, Blend);
+    }
+    // Short near-field parallax on the solid rafts. Use an oblique ray
+    // through the upper skin and leave the deep molten band at the base.
+    // Fade out for moving two-history slopes to avoid doubling texture cost.
+    float Wall = 0;
+#if PIXELSHADER && !RAYHITGROUPSHADER
+    float Relief = Detail * (1 - smoothstep(25., 144., dot(ViewDelta, ViewDelta)))
+                 * (1 - smoothstep(0., .0001, dot(Travel, Travel)));
+    [branch] if (!Sheet && Relief > .001)
+    {
+        float3 Eye = -ViewDelta * rsqrt(max(1.e-6, dot(ViewDelta, ViewDelta)));
+        float2 Ray = Eye.xy * (.0044 * Relief / (.45 + abs(Eye.z)));
+        float4 Upper = McLavaRead(Field, S, BackA + Ray, Dx / 8, Dy / 8);
+        float RimHeight = smoothstep(.34,.72, Upper.r + .2 * (Upper.b - .5));
+        float Lift = max(RimHeight, smoothstep(.47,.72, Plates.r) * .58);
+        Wall = max(0., Upper.r - Plates.r) * Lift;
+        Plates = lerp(Plates, Upper, Lift);
+        BackA += Ray * Lift;
+    }
+#endif
+    // Fine longitudinal strands remain coherent across successive falling blocks.
+    [branch] if (Jet > 0.0 && !Sheet)
+    {
+        float2 Cord = float2(U.x - U.y, U.x + U.y);
+        float4 Fibres = McLavaRead(Field, S, Cord + float2(0, Clock * .0625),
+            float2(Dx.x - Dx.y, Dx.x + Dx.y) / 8, float2(Dy.x - Dy.y, Dy.x + Dy.y) / 8);
+        Plates.r += Jet * (.23 * (Fibres.r - .5) + .12 * (Fibres.b - .5));
+        Plates.g = max(Plates.g, Jet * .74 * Fibres.g);
+    }
+    float4 Micro = float4(.5, 0, .5, .5);
+    [branch] if (Detail > 0.0)
+    {
+        // Different orientation and scale prevent parallel edges in the fine rifts.
+        float2 FineDx = float2(Dx.x + Dx.y, Dx.y - Dx.x) * .375;
+        float2 FineDy = float2(Dy.x + Dy.y, Dy.y - Dy.x) * .375;
+        float2 FineA = float2(BackA.x + BackA.y, BackA.y - BackA.x) * 3.0 + Twist * .045;
+        Micro = McLavaRead(Field, S, FineA, FineDx, FineDy);
+        [branch] if (dot(Travel, Travel) > .0001)
+        {
+            float2 FineB = float2(BackB.x + BackB.y, BackB.y - BackB.x) * 3.0 + Twist * .045;
+            Micro = lerp(Micro, McLavaRead(Field, S, FineB, FineDx, FineDy), Blend);
+        }
+    }
+    if (Sheet)
+    {
+        Plates.r += .105 * Detail * (Micro.r - .5);
+        Plates.g = max(Plates.g, .70 * Micro.g * Detail);
+    }
+    float Grain = (Micro.b - .5) * Detail;
+    float Pressure = Thermal + dot(Twist, float2(.53, .38)) + .34 * (Plates.a - .5);
+    float Burst = 0;
+    [branch] if (VentA.w + VentB.w > 0 && !Sheet)
+    {
+        FDFVector3 W = WSToDF(GetWorldPosition(Parameters));
+        float3 Pos = ((W.High - round(W.High / 102400.) * 102400.) + W.Low) * .01;
+        Pos.z = (W.High.z + W.Low.z) * .01;
+        Pos.xy += Twist * .58;
+        Burst = max(McVentHeat(Pos, VentA), McVentHeat(Pos, VentB));
+        Burst *= Burst;
+        Pressure += Burst * (.84 + .6 * Grain + .33 * Twist.y);
+    }
+    float Width = .444 + .49 * Pressure + .126 * Jet + .135 * Impact;
+    float Thickness = Plates.r + .15*(Plates.b - .5) + .16*Grain - Width;
+    float Crust = smoothstep(-.075, .16, Thickness);
+    float Molten = 1.0 - smoothstep(-.38, .16, Thickness);
+    float Fissure = smoothstep(.095, .67, Plates.g + .44*Micro.g*Detail);
+    float Core = (1.0 - smoothstep(.015, .19, Plates.r)) * saturate(.74 + Pressure);
+    float Transmit = exp2(-9.0 * max(Thickness, 0.0));
+    float Heat = .115 + .48 * Molten + .105 * Transmit + .12 * Pressure + .12 * Grain;
+    Heat = max(Heat + .278 * Core, Fissure * (.77 + .17 * Transmit));
+
+    // Thin domes swell and drain to a hot annulus. Fade before the rim undersamples.
+    float Blister = 0;
+    [branch] if (!Sheet && Detail > 0.0 && Molten > .15)
+    {
+        float2 BubbleUV = P * 2 + Cells * .28 + Twist * .36;
+        float2 Cell = frac(floor(BubbleUV) / 64.0) * 64.0;
+        float3 H = frac(Cell.xyx * float3(.1031, .1030, .0973));
+        H += dot(H, H.yzx + 33.33);
+        float2 Seed = frac((H.xx + H.yz) * H.zy);
+        float Age = frac(Clock * .25 + Seed.x);
+        float R = length(frac(BubbleUV) - .32 - .36 * Seed);
+        float Radius = .16 * smoothstep(.53, .94, Age);
+        float Pulse = Detail * (1.0 - Jet) * smoothstep(.15, .58, Molten) * smoothstep(.55, .8, Age)
+            * (1 - smoothstep(.94, 1, Age)) * smoothstep(.62 - .32*Impact, .84, Seed.y);
+        Blister = Pulse * saturate(1 - R / max(Radius, .001));
+        Heat += Pulse * .24 * (1 - smoothstep(.01, .052, abs(R - Radius))) - .20 * Blister;
+    }
+    // Warm undersides, cooler raised edges and a bed of embers inside
+    // wide fissures keep the sea readable under a low view angle.
+    Heat += .095 * (Plates.b - .5) * Molten - .23 * Wall;
+    Heat = saturate(Heat + Burst * (.15 + .16 * Grain));
+    float Ht = .043 * Crust + (.019 * (Plates.b - .5) + .006 * Grain) * (.26 + Crust)
+             - .009 * Fissure + .035 * Blister + .024 * Twist.x;
+    float3 NormalWS = N;
+#if PIXELSHADER && !RAYHITGROUPSHADER
+    // Surface gradient in metres. Avoid tangent seams on Minecraft's rotated flow UVs.
+    float3 Rx = cross(Dpy, N);
+    float3 Ry = cross(N, Dpx);
+    float Det = dot(Dpx, Rx);
+    float3 Slope = (Rx * ddx(Ht) + Ry * ddy(Ht)) * sign(Det) / max(abs(Det), 1.e-8);
+    NormalWS = normalize(N - Slope * rsqrt(1.0 + dot(Slope, Slope)));
+#endif
+    float3 Rock = float3(.036, .026, .023) * ((.22 + Crust) * (.38 + 1.1 * Plates.b + Grain));
+    float Rough = saturate(.34 + .51 * Crust + .13*(Plates.b - .5) + .12*Grain);
+    float Power = Heat * Heat;
+    Power *= .13 + .87 * Power;
+    // Retain subdued pack tint and authored emission without stamping block UVs on cracks.
+    float3 Tint = lerp(1.0, saturate(Pigment * 1.6), .085);
+    // Soft shoulder preserves gold detail on the hottest filaments before ACES.
+    float Radiance = Gain * (1.0 + Day * Sky * Sky) * (.00028 + Power * (1.84 + .09 * Mask) / (1.0 + .46 * Power));
+    // Embedded BRDF: avoid scheduling deferred lights, Lumen final gather and SSR
+    // over self-luminous pixels. Sample the actual first-order sky SH along the
+    // rough reflection lobe and add warm rim light from neighboring magma.
+    float3 V = -ViewDelta * rsqrt(max(dot(ViewDelta, ViewDelta), 1.e-6));
+    float NoV = saturate(dot(NormalWS, V));
+    float3 R = reflect(-V, NormalWS);
+    float F = .027 + (.82 - .76 * Rough) * Pow5(1.0 - NoV);
+    float4 Lobe = float4(lerp(R, NormalWS, Rough * Rough), 1.0);
+    float3 Ambient = 0;
+#if PIXELSHADER && !RAYHITGROUPSHADER
+    #ifdef SkyIrradianceEnvironmentMap
+        #define MC_LAVA_SH SkyIrradianceEnvironmentMap
+    #else
+        #define MC_LAVA_SH View.SkyIrradianceEnvironmentMap
+    #endif
+    Ambient = max(0.0, float3(dot(MC_LAVA_SH[0], Lobe), dot(MC_LAVA_SH[1], Lobe),
+                              dot(MC_LAVA_SH[2], Lobe))) * View.SkyLightColor.rgb;
+    #undef MC_LAVA_SH
+#endif
+    float3 SkyResponse = min(Ambient, 1.6 * Gain) * (Sky * Sky) * (Rock * .42 + .17 * F);
+    float Rim = saturate(.36 + .55 * dot(NormalWS, normalize(float3(.55,-.63,.47))) + .4 * Transmit);
+    float3 Local = Gain * float3(.78,.21,.065) * (Rock * (.034 + .51 * Rim) + F * (.036 + .11 * Rim));
+    return McLavaSpectrum(Heat) * Tint * Radiance + SkyResponse + Local;
+}

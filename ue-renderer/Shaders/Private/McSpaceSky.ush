@@ -37,6 +37,37 @@ float3 McSpaceAtmosphereRadiance(float3 radiance, float factor, float insideDisk
     return lerp(radiance, corrected * scatter, strength);
 }
 
+float3 McSpaceFlightHorizon(FMaterialPixelParameters parameters, float3 radiance, float3 ray,
+    float3 planetCenterKm, float radiusKm, float sunAltitude, float spaceFactor)
+{
+    const float eyeRadiusKm = length(planetCenterKm);
+    const float heightKm = max(0.0, eyeRadiusKm - radiusKm);
+    const float flight = smoothstep(0.7, 1.6, heightKm) * (1.0 - smoothstep(5.8, 11.5, heightKm)) *
+        (1.0 - smoothstep(0.04, 0.10, spaceFactor)) * smoothstep(-0.05, 0.18, sunAltitude);
+    [branch] if (flight <= 0.0)
+        return radiance;
+
+    const float3 up = -planetCenterKm / eyeRadiusKm;
+    const float elevationCos = dot(up, ray);
+    const float horizonCos = -sqrt(saturate(1.0 - pow(radiusKm / eyeRadiusKm, 2.0)));
+    const float offset = elevationCos - horizonCos;
+    const float blend = flight * (1.0 - smoothstep(0.055, 0.105, abs(offset)));
+    [branch] if (blend <= 0.0)
+        return radiance;
+
+    // Sample both sides of the ground-intersection branch of the UE sky-view LUT.
+    // This diffuses the low-flight limb while keeping the original Rayleigh and sun tint.
+    const float3 horizontal = normalize(ray - elevationCos * up);
+    const float low = horizonCos - 0.075;
+    const float high = horizonCos + 0.082;
+    const float3 below = MaterialExpressionSkyAtmosphereViewLuminance(parameters,
+        horizontal * sqrt(1.0 - low * low) + up * low);
+    const float3 above = MaterialExpressionSkyAtmosphereViewLuminance(parameters,
+        horizontal * sqrt(1.0 - high * high) + up * high);
+    const float3 haze = lerp(below, above, smoothstep(-0.075, 0.082, offset));
+    return lerp(radiance, haze, blend);
+}
+
 struct FMcSpaceSurface
 {
     float Coverage;

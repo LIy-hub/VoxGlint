@@ -1,12 +1,12 @@
 package dev.minecraftue.bridge;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.Tooltip;
-import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
@@ -14,7 +14,6 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
-import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
 
 import java.io.IOException;
@@ -28,9 +27,9 @@ import static dev.minecraftue.bridge.VoxGlintOptionCatalog.ControlKind;
 import static dev.minecraftue.bridge.VoxGlintOptionCatalog.OptionEntry;
 
 /** Modern multi-pane settings screen for VoxGlint (Unreal Engine real-time renderer). */
-public final class UnrealSettingsScreen extends Screen implements VoxGlintOptionCatalog.Host {
+public final class UnrealSettingsScreen extends McScreen implements VoxGlintOptionCatalog.Host {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final SystemToast.SystemToastId TOAST_ID = new SystemToast.SystemToastId();
+    private static final McToast SETTINGS_TOAST = new McToast();
 
     // Palette
     private static final int COL_BACKDROP = 0xB8090C12;
@@ -139,7 +138,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             if (applyVideoChanges != null) {
                 applyVideoChanges.run();
             }
-            minecraft.gui.setScreen(new UnrealSettingsScreen(parent, minecraft, zh));
+            McClient.setScreen(minecraft, new UnrealSettingsScreen(parent, minecraft, zh));
         }).tooltip(Tooltip.create(Component.literal(zh
                 ? "打开 VoxGlint（Unreal Engine）图形、光追、水体、天空、后处理与摄影设置"
                 : "Open VoxGlint (Unreal Engine) graphics, ray tracing, water, sky, post-processing and photo settings")))
@@ -151,7 +150,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         allOptions = VoxGlintOptionCatalog.build(this);
         computeLayout();
 
-        int searchW = Math.clamp(width / 4, 110, 190);
+        int searchW = BridgeMath.clamp(width / 4, 110, 190);
         int searchX = Math.max(navW + 10, (width - searchW) / 2 - 20);
         int searchY = (HEADER_H - 18) / 2;
         searchBox = new EditBox(font, searchX, searchY, searchW, 18,
@@ -229,7 +228,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             y += ROW_H + ROW_GAP;
         }
         maxScroll = Math.max(0, y + 6 - listH);
-        scrollOffset = Math.clamp(scrollOffset, 0, maxScroll);
+        scrollOffset = BridgeMath.clamp(scrollOffset, 0, maxScroll);
         if (focusedEntry != null && visibleRows.stream().noneMatch(r -> r.entry == focusedEntry)) {
             focusedEntry = null;
         }
@@ -301,10 +300,10 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             sx = dragTrackX;
             sw = dragTrackW;
             cardW = Math.max(sw + 20, 200);
-            cx = Math.clamp(sx - 10, 8, Math.max(8, width - cardW - 8));
+            cx = BridgeMath.clamp(sx - 10, 8, Math.max(8, width - cardW - 8));
             if (sx < cx + 6 || sx + sw > cx + cardW - 6) {
                 cardW = Math.min(width - 16, Math.max(cardW, sw + 20));
-                cx = Math.clamp(sx - 10, 8, Math.max(8, width - cardW - 8));
+                cx = BridgeMath.clamp(sx - 10, 8, Math.max(8, width - cardW - 8));
             }
         } else {
             cardW = Math.min(340, width - 24);
@@ -348,12 +347,20 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         g.text(font, title, 10, 7, COL_TEXT_PRIMARY);
         String pathBadge;
         int badgeCol;
-        if (effective.isEmpty()) {
+        if (RenderModeController.INSTANCE.available() && !RenderModeController.INSTANCE.active()) {
+            pathBadge = RenderModeController.INSTANCE.busy()
+                    ? RenderModeController.INSTANCE.label(chinese).getString()
+                    : chinese ? "Minecraft 窗口" : "Minecraft window";
+            badgeCol = COL_TEXT_SECONDARY;
+        } else if (effective.isEmpty()) {
             pathBadge = chinese ? "● 等待 UE 连接" : "● Waiting UE";
             badgeCol = 0xFFD9B44A;
         } else if ("1".equals(effective.get("HWRT"))) {
             pathBadge = chinese ? "● 硬件光追" : "● Hardware RT";
             badgeCol = 0xFF5CD68D;
+        } else if ("1".equals(effective.get("VoxelGi"))) {
+            pathBadge = chinese ? "● 体素 DDA" : "● Voxel DDA";
+            badgeCol = 0xFF5CC8E6;
         } else if ("1".equals(effective.get("SoftwareLumen"))) {
             pathBadge = chinese ? "● 软件 Lumen" : "● Software Lumen";
             badgeCol = 0xFF5CC8E6;
@@ -365,7 +372,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
 
         // Search box
         if (searchBox != null) {
-            searchBox.extractRenderState(g, mouseX, mouseY, partialTick);
+            drawSearch(searchBox, g, mouseX, mouseY, partialTick);
             if (!searchQuery.isEmpty()) {
                 clearSearchW = 14;
                 clearSearchH = 14;
@@ -460,7 +467,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     }
 
     private int categoryRowHeight() {
-        return Math.clamp((height - HEADER_H - FOOTER_H - 8) / Category.values().length - 3, 15, 26);
+        return BridgeMath.clamp((height - HEADER_H - FOOTER_H - 8) / Category.values().length - 3, 15, 26);
     }
 
     private boolean hasModifiedInCategory(Category cat) {
@@ -481,7 +488,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             g.centeredText(font, empty, listX + listW / 2, listY + 32, COL_TEXT_MUTED);
         }
 
-        int ctrlW = Math.clamp((int) (listW * 0.44), 106, 158);
+        int ctrlW = BridgeMath.clamp((int) (listW * 0.44), 106, 158);
         for (RowItem row : visibleRows) {
             int ry = listY + row.y - (int) Math.round(scrollOffset);
             if (ry + row.height < listY - 4 || ry > listY + listH + 4) {
@@ -565,14 +572,14 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     private void drawSliderTrack(GuiGraphicsExtractor g, int x, int y, int w, int h,
                                  int min, int max, int val, boolean active, boolean highlight) {
         g.fill(x, y, x + w, y + h, COL_CTRL_BG);
-        double frac = max > min ? Math.clamp((val - min) / (double) (max - min), 0.0, 1.0) : 0.0;
+        double frac = max > min ? BridgeMath.clamp((val - min) / (double) (max - min), 0.0, 1.0) : 0.0;
         int fillW = (int) Math.round((w - 2) * frac);
         if (fillW > 0) {
             int fillCol = !active ? 0xFF283244 : (highlight ? COL_SLIDER_FILL_HOVER : COL_SLIDER_FILL);
             g.fill(x + 1, y + 1, x + 1 + fillW, y + h - 1, fillCol);
         }
         g.outline(x, y, w, h, highlight && active ? COL_ACCENT : 0xFF2D3C54);
-        int knobX = x + 1 + Math.clamp(fillW - 1, 0, Math.max(0, w - 4));
+        int knobX = x + 1 + BridgeMath.clamp(fillW - 1, 0, Math.max(0, w - 4));
         if (active) {
             g.fill(knobX, y + 1, knobX + 2, y + h - 1, 0xFFEAF2FF);
         }
@@ -721,14 +728,14 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         int button = event.button();
 
         // Preview button works even in preview mode
-        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && minecraft.level != null
+        if (button == InputConstants.MOUSE_BUTTON_LEFT && minecraft.level != null
                 && inRect(mx, my, previewBtnX, previewBtnY, previewBtnW, previewBtnH)) {
             manualPreview = !manualPreview;
             return true;
         }
         if (isPreviewActive()) {
             // Allow dragging the preview slider in manual preview mode too
-            if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && focusedEntry != null && focusedEntry.kind == ControlKind.SLIDER) {
+            if (button == InputConstants.MOUSE_BUTTON_LEFT && focusedEntry != null && focusedEntry.kind == ControlKind.SLIDER) {
                 int cardW = Math.min(340, width - 24);
                 int cx = (width - cardW) / 2;
                 int cy = height - 44 - 12;
@@ -745,7 +752,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         }
 
         // Clear search button
-        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && clearSearchW > 0
+        if (button == InputConstants.MOUSE_BUTTON_LEFT && clearSearchW > 0
                 && inRect(mx, my, clearSearchX, clearSearchY, clearSearchW, clearSearchH)) {
             searchBox.setValue("");
             setFocused(null);
@@ -755,13 +762,13 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         // Search box
         if (searchBox != null && searchBox.isMouseOver(mx, my)) {
             setFocused(searchBox);
-            return searchBox.mouseClicked(event, doubleClick);
+            return clickSearch(searchBox, event, doubleClick);
         } else if (searchBox != null) {
             searchBox.setFocused(false);
         }
 
         // Left category navigation
-        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && mx >= 0 && mx < navW && my >= HEADER_H && my < height - FOOTER_H) {
+        if (button == InputConstants.MOUSE_BUTTON_LEFT && mx >= 0 && mx < navW && my >= HEADER_H && my < height - FOOTER_H) {
             int y = HEADER_H + 8;
             int itemH = categoryRowHeight();
             for (Category cat : Category.values()) {
@@ -780,7 +787,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         }
 
         // Footer buttons
-        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+        if (button == InputConstants.MOUSE_BUTTON_LEFT) {
             if (inRect(mx, my, resetPageX, resetPageY, resetPageW, resetPageH)) {
                 resetCurrentCategory();
                 return true;
@@ -796,7 +803,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
         }
 
         // Scrollbar drag
-        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && maxScroll > 0
+        if (button == InputConstants.MOUSE_BUTTON_LEFT && maxScroll > 0
                 && mx >= listX + listW - 5 && mx <= listX + listW + 4 && my >= listY && my <= listY + listH) {
             draggingScrollbar = true;
             updateScrollbarDrag(my);
@@ -811,15 +818,15 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             if (entry.disabledReason() != null) {
                 return true;
             }
-            if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+            if (button == InputConstants.MOUSE_BUTTON_RIGHT) {
                 if (entry.resetter != null) {
                     entry.resetter.run();
                     rebuildRows();
                 }
                 return true;
             }
-            if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
-                int ctrlW = Math.clamp((int) (listW * 0.44), 106, 158);
+            if (button == InputConstants.MOUSE_BUTTON_LEFT) {
+                int ctrlW = BridgeMath.clamp((int) (listW * 0.44), 106, 158);
                 int cx = listX + listW - 10 - ctrlW;
                 switch (entry.kind) {
                     case CYCLE -> {
@@ -880,7 +887,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontal, double vertical) {
         if (!isPreviewActive() && maxScroll > 0 && mouseX >= navW && mouseX <= width - detailW) {
-            scrollOffset = Math.clamp(scrollOffset - vertical * 24.0, 0, maxScroll);
+            scrollOffset = BridgeMath.clamp(scrollOffset - vertical * 24.0, 0, maxScroll);
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, horizontal, vertical);
@@ -888,7 +895,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
 
     @Override
     public boolean keyPressed(KeyEvent event) {
-        if (event.key() == GLFW.GLFW_KEY_ESCAPE) {
+        if (event.key() == InputConstants.KEY_ESCAPE) {
             if (manualPreview) {
                 manualPreview = false;
                 return true;
@@ -902,25 +909,25 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             return true;
         }
         if (searchBox != null && searchBox.isFocused()) {
-            return searchBox.keyPressed(event);
+            return keySearch(searchBox, event);
         }
         if (focusedEntry != null && focusedEntry.disabledReason() == null) {
-            if (event.key() == GLFW.GLFW_KEY_HOME && focusedEntry.resetter != null) {
+            if (event.key() == InputConstants.KEY_HOME && focusedEntry.resetter != null) {
                 focusedEntry.resetter.run();
                 rebuildRows();
                 return true;
             }
-            if (focusedEntry.kind == ControlKind.SLIDER && (event.key() == GLFW.GLFW_KEY_LEFT || event.key() == GLFW.GLFW_KEY_RIGHT)) {
+            if (focusedEntry.kind == ControlKind.SLIDER && (event.key() == InputConstants.KEY_LEFT || event.key() == InputConstants.KEY_RIGHT)) {
                 int cur = focusedEntry.getter.getAsInt();
-                int dir = event.key() == GLFW.GLFW_KEY_LEFT ? -1 : 1;
-                int next = Math.clamp(cur + dir * focusedEntry.step, focusedEntry.min, focusedEntry.max);
+                int dir = event.key() == InputConstants.KEY_LEFT ? -1 : 1;
+                int next = BridgeMath.clamp(cur + dir * focusedEntry.step, focusedEntry.min, focusedEntry.max);
                 if (next != cur) {
                     focusedEntry.setter.accept(next);
                 }
                 return true;
             }
-            if (focusedEntry.kind == ControlKind.CYCLE && (event.key() == GLFW.GLFW_KEY_LEFT || event.key() == GLFW.GLFW_KEY_RIGHT)) {
-                cycleNext(focusedEntry, event.key() == GLFW.GLFW_KEY_LEFT);
+            if (focusedEntry.kind == ControlKind.CYCLE && (event.key() == InputConstants.KEY_LEFT || event.key() == InputConstants.KEY_RIGHT)) {
+                cycleNext(focusedEntry, event.key() == InputConstants.KEY_LEFT);
                 return true;
             }
         }
@@ -930,7 +937,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     @Override
     public boolean charTyped(CharacterEvent event) {
         if (searchBox != null && searchBox.isFocused()) {
-            return searchBox.charTyped(event);
+            return typeSearch(searchBox, event);
         }
         return super.charTyped(event);
     }
@@ -938,10 +945,10 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     private void updateSliderDrag(double mouseX, int trackX, int trackW, boolean immediate) {
         OptionEntry e = draggingSlider;
         if (e == null) return;
-        double frac = Math.clamp((mouseX - trackX) / Math.max(1.0, trackW), 0.0, 1.0);
+        double frac = BridgeMath.clamp((mouseX - trackX) / Math.max(1.0, trackW), 0.0, 1.0);
         int raw = e.min + (int) Math.round(frac * (e.max - e.min));
         int stepped = e.min + Math.round((raw - e.min) / (float) e.step) * e.step;
-        int clamped = Math.clamp(stepped, e.min, e.max);
+        int clamped = BridgeMath.clamp(stepped, e.min, e.max);
         boolean changed = clamped != draggingPreviewValue;
         draggingPreviewValue = clamped;
         long now = System.nanoTime();
@@ -953,7 +960,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     }
 
     private void updateScrollbarDrag(double mouseY) {
-        double frac = Math.clamp((mouseY - listY) / Math.max(1.0, listH), 0.0, 1.0);
+        double frac = BridgeMath.clamp((mouseY - listY) / Math.max(1.0, listH), 0.0, 1.0);
         scrollOffset = frac * maxScroll;
     }
 
@@ -1001,16 +1008,12 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
             } else if (activeCategory == Category.DISTANT_TERRAIN) {
                 FarTerrainSettings.DEFAULT.save();
             } else if (activeCategory == Category.MATERIALS) {
-                nextBridge = new BridgeSettings(bridgeSettings.hudMaxFps(), bridgeSettings.debugPanel(),
+                nextBridge = new BridgeSettings(bridgeSettings.debugPanel(),
                         BridgeSettings.Toggle.STARTUP, TerrainReliefSettings.DEFAULT, true, false,
                         bridgeSettings.disableRayTracing(), BridgeSettings.DEFAULT_TERRAIN_FILTERING,
                         BridgeSettings.DEFAULT_TERRAIN_ANISOTROPY);
             } else if (activeCategory == Category.PHOTO_ADVANCED) {
-                nextBridge = new BridgeSettings(0, BridgeSettings.Toggle.STARTUP,
-                        bridgeSettings.gradientNormals(), bridgeSettings.relief(),
-                        bridgeSettings.connectedGlass(), bridgeSettings.cullInnerLeaves(),
-                        bridgeSettings.disableRayTracing(), bridgeSettings.terrainFiltering(),
-                        bridgeSettings.terrainAnisotropy());
+                nextBridge = bridgeSettings.withDebugPanel(BridgeSettings.Toggle.STARTUP);
             }
             VoxGlintProfiles.reset(nextQuality, graphics, settings, bridgeSettings, nextBridge);
             bridgeSettings = nextBridge;
@@ -1027,9 +1030,9 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     private void resetAllSettings() {
         try {
             VoxGlintProfiles.resetAll(graphics, bridgeSettings);
+            FarTerrainSettings.DEFAULT.save();
             quality = BridgeQuality.Startup;
             bridgeSettings = BridgeSettings.DEFAULT;
-            FarTerrainSettings.DEFAULT.save();
             notifyInfo("已恢复全部默认设置", "Restored all defaults");
             rebuildRows();
         } catch (IOException e) {
@@ -1040,7 +1043,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     @Override
     public void onClose() {
         minecraft.options.save();
-        minecraft.gui.setScreen(parent);
+        McClient.setScreen(minecraft, parent);
         if (needsResourceReload()) {
             minecraft.reloadResourcePacks();
         }
@@ -1106,14 +1109,14 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
 
     @Override
     public void notifyInfo(String zh, String en) {
-        SystemToast.addOrUpdate(minecraft.gui.toastManager(), TOAST_ID, title,
+        SETTINGS_TOAST.update(minecraft, title,
                 Component.literal(chinese ? zh : en));
     }
 
     @Override
     public void notifyError(String zh, String en, Throwable error) {
         LOGGER.warn(en, error);
-        SystemToast.addOrUpdate(minecraft.gui.toastManager(), TOAST_ID, title,
+        SETTINGS_TOAST.update(minecraft, title,
                 Component.literal(chinese ? zh : en));
     }
 
@@ -1121,7 +1124,7 @@ public final class UnrealSettingsScreen extends Screen implements VoxGlintOption
     public void closeForPhoto() {
         minecraft.options.save();
         // Close all screens back to live world so the camera view is clean for path tracing.
-        minecraft.gui.setScreen(null);
+        McClient.setScreen(minecraft, null);
     }
 
     @Override

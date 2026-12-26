@@ -13,8 +13,9 @@ import numpy as np
 from PIL import Image
 
 from bench_sky_lake import encode_chunk_precip, encode_section
+from bridge_contracts import contract_root
 from bridge_v27_replay import frame
-from validate_glass_lighting import DEFAULT_CONTRACTS, NIGHT, SCENE_READY, WALL_VIEW, launch, mesh, publish_pose
+from validate_glass_lighting import NIGHT, SCENE_READY, WALL_VIEW, launch, mesh, publish_pose
 from validate_glass_transport import ray_transmittance
 from validate_material_lights import BOX_CORNERS, FACE_NAMES
 from validate_wet_stone import environment as wet_environment
@@ -200,17 +201,19 @@ def main():
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--project", type=Path)
     parser.add_argument("--path", choices=("hardware", "software"), default="hardware")
-    base = Path(__file__).resolve().parents[2] / "fabric-bridge/build/tmp"
-    parser.add_argument("--lights-file", type=Path, default=base / "verifySectionLighting/vanilla-lights.bin")
-    parser.add_argument("--masks", type=Path, default=base / "verifyTerrainAtlas/material-lights")
+    parser.add_argument("--lights-file", type=Path)
+    parser.add_argument("--masks", type=Path)
     parser.add_argument("--previous-lights", type=Path)
     parser.add_argument("--gi", action="store_true", help="Include Lumen indirect lighting in the captures")
     parser.add_argument("--wet-stone", action="store_true", help="Additionally compare dry and rain-soaked stone bricks")
     parser.add_argument("--colored-glass", action="store_true", help="Also check the exact RGB transmission path")
     args = parser.parse_args()
+    base = contract_root(args.jar)
+    args.lights_file = args.lights_file or base / "verifySectionLighting/vanilla-lights.bin"
+    args.masks = args.masks or base / "verifyTerrainAtlas/material-lights"
     args.output = args.output.resolve()
     args.quality, args.render_percent, args.lights, args.port = "High", 100, 48, 0
-    args.size, args.startup_timeout, args.contracts = (1024, 576), 420, DEFAULT_CONTRACTS
+    args.size, args.startup_timeout, args.contracts = (1024, 576), 420, base / "verifySectionGlass"
     args.renderer_arg = ['-LogCmds="LogMinecraftBridgeEnvironment VeryVerbose,LogTemp VeryVerbose"']
     lamp = lantern_record(args.lights_file)
     empty = frame(25, struct.pack(">I3iH", 1, 0,0,0, 0))

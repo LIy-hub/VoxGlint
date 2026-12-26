@@ -1,0 +1,17 @@
+{
+  "required": true,
+  "package": "dev.minecraftue.bridge.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": ["MinecraftMixin", "TitleScreenMixin", "LoadingOverlayMixin", "LevelChunkMixin", "ClientChunkCacheMixin", "ClientChunkDropMixin",
+    "SectionCompilerMixin", "TerrainModelRendererMixin", "BufferBuilderAccessor",
+    "SpriteContentsAccessor", "KeyboardHandlerMixin", "MouseHandlerMixin", "MouseButtonStateMixin",
+    "GameRendererMixin", "GuiRenderStateAccessor", "HudMixin", "ContainerDragAccessor", "VideoSettingsScreenMixin", "ScreenMixin",
+    "TextureAtlasAccessor", "TextureAtlasSpriteAccessor", "TextureAtlasMixin",
+    "TerrainMipMixin", "SidecarMetadataAccessor", "TerrainAtlasPreparationMixin", "TerrainAtlasPreparationResultMixin",
+    "DebugEntryFpsMixin", "DebugEntryChunkRenderStatsMixin",
+    "ClientPacketListenerMixin", "LocalPlayerMixin", "DynamicFeatureRendererMixin", "DynamicRenderTypeAccessor", "DynamicRenderSetupAccessor",
+    "DynamicTextureBindingAccessor", "DynamicTextureMixin", "FontTextureMixin",
+    "ClientLevelAccessor", "LightningBoltAccessor", "ChunkMapMixin", "IOWorkerMixin", "RegionFileStorageAccessor",
+    "BiomeManagerAccessor", "ServerChunkCacheAccessor", "MinecraftServerMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

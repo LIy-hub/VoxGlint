@@ -35,7 +35,7 @@ namespace
     constexpr double ShellSettleDistanceCm = 1.0;
     static_assert(ColumnsPerTile == 16);
 
-    TAutoConsoleVariable<int32> CVarEndShell(TEXT("mcue.End.Shell.Enabled"), 0,
+    TAutoConsoleVariable<int32> CVarEndShell(TEXT("mcue.End.Shell.Enabled"), 1,
         TEXT("Draw the End shell LOD."));
     TAutoConsoleVariable<float> CVarEndShellRadius(TEXT("mcue.End.Shell.Radius"), float(DefaultRadiusCm),
         TEXT("Fixed End shell radius in UE cm when r.VoxGlint.End.AutoShellRadius is disabled."));
@@ -797,15 +797,21 @@ FShellFrame FBridgeEndShellLod::Present(const FVector& FocusMC, int32 ViewDistan
     return Frame;
 }
 
+FBridgeEndShellLod::FKeyLighting FBridgeEndShellLod::ReadKeyLighting(const UDirectionalLightComponent& Light)
+{
+    const FVector TowardKey = -Light.GetForwardVector();
+    return {FLinearColor(TowardKey.X, TowardKey.Y, TowardKey.Z, Light.Intensity), Light.GetLightColor()};
+}
+
 void FBridgeEndShellLod::UpdateLighting(const UDirectionalLightComponent& Light, const FVector& DiskNormalWorld,
     float EffectiveRsBlocks)
 {
     if (!State->bVisible) return;
     State->Material->SetVectorParameterValue(TEXT("EndLodDiskNormal"),
         FLinearColor(DiskNormalWorld.X, DiskNormalWorld.Y, DiskNormalWorld.Z, EffectiveRsBlocks));
-    const FVector Key = -Light.GetForwardVector();
-    State->Material->SetVectorParameterValue(TEXT("EndLodKey"), FLinearColor(Key.X, Key.Y, Key.Z, Light.Intensity));
-    State->Material->SetVectorParameterValue(TEXT("EndLodKeyColor"), Light.GetLightColor());
+    const FKeyLighting Key = ReadKeyLighting(Light);
+    State->Material->SetVectorParameterValue(TEXT("EndLodKey"), Key.DirectionAndIlluminance);
+    State->Material->SetVectorParameterValue(TEXT("EndLodKeyColor"), Key.Color);
 }
 
 bool FBridgeEndShellLod::ReplaceExploredColumn(FIntPoint Chunk, TConstArrayView<FTriangle> Triangles)

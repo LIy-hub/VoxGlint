@@ -1,0 +1,191 @@
+{
+  "plugin": "FSR",
+  "version": "4.1.2",
+  "files": [
+    {
+      "file": "Source/FFXFrameInterpolation/Private/FFXFrameInterpolation.h",
+      "original": "606092c54f8a970bf31efe8875972d4bd1e69e507ae6461531c734523cc077b4",
+      "patched": "d4190f54bd6799e5c31e3b087f5ad60cc3ed63d3582cf3e5a74991ef5a0dc34e",
+      "edits": [
+        {
+          "line": 127,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\tFRHIViewport* RegisteredGameUiViewport = nullptr;",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "file": "Source/FFXFrameInterpolation/Private/FFXFrameInterpolation.cpp",
+      "original": "0d62f2bfd77dd32ef9792ffad0b1b3e3a94a39f92ea181995ec89a84a6b50d3b",
+      "patched": "f7d5be06a1f61987c7572a9143c67b33a0e38efb1cc6115ece9ae97206459555",
+      "edits": [
+        {
+          "line": 23,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "#include \"FFXFrameInterpolationUi.h\"",
+            ""
+          ]
+        },
+        {
+          "line": 65,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "static TAtomic<FFXFrameInterpolationUi::FGameUiTextureProvider> GameUiTextureProvider{nullptr};",
+            "",
+            "void FFXFrameInterpolationUi::SetGameUiTextureProvider(FGameUiTextureProvider Provider)",
+            "{",
+            "\tGameUiTextureProvider.Store(Provider);",
+            "}",
+            "",
+            ""
+          ]
+        },
+        {
+          "line": 729,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\t\t\t\t// A dedicated present texture leaves the presentation buffer clean for interpolation.",
+            "\t\t\t\tif (!GameUiTextureProvider.Load())",
+            "\t\t\t\t{",
+            ""
+          ]
+        },
+        {
+          "line": 730,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\t"
+          ]
+        },
+        {
+          "line": 732,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\t"
+          ]
+        },
+        {
+          "line": 734,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\t\t\t\t}",
+            ""
+          ]
+        },
+        {
+          "line": 1178,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\tif (Presenter && Presenter->GetMode() == EFFXFrameInterpolationPresentModeNative)",
+            "\t{",
+            "\t\tif (auto Provider = GameUiTextureProvider.Load())",
+            "\t\t{",
+            "\t\t\tFTextureRHIRef UiTexture = Provider(SlateWindow, BackBuffer);",
+            "\t\t\tif (UiTexture || RegisteredGameUiViewport == Viewport.GetReference())",
+            "\t\t\t{",
+            "\t\t\t\tRegisteredGameUiViewport = UiTexture ? Viewport.GetReference() : nullptr;",
+            "\t\t\t\tFRHICommandListExecutor::GetImmediateCommandList().EnqueueLambda(",
+            "\t\t\t\t\t[Backend = Presenter->GetBackend(), Viewport, UiTexture = MoveTemp(UiTexture)](FRHICommandListImmediate&)",
+            "\t\t\t\t\t{",
+            "\t\t\t\t\t\tconst auto Code = Backend->RegisterFrameGenerationUi(Backend->GetSwapchain(Viewport->GetNativeSwapChain()), UiTexture);",
+            "\t\t\t\t\t\tUE_CLOG(Code != FFX_API_RETURN_OK, LogTemp, Error, TEXT(\"FidelityFX UI registration failed: %d\"), int32(Code));",
+            "\t\t\t\t\t});",
+            "\t\t\t}",
+            "\t\t}",
+            "\t}",
+            "",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "file": "Source/FFXShared/Public/FFXSharedBackend.h",
+      "original": "98134a792aa4795878dddefd3b76bf4892bdacff2fc7b9c9335504aef03cebf5",
+      "patched": "fcf80fcf109cac034fc5fbedcbdaf2bdae2b1ce748fc950ecadd48dcd5e611e4",
+      "edits": [
+        {
+          "line": 96,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\tvirtual ffxReturnCode_t RegisterFrameGenerationUi(FfxSwapchain Swapchain, FRHITexture* Texture) = 0;",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "file": "Source/FFXD3D12Backend/Private/FFXD3D12Backend.cpp",
+      "original": "4fac573875802ac1b9608d4f4be75f4178ae1d16b8864a7461849cd7526d8eca",
+      "patched": "27bc66ee22496d7f01793a658a42dfb2d395d386546cde723a635570b0e6d6e4",
+      "edits": [
+        {
+          "line": 657,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\t}",
+            "",
+            "\tffxReturnCode_t RegisterFrameGenerationUi(FfxSwapchain Swapchain, FRHITexture* Texture) final",
+            "\t{",
+            "\t\tauto* Native = static_cast<FFXD3D12SwapChain*>(Swapchain);",
+            "\t\tif (!Native)",
+            "\t\t{",
+            "\t\t\treturn FFX_API_RETURN_ERROR_PARAMETER;",
+            "\t\t}",
+            "",
+            "\t\tffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 Desc{};",
+            "\t\tDesc.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12;",
+            "\t\tif (Texture)",
+            "\t\t{",
+            "\t\t\tDesc.uiResource = GetNativeResource(Texture, FFX_API_RESOURCE_STATE_COMPUTE_READ);",
+            "\t\t\tDesc.flags = FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA |",
+            "\t\t\t\tFFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING;",
+            "\t\t}",
+            "\t\treturn ffxConfigure(Native->GetContext(), &Desc.header);",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "file": "Source/FFXFrameInterpolation/Public/FFXFrameInterpolationUi.h",
+      "original": null,
+      "patched": "eab8d584937ffd1b9e3df392428229dfb7ce67082f699cbef62e3be13945e913",
+      "edits": [
+        {
+          "line": 1,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "#pragma once",
+            "",
+            "#include \"RHIResources.h\"",
+            "",
+            "class SWindow;",
+            "",
+            "namespace FFXFrameInterpolationUi",
+            "{",
+            "\tusing FGameUiTextureProvider = FTextureRHIRef (*)(SWindow&, FRHITexture*);",
+            "\tFFXFRAMEINTERPOLATION_API void SetGameUiTextureProvider(FGameUiTextureProvider Provider);",
+            "}",
+            ""
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -20,28 +20,39 @@
 #include "MeshBatch.h"
 #include "PrimitiveSceneProxy.h"
 #include "PrimitiveUniformShaderParametersBuilder.h"
+#include "ProfilingDebugging/CsvProfiler.h"
 #include "RayTracingGeometry.h"
 #include "RenderUtils.h"
 #include "SceneInterface.h"
 #include "SceneManagement.h"
 #include "SceneView.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Engine/World.h"
+#include "GameFramework/Actor.h"
+#include "Misc/AutomationTest.h"
+#endif
+
 #if RHI_RAYTRACING
 #include "RayTracingInstance.h"
 #endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogMinecraftTerrainRegion, Log, All);
+CSV_DEFINE_CATEGORY(NearBridge, true);
 
 namespace
 {
     using namespace McTerrain;
 
     // Keep the shared index buffer's ray-traceable primitives contiguous.
-    constexpr ELayer IndexLayerOrder[] = {Solid, Cutout, CutoutNoShadow, Foliage, Translucent, Vegetation, FoliageInner, Water, SmallEmitter};
+    constexpr ELayer IndexLayerOrder[] = {Solid, Lava, Cutout, CutoutNoShadow, Foliage, Translucent, Vegetation, FoliageInner, Water, SmallEmitter};
     static_assert(UE_ARRAY_COUNT(IndexLayerOrder) == LayerCount);
 
     TAutoConsoleVariable<int32> CVarCsmCullTerrainPages(TEXT("mcue.Shadows.CsmCullTerrainPages"), 0,
         TEXT("Cull terrain pages outside CSM caster volumes when gathering shadow depth batches."),
+        ECVF_RenderThreadSafe);
+    TAutoConsoleVariable<int32> CVarTerrainWpoVelocity(TEXT("mcue.Terrain.WpoVelocity"), -1,
+        TEXT("Output opaque terrain velocity for foliage WPO (-1=follow animated foliage shadows / Cinematic, 0=off, 1=on)."),
         ECVF_RenderThreadSafe);
 
     const FString& RayStatisticsPath()
@@ -67,9 +78,17 @@ namespace
 
     struct FSectionRange : FQuadRange
     {
-        int32 FirstIndex = 0;
+        int32 FirstIndex = INDEX_NONE;
         FBox LocalBounds{ForceInit};
         bool bHasDarkVertices = false;
+        FXxHash128 VertexKey{};
+    };
+
+    struct FHotRange : FQuadRange
+    {
+        int32 Slot;
+        FXxHash128 Key;
+        double Expires;
     };
 
     constexpr int32 VerticesPerQuad = 4;
@@ -77,8 +96,13 @@ namespace
     constexpr int32 TrianglesPerQuad = 2;
     constexpr int32 MinPageQuads = 512;
     constexpr int32 MaxRegularPageQuads = 8192;
-    constexpr uint64 MaxComparisonBytes = 64 * 1024 * 1024;
-    uint64 ComparisonBytes = 0; // Game-thread snapshots only.
+    constexpr int32 MaxSparePageQuads = 2048;
+    // Game-thread snapshots stay with every resident section. Dropping one makes the
+    // next identical remesh upload every stream, invalidate shadows, and fail held-light clipping.
+    uint64 ComparisonBytes = 0;
+#if WITH_DEV_AUTOMATION_TESTS
+    int32 LiveVertexPages = 0; // Render thread only.
+#endif
 
     enum EStreamChange : uint8
     {
@@ -215,7 +239,7 @@ namespace
 
     bool LayerCastsShadow(int32 Layer)
     {
-        return Layer == Solid || Layer == Cutout || Layer == Foliage;
+        return Layer == Solid || Layer == Lava || Layer == Cutout || Layer == Foliage;
     }
 
     bool LayerSupportsCaveGlow(int32 Layer)
@@ -245,6 +269,61 @@ namespace
                 Max = Max.ComponentMax(UV);
             }
             Coverage.Include(Min, Max, FIntPoint(MAX_uint16, MAX_uint16));
+        }
+    }
+
+    // Only a new range or a change in the global index offset invalidates
+    // the quad pattern. The local vertex offset of an existing range is immutable.
+    struct FIndexPatch
+    {
+        int32 Begin = MAX_int32;
+        int32 End = 0;
+
+        void Place(FSectionRange& Range, int32 FirstIndex)
+        {
+            if (Range.FirstIndex != FirstIndex)
+            {
+                Begin = FMath::Min(Begin, FirstIndex);
+                End = FirstIndex + Range.Count * IndicesPerQuad;
+                Range.FirstIndex = FirstIndex;
+            }
+        }
+
+        void ReplaceAll(int32 Count) { Begin = 0; End = Count; }
+    };
+
+    void WriteQuadIndices(uint32* Out, int32 Start, int32 Count)
+    {
+        for (uint32 V = Start * VerticesPerQuad, End = V + Count * VerticesPerQuad; V < End; V += VerticesPerQuad)
+        {
+            *Out++ = V;
+            *Out++ = V + 1;
+            *Out++ = V + 2;
+            *Out++ = V;
+            *Out++ = V + 2;
+            *Out++ = V + 3;
+        }
+    }
+
+    void CopyQuadIndices(uint32* Out, const FSectionRange& Range)
+    {
+        // Common pages all use the same local triangle pattern. Large custom
+        // sections can exceed a regular page and keep the general generator.
+        if (Range.Start + Range.Count <= MaxRegularPageQuads)
+        {
+            static const TArray<uint32> Pattern = []
+            {
+                TArray<uint32> Result;
+                Result.SetNumUninitialized(MaxRegularPageQuads * IndicesPerQuad);
+                WriteQuadIndices(Result.GetData(), 0, MaxRegularPageQuads);
+                return Result;
+            }();
+            FMemory::Memcpy(Out, Pattern.GetData() + Range.Start * IndicesPerQuad,
+                Range.Count * IndicesPerQuad * sizeof(uint32));
+        }
+        else
+        {
+            WriteQuadIndices(Out, Range.Start, Range.Count);
         }
     }
 
@@ -281,6 +360,7 @@ namespace
         FVertexPage(FRHICommandListBase& RHICmdList, ERHIFeatureLevel::Type FeatureLevel, int32 InCapacity, bool bInWater)
             : Capacity(InCapacity), VertexFactory(FeatureLevel), bWater(bInWater)
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CreateVertexPageRT);
             const uint32 Vertices = Capacity * VerticesPerQuad;
             const auto MakeStream = [&](FVertexBuffer& Buffer, const TCHAR* Name, uint32 Stride, EPixelFormat Format)
             {
@@ -316,6 +396,9 @@ namespace
             Data.ColorIndexMask = ~0u;
             VertexFactory.SetData(RHICmdList, Data);
             VertexFactory.InitResource(RHICmdList);
+#if WITH_DEV_AUTOMATION_TESTS
+            ++LiveVertexPages;
+#endif
         }
 
         ~FVertexPage()
@@ -325,9 +408,66 @@ namespace
             UVs.ReleaseResource();
             Tangents.ReleaseResource();
             Colors.ReleaseResource();
+#if WITH_DEV_AUTOMATION_TESTS
+            --LiveVertexPages;
+#endif
+        }
+
+        // Hot ranges are borrowed from the ordinary free list. They never pin a
+        // page, increase its high water mark or appear in the draw/BLAS index.
+        void Retire(int32 Slot, const FSectionRange& Range)
+        {
+            if (Range.VertexKey != FXxHash128{} && !WetRanges.Contains(Range.Start))
+            {
+                const double Now = FPlatformTime::Seconds();
+                Hot.RemoveAllSwap([&](const FHotRange& H) { return H.Slot == Slot || H.Expires <= Now; });
+                if (Hot.Num() >= 64) Hot.RemoveAt(0, 1, EAllowShrinking::No);
+                Hot.Add({{Range.Start, Range.Count}, Slot, Range.VertexKey, Now + 4.0});
+            }
+            FreeRange(Range);
+        }
+
+        int32 Restore(int32 Slot, int32 Count, FXxHash128 Key)
+        {
+            const int32 Index = Hot.IndexOfByPredicate([&](const FHotRange& H) { return H.Slot == Slot; });
+            if (Index == INDEX_NONE) return INDEX_NONE;
+            const FHotRange Saved = Hot[Index];
+            Hot.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+            if (Saved.Count != Count || Saved.Key != Key || Saved.Expires <= FPlatformTime::Seconds())
+                return INDEX_NONE;
+
+            const int32 Start = Saved.Start;
+            const int32 End = Start + Count;
+            if (Start >= HighWater)
+            {
+                if (Start > HighWater) Free.Add({HighWater, Start - HighWater});
+                HighWater = End;
+            }
+            else
+            {
+                const int32 Hole = Free.IndexOfByPredicate([&](const FQuadRange& R)
+                    { return R.Start <= Start && R.Start + R.Count >= End; });
+                if (Hole == INDEX_NONE) return INDEX_NONE;
+                const FQuadRange R = Free[Hole];
+                Free.RemoveAt(Hole, 1, EAllowShrinking::No);
+                if (R.Start + R.Count > End) Free.Insert({End, R.Start + R.Count - End}, Hole);
+                if (R.Start < Start) Free.Insert({R.Start, Start - R.Start}, Hole);
+            }
+            return Start;
         }
 
         int32 Allocate(int32 Count)
+        {
+            const int32 Start = AllocateFree(Count);
+            if (Start != INDEX_NONE && !Hot.IsEmpty())
+            {
+                Hot.RemoveAllSwap([&](const FHotRange& H)
+                    { return H.Start < Start + Count && Start < H.Start + H.Count; });
+            }
+            return Start;
+        }
+
+        int32 AllocateFree(int32 Count)
         {
             for (int32 Index = 0; Index < Free.Num(); ++Index)
             {
@@ -386,6 +526,7 @@ namespace
 
         void Upload(FRHICommandListImmediate& RHICmdList, int32 Start, const FLayerData& Data, uint8 Changed)
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_UploadVertexStreamsRT);
             const auto UploadStream = [&](FVertexBuffer& Buffer, const auto& Values)
             {
                 const uint32 Stride = Values.GetTypeSize();
@@ -435,6 +576,7 @@ namespace
         int32 NumQuads = 0;
         FBox ShadowLocalBounds{ForceInit};
         TMap<int32, FSectionRange> Sections;
+        TArray<FHotRange> Hot;
         FVertexBuffer Positions;
         FMcTerrainVertexFactory VertexFactory;
 
@@ -461,11 +603,23 @@ namespace
     };
 }
 
+void McTerrain::FLayerData::ComputeVertexKey()
+{
+    VertexKey = {};
+    if (Positions.IsEmpty() || !WetFaces.IsEmpty()) return;
+    FXxHash128Builder Hash;
+    Hash.Update(Positions.GetData(), Positions.Num() * sizeof(FVector3f));
+    Hash.Update(UVs.GetData(), UVs.Num() * sizeof(FTerrainUVs));
+    Hash.Update(Tangents.GetData(), Tangents.Num() * sizeof(FTangents));
+    Hash.Update(Colors.GetData(), Colors.Num() * sizeof(FColor));
+    VertexKey = Hash.Finalize();
+}
+
 class FMcTerrainRegionRenderData
 {
 public:
-    explicit FMcTerrainRegionRenderData(bool bUseOpaqueRayFoliage)
-        : bOpaqueRayFoliage(bUseOpaqueRayFoliage)
+    FMcTerrainRegionRenderData(bool bUseOpaqueRayFoliage, bool bOptimized)
+        : bOptimizedPipeline(bOptimized), bOpaqueRayFoliage(bUseOpaqueRayFoliage)
     {
     }
 
@@ -476,6 +630,15 @@ public:
         Geometry.ReleaseResource();
 #endif
         IndexBuffer.ReleaseResource();
+    }
+
+    bool HasUploadedSlot(int32 Index) const
+    {
+        const FSlot* Slot = Slots.Find(Index);
+        if (!Slot || !IndexBuffer.IsInitialized()) return false;
+        for (const FVertexPage* Page : Slot->Pages)
+            if (Page && Page->NumQuads > 0) return true;
+        return false;
     }
 
     void Apply(FRHICommandListImmediate& RHICmdList, ERHIFeatureLevel::Type FeatureLevel,
@@ -503,6 +666,7 @@ public:
                         bShadowBoundsChanged |= LayerCastsShadow(Layer) &&
                             (Range.LocalBounds.Min != Update.Data->Bounds.Min || Range.LocalBounds.Max != Update.Data->Bounds.Max);
                         Range.LocalBounds = Update.Data->Bounds;
+                        Range.VertexKey = Data.VertexKey;
                         if ((Changed & UVChanged) != 0)
                         {
                             Range.bHasDarkVertices = HasDarkVertices(Data, Layer);
@@ -511,7 +675,8 @@ public:
                         bPositionsChanged |= IsLayerInRayTracing(Layer) && (Changed & PositionChanged) != 0;
                         continue;
                     }
-                    Page->FreeRange(Range);
+                    if (Count == 0 && !Update.Data->Bounds.IsValid) Page->Retire(Update.Slot, Range);
+                    else Page->FreeRange(Range);
                     Page->Sections.Remove(Update.Slot);
                     Page = nullptr;
                     bLayoutChanged = true;
@@ -520,6 +685,20 @@ public:
                 if (Count > 0)
                 {
                     int32 Start = INDEX_NONE;
+                    if (Data.VertexKey != FXxHash128{} && Data.WetFaces.IsEmpty())
+                    {
+                        for (const TUniquePtr<FVertexPage>& Candidate : Pages[Layer])
+                        {
+                            Start = Candidate->Restore(Update.Slot, Count, Data.VertexKey);
+                            if (Start != INDEX_NONE)
+                            {
+                                Page = Candidate.Get();
+                                break;
+                            }
+                        }
+                    }
+                    const bool bRestored = Page != nullptr;
+                    if (!bRestored)
                     for (const TUniquePtr<FVertexPage>& Candidate : Pages[Layer])
                     {
                         Start = Candidate->Allocate(Count);
@@ -531,14 +710,27 @@ public:
                     }
                     if (!Page)
                     {
-                        const int32 RegularCapacity = FMath::Clamp(MinPageQuads << FMath::Min(Pages[Layer].Num(), 4),
+                        int32 RegularCapacity = FMath::Clamp(MinPageQuads << FMath::Min(Pages[Layer].Num(), 4),
                             MinPageQuads, MaxRegularPageQuads);
+                        if (bOptimizedPipeline && LayerCastsShadow(Layer))
+                        {
+                            RegularCapacity = FMath::Max(RegularCapacity, MaxSparePageQuads);
+                        }
                         const int32 Capacity = FMath::Max(RegularCapacity, int32(FMath::RoundUpToPowerOfTwo(uint32(Count))));
-                        Page = Pages[Layer].Emplace_GetRef(MakeUnique<FVertexPage>(RHICmdList, FeatureLevel, Capacity, Layer == Water)).Get();
+                        if (Layer != Water && SparePage && SparePage->Capacity >= Capacity)
+                        {
+                            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_ReuseVertexPageRT);
+                            check(SparePage->Sections.IsEmpty() && SparePage->HighWater == 0);
+                            Page = Pages[Layer].Emplace_GetRef(MoveTemp(SparePage)).Get();
+                        }
+                        else
+                        {
+                            Page = Pages[Layer].Emplace_GetRef(MakeUnique<FVertexPage>(RHICmdList, FeatureLevel, Capacity, Layer == Water)).Get();
+                        }
                         Start = Page->Allocate(Count);
                     }
-                    Page->Sections.Add(Update.Slot, FSectionRange{{Start, Count}, 0, Update.Data->Bounds, HasDarkVertices(Data, Layer)});
-                    Page->Upload(RHICmdList, Start, Data, AllStreams);
+                    Page->Sections.Add(Update.Slot, FSectionRange{{Start, Count}, INDEX_NONE, Update.Data->Bounds, HasDarkVertices(Data, Layer), Data.VertexKey});
+                    if (!bRestored) Page->Upload(RHICmdList, Start, Data, AllStreams);
                     bLayoutChanged = true;
                     bRayLayoutChanged |= IsLayerInRayTracing(Layer);
                 }
@@ -579,6 +771,7 @@ public:
 
     TArray<TUniquePtr<FVertexPage>> Pages[LayerCount];
     FIndexBuffer IndexBuffer;
+    const bool bOptimizedPipeline;
     bool IsLayerInRayTracing(int32 Layer) const
     {
         return LayerInRayTracing(Layer, bOpaqueRayFoliage);
@@ -601,6 +794,7 @@ public:
 
 private:
     bool bOpaqueRayFoliage;
+    TUniquePtr<FVertexPage> SparePage;
 
     struct FSlot
     {
@@ -609,7 +803,7 @@ private:
 
     void RefreshPageShadowBounds()
     {
-        for (ELayer Layer : {Solid, Cutout, Foliage})
+        for (ELayer Layer : {Solid, Lava, Cutout, Foliage})
         {
             for (const TUniquePtr<FVertexPage>& Page : Pages[Layer])
             {
@@ -622,13 +816,24 @@ private:
         }
     }
 
-    void RebuildIndexRanges(FRHICommandListBase& RHICmdList)
+    void RebuildIndexRanges(FRHICommandListImmediate& RHICmdList)
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftTerrainIndices);
+        FIndexPatch Patch;
         int32 IndexCount = 0;
         for (ELayer Layer : IndexLayerOrder)
         {
-            Pages[Layer].RemoveAll([](const TUniquePtr<FVertexPage>& Page) { return Page->Sections.IsEmpty(); });
+            Pages[Layer].RemoveAll([this, Layer](TUniquePtr<FVertexPage>& Page)
+            {
+                if (!Page->Sections.IsEmpty()) return false;
+                if (bOptimizedPipeline && Layer != Water && Page->Capacity <= MaxSparePageQuads &&
+                    (!SparePage || Page->Capacity > SparePage->Capacity))
+                {
+                    Page->Hot.Reset(); // Can be repurposed for a different layer.
+                    SparePage = MoveTemp(Page);
+                }
+                return true;
+            });
             for (const TUniquePtr<FVertexPage>& Page : Pages[Layer])
             {
                 Page->Sections.ValueSort([](const FSectionRange& A, const FSectionRange& B) { return A.Start < B.Start; });
@@ -636,7 +841,7 @@ private:
                 for (auto& Pair : Page->Sections)
                 {
                     FSectionRange& Range = Pair.Value;
-                    Range.FirstIndex = IndexCount;
+                    Patch.Place(Range, IndexCount);
                     IndexCount += Range.Count * IndicesPerQuad;
                 }
                 Page->NumQuads = (IndexCount - Page->FirstIndex) / IndicesPerQuad;
@@ -654,12 +859,24 @@ private:
             {
                 IndexBuffer.InitResource(RHICmdList);
             }
+            Patch.ReplaceAll(IndexCount);
             const uint32 Capacity = FMath::RoundUpToPowerOfTwo(FMath::Max(Bytes, 4096u));
             IndexBuffer.IndexBufferRHI = RHICmdList.CreateBuffer(
                 FRHIBufferCreateDesc::CreateIndex<uint32>(TEXT("MinecraftTerrain.Indices"), Capacity / sizeof(uint32))
                 .AddUsage(BUF_Static | BUF_ShaderResource).DetermineInitialState());
         }
-        uint32* Indices = static_cast<uint32*>(RHICmdList.LockBuffer(IndexBuffer.IndexBufferRHI, 0, Bytes, RLM_WriteOnly));
+        const uint32 WriteBytes = Patch.End > Patch.Begin ? (Patch.End - Patch.Begin) * sizeof(uint32) : 0;
+        if (!WriteBytes) return; // Removed only a trailing span.
+#if PLATFORM_MAC
+        // A Metal write lock can replace the backing allocation even at offset zero.
+        // Preserve untouched spans using the same copy path as vertex patches.
+        TArray<uint32> ChangedIndices;
+        ChangedIndices.SetNumUninitialized(Patch.End - Patch.Begin);
+        uint32* Indices = ChangedIndices.GetData();
+#else
+        uint32* Indices = static_cast<uint32*>(RHICmdList.LockBuffer(IndexBuffer.IndexBufferRHI,
+            Patch.Begin * sizeof(uint32), WriteBytes, RLM_WriteOnly));
+#endif
         for (ELayer Layer : IndexLayerOrder)
         {
             for (const TUniquePtr<FVertexPage>& Page : Pages[Layer])
@@ -667,20 +884,17 @@ private:
                 for (const auto& Pair : Page->Sections)
                 {
                     const FSectionRange& Range = Pair.Value;
-                    for (uint32 V = Range.Start * VerticesPerQuad, End = V + Range.Count * VerticesPerQuad;
-                        V < End; V += VerticesPerQuad)
-                    {
-                        *Indices++ = V;
-                        *Indices++ = V + 1;
-                        *Indices++ = V + 2;
-                        *Indices++ = V;
-                        *Indices++ = V + 2;
-                        *Indices++ = V + 3;
-                    }
+                    if (Range.FirstIndex < Patch.Begin || Range.FirstIndex >= Patch.End) continue;
+                    uint32* Out = Indices + (Range.FirstIndex - Patch.Begin);
+                    CopyQuadIndices(Out, Range);
                 }
             }
         }
+#if PLATFORM_MAC
+        UploadTerrainRange(RHICmdList, IndexBuffer.IndexBufferRHI, Patch.Begin * sizeof(uint32), Indices, WriteBytes);
+#else
         RHICmdList.UnlockBuffer(IndexBuffer.IndexBufferRHI);
+#endif
     }
 
 #if RHI_RAYTRACING
@@ -730,13 +944,207 @@ private:
     TMap<int32, FSlot> Slots;
 };
 
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNearBridgeIndexPatchTest, "MinecraftUEViewer.NearBridge.IndexPatch",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNearBridgeIndexPatchTest::RunTest(const FString& Parameters)
+{
+    TArray<FSectionRange> Ranges;
+    TArray<uint32> Actual;
+    const auto Check = [&]()
+    {
+        int32 Size = 0;
+        FIndexPatch Patch;
+        for (FSectionRange& Range : Ranges)
+        {
+            Patch.Place(Range, Size);
+            Size += Range.Count * IndicesPerQuad;
+        }
+        Actual.SetNum(Size);
+        TArray<uint32> Expected;
+        Expected.SetNumUninitialized(Size);
+        for (const FSectionRange& Range : Ranges)
+        {
+            WriteQuadIndices(Expected.GetData() + Range.FirstIndex, Range.Start, Range.Count);
+            if (Range.FirstIndex >= Patch.Begin && Range.FirstIndex < Patch.End)
+                CopyQuadIndices(Actual.GetData() + Range.FirstIndex, Range);
+        }
+        TestTrue(TEXT("Patched indices match a full rebuild"), Actual == Expected);
+        return Patch.End > Patch.Begin ? Patch.End - Patch.Begin : 0;
+    };
+    Ranges.Add(FSectionRange{{0, 3}});
+    Ranges.Add(FSectionRange{{7, 4}});
+    Ranges.Add(FSectionRange{{0, 2}});
+    TestEqual(TEXT("Initial upload is complete"), Check(), 54);
+    Ranges[1] = FSectionRange{{10, 4}};
+    TestEqual(TEXT("Same size replacement has a new local vertex offset"), Check(), 24);
+    Ranges.Pop();
+    TestEqual(TEXT("Tail removal needs no upload"), Check(), 0);
+    Ranges.Insert(FSectionRange{{MaxRegularPageQuads, 5}}, 1);
+    TestEqual(TEXT("Oversized page and displaced suffix"), Check(), 54);
+    Ranges.RemoveAt(0);
+    TestEqual(TEXT("Removing the head moves all remaining ranges"), Check(), 54);
+    return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNearBridgeHotRangeTest, "MinecraftUEViewer.NearBridge.HotVertexRanges",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNearBridgeHotRangeTest::RunTest(const FString& Parameters)
+{
+    bool bPassed = false;
+    ENQUEUE_RENDER_COMMAND(CheckHotRanges)([&bPassed](FRHICommandListImmediate& RHICmdList)
+    {
+        FVertexPage Page(RHICmdList, GMaxRHIFeatureLevel, 64, false);
+        const FXxHash128 Key = FXxHash128::HashBuffer("mesh", 4);
+        const FXxHash128 Different = FXxHash128::HashBuffer("edit", 4);
+        const FSectionRange Range{{4, 8}, 0, FBox(ForceInit), false, Key};
+        if (Page.Allocate(16) != 0) return;
+        Page.Retire(3, Range);
+        Page.FreeRange({0, 4});
+        if (Page.Restore(3, 8, Key) != 4 || Page.Allocate(4) != 0) return;
+        Page.Retire(3, Range);
+        if (Page.Restore(3, 8, Different) != INDEX_NONE || Page.Allocate(8) != 4) return;
+        Page.Retire(3, Range);
+        if (Page.Allocate(1) != 4 || Page.Restore(3, 8, Key) != INDEX_NONE || Page.Allocate(7) != 5) return;
+        Page.FreeRange({12, 4});
+        Page.Retire(3, Range);
+        if (Page.Restore(3, 8, Key) != 4 || Page.HighWater != 12) return;
+        Page.Retire(3, Range);
+        Page.Hot[0].Expires = 0;
+        bPassed = Page.Restore(3, 8, Key) == INDEX_NONE && Page.Allocate(8) == 4;
+    });
+    FlushRenderingCommands();
+    TestTrue(TEXT("Hot ranges survive coalescing and reject overwrites, changes and expiration"), bPassed);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNearBridgeVertexPageReuseTest, "MinecraftUEViewer.NearBridge.VertexPageReuseAndRelease",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNearBridgeVertexPageReuseTest::RunTest(const FString& Parameters)
+{
+    struct FResult { bool bHiddenBeforeUpload = false, bReused = false, bNoLeak = false; } Result;
+    ENQUEUE_RENDER_COMMAND(CheckMinecraftNearPageReuse)([&Result](FRHICommandListImmediate& RHICmdList)
+    {
+        const int32 Before = LiveVertexPages;
+        {
+            FMcTerrainRegionRenderData Region(false, true);
+            const auto MakeQuad = [](int32 Slot)
+            {
+                const auto Data = MakeShared<FSectionData, ESPMode::ThreadSafe>();
+                FLayerData& Layer = Data->Layers[Solid];
+                Layer.Positions = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+                Layer.UVs.SetNumZeroed(4);
+                Layer.Tangents.SetNumZeroed(4);
+                Layer.Colors.Init(FColor::White, 4);
+                Data->Bounds = FBox(FVector::ZeroVector, FVector(1.0, 1.0, 0.0));
+                FRegionUpload Upload{Slot, Data};
+                Upload.Changed[Solid] = AllStreams;
+                return Upload;
+            };
+            const FRegionUpload First = MakeQuad(0);
+            Result.bHiddenBeforeUpload = !Region.HasUploadedSlot(0);
+            Region.Apply(RHICmdList, GMaxRHIFeatureLevel, MakeArrayView(&First, 1), false);
+            const FVertexPage* Page = Region.Pages[Solid][0].Get();
+            const FRegionUpload Removal{0, MakeShared<FSectionData, ESPMode::ThreadSafe>()};
+            Region.Apply(RHICmdList, GMaxRHIFeatureLevel, MakeArrayView(&Removal, 1), false);
+            const FRegionUpload Next = MakeQuad(1);
+            Region.Apply(RHICmdList, GMaxRHIFeatureLevel, MakeArrayView(&Next, 1), false);
+            Result.bReused = Region.HasUploadedSlot(1) && !Region.HasUploadedSlot(0) &&
+                Region.Pages[Solid][0].Get() == Page && LiveVertexPages == Before + 1;
+        }
+        Result.bNoLeak = LiveVertexPages == Before;
+    });
+    FlushRenderingCommands();
+    TestTrue(TEXT("Queued geometry is invisible to the readiness check"), Result.bHiddenBeforeUpload);
+    TestTrue(TEXT("The next slot reused the exact same GPU page"), Result.bReused);
+    TestTrue(TEXT("Region teardown released the active and spare pages"), Result.bNoLeak);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNearBridgeComparisonRetentionTest, "MinecraftUEViewer.NearBridge.ComparisonRetention",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNearBridgeComparisonRetentionTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+    AActor* Owner = World ? World->SpawnActor<AActor>() : nullptr;
+    UMcTerrainRegionComponent* Region = Owner ? NewObject<UMcTerrainRegionComponent>(Owner) : nullptr;
+    if (!TestNotNull(TEXT("Region for the comparison snapshot test"), Region))
+    {
+        if (World) World->DestroyWorld(false);
+        return false;
+    }
+    Region->RegisterComponent();
+
+    constexpr int32 QuadsPerSection = 180000;
+    const auto MakeSection = [](int32 Slot)
+    {
+        McTerrain::FSectionData Data;
+        McTerrain::FLayerData& Layer = Data.Layers[McTerrain::Solid];
+        Layer.Positions.Reserve(QuadsPerSection * 4);
+        Layer.UVs.SetNumZeroed(QuadsPerSection * 4);
+        Layer.Tangents.SetNumZeroed(QuadsPerSection * 4);
+        Layer.Colors.Init(FColor::White, QuadsPerSection * 4);
+        const float Origin = float(Slot) * 4.0f;
+        for (int32 Quad = 0; Quad < QuadsPerSection; ++Quad)
+        {
+            const float X = Origin + float(Quad % 256);
+            const float Y = float(Quad / 256);
+            Layer.Positions.Add(FVector3f(X, Y, 0.0f));
+            Layer.Positions.Add(FVector3f(X + 1.0f, Y, 0.0f));
+            Layer.Positions.Add(FVector3f(X + 1.0f, Y + 1.0f, 0.0f));
+            Layer.Positions.Add(FVector3f(X, Y + 1.0f, 0.0f));
+        }
+        Data.Bounds = FBox(FVector(Origin, 0.0, 0.0), FVector(Origin + 256.0, 704.0, 0.0));
+        Data.bValid = true;
+        return Data;
+    };
+
+    TArray<McTerrain::FSectionUpdate> First;
+    for (int32 Slot = 0; Slot < 3; ++Slot)
+    {
+        First.Add({Slot, MakeSection(Slot)});
+    }
+    TArray<McTerrain::FRegionRenderUpload> Uploads;
+    TestTrue(TEXT("The first upload stores the resident snapshots"), Region->UpdateSections(MoveTemp(First), Uploads));
+    TestEqual(TEXT("The first upload reaches the renderer"), Uploads.Num(), 1);
+
+    double Nearest = 100.0;
+    TestTrue(TEXT("A retained snapshot can clip the held-light segment"),
+        Region->ClipTerrainSegment(2, FVector(8.5, 1.5, 10.0), FVector(8.5, 1.5, -10.0), Nearest));
+
+    TArray<McTerrain::FSectionUpdate> Repeat;
+    Repeat.Add({2, MakeSection(2)});
+    Uploads.Reset();
+    TestFalse(TEXT("An identical remesh past the old snapshot budget uploads nothing"),
+        Region->UpdateSections(MoveTemp(Repeat), Uploads));
+    TestEqual(TEXT("An identical remesh emits no render upload"), Uploads.Num(), 0);
+
+    TArray<McTerrain::FSectionUpdate> Changed;
+    McTerrain::FSectionData Moved = MakeSection(2);
+    Moved.Layers[McTerrain::Solid].Positions[0].Z = 1.0f;
+    Changed.Add({2, MoveTemp(Moved)});
+    Uploads.Reset();
+    TestTrue(TEXT("A real position change still uploads"), Region->UpdateSections(MoveTemp(Changed), Uploads));
+    TestEqual(TEXT("A real position change reaches the renderer"), Uploads.Num(), 1);
+
+    Region->DestroyComponent();
+    World->DestroyWorld(false);
+    return !HasAnyErrors();
+}
+#endif
+
 namespace
 {
     class FMcTerrainSceneProxy final : public FPrimitiveSceneProxy
     {
     public:
         FMcTerrainSceneProxy(const UMcTerrainRegionComponent& Component,
-            TSharedPtr<FMcTerrainRegionRenderData, ESPMode::ThreadSafe> InData, bool bUseRigidShadowCache)
+            TSharedPtr<FMcTerrainRegionRenderData, ESPMode::ThreadSafe> InData, bool bUseRigidShadowCache,
+            bool bUseAnimatedFoliageShadows)
             : FPrimitiveSceneProxy(&Component), Data(MoveTemp(InData)),
               MaterialRelevance(Component.GetMaterialRelevance(GetScene().GetShaderPlatform()))
         {
@@ -747,7 +1155,9 @@ namespace
                 UMaterialInterface* Material = Component.GetMaterial(Layer);
                 if (!Material) Material = UMaterial::GetDefaultMaterial(MD_Surface);
                 Materials[Layer] = Material->GetRenderProxy();
-                if (bUseRigidShadowCache && LayerCastsShadow(Layer))
+                // Foliage's ShadowPassSwitch supplies zero WPO below Ultra. Its primary-view
+                // WPO is still reported by IsUsingWorldPositionOffset_Concurrent.
+                if (LayerCastsShadow(Layer) && (Layer != Foliage || bUseAnimatedFoliageShadows))
                 {
                     bAnimatedShadowCaster |= Material->IsUsingWorldPositionOffset_Concurrent(ShaderPlatform);
                 }
@@ -799,11 +1209,14 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
         virtual void GetDynamicMeshElements(const TArray<const FSceneView*>& Views, const FSceneViewFamily& ViewFamily,
             uint32 VisibilityMap, FMeshElementCollector& Collector) const override
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_GatherTerrainMeshes);
             if (!Data->IndexBuffer.IndexBufferRHI)
             {
                 return;
             }
             const bool bPageCulling = CVarCsmCullTerrainPages.GetValueOnRenderThread() != 0;
+            int32 MeshBatches = 0;
+            int32 TranslucentBatches = 0;
             for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
             {
                 if (!(VisibilityMap & (1u << ViewIndex)))
@@ -811,7 +1224,8 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
                     continue;
                 }
                 const FSceneView& View = *Views[ViewIndex];
-                const FConvexVolume* ShadowFrustum = bPageCulling ? View.GetDynamicMeshElementsShadowCullFrustum() : nullptr;
+                const FConvexVolume* ShadowFrustum = bPageCulling || Data->bOptimizedPipeline
+                    ? View.GetDynamicMeshElementsShadowCullFrustum() : nullptr;
                 const FMatrix& RegionToWorld = GetLocalToWorld();
                 const FVector DisplacementExtent(ShadowFrustum ? GetAbsMaxDisplacement() : 0.0f);
                 TArray<TPair<const FVertexPage*, const FSectionRange*>, TInlineAllocator<32>> TranslucentSections;
@@ -840,22 +1254,49 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
                         FMeshBatch& Batch = Collector.AllocateMesh();
                         FillBatch(Batch, *Page, Layer, Page->FirstIndex, Page->NumQuads, 0, Page->HighWater);
                         Collector.AddMesh(ViewIndex, Batch);
+                        ++MeshBatches;
                     }
                 }
                 const FVector Origin = RegionToWorld.InverseTransformPosition(View.ViewMatrices.GetViewOrigin());
+                TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_GatherTerrainTranslucency);
                 TranslucentSections.Sort([&](const auto& A, const auto& B)
                 {
                     return FVector::DistSquared(A.Value->LocalBounds.GetCenter(), Origin) >
                         FVector::DistSquared(B.Value->LocalBounds.GetCenter(), Origin);
                 });
-                for (const auto& Pair : TranslucentSections)
+                for (int32 SectionIndex = 0; SectionIndex < TranslucentSections.Num(); ++SectionIndex)
                 {
+                    const auto& Pair = TranslucentSections[SectionIndex];
                     const FSectionRange& Range = *Pair.Value;
+                    if (Data->bOptimizedPipeline)
+                    {
+                        const FBox WorldBounds = Range.LocalBounds.TransformBy(RegionToWorld);
+                        if (!View.GetCullingFrustum().IntersectBox(WorldBounds.GetCenter(),
+                            WorldBounds.GetExtent() + FVector(GetAbsMaxDisplacement() + 1.0))) continue;
+                    }
+                    int32 Quads = Range.Count;
+                    int32 EndQuad = Range.Start + Range.Count;
+                    if (Data->bOptimizedPipeline)
+                    {
+                        // Merge only consecutive spans of the same page in the
+                        // original back-to-front list and in ascending index order.
+                        while (SectionIndex + 1 < TranslucentSections.Num())
+                        {
+                            const auto& Next = TranslucentSections[SectionIndex + 1];
+                            if (Next.Key != Pair.Key || Next.Value->FirstIndex != Range.FirstIndex + Quads * IndicesPerQuad) break;
+                            Quads += Next.Value->Count;
+                            EndQuad = Next.Value->Start + Next.Value->Count;
+                            ++SectionIndex;
+                        }
+                    }
                     FMeshBatch& Batch = Collector.AllocateMesh();
-                    FillBatch(Batch, *Pair.Key, Translucent, Range.FirstIndex, Range.Count, Range.Start, Range.Start + Range.Count);
+                    FillBatch(Batch, *Pair.Key, Translucent, Range.FirstIndex, Quads, Range.Start, EndQuad);
                     Collector.AddMesh(ViewIndex, Batch);
+                    ++TranslucentBatches;
                 }
             }
+            CSV_CUSTOM_STAT(NearBridge, TerrainPageDrawBatches, MeshBatches, ECsvCustomStatOp::Accumulate);
+            CSV_CUSTOM_STAT(NearBridge, TerrainTranslucentDrawBatches, TranslucentBatches, ECsvCustomStatOp::Accumulate);
         }
 
 #if RHI_RAYTRACING
@@ -864,6 +1305,7 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
         virtual void GetDynamicRayTracingInstances(FRayTracingInstanceCollector& Collector) override
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_GatherTerrainRayTracing);
             if (!Data->Geometry.IsValid())
             {
                 return;
@@ -964,7 +1406,10 @@ void McTerrain::TraceRayTracingRegions(double Now, uint32 Scene, int32 Regions, 
 
 UMcTerrainRegionComponent::UMcTerrainRegionComponent()
 {
-    SetMobility(EComponentMobility::Movable);
+    // Terrain regions are placed once before registration and never move. Stationary keeps
+    // IsMeshShapeOftenMoving() false so streamed regions enter the static VSM cache immediately
+    // while still allowing MarkRenderTransformDirty() invalidations on block edits.
+    SetMobility(EComponentMobility::Stationary);
     SetCollisionEnabled(ECollisionEnabled::NoCollision);
     SetCastShadow(true);
     // Voxel meshes omit faces between solid blocks. Their remaining faces can
@@ -975,12 +1420,42 @@ UMcTerrainRegionComponent::UMcTerrainRegionComponent()
     PrimaryComponentTick.bCanEverTick = false;
 }
 
-FPrimitiveSceneProxy* UMcTerrainRegionComponent::CreateSceneProxy()
+bool UMcTerrainRegionComponent::SupportsWorldPositionOffsetVelocity() const
 {
-    return RenderData ? new FMcTerrainSceneProxy(*this, RenderData, bRigidShadowCache) : nullptr;
+    const int32 Mode = CVarTerrainWpoVelocity.GetValueOnAnyThread();
+    return Mode > 0 || (Mode < 0 && bAnimatedFoliageShadows);
 }
 
-void UMcTerrainRegionComponent::ApplyQualitySettings(bool bUseOpaqueRayFoliage, bool bUseRigidShadowCache)
+void UMcTerrainRegionComponent::EnableOptimizedPipeline()
+{
+    check(!IsRegistered());
+    bOptimizedPipeline = true;
+    SetGenerateOverlapEvents(false);
+    SetCanEverAffectNavigation(false);
+}
+
+FPrimitiveSceneProxy* UMcTerrainRegionComponent::CreateSceneProxy()
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CreateTerrainProxy);
+    return RenderData ? new FMcTerrainSceneProxy(*this, RenderData, bRigidShadowCache, bAnimatedFoliageShadows) : nullptr;
+}
+
+void UMcTerrainRegionComponent::QueueClipmapMaskReadinessAudit(int32 Slot, FIntPoint Column, uint64 SubmitFrame) const
+{
+    const FPrimitiveSceneProxy* Proxy = GetSceneProxy();
+    ENQUEUE_RENDER_COMMAND(ClipmapNearColumnReady)(
+        [Data = RenderData, Proxy, Slot, Column, SubmitFrame](FRHICommandListImmediate&)
+        {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_NearColumnUploadedAndRegisteredRT);
+            const bool bReady = Data && Data->HasUploadedSlot(Slot) && Proxy && Proxy->GetPrimitiveSceneInfo();
+            UE_LOG(LogTemp, Display, TEXT("Clipmap near geometry ordered: gt=%llu rt=%u column=(%d,%d) uploaded_and_registered=%d"),
+                SubmitFrame, GFrameNumberRenderThread, Column.X, Column.Y, int32(bReady));
+            ensureMsgf(bReady, TEXT("Clipmap near mask command preceded drawable terrain."));
+        });
+}
+
+void UMcTerrainRegionComponent::ApplyQualitySettings(bool bUseOpaqueRayFoliage, bool bUseRigidShadowCache,
+    bool bUseAnimatedFoliageShadows)
 {
     if (bOpaqueRayFoliage != bUseOpaqueRayFoliage)
     {
@@ -996,9 +1471,10 @@ void UMcTerrainRegionComponent::ApplyQualitySettings(bool bUseOpaqueRayFoliage, 
         }
 #endif
     }
-    if (bRigidShadowCache != bUseRigidShadowCache)
+    if (bRigidShadowCache != bUseRigidShadowCache || bAnimatedFoliageShadows != bUseAnimatedFoliageShadows)
     {
         bRigidShadowCache = bUseRigidShadowCache;
+        bAnimatedFoliageShadows = bUseAnimatedFoliageShadows;
         if (IsRegistered()) MarkRenderStateDirty();
     }
 }
@@ -1088,7 +1564,7 @@ bool UMcTerrainRegionComponent::ClipTerrainSegment(int32 Slot, const FVector& Wo
             Nearest = FMath::Min(Nearest, FVector::Distance(Start, Hit));
         }
     };
-    for (const int32 Layer : {Solid, Cutout, CutoutNoShadow, Foliage, FoliageInner, Translucent, SmallEmitter})
+    for (const int32 Layer : {Solid, Cutout, CutoutNoShadow, Foliage, FoliageInner, Translucent, SmallEmitter, Lava})
     {
         const auto& Positions = (*Snapshot)->Layers[Layer].Positions;
         for (int32 I = 0; I < Positions.Num(); I += 4)
@@ -1107,9 +1583,11 @@ bool UMcTerrainRegionComponent::ClipTerrainSegment(int32 Slot, const FVector& Wo
 bool UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>&& Updates,
     TArray<McTerrain::FRegionRenderUpload>& RenderUploads)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_UpdateTerrainRegionGT);
     TArray<FRegionUpload> Uploads;
     Uploads.Reserve(Updates.Num());
     bool bInvalidateShadow = false;
+    bool bSectionBoundsChanged = false;
     const uint32 ShoreTime = uint32(GetWorld()->GetTimeSeconds() * 16.0) & ShoreTimeMask;
     for (FSectionUpdate& Update : Updates)
     {
@@ -1132,6 +1610,7 @@ bool UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>
         const bool bBoundsChanged = New.Bounds.IsValid != !!OldBounds ||
             (OldBounds && !(New.Bounds.Min == OldBounds->Min && New.Bounds.Max == OldBounds->Max));
         bool bChanged = bBoundsChanged;
+        bSectionBoundsChanged |= bBoundsChanged;
         bInvalidateShadow |= bBoundsChanged;
         for (int32 Layer = 0; Layer < LayerCount; ++Layer)
         {
@@ -1157,6 +1636,7 @@ bool UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>
             }
             if ((Changed & UVChanged) && (Layer == Cutout || Layer == Foliage))
             {
+                TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_IncludeMaskedFaces);
                 // Keeping the union across edits can only cause extra invalidations, never stale shadows.
                 IncludeMaskedFaces(MaskedShadowUVs, Next.UVs);
             }
@@ -1166,12 +1646,8 @@ bool UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>
         if (New.Bounds.IsValid)
         {
             SectionBounds.Add(Update.Slot, New.Bounds);
-            const uint64 Bytes = AllocatedBytes(New);
-            if (ComparisonBytes + Bytes <= MaxComparisonBytes)
-            {
-                Comparisons.Add(Update.Slot, Upload.Data);
-                ComparisonBytes += Bytes;
-            }
+            Comparisons.Add(Update.Slot, Upload.Data);
+            ComparisonBytes += AllocatedBytes(New);
         }
         else
         {
@@ -1186,14 +1662,15 @@ bool UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>
     {
         return false;
     }
-    RegionBounds.Init();
-    for (const auto& Pair : SectionBounds)
+    const FBox PreviousRegionBounds = RegionBounds;
+    if (!bOptimizedPipeline || bSectionBoundsChanged)
     {
-        RegionBounds += Pair.Value;
+        RegionBounds.Init();
+        for (const auto& Pair : SectionBounds) RegionBounds += Pair.Value;
     }
     if (!RenderData)
     {
-        RenderData = MakeShareable(new FMcTerrainRegionRenderData(bOpaqueRayFoliage), [](FMcTerrainRegionRenderData* Data)
+        RenderData = MakeShareable(new FMcTerrainRegionRenderData(bOpaqueRayFoliage, bOptimizedPipeline), [](FMcTerrainRegionRenderData* Data)
         {
             ENQUEUE_RENDER_COMMAND(DeleteMinecraftTerrainRegion)([Data](FRHICommandListBase&) { delete Data; });
         });
@@ -1204,7 +1681,18 @@ bool UMcTerrainRegionComponent::UpdateSections(TArray<McTerrain::FSectionUpdate>
         {
             Data->Apply(RHICmdList, FeatureLevel, Uploads, bInvalidateShadow);
         });
-    return bInvalidateShadow;
+    if (!bOptimizedPipeline || !bInvalidateShadow) return bInvalidateShadow;
+
+    const bool bRegionBoundsChanged = PreviousRegionBounds.IsValid != RegionBounds.IsValid ||
+        PreviousRegionBounds.Min != RegionBounds.Min || PreviousRegionBounds.Max != RegionBounds.Max;
+    if (bRegionBoundsChanged) return true;
+
+    // Exact bounds still reach the scene on the upload frame. A movable region
+    // with uncached CSMs is drawn from its updated buffers on every pass.
+    const FSceneInterface* Scene = GetWorld()->Scene;
+    static const IConsoleVariable* CsmCaching = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.CSMCaching"));
+    return bRigidShadowCache || !Scene || !CsmCaching || CsmCaching->GetInt() != 0 ||
+        UseVirtualShadowMaps(Scene->GetShaderPlatform(), FeatureLevel) || IsRayTracingEnabled();
 }
 
 namespace
@@ -1260,6 +1748,7 @@ namespace
             SHADER_PARAMETER(FIntPoint, MaskMin)
             SHADER_PARAMETER(FIntPoint, MaskSize)
             SHADER_PARAMETER(float, GlowStrength)
+            SHADER_PARAMETER(FVector3f, GlowTint)
             RENDER_TARGET_BINDING_SLOTS()
         END_SHADER_PARAMETER_STRUCT()
 
@@ -1297,16 +1786,18 @@ class FBridgeCaveGlow::FView final : public FWorldSceneViewExtension
 public:
     FView(const FAutoRegister& AutoReg, UWorld* World) : FWorldSceneViewExtension(AutoReg, World) {}
 
-    void SetFrame(float Strength, TArray<FCaveGlowRegion>&& Regions)
+    void SetFrame(float Strength, FLinearColor Tint, TArray<FCaveGlowRegion>&& Regions)
     {
         const bool bWasActive = bGameActive;
         bGameActive = Strength > 0.0f && !Regions.IsEmpty();
         if (bGameActive || bWasActive)
         {
+            const FVector3f RenderTintVec(FMath::Max(0.01f, Tint.R), FMath::Max(0.01f, Tint.G), FMath::Max(0.01f, Tint.B));
             ENQUEUE_RENDER_COMMAND(MinecraftCaveGlowRegions)(
-                [Self = StaticCastSharedRef<FView>(AsShared()), Strength, Regions = MoveTemp(Regions)](FRHICommandListImmediate&) mutable
+                [Self = StaticCastSharedRef<FView>(AsShared()), Strength, RenderTintVec, Regions = MoveTemp(Regions)](FRHICommandListImmediate&) mutable
                 {
                     Self->RenderStrength = Strength;
+                    Self->RenderTint = RenderTintVec;
                     Self->RenderRegions = MoveTemp(Regions);
                 });
         }
@@ -1327,13 +1818,13 @@ public:
         Masks.Reset();
     }
 
-    virtual void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
+    virtual void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& SceneView,
         FPostProcessingPassDelegateArray& Callbacks, bool) override
     {
-        if (RenderStrength <= 0.0f || RenderRegions.IsEmpty() || !View.bIsGameView || View.bIsSceneCapture ||
-            View.bIsReflectionCapture || View.bIsPlanarReflection || View.bIsOfflineRender ||
-            View.Family->EngineShowFlags.PathTracing || View.Family->EngineShowFlags.VisualizeBuffer ||
-            View.Family->EngineShowFlags.RayTracingDebug || !SupportsCaveGlow(View.GetShaderPlatform()))
+        if (RenderStrength <= 0.0f || RenderRegions.IsEmpty() || !SceneView.bIsGameView || SceneView.bIsSceneCapture ||
+            SceneView.bIsReflectionCapture || SceneView.bIsPlanarReflection || SceneView.bIsOfflineRender ||
+            SceneView.Family->EngineShowFlags.PathTracing || SceneView.Family->EngineShowFlags.VisualizeBuffer ||
+            SceneView.Family->EngineShowFlags.RayTracingDebug || !SupportsCaveGlow(SceneView.GetShaderPlatform()))
         {
             return;
         }
@@ -1349,7 +1840,7 @@ public:
     }
 
 private:
-    FScreenPassTexture DrawMask(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
+    FScreenPassTexture DrawMask(FRDGBuilder& Graph, const FSceneView& SceneView, const FPostProcessMaterialInputs& Inputs)
     {
         const FScreenPassTexture Scene = Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
         const auto Textures = Inputs.SceneTextures.SceneTextures;
@@ -1367,11 +1858,11 @@ private:
         for (const FCaveGlowRegion& Region : RenderRegions)
         {
             if (!Region.Data->IndexBuffer.IndexBufferRHI ||
-                !View.ViewFrustum.IntersectBox(Region.Bounds.Origin, Region.Bounds.BoxExtent))
+                !SceneView.ViewFrustum.IntersectBox(Region.Bounds.Origin, Region.Bounds.BoxExtent))
             {
                 continue;
             }
-            const FVector3f TranslatedOrigin(Region.Origin + View.ViewMatrices.GetPreViewTranslation());
+            const FVector3f TranslatedOrigin(Region.Origin + SceneView.ViewMatrices.GetPreViewTranslation());
             for (ELayer Layer : {Solid, Cutout, CutoutNoShadow, Foliage, FoliageInner, Vegetation})
             {
                 for (const TUniquePtr<FVertexPage>& Page : Region.Data->Pages[Layer])
@@ -1379,7 +1870,7 @@ private:
                     for (const auto& Section : Page->Sections)
                     {
                         const FSectionRange& Range = Section.Value;
-                        if (Range.bHasDarkVertices && View.ViewFrustum.IntersectBox(
+                        if (Range.bHasDarkVertices && SceneView.ViewFrustum.IntersectBox(
                             Region.Origin + Range.LocalBounds.GetCenter(), Range.LocalBounds.GetExtent()))
                         {
                             Draws.Add({Region.Data->IndexBuffer.IndexBufferRHI, Page->GetPositionsSRV(), Page->GetUvsSRV(),
@@ -1401,12 +1892,12 @@ private:
         auto* Parameters = Graph.AllocParameters<FCaveGlowMaskPS::FParameters>();
         Parameters->OpaqueDepth = Depth;
         Parameters->RenderTargets[0] = FRenderTargetBinding(Mask, ERenderTargetLoadAction::EClear);
-        const FGlobalShaderMap* Shaders = GetGlobalShaderMap(View.GetShaderPlatform());
+        const FGlobalShaderMap* Shaders = GetGlobalShaderMap(SceneView.GetShaderPlatform());
         const TShaderMapRef<FCaveGlowMaskVS> VS(Shaders);
         const TShaderMapRef<FCaveGlowMaskPS> PS(Shaders);
 
         Graph.AddPass(RDG_EVENT_NAME("Minecraft.CaveGlowMask"), Parameters, ERDGPassFlags::Raster,
-            [Parameters, VS, PS, ClipMatrix = FMatrix44f(View.ViewMatrices.GetTranslatedWorldToClip()), Rect, Draws = MoveTemp(Draws)](FRHICommandList& RHICmdList)
+            [Parameters, VS, PS, ClipMatrix = FMatrix44f(SceneView.ViewMatrices.GetTranslatedWorldToClip()), Rect, Draws = MoveTemp(Draws)](FRHICommandList& RHICmdList)
             {
                 FGraphicsPipelineStateInitializer Pipeline;
                 RHICmdList.ApplyCachedRenderTargets(Pipeline);
@@ -1432,13 +1923,13 @@ private:
                     RHICmdList.DrawIndexedPrimitive(Draw.Indices, 0, 0, Draw.VertexCount, Draw.FirstIndex, Draw.NumTriangles, 1);
                 }
             });
-        Masks.Add(&View, FScreenPassTexture(Mask, Rect));
+        Masks.Add(&SceneView, FScreenPassTexture(Mask, Rect));
         return Scene;
     }
 
-    FScreenPassTexture Composite(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
+    FScreenPassTexture Composite(FRDGBuilder& Graph, const FSceneView& SceneView, const FPostProcessMaterialInputs& Inputs)
     {
-        const FScreenPassTexture* Mask = Masks.Find(&View);
+        const FScreenPassTexture* Mask = Masks.Find(&SceneView);
         const auto Textures = Inputs.SceneTextures.SceneTextures;
         if (!Mask || !Textures || !Textures->GetParameters()->GBufferATexture ||
             !Textures->GetParameters()->GBufferBTexture || !Textures->GetParameters()->GBufferCTexture)
@@ -1454,7 +1945,7 @@ private:
                 TEXT("Minecraft.CaveGlow"));
         }
         auto* Parameters = Graph.AllocParameters<FCaveGlowCompositePS::FParameters>();
-        Parameters->View = View.ViewUniformBuffer;
+        Parameters->View = SceneView.ViewUniformBuffer;
         Parameters->SceneTextures = Textures;
         Parameters->LitScene = Scene.Texture;
         Parameters->CaveMask = Mask->Texture;
@@ -1463,15 +1954,17 @@ private:
         Parameters->MaskMin = Mask->ViewRect.Min;
         Parameters->MaskSize = Mask->ViewRect.Size();
         Parameters->GlowStrength = RenderStrength;
+        Parameters->GlowTint = RenderTint;
         Parameters->RenderTargets[0] = Output.GetRenderTargetBinding();
-        AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.CaveGlow"), View, FScreenPassTextureViewport(Output),
-            FScreenPassTextureViewport(Scene), TShaderMapRef<FCaveGlowCompositePS>(GetGlobalShaderMap(View.GetShaderPlatform())),
+        AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.CaveGlow"), SceneView, FScreenPassTextureViewport(Output),
+            FScreenPassTextureViewport(Scene), TShaderMapRef<FCaveGlowCompositePS>(GetGlobalShaderMap(SceneView.GetShaderPlatform())),
             Parameters);
         return MoveTemp(Output);
     }
 
     bool bGameActive = false;
     float RenderStrength = 0.0f;
+    FVector3f RenderTint = FVector3f(1.0f, 1.0f, 1.0f);
     TArray<FCaveGlowRegion> RenderRegions;
     TMap<const FSceneView*, FScreenPassTexture> Masks;
 };
@@ -1483,10 +1976,11 @@ FBridgeCaveGlow::FBridgeCaveGlow(UWorld* World)
 
 FBridgeCaveGlow::~FBridgeCaveGlow()
 {
-    View->SetFrame(0.0f, {});
+    View->SetFrame(0.0f, FLinearColor::White, {});
 }
 
-void FBridgeCaveGlow::Update(float Strength, const TMap<FIntPoint, TObjectPtr<UMcTerrainRegionComponent>>& Regions)
+void FBridgeCaveGlow::Update(float Strength, const TMap<FIntPoint, TObjectPtr<UMcTerrainRegionComponent>>& Regions,
+    FLinearColor Tint)
 {
     TArray<FCaveGlowRegion> Visible;
     if (Strength > 0.0f)
@@ -1501,5 +1995,5 @@ void FBridgeCaveGlow::Update(float Strength, const TMap<FIntPoint, TObjectPtr<UM
             }
         }
     }
-    View->SetFrame(Strength, MoveTemp(Visible));
+    View->SetFrame(Strength, Tint, MoveTemp(Visible));
 }

@@ -20,13 +20,14 @@ public:
     ~FBridgeLightingLod();
 
     void CommitSection(const FIntVector& Section, const McTerrain::FBlockLightingGeometry* Geometry,
-        TConstArrayView<BridgeWire::FSectionLight> Lights);
+        TConstArrayView<BridgeWire::FSectionLight> Lights, bool bClipTintUpdates = false);
     void RoofChanged() { bCheckSafety = true; }
     void BeginFrame(ABridgeViewer& Viewer, float DeltaSeconds);
     void FinishFrame(ABridgeViewer& Viewer, float DeltaSeconds);
     void BindTerrainMaterials(ABridgeViewer& Viewer) const;
     void Reset(ABridgeViewer& Viewer);
 
+    bool IntersectsBarrier(const FBox& Bounds) const;
     bool IsEnabled() const { return bEnabled; }
     float NearDistance() const { return Distances.X; }
     int32 ActiveClusterCount() const { return ActiveClusters.Num(); }
@@ -76,13 +77,48 @@ private:
         float Weight = 0.0f;
     };
 
+    struct FCellBox
+    {
+        FIntVector Min = FIntVector::ZeroValue;
+        FIntVector Max = FIntVector::ZeroValue; // Exclusive.
+        bool IsEmpty() const;
+        bool Contains(const FIntVector& Cell) const;
+        FCellBox Intersect(const FCellBox& Other) const;
+    };
+
+    struct FBoundaryCursor
+    {
+        void Begin(FCellBox Area, const FCellBox& Exclude, int32 Padding);
+        bool Next(const TMap<FIntVector, uint64>& Buckets, double Deadline, FIntVector& Cell);
+        bool IsFinished() const { return Slab >= Slabs.Num(); }
+
+        TArray<FCellBox, TInlineAllocator<6>> Slabs;
+        FIntVector Bucket = FIntVector::ZeroValue;
+        uint64 Remaining = 0;
+        int32 Slab = 0;
+        int32 Padding = 0;
+        bool bStarted = false;
+    };
+
+    enum class EWindowPhase : uint8 { Idle, Retiring, Entering };
+    static FIntVector WindowBucket(const FIntVector& Cell);
+    static void SetBucketCell(TMap<FIntVector, uint64>& Buckets, const FIntVector& Cell, bool bPresent);
+    static FIntVector SelectWindowMin(const FVector& Eye, const FIntVector& Current, bool bHasWindow);
+    FCellBox TintWriteWindow() const;
+    void MoveIndexedWindow(const FVector& Eye);
+    void QueueIndexedTint(const FIntVector& Source, const FCellBox& Slab);
+    void EraseIndexedTint(const FIntVector& Cell);
+    void VisitIndexedSources(const FCellBox& Area,
+        TFunctionRef<void(const FIntVector&, const FSourceBin&)> Visit) const;
+
     bool InWindow(const FIntVector& Cell) const;
-    void RefreshWindow(const FVector& Eye);
-    void QueueTint(const FIntVector& Source, const FIntVector* PreviousWindow = nullptr);
-    void UpdateTint();
+    void RefreshWindow(const FVector& Eye, bool bClipTintUpdates);
+    void QueueTint(const FIntVector& Source, const FIntVector* PreviousWindow = nullptr, bool bClipTintUpdates = false);
+    void UpdateTint(bool bIndexedWindow);
     bool IsTintOccluded(const FVector& Start, const FVector& End) const;
     void RebuildCluster(const FIntVector& ClusterKey);
     float SafeRadius(const ABridgeViewer& Viewer, const FCluster& Cluster) const;
+    void ConfigureClusterLight(UPointLightComponent& Light, bool bClusterMega) const;
     void UpdateClusters(ABridgeViewer& Viewer, float DeltaSeconds);
     void RecycleCluster(FActiveCluster& Cluster);
     void UpdateCoverage(const ABridgeViewer& Viewer, float DeltaSeconds);
@@ -102,6 +138,12 @@ private:
     TMultiMap<FIntVector, FIntVector> ReceiversBySource;
     TSet<FIntVector> DirtyTint;
     TSet<FIntVector> CoverageSources;
+    TMap<FIntVector, uint64> SourceBuckets;
+    TMap<FIntVector, uint64> DirtyTintBuckets; // Pending subset only. Cleared on consume/retire.
+    TMap<FIntVector, uint64> TintBuckets; // Union of dirty and resident receiver cells.
+    FBoundaryCursor Boundary;
+    FIntVector TargetWindowMin = FIntVector::ZeroValue;
+    EWindowPhase WindowPhase = EWindowPhase::Idle;
     TArray<FColor> Pixels;
     TStaticArray<FIntRect, TextureEdge> DirtySlices;
     TStrongObjectPtr<UMaterialParameterCollection> Collection;
@@ -114,10 +156,16 @@ private:
     uint64 SafetyRevision = 1;
     float CoverageSeconds = 0.0f;
     float MiddleWeight = 0.0f;
+    float LastClusterMegaSourceRadius = -1.0f;
     int32 TotalBudget = 0;
     int32 NearDemand = 0;
     int32 Mode = 0;
     bool bHasWindow = false;
     bool bEnabled = false;
     bool bCheckSafety = false;
+    bool bLastClusterMegaLights = false;
+
+#if WITH_DEV_AUTOMATION_TESTS
+    friend class FNearBridgeLightingWindowTest;
+#endif
 };

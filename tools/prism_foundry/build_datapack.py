@@ -138,6 +138,14 @@ def write_prism_datapack(
         extra = []
         if "underwater" in key or "snell" in key or "vault" in key:
             extra.append("effect give @p minecraft:water_breathing 300 0 true")
+        if key == "5_glass":
+            # Noon and midnight send light through the clear dome, missing the vertical windows.
+            extra.extend([
+                "gamerule minecraft:advance_time false",
+                "time set 10500",
+                "weather clear 100000",
+                'tellraw @p {"text":"在「光照与阴影」中开启染色玻璃透光，观察西窗下方的地面。","color":"gold"}',
+            ])
         cmd_lines = [
             f"tp @p {x:.1f} {y:.1f} {z:.1f} {yaw:.1f} {pitch:.1f}",
             *extra,

@@ -15,6 +15,6 @@
 
 `MPC_McEndShell` 传递每帧球心、曲率、光学及末地黑洞超新星爆发参数（`EndSupernovaEnvelope`、`EndSupernovaDynamics`、`EndSupernovaScale`）。球心拆为高低两个向量，保留远坐标处的定位精度。天空着色器自身计算星空偏折、光子环、吸积盘、双极喷流、星芒、冲击波与星云点亮；`McEndLod.ush` 共享同一冲击波波前驱动 40% 球壳扫光。
 
-末地闪光同步由 Fabric 端采集 Minecraft 26.2 `ClientLevel.endFlashState()` 并通过 `EnvironmentState.skyFlash` 上升沿触发（带防抖冷却），默认开启，可在 Minecraft 的「末地闪光」设置里关闭。开发构建可通过控制台命令 `r.VoxGlint.End.TriggerSupernova` 手动触发。相关 CVar：`r.VoxGlint.End.SupernovaEnable`、`r.VoxGlint.End.SupernovaIntensity`、`r.VoxGlint.End.SupernovaJetIntensity`、`r.VoxGlint.End.SupernovaShellSweepIntensity`、`r.VoxGlint.End.SupernovaDurationSec`。
+末地闪光同步由 Fabric 端采集 Minecraft 26.2 `ClientLevel.endFlashState()` 并通过 `EnvironmentState.skyFlash` 上升沿触发（带防抖冷却），也可通过控制台命令 `r.VoxGlint.End.TriggerSupernova` 手动触发。相关 CVar：`r.VoxGlint.End.SupernovaEnable`、`r.VoxGlint.End.SupernovaIntensity`、`r.VoxGlint.End.SupernovaJetIntensity`、`r.VoxGlint.End.SupernovaShellSweepIntensity`、`r.VoxGlint.End.SupernovaDurationSec`。
 
 `r.VoxGlint.End.LensEnable` 默认为 `0`。手动开启时，相机在末地挂载 `Scene Color After DOF` 透镜，`mcue.End.BlackHole.LensStrength` 控制强度。透镜检查目标和采样位置的深度，只对远景地形像素重采样。天空穹顶与整个黑洞均在采样范围之外。

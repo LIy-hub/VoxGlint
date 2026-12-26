@@ -62,7 +62,7 @@ DYNAMIC_TEXT_SAMPLE = """
 """
 
 
-def build(name, translucent, first_person=False, text_surface=False):
+def build(name, translucent, first_person=False, text_surface=False, submerged_item=False):
     path = f"/Game/Bridge/{name}"
     material = assets.load_asset(path) if assets.does_asset_exist(path) else tools.create_asset(
         name, "/Game/Bridge", unreal.Material, unreal.MaterialFactoryNew()
@@ -120,6 +120,16 @@ def build(name, translucent, first_person=False, text_surface=False):
     link(sample_alpha, alpha, "A")
     link(vertex, alpha, "B", "A")
     opacity = unreal.MaterialProperty.MP_OPACITY if translucent else unreal.MaterialProperty.MP_OPACITY_MASK
+    if submerged_item:
+        # Single Layer Water refracts the opaque scene before drawing translucency.
+        # Temporal coverage keeps fractional item alpha in that opaque scene.
+        dither = node("MaterialFunctionCall", -120, 300)
+        dither.set_material_function(unreal.load_asset(
+            "/Engine/Functions/Engine_MaterialFunctions02/Utility/DitherTemporalAA"))
+        threshold = next(str(pin) for pin in library.get_material_expression_input_names(dither)
+                         if str(pin).startswith("Alpha Threshold"))
+        link(alpha, dither, threshold)
+        alpha = dither
     output(alpha, opacity)
 
     light_code = """
@@ -303,11 +313,14 @@ def build_unlit(name, blend_mode):
     unreal.log(f"MCUE_DYNAMIC_MATERIAL_SAVED {name}")
 
 
-build("M_McDynamicMasked", translucent=False)
-build("M_McDynamicTranslucent", translucent=True)
-build("M_McDynamicHandMasked", translucent=False, first_person=True)
-build("M_McDynamicTextMasked", translucent=False, text_surface=True)
-build("M_McDynamicHandTextMasked", translucent=False, first_person=True, text_surface=True)
-build_unlit("M_McDynamicAdditive", unreal.BlendMode.BLEND_ADDITIVE)
-build_unlit("M_McDynamicUnlitMasked", unreal.BlendMode.BLEND_MASKED)
-build_unlit("M_McDynamicUnlitTranslucent", unreal.BlendMode.BLEND_TRANSLUCENT)
+if "-BridgeSubmergedItemMaterialOnly" not in unreal.SystemLibrary.get_command_line():
+    build("M_McDynamicMasked", translucent=False)
+    build("M_McDynamicTranslucent", translucent=True)
+    build("M_McDynamicHandMasked", translucent=False, first_person=True)
+    build("M_McDynamicHandTranslucent", translucent=True, first_person=True)
+    build("M_McDynamicTextMasked", translucent=False, text_surface=True)
+    build("M_McDynamicHandTextMasked", translucent=False, first_person=True, text_surface=True)
+    build_unlit("M_McDynamicAdditive", unreal.BlendMode.BLEND_ADDITIVE)
+    build_unlit("M_McDynamicUnlitMasked", unreal.BlendMode.BLEND_MASKED)
+    build_unlit("M_McDynamicUnlitTranslucent", unreal.BlendMode.BLEND_TRANSLUCENT)
+build("M_McDynamicSubmergedItem", translucent=False, submerged_item=True)

@@ -1,21 +1,26 @@
 #include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ACES/ACESCommon.ush"
 #include "/Engine/Private/ColorUtils.ush"
 #include "/Engine/Private/GammaCorrectionCommon.ush"
 
 Texture2D HudTexture;
 SamplerState HudSampler;
 uint HudOpaque;
+uint HudNeedsSRGBDecode;
 float OutputGamma;
 
 float4 Main(float2 UV : TEXCOORD0) : SV_Target0
 {
     float4 Raw = HudTexture.Sample(HudSampler, UV);
-    if (!HudOpaque && Raw.a > 0 && Raw.a < 1)
+    if (HudNeedsSRGBDecode)
     {
-        // Match the existing byte-domain unpremultiplication before sRGB decoding.
-        Raw.rgb = floor(saturate(Raw.rgb / Raw.a) * 255.0 + 0.5) / 255.0;
+        if (!HudOpaque && Raw.a > 0 && Raw.a < 1)
+        {
+            // Match the existing byte-domain unpremultiplication before sRGB decoding.
+            Raw.rgb = floor(saturate(Raw.rgb / Raw.a) * 255.0 + 0.5) / 255.0;
+        }
+        Raw.rgb = sRGBToLinear(Raw.rgb);
     }
-    Raw.rgb = sRGBToLinear(Raw.rgb);
     if (OutputGamma != 1.0)
     {
         Raw.rgb = ApplyGammaCorrection(saturate(Raw.rgb), 2.2 * OutputGamma);
@@ -25,4 +30,25 @@ float4 Main(float2 UV : TEXCOORD0) : SV_Target0
         Raw.a = 1.0;
     }
     return RETURN_COLOR(Raw);
+}
+
+Texture2D HudLayer;
+uint HudEncoding;
+float PaperWhiteNits;
+
+float4 PresentationHud(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
+{
+    float4 Hud = HudLayer.SampleLevel(HudSampler, UVAndScreenPos.xy, 0);
+    if (HudEncoding == 1)
+    {
+        Hud.rgb *= PaperWhiteNits / UE_SCRGB_WHITE_NITS;
+    }
+    else if (HudEncoding == 2 && Hud.a > 0)
+    {
+        // Convert straight linear sRGB to display-referred PQ, then restore premultiplication.
+        const float3x3 sRGBToRec2020 = mul(XYZ_2_Rec2020_MAT, sRGB_2_XYZ_MAT);
+        const float3 Nits = mul(sRGBToRec2020, Hud.rgb / Hud.a) * PaperWhiteNits;
+        Hud.rgb = LinearToST2084(max(0.0, Nits)) * Hud.a;
+    }
+    return Hud;
 }

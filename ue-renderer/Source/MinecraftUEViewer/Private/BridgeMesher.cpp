@@ -1,7 +1,15 @@
 #include "BridgeViewer.h"
+#include "BridgeAtlasSampling.h"
+#include "BridgeNearPipeline.h"
 #include "BridgeQuality.h"
 
+#if PLATFORM_WINDOWS
+#include "VoxGlintWorkScheduling.h"
+#endif
+
 #include "Async/Async.h"
+#include "HAL/IConsoleManager.h"
+#include "ProfilingDebugging/CsvProfiler.h"
 #include "DeviceProfiles/DeviceProfile.h"
 #include "DeviceProfiles/DeviceProfileManager.h"
 #include "Engine/Texture2D.h"
@@ -12,12 +20,18 @@
 
 #include <tuple>
 
+CSV_DECLARE_CATEGORY_EXTERN(NearBridge);
+
 namespace
 {
     using namespace BridgeWire;
 
     constexpr double TerrainEditIdleTimeout = 0.200;
     constexpr double TerrainEditMaxWait = 2.0;
+    constexpr int64 MaxOwnedTerrainBytes = 24 * 1024 * 1024;
+    TAutoConsoleVariable<int32> CVarEarlyTerrainDecode(
+        TEXT("r.VoxGlint.EarlyTerrainDecode"), 1,
+        TEXT("Start a small isolated urgent section on the decode pool before UI processing."));
 
     const TCHAR* const AtlasParameters[] = {TEXT("VoxelAtlas"), TEXT("NormalAtlas"), TEXT("PbrAtlas")};
     static_assert(UE_ARRAY_COUNT(AtlasParameters) == int32(ETerrainAtlas::Count));
@@ -138,7 +152,8 @@ namespace
         {
             return (Normal * 0.85f + FVector3f::UpVector * 0.52f).GetSafeNormal();
         }
-        return (Normal * 0.22f + FVector3f::UpVector * 0.975f).GetSafeNormal();
+        // Keep the crossed cards mostly upward while giving each plane a distinct shading normal.
+        return (Normal * 0.42f + FVector3f::UpVector * 0.91f).GetSafeNormal();
     }
 
     McTerrain::FTangents PackTangents(const FVector3f& Normal, const FVector3f& U, const FVector3f& V)
@@ -151,11 +166,6 @@ namespace
         }
         const float Sign = FVector3f::DotProduct(FVector3f::CrossProduct(Normal, Tangent), V) < 0 ? -1.0f : 1.0f;
         return {FPackedNormal(Tangent), FPackedNormal(FVector4f(Normal.X, Normal.Y, Normal.Z, Sign))};
-    }
-
-    uint16 EncodeUNorm16(float Value)
-    {
-        return uint16(FMath::RoundToInt(FMath::Clamp(Value, 0.0f, 1.0f) * 65535.0f));
     }
 
     uint32 PackBytes(const uint8* Data)
@@ -184,11 +194,11 @@ namespace
     }
 
     McTerrain::FSectionData DecodeSection(const FIntVector& Section, int32 MinSectionY, int32 RegionWidth,
-        const TArray<uint8>& Payload)
+        const uint8* Payload, int32 PayloadBytes, const TAtomic<bool>* Cancelled)
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftTerrainDecode);
         McTerrain::FSectionData Result;
-        BridgeWire::FReader Reader{Payload.GetData()};
+        BridgeWire::FReader Reader{Payload};
         int32 Counts[TerrainLayers];
         for (int32& Count : Counts)
         {
@@ -226,19 +236,36 @@ namespace
             Segments.Add({A, B});
         }
 
+        const int32 Remaining = PayloadBytes - int32(Metadata.Data - Payload);
+        if (Remaining != 0)
+        {
+            if (Remaining < 0 || !BridgeVoxel::Validate(MakeArrayView(Metadata.Data, Remaining))) return Result;
+            Result.VoxelVolume.Append(Metadata.Data, Remaining);
+        }
+
         const int32 Mask = RegionWidth - 1;
         const FVector3f Offset(ToUnreal((Section.X & Mask) * 16, (Section.Y - MinSectionY) * 16,
             (Section.Z & Mask) * 16) * BlockSize);
         const FIntVector FixedOffset((Section.Z & Mask) * 1024, -(Section.X & Mask) * 1024,
             (Section.Y - MinSectionY) * 1024);
         TSet<FQuadSurface> SolidFaces;
+        uint8 SolidBoundaryMask[4096];
+        int16 SurfaceSlot[4096];
+        uint8 SurfacePriority[4096];
+        bool bSolidBoundaryInit = false;
+        bool bSurfaceAlbedoInit = false;
         const bool bCheckOverlays = Counts[McTerrain::Cutout] > 0 || Counts[McTerrain::CutoutNoShadow] > 0;
         if (bCheckOverlays)
         {
             SolidFaces.Reserve(Counts[McTerrain::Solid] / 4);
         }
+        uint64 SolidBits[64]{};
+        uint64 LavaBits[64]{};
+        struct FSolidSample { FVector2f UV; FColor Tint; };
+        TArray<FSolidSample> SolidSamples;
         for (int32 Layer = 0; Layer < TerrainLayers; ++Layer)
         {
+            if (Cancelled && Cancelled->Load()) return Result;
             auto& LayerData = Result.Layers[Layer];
             // Coincident overlays from Cutout may already be here when we reach CutoutNoShadow.
             const int32 Capacity = Counts[Layer] + LayerData.Positions.Num();
@@ -248,6 +275,7 @@ namespace
             LayerData.Colors.Reserve(Capacity);
             for (int32 Start = 0; Start < Counts[Layer]; Start += 4)
             {
+                if ((Start & 1023) == 0 && Cancelled && Cancelled->Load()) return Result;
                 const uint8 RawFace = Reader.Byte();
                 const uint8 EmissionMode = (RawFace & FaceEmissionMask) >> 3;
                 const bool bHasEmissionLevel = (RawFace & 0x40) != 0;
@@ -257,10 +285,11 @@ namespace
                 }
                 const uint8 Face = RawFace & FaceIndexMask;
                 const bool bSpecialFace = (RawFace & FaceVegetationFlag) != 0;
+                const bool bLava = bSpecialFace && Layer == McTerrain::Solid;
                 const bool bFixtureFace = bSpecialFace && Layer == McTerrain::Cutout;
                 const bool bInnerFoliageFace = bSpecialFace && Layer == McTerrain::Foliage;
                 if (Face > GeometricNormal ||
-                    (bSpecialFace && !bFixtureFace && !bInnerFoliageFace && Layer != McTerrain::CutoutNoShadow))
+                    (bSpecialFace && !bLava && !bFixtureFace && !bInnerFoliageFace && Layer != McTerrain::CutoutNoShadow))
                 {
                     return Result;
                 }
@@ -287,11 +316,14 @@ namespace
                     Positions[V] = FVector3f(Z, -X, Y) * float(BlockSize);
                     UVs[V] = FVector2f(U, T);
                     // Match CreateMeshSection_LinearColor's previous color conversion.
-                    Colors[V] = FLinearColor(FColor(R, G, B, A)).ToFColor(false);
+                    // Negotiated lava motion is UNorm data, not sRGB. Older clients send opaque tint.
+                    Colors[V] = bLava ? (A == 255 ? FColor(128, 128, 0, 0) : FColor(R, G, B, A))
+                                      : FLinearColor(FColor(R, G, B, A)).ToFColor(false);
                     Light[V] = Reader.Byte();
                 }
 
                 const FVector3f Diagonal = Positions[2] - Positions[0];
+                const FVector2f UVCenter = (UVs[0] + UVs[1] + UVs[2] + UVs[3]) * 0.25f;
                 const FVector2f UVDiagonal = UVs[2] - UVs[0];
                 const auto First = TriangleBasis(Positions[1] - Positions[0], Diagonal, UVs[1] - UVs[0], UVDiagonal);
                 const auto Second = TriangleBasis(Diagonal, Positions[3] - Positions[0], UVDiagonal, UVs[3] - UVs[0]);
@@ -299,7 +331,11 @@ namespace
 
                 int32 Bucket = Layer;
                 FVector3f PositionOffset = Offset;
-                if (bFixtureFace)
+                if (bLava)
+                {
+                    Bucket = McTerrain::Lava;
+                }
+                else if (bFixtureFace)
                 {
                     Bucket = McTerrain::SmallEmitter;
                 }
@@ -318,15 +354,58 @@ namespace
                     ++Result.SeparatedOverlays;
                     PositionOffset += Geometric * 0.1f;
                 }
-                if (Bucket == McTerrain::Solid || Bucket == McTerrain::Cutout || Bucket == McTerrain::SmallEmitter)
+                if (Bucket == McTerrain::Lava || Bucket == McTerrain::Solid || Bucket == McTerrain::Cutout || Bucket == McTerrain::SmallEmitter)
                 {
                     const bool bOpenSky = (FMath::Max(FMath::Max(Light[0], Light[1]), FMath::Max(Light[2], Light[3])) >> 4) >= 14;
                     const bool bBarrier = Bucket != McTerrain::SmallEmitter && Geometric.Z < 0.98f;
                     if (bOpenSky || bBarrier) Result.Lighting.Include(Positions, bBarrier, bOpenSky);
+                    if (Bucket == McTerrain::Solid || Bucket == McTerrain::Cutout)
+                    {
+                        if (!Result.VoxelOpacity)
+                        {
+                            Result.VoxelOpacity = MakeShared<McTerrain::FSectionVoxelOpacity, ESPMode::ThreadSafe>();
+                        }
+                        if (!bSolidBoundaryInit)
+                        {
+                            FMemory::Memzero(SolidBoundaryMask, sizeof(SolidBoundaryMask));
+                            bSolidBoundaryInit = true;
+                        }
+                        McTerrain::FSectionVoxelOpacity::IncludeQuad(
+                            *Result.VoxelOpacity,
+                            SolidBoundaryMask,
+                            Positions,
+                            Geometric,
+                            Bucket == McTerrain::Solid,
+                            EmissionMode > 0);
+                    }
                 }
-                else if (bSpecialFace)
+                else if (bSpecialFace && !bInnerFoliageFace)
                 {
                     Bucket = McTerrain::Vegetation;
+                }
+                if (Bucket == McTerrain::Solid || Bucket == McTerrain::Cutout || Bucket == McTerrain::Foliage)
+                {
+                    if (!Result.VoxelOpacity)
+                    {
+                        Result.VoxelOpacity = MakeShared<McTerrain::FSectionVoxelOpacity, ESPMode::ThreadSafe>();
+                    }
+                    if (!bSurfaceAlbedoInit)
+                    {
+                        FMemory::Memset(SurfaceSlot, 0xFF, sizeof(SurfaceSlot));
+                        FMemory::Memzero(SurfacePriority, sizeof(SurfacePriority));
+                        bSurfaceAlbedoInit = true;
+                    }
+                    McTerrain::FSectionVoxelOpacity::IncludeSurfaceQuad(
+                        *Result.VoxelOpacity,
+                        SurfaceSlot,
+                        SurfacePriority,
+                        Positions,
+                        UVs,
+                        Colors,
+                        Light,
+                        Geometric,
+                        Bucket == McTerrain::Foliage,
+                        EmissionMode > 0);
                 }
                 const bool bVegetation = Bucket == McTerrain::Vegetation;
                 const FVector3f Normal = bVegetation ? AdjustVegetationNormal(Geometric, Face, Positions) : Geometric;
@@ -389,6 +468,26 @@ namespace
                         PackShorePoint(Record.Data.Words + I * 4 + 2, Segment.B + FixedOffset);
                     }
                 }
+                if (Bucket == McTerrain::Solid || Bucket == McTerrain::Lava)
+                {
+                    const FVector3f QCenter = (Positions[0] + Positions[1] + Positions[2] + Positions[3]) * 0.25f;
+                    const FVector3f Inside = QCenter - Geometric * 10.0f;
+                    const int32 MX = FMath::Clamp(FMath::FloorToInt(-Inside.Y / float(BlockSize)), 0, 15);
+                    const int32 MY = FMath::Clamp(FMath::FloorToInt(Inside.Z / float(BlockSize)), 0, 15);
+                    const int32 MZ = FMath::Clamp(FMath::FloorToInt(Inside.X / float(BlockSize)), 0, 15);
+                    const uint32 CellIdx = (uint32(MY) << 8) | (uint32(MZ) << 4) | uint32(MX);
+                    const uint64 Bit = 1ull << (CellIdx & 63);
+                    if (Bucket == McTerrain::Lava)
+                    {
+                        LavaBits[CellIdx >> 6] |= Bit;
+                    }
+                    else if ((SolidBits[CellIdx >> 6] & Bit) == 0)
+                    {
+                        SolidBits[CellIdx >> 6] |= Bit;
+                        if (SolidSamples.IsEmpty()) SolidSamples.SetNumZeroed(4096);
+                        SolidSamples[CellIdx] = { (UVs[0] + UVs[2]) * 0.5f, Colors[0] };
+                    }
+                }
                 if (Bucket == McTerrain::Solid)
                 {
                     // The opaque terrain material can safely clamp bottom parallax within a complete block top.
@@ -398,12 +497,19 @@ namespace
                         Color.A = PuddleTop;
                     }
                 }
+                const float PlantRootZ = bVegetation ? FMath::Min(FMath::Min(Positions[0].Z, Positions[1].Z),
+                    FMath::Min(Positions[2].Z, Positions[3].Z)) : 0.0f;
                 for (int32 V = 0; V < 4; ++V)
                 {
                     const FVector3f Position = Positions[V] + PositionOffset;
                     Data.Positions.Add(Position);
-                    Data.UVs.Add({EncodeUNorm16(UVs[V].X), EncodeUNorm16(UVs[V].Y),
-                        uint16((EmissionMode + (bHasEmissionLevel ? 8 : 0)) * 4096 + (Light[V] & 15) * 128), uint16((Light[V] >> 4) * 4369)});
+                    // The vertex shader removes these seven bits before interpolating block light.
+                    // Store the bend weight without expanding the terrain vertex format.
+                    const int32 Bend = bVegetation
+                        ? FMath::RoundToInt(127.0f * FMath::Clamp((Positions[V].Z - PlantRootZ) * 0.01f, 0.0f, 1.0f)) : 0;
+                    Data.UVs.Add({BridgeAtlasSampling::EncodeAtlasUV(UVs[V].X, UVCenter.X), BridgeAtlasSampling::EncodeAtlasUV(UVs[V].Y, UVCenter.Y),
+                        uint16((EmissionMode + (bHasEmissionLevel ? 8 : 0)) * 4096 + (Light[V] & 15) * 128 + Bend),
+                        uint16((Light[V] >> 4) * 4369)});
                     if (V == 1 || V == 3)
                     {
                         const auto& Basis = V == 1 ? First : Second;
@@ -426,6 +532,79 @@ namespace
                 }
             }
         }
+        if (!Result.Layers[McTerrain::Foliage].Positions.IsEmpty() || !Result.Layers[McTerrain::FoliageInner].Positions.IsEmpty() ||
+            !Result.Layers[McTerrain::Vegetation].Positions.IsEmpty())
+        {
+            Result.Bounds = Result.Bounds.ExpandBy(7.0);
+        }
+        // Greedy-merge exposed non-lava solid voxels into compact boxes for Software Lumen Global SDF & Surface Cache.
+        bool bAnySolidVoxel = false;
+        for (int32 I = 0; I < 64; ++I)
+        {
+            SolidBits[I] &= ~LavaBits[I];
+            bAnySolidVoxel |= SolidBits[I] != 0;
+        }
+        if (bAnySolidVoxel && !SolidSamples.IsEmpty())
+        {
+            const auto HasCell = [&](int32 X, int32 Y, int32 Z)
+            {
+                const uint32 Idx = (uint32(Y) << 8) | (uint32(Z) << 4) | uint32(X);
+                return (SolidBits[Idx >> 6] & (1ull << (Idx & 63))) != 0;
+            };
+            const auto ClearCell = [&](int32 X, int32 Y, int32 Z)
+            {
+                const uint32 Idx = (uint32(Y) << 8) | (uint32(Z) << 4) | uint32(X);
+                SolidBits[Idx >> 6] &= ~(1ull << (Idx & 63));
+            };
+            TArray<McTerrain::FLumenProxyBox> Merged;
+            // Visit live bits in the original Y/Z/X order, skipping empty runs.
+            // Greedy merging clears the shared mask, including bits in later words.
+            for (uint32 Word = 0; Word < UE_ARRAY_COUNT(SolidBits); ++Word)
+            while (const uint64 Occupied = SolidBits[Word])
+            {
+                const uint32 Cell = (Word << 6) | uint32(FMath::CountTrailingZeros64(Occupied));
+                const int32 X = Cell & 15, Z = (Cell >> 4) & 15, Y = Cell >> 8;
+                int32 MaxX = X + 1;
+                while (MaxX < 16 && HasCell(MaxX, Y, Z)) ++MaxX;
+                int32 MaxZ = Z + 1;
+                while (MaxZ < 16)
+                {
+                    bool bRow = true;
+                    for (int32 XX = X; XX < MaxX; ++XX) { if (!HasCell(XX, Y, MaxZ)) { bRow = false; break; } }
+                    if (!bRow) break;
+                    ++MaxZ;
+                }
+                int32 MaxY = Y + 1;
+                while (MaxY < 16)
+                {
+                    bool bSlice = true;
+                    for (int32 ZZ = Z; ZZ < MaxZ && bSlice; ++ZZ)
+                    for (int32 XX = X; XX < MaxX; ++XX)
+                    {
+                        if (!HasCell(XX, MaxY, ZZ)) { bSlice = false; break; }
+                    }
+                    if (!bSlice) break;
+                    ++MaxY;
+                }
+                const FSolidSample& Rep = SolidSamples[Cell];
+                Merged.Add({uint8(X), uint8(Y), uint8(Z), uint8(MaxX), uint8(MaxY), uint8(MaxZ), Rep.UV, Rep.Tint});
+                for (int32 YY = Y; YY < MaxY; ++YY)
+                for (int32 ZZ = Z; ZZ < MaxZ; ++ZZ)
+                for (int32 XX = X; XX < MaxX; ++XX) ClearCell(XX, YY, ZZ);
+            }
+            if (Merged.Num() > 24)
+            {
+                Merged.Sort([](const McTerrain::FLumenProxyBox& A, const McTerrain::FLumenProxyBox& B)
+                {
+                    const int32 VolA = (A.MaxX - A.MinX) * (A.MaxY - A.MinY) * (A.MaxZ - A.MinZ);
+                    const int32 VolB = (B.MaxX - B.MinX) * (B.MaxY - B.MinY) * (B.MaxZ - B.MinZ);
+                    return VolA > VolB;
+                });
+                Merged.SetNum(24);
+            }
+            Result.LumenBoxes = MoveTemp(Merged);
+        }
+        for (auto& Layer : Result.Layers) Layer.ComputeVertexKey();
         Result.bValid = true;
         return Result;
     }
@@ -476,7 +655,9 @@ bool ABridgeViewer::ApplyAtlasRows(BridgeWire::ETerrainAtlas Kind, BridgeWire::F
         {
             *AtlasReadCancelled = true;
         }
+        PendingAtlasOffer.Reset();
         PreparedAtlasFile.Reset();
+        ReleaseReusableTerrainAtlases();
         SetAtlasReply(EAtlasCacheStatus::Rejected);
     }
     if (!Atlas.Texture)
@@ -501,11 +682,12 @@ bool ABridgeViewer::ApplyAtlasRows(BridgeWire::ETerrainAtlas Kind, BridgeWire::F
     }
     FByteBulkData& Pixels = Data.Mips[Mip].BulkData;
     void* Destination = Pixels.Lock(LOCK_READ_WRITE);
+    const int64 Pitch = int64(Width) * 4;
     if (FirstRow == 0)
     {
-        Destination = Pixels.Realloc(Width * HeightPx * 4);
+        Destination = Pixels.Realloc(Pitch * HeightPx);
     }
-    FMemory::Memcpy(static_cast<uint8*>(Destination) + FirstRow * Width * 4, Reader.Data, PixelBytes);
+    FMemory::Memcpy(static_cast<uint8*>(Destination) + int64(FirstRow) * Pitch, Reader.Data, PixelBytes);
     Pixels.Unlock();
     Atlas.NextRow += Rows;
     if (Atlas.NextRow < HeightPx)
@@ -522,7 +704,7 @@ bool ABridgeViewer::ApplyAtlasRows(BridgeWire::ETerrainAtlas Kind, BridgeWire::F
         AtlasParameters[Index], Data.SizeX, Data.SizeY, Atlas.MipCount, SceneSerial);
     if (Kind == ETerrainAtlas::Pbr)
     {
-        FinishTerrainAtlases();
+        return FinishTerrainAtlases();
     }
     return true;
 }
@@ -545,13 +727,14 @@ void ABridgeViewer::StartTerrainTexture(FBridgeTerrainAtlasUpload& Atlas, int32 
     Atlas.MipCount = MipCount;
 }
 
-void ABridgeViewer::FinishTerrainAtlases()
+bool ABridgeViewer::FinishTerrainAtlases()
 {
     for (const FBridgeTerrainAtlasUpload& Upload : TerrainAtlases)
     {
         if (!Upload.IsComplete())
         {
-            return;
+            UE_LOG(LogTemp, Error, TEXT("Incomplete Minecraft terrain atlas set, scene=%u."), SceneSerial);
+            return false;
         }
     }
     if (!AtlasOfferIdentity.IsEmpty())
@@ -562,17 +745,67 @@ void ABridgeViewer::FinishTerrainAtlases()
             ReusableTerrainAtlases[Index] = TerrainAtlases[Index];
         }
     }
-    BuildTerrainMaterials();
+    return BuildTerrainMaterials();
 }
 
-void ABridgeViewer::BuildTerrainMaterials()
+bool ABridgeViewer::BuildAtlasBoundsTexture()
 {
+    AtlasBoundsTexture = nullptr;
+    if (AtlasSpriteBounds.IsEmpty())
+    {
+        // Protocol v30 recordings/peers that did not negotiate the bounds extension.
+        return true;
+    }
+    const FBridgeTerrainAtlasUpload& Albedo = TerrainAtlases[0];
+    const FIntPoint Size(Albedo.Texture->GetSizeX(), Albedo.Texture->GetSizeY());
+    if (AtlasBoundsSize != Size || AtlasBoundsMips != Albedo.MipCount)
+    {
+        UE_LOG(LogTemp, Error, TEXT("Sprite layout does not match terrain atlas for scene %u."), SceneSerial);
+        return false;
+    }
+
+    using namespace BridgeAtlasSampling;
+    TArray<FSpriteBox> Cells;
+    bool bCoarsened = false;
+    const FIntPoint Grid = BuildLookup(Size, AtlasSpriteBounds, Cells, bCoarsened);
+    const int32 Columns = Grid.X, Rows = Grid.Y;
+    UE_CLOG(bCoarsened, LogTemp, Warning,
+        TEXT("Fine sprite boundaries on %dx%d atlas: use point samples in mixed %dx%d lookup cells."),
+        Size.X, Size.Y, Columns, Rows);
+    AtlasBoundsTexture = UTexture2D::CreateTransient(Columns, Rows, PF_A16B16G16R16, NAME_None,
+        TConstArrayView64<uint8>(reinterpret_cast<const uint8*>(Cells.GetData()), Cells.Num() * sizeof(FSpriteBox)));
+    if (!AtlasBoundsTexture)
+    {
+        UE_LOG(LogTemp, Error, TEXT("Failed to create terrain sprite lookup for scene %u."), SceneSerial);
+        return false;
+    }
+    AtlasBoundsTexture->SRGB = false;
+    AtlasBoundsTexture->NeverStream = true;
+    AtlasBoundsTexture->Filter = TF_Nearest;
+    AtlasBoundsTexture->AddressX = AtlasBoundsTexture->AddressY = TA_Clamp;
+    AtlasBoundsTexture->UpdateResource();
+    UE_LOG(LogTemp, Display, TEXT("Terrain sprite isolation: %d sprites, %dx%d lookup, scene=%u."),
+        AtlasSpriteBounds.Num(), Columns, Rows, SceneSerial);
+    return true;
+}
+
+bool ABridgeViewer::BuildTerrainMaterials()
+{
+    if (!BuildAtlasBoundsTexture()) return false;
     using namespace BridgeWire;
-    TerrainMaterials.Reset(McTerrain::LayerCount);
+    TArray<TObjectPtr<UMaterialInstanceDynamic>> Instances;
+    Instances.Reserve(McTerrain::LayerCount);
     for (UMaterialInterface* Base : TerrainMaterialBases)
     {
-        TerrainMaterials.Add(UMaterialInstanceDynamic::Create(Base, this));
+        Instances.Add(IsValid(Base) ? UMaterialInstanceDynamic::Create(Base, this) : nullptr);
     }
+    if (Instances.Num() != McTerrain::LayerCount || Instances.Contains(nullptr))
+    {
+        UE_LOG(LogTemp, Error, TEXT("Failed to create a complete terrain material set, scene=%u."), SceneSerial);
+        return false;
+    }
+    TerrainMaterials = MoveTemp(Instances);
+    TerrainWeatherBinding.PublishMaterials();
     if (WaterSim)
     {
         WaterSim->Bind(*TerrainMaterials[McTerrain::Water]);
@@ -580,9 +813,11 @@ void ABridgeViewer::BuildTerrainMaterials()
     if (LightingLod) LightingLod->BindTerrainMaterials(*this);
     UpdateTerrainFiltering();
     UpdateTerrainLightingParameters();
+    UpdateTerrainFabWeatherTextures();
     const FBridgeTerrainAtlasUpload& Atlas = TerrainAtlases[0];
     UE_LOG(LogTemp, Display, TEXT("Received Minecraft block atlases %dx%d, mips=%d scene=%u."),
         Atlas.Texture->GetSizeX(), Atlas.Texture->GetSizeY(), Atlas.MipCount, SceneSerial);
+    return true;
 }
 
 void ABridgeViewer::UpdateTerrainFiltering()
@@ -634,21 +869,28 @@ void ABridgeViewer::UpdateTerrainFiltering()
     static const FName FilterParameter(TEXT("TerrainFilter"));
     static const FName SizeParameter(TEXT("AtlasDimensions"));
     const auto& Albedo = TerrainAtlases[0];
-    const FLinearColor Dimensions(Albedo.Texture->GetSizeX(), Albedo.Texture->GetSizeY(), 0, 0);
+    static const FName BoundsParameter(TEXT("AtlasSpriteBounds"));
+    const FLinearColor Dimensions(Albedo.Texture->GetSizeX(), Albedo.Texture->GetSizeY(),
+        AtlasBoundsTexture ? float(Anisotropy) : 0.0f, 0);
     const float Mode = bTerrainMip0 ? 3.0f : bSamplerConfigured ? 2.0f : bUseRgss ? 1.0f : 0.0f;
     for (UMaterialInstanceDynamic* Material : TerrainMaterials)
     {
         Material->SetScalarParameterValue(FilterParameter, Mode);
         Material->SetVectorParameterValue(SizeParameter, Dimensions);
+        if (AtlasBoundsTexture) Material->SetTextureParameterValue(BoundsParameter, AtlasBoundsTexture);
     }
     for (const auto& Pair : TerrainRegions)
     {
         Pair.Value->InvalidateMaskedShadows();
     }
+    const TCHAR* Effective = bTerrainMip0 ? TEXT("mip0-point") : bSamplerConfigured ? TEXT("anisotropic") :
+        bUseRgss ? TEXT("rgss") : TEXT("trilinear");
+    const int32 EffectiveAF = bSamplerConfigured ? Anisotropy : 1;
+    BridgeQuality::SetTerrainAtlasStatus(Effective, EffectiveAF, Albedo.MipCount,
+        AtlasBoundsTexture ? AtlasSpriteBounds.Num() : 0);
     UE_LOG(LogTemp, Display, TEXT("Minecraft terrain filtering: scene=%u requested=%u configuredAF=%u effective=%s af=%d mips=%d textureUploads=%d."),
         SceneSerial, uint32(TerrainFiltering), uint32(RequestedAnisotropy),
-        bTerrainMip0 ? TEXT("mip0-point") : bSamplerConfigured ? TEXT("anisotropic") : bUseRgss ? TEXT("rgss") : TEXT("trilinear"),
-        bSamplerConfigured ? Anisotropy : 1, Albedo.MipCount, TextureUploads);
+        Effective, EffectiveAF, Albedo.MipCount, TextureUploads);
 }
 
 bool ABridgeViewer::IsSectionInWorld(const FIntVector& Section) const
@@ -661,6 +903,7 @@ bool ABridgeViewer::IsSectionInWorld(const FIntVector& Section) const
 
 bool ABridgeViewer::ApplyTerrainEditBatch(BridgeWire::FReader Reader, int32 Size)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_TerrainEditManifest);
     using namespace BridgeWire;
     if (Size < TerrainEditBatchHeaderBytes || TerrainMaterials.IsEmpty() || Reader.U32() != SceneSerial || Height == 0)
     {
@@ -724,6 +967,8 @@ bool ABridgeViewer::ApplyTerrainEditBatch(BridgeWire::FReader Reader, int32 Size
     for (const FIntVector& Section : Members)
     {
         CancelPendingSection(Section);
+        if (const FStagedTerrainSection* Staged = Next.Staged.Find(Section); Staged && PerfCapture.Tracks(Staged->CaptureStamp))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::EditSuperseded, SceneSerial, Staged->Token);
         Next.Staged.Remove(Section);
         Next.Members.Add(Section);
         SectionEdits.Add(Section, {Id, Id});
@@ -737,8 +982,12 @@ bool ABridgeViewer::ApplyTerrainEditBatch(BridgeWire::FReader Reader, int32 Size
 
 bool ABridgeViewer::ApplyTerrainShm(BridgeWire::FReader Descriptor, int32 Size)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_TerrainShmDescriptor);
     using namespace BridgeWire;
     using namespace BridgeShm;
+    const bool bTimed = (DynamicCapabilities & CapFrameTiming) &&
+        (Size == TerrainShmBytes + FBridgePerfCommand::StampBytes || Size == TerrainShmBatchedBytes + FBridgePerfCommand::StampBytes);
+    if (bTimed) Size -= FBridgePerfCommand::StampBytes;
     const bool bBatched = Size == TerrainShmBatchedBytes;
     if ((!bBatched && Size != TerrainShmBytes) || TerrainMaterials.IsEmpty() || Descriptor.U32() != SceneSerial)
     {
@@ -762,19 +1011,22 @@ bool ABridgeViewer::ApplyTerrainShm(BridgeWire::FReader Descriptor, int32 Size)
     const uint32 LargeStart = PriorityStart + TerrainPriorityBytes;
     if (!Data || (Offset < PriorityStart && Offset + BodyBytes > PriorityStart) ||
         (Offset >= PriorityStart && Offset < LargeStart && (Priority == 0 || Offset + BodyBytes > LargeStart)) ||
-        (Offset >= LargeStart && (Offset != LargeStart || BodyBytes <= TerrainBulkBytes)) ||
-        PendingSections.Num() >= MaxTerrainLeases)
+        (Offset >= LargeStart && (Offset != LargeStart || BodyBytes <= TerrainBulkBytes)))
     {
         return false;
     }
+    int32 HeldLeases = 0;
     for (const auto& Pair : PendingSections)
     {
         const FPendingSection& Pending = Pair.Value;
+        if (!Pending.OwnedPayload.IsEmpty()) continue;
+        ++HeldLeases;
         if (Pending.Offset < Offset + BodyBytes && Offset < Pending.Offset + Pending.MeshBytes + Pending.LightBytes)
         {
             return false;
         }
     }
+    if (HeldLeases >= MaxTerrainLeases) return false;
     FReader Reader{Data};
     const int32 X = Reader.I32();
     const int32 Y = Reader.I32();
@@ -807,8 +1059,10 @@ bool ABridgeViewer::ApplyTerrainShm(BridgeWire::FReader Descriptor, int32 Size)
     FReader Metadata{LayerData - 12 + GeometryBytes};
     const uint64 WaterCount = Metadata.U32();
     const uint64 ShoreCount = Metadata.U32();
+    const uint64 BaseBytes = GeometryBytes + SectionWaterHeaderBytes + WaterCount * WaterFaceBytes + ShoreCount * ShoreSegmentBytes;
     if (WaterCount != WaterVertices / 4 || ShoreCount > (Total - WaterVertices) / 4 * MaxShoreSegmentsPerQuad ||
-        MeshBytes != GeometryBytes + SectionWaterHeaderBytes + WaterCount * WaterFaceBytes + ShoreCount * ShoreSegmentBytes)
+        MeshBytes < BaseBytes || (MeshBytes != BaseBytes &&
+            (!(DynamicCapabilities & CapVoxelLighting) || MeshBytes - BaseBytes > BridgeVoxel::MaxBytes)))
     {
         return false;
     }
@@ -820,10 +1074,15 @@ bool ABridgeViewer::ApplyTerrainShm(BridgeWire::FReader Descriptor, int32 Size)
     }
 
     LastTerrainToken = Token;
+    const auto CaptureStamp = bTimed ? PerfCapture.ReadStamp(Descriptor) : FBridgePerfCommand::FStamp{};
+    if (PerfCapture.Tracks(CaptureStamp))
+        PerfCapture.Mark(FBridgePerfCommand::EStage::EditDescriptor, SceneSerial, Token, BatchId);
     FSectionEdit* Edit = SectionEdits.Find(Section);
     if (bBatched && (!Edit || Edit->ExpectedBatch != BatchId))
     {
         // The section has been superseded, unloaded, or already committed.
+        if (PerfCapture.Tracks(CaptureStamp))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::EditSuperseded, SceneSerial, Token, BatchId);
         ReleaseTerrainLease(Token);
         return true;
     }
@@ -836,19 +1095,44 @@ bool ABridgeViewer::ApplyTerrainShm(BridgeWire::FReader Descriptor, int32 Size)
         if (Edit->CommitBatch != 0)
         {
             FTerrainEditBatch& Batch = TerrainEditBatches.FindChecked(Edit->CommitBatch);
+            if (const FStagedTerrainSection* Staged = Batch.Staged.Find(Section); Staged && PerfCapture.Tracks(Staged->CaptureStamp))
+                PerfCapture.Mark(FBridgePerfCommand::EStage::EditSuperseded, SceneSerial, Staged->Token, BatchId);
             Batch.Staged.Remove(Section);
             Batch.LastProgressAt = TerrainEditClock;
         }
     }
 
     TerrainColumns.Add(Column);
-    if (const FPendingSection* Previous = PendingSections.Find(Section))
+    FPendingSection Pending{Token, Offset, int32(MeshBytes), int32(LightBytes), Priority != 0, ReceivedAt, {}};
+    Pending.CaptureStamp = CaptureStamp;
+    if (bOptimizeNearBridge)
     {
+        CancelPendingSection(Section);
+        // Keep a bounded detached inbox. When it fills, the existing SHM lease
+        // provides backpressure until the section can be dispatched.
+        if (PendingSections.Num() < MaxTerrainLeases * 2 && OwnedTerrainBytes + BodyBytes <= MaxOwnedTerrainBytes)
+        {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CopyTerrainShm);
+            Pending.OwnedPayload.Append(Data, BodyBytes);
+            OwnedTerrainBytes += BodyBytes;
+            ReleaseTerrainLease(Token);
+        }
+    }
+    else if (const FPendingSection* Previous = PendingSections.Find(Section))
+    {
+        if (PerfCapture.Tracks(Previous->CaptureStamp))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::EditSuperseded, SceneSerial, Previous->Token, BatchId);
         ReleaseTerrainLease(Previous->Token);
     }
-    PendingSections.Add(Section, {Token, Offset, int32(MeshBytes), int32(LightBytes), Priority != 0, ReceivedAt});
+    // Overlap decoding with the remainder of inbox/UI work. The ordinary harvest
+    // still owns generation checks, fairness, commit budgets and GPU submission.
+    const bool bEarly = bOptimizeNearBridge && Pending.bUrgent && !Edit && ReadyScene == SceneSerial
+        && CVarEarlyTerrainDecode.GetValueOnGameThread() != 0
+        && BridgeNear::CanStartIsolatedDecode(Pending.OwnedPayload.Num(), PendingSections.Num(), DecodeJobs.Num(),
+            TerrainEditBatches.Num(), PendingRemoval.Num()) && !ShouldBurstNearPreflight();
+    PendingSections.Add(Section, MoveTemp(Pending));
     ++SectionFrames;
-    return true;
+    return !bEarly || DispatchTerrainDecode(Section, BridgeQuality::TerrainRegionEdge(), true);
 }
 
 void ABridgeViewer::ReleaseTerrainLease(uint64 Token)
@@ -859,14 +1143,29 @@ void ABridgeViewer::ReleaseTerrainLease(uint64 Token)
     }
 }
 
-void ABridgeViewer::CancelPendingSection(const FIntVector& Section)
+void ABridgeViewer::CancelPendingSection(const FIntVector& Section, bool bDropped)
 {
+    const auto Outcome = bDropped ? FBridgePerfCommand::EStage::EditDropped : FBridgePerfCommand::EStage::EditSuperseded;
     FPendingSection Pending;
     if (PendingSections.RemoveAndCopyValue(Section, Pending))
     {
-        ReleaseTerrainLease(Pending.Token);
+        if (PerfCapture.Tracks(Pending.CaptureStamp)) PerfCapture.Mark(Outcome, SceneSerial, Pending.Token);
+        if (Pending.OwnedPayload.IsEmpty()) ReleaseTerrainLease(Pending.Token);
+        OwnedTerrainBytes -= Pending.OwnedPayload.Num();
     }
-    DecodingSections.Remove(Section);
+    uint64 Revision;
+    if (DecodingSections.RemoveAndCopyValue(Section, Revision))
+    {
+        for (const FSectionDecodeJob& Job : DecodeJobs)
+        {
+            if (Job.Revision == Revision)
+            {
+                if (PerfCapture.Tracks(Job.CaptureStamp)) PerfCapture.Mark(Outcome, SceneSerial, Job.Token);
+                if (Job.Cancelled) Job.Cancelled->Store(true);
+                break;
+            }
+        }
+    }
 }
 
 void ABridgeViewer::DropSectionEdit(const FIntVector& Section)
@@ -875,6 +1174,8 @@ void ABridgeViewer::DropSectionEdit(const FIntVector& Section)
     if (SectionEdits.RemoveAndCopyValue(Section, Edit) && Edit.CommitBatch != 0)
     {
         FTerrainEditBatch& Batch = TerrainEditBatches.FindChecked(Edit.CommitBatch);
+        if (const FStagedTerrainSection* Staged = Batch.Staged.Find(Section); Staged && PerfCapture.Tracks(Staged->CaptureStamp))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::EditDropped, SceneSerial, Staged->Token, Edit.CommitBatch);
         Batch.Members.Remove(Section);
         Batch.Staged.Remove(Section);
         if (Batch.Members.IsEmpty())
@@ -888,9 +1189,14 @@ void ABridgeViewer::ClearPendingSections()
 {
     for (const auto& Pair : PendingSections)
     {
-        ReleaseTerrainLease(Pair.Value.Token);
+        if (Pair.Value.OwnedPayload.IsEmpty()) ReleaseTerrainLease(Pair.Value.Token);
     }
     PendingSections.Reset();
+    OwnedTerrainBytes = 0;
+    for (const FSectionDecodeJob& Job : DecodeJobs)
+    {
+        if (Job.Cancelled) Job.Cancelled->Store(true);
+    }
     TerrainEditBatches.Reset();
     SectionEdits.Reset();
     LastTerrainEditBatch = 0;
@@ -899,6 +1205,7 @@ void ABridgeViewer::ClearPendingSections()
 
 bool ABridgeViewer::ApplyDrop(BridgeWire::FReader Reader, int32 Size)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_DropNearColumns);
     if (Size <= 0 || Size % 8 != 0 || Size / 8 > BridgeWire::MaxChunks)
     {
         return false;
@@ -916,6 +1223,7 @@ bool ABridgeViewer::ApplyDrop(BridgeWire::FReader Reader, int32 Size)
         {
             GlassLighting.Drop(FIntVector(X, Y, Z));
         }
+        if (RasterFloodfill) RasterFloodfill->DropColumn(Column);
         const bool bHadColumn = TerrainColumns.Remove(Column) != 0;
         bool bTerrainStillVisible = false;
         for (int32 Y = MinY / 16; Y < (MinY + Height) / 16; ++Y)
@@ -924,10 +1232,10 @@ bool ABridgeViewer::ApplyDrop(BridgeWire::FReader Reader, int32 Size)
             DropSectionEdit(Section); // A manifest can precede the first mesh for this column.
             if (!bHadColumn) continue;
             if (WaterfallSections.Remove(Section)) WaterfallScanIn = 0.0f;
-            CancelPendingSection(Section);
+            CancelPendingSection(Section, true);
             const bool bHasMesh = HasTerrainSection(Section);
             bTerrainStillVisible |= bHasMesh;
-            if (bHasMesh || SectionLights.Contains(Section))
+            if (bHasMesh || SectionLights.Contains(Section) || (VoxelLighting && VoxelLighting->Window.Contains(Section)))
             {
                 PendingRemoval.Add(Section);
             }
@@ -1007,22 +1315,58 @@ int32 ABridgeViewer::GetPendingSectionCount() const
     return Count;
 }
 
-bool ABridgeViewer::UploadPendingSections()
+bool ABridgeViewer::UploadPendingSections(double FrameStart)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftTerrainCommit);
     const uint64 SubmitFrame = GFrameCounter;
     constexpr int32 UploadBudgetBytes = 2 * 1024 * 1024;
     const double StartAt = FPlatformTime::Seconds();
-    const double StopAt = StartAt + 0.002;
+    const bool bBurst = bOptimizeNearBridge && ShouldBurstNearPreflight();
+    BridgeNear::FCommitBudget CommitBudget(StartAt, bBurst, FrameStart);
+    const double StopAt = bOptimizeNearBridge ? CommitBudget.GetDeadline() : StartAt + 0.002;
+    FVector TravelDirection = CameraForwardMC;
+    if (bOptimizeNearBridge && CameraFrames > 0)
+    {
+        const FVector Motion = CameraPositionMC - PreviousNearPriorityEye.Get(CameraPositionMC);
+        if (Motion.SizeSquared() >= 0.25 && Motion.SizeSquared() <= 64.0 * 64.0) TravelDirection = Motion.GetSafeNormal();
+        PreviousNearPriorityEye = CameraPositionMC;
+    }
+    const double ViewCone = FMath::Cos(FMath::DegreesToRadians(double(HandVerticalFov) * 0.72));
+    const auto PriorityScore = [&](const FIntVector& Section, double ReceivedAt)
+    {
+        const FVector Delta = FVector(Section) * 16.0 + FVector(8.0) - CameraPositionMC;
+        const double Distance = Delta.Size();
+        const double Forward = FVector::DotProduct(Delta, CameraForwardMC);
+        const double Lead = FVector::DotProduct(Delta, TravelDirection);
+        const bool bInView = Forward + 14.0 >= Distance * ViewCone;
+        // Age bounds overtaking when fresh sections arrive continuously.
+        return (bInView ? Distance : Distance + 96.0) - Lead * 0.22 - (StartAt - ReceivedAt) * 96.0;
+    };
     const int32 RegionWidth = BridgeQuality::TerrainRegionEdge();
     TMap<FIntPoint, TArray<McTerrain::FSectionUpdate>> Commits;
+    const bool bGroupOuterRegions = bOptimizeNearBridge && !bBurst && ReadyScene == SceneSerial && CameraFrames > 0;
+    const bool bGroupRayUploads = bGroupOuterRegions && RegionWidth > 1 &&
+        BridgeQuality::HardwareLighting();
+    const auto ShouldBatchNow = [&](const FIntVector& Section, FIntPoint Region, bool bImmediate, bool bUpload = false)
+    {
+        return !bGroupOuterRegions || BridgeNear::IsOuterRegionBatchFrame(Section, Region, CameraPositionMC, SubmitFrame,
+            bImmediate || Commits.Contains(Region), bUpload && bGroupRayUploads);
+    };
     TMap<FIntVector, TArray<BridgeWire::FSectionLight>> LightCommits;
     TArray<FIntVector, TInlineAllocator<32>> Removals;
-    struct FCommitTrace { FIntVector Section; uint64 Token; double ReceivedAt; uint64 BatchId; };
+    struct FCommitTrace
+    {
+        FIntVector Section;
+        uint64 Token;
+        double ReceivedAt;
+        uint64 BatchId;
+        FBridgePerfCommand::FStamp CaptureStamp;
+    };
     TArray<FCommitTrace, TInlineAllocator<4>> Traces;
 
     const auto CommitSection = [&](const FIntVector& Section, FStagedTerrainSection&& Staged, uint64 BatchId)
     {
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_StageSectionCommit);
         McTerrain::FSectionData& Data = Staged.Data;
         GlassLighting.CommitDeferredSection(Section);
         PendingRemoval.Remove(Section);
@@ -1036,33 +1380,84 @@ bool ABridgeViewer::UploadPendingSections()
             WaterfallScanIn = 0.0f;
         }
         if (WaterOptics) WaterOptics->CommitSection(Section, RegionWidth, MinY, Data);
-        if (LightingLod) LightingLod->CommitSection(Section, &Data.Lighting, Staged.Lights);
+        if (LightingLod) LightingLod->CommitSection(Section, &Data.Lighting, Staged.Lights, bOptimizeNearBridge);
+        if (RasterFloodfill)
+        {
+            TArray<FBridgeGlassLighting::FSectionGlassVolume> GlassVolumes;
+            GlassLighting.CopySectionVolumes(Section, GlassVolumes);
+            RasterFloodfill->CommitSection(Section, Data.VoxelOpacity.Get(), Staged.Lights, GlassVolumes);
+        }
+        if (LumenTerrain) LumenTerrain->CommitSection(Section, Data.LumenBoxes, TerrainAtlases[int32(BridgeWire::ETerrainAtlas::Albedo)].Texture.Get());
+        if (VoxelLighting) VoxelLighting->Window.Commit(Section, MoveTemp(Data.VoxelVolume));
         if (Data.Bounds.IsValid || HasTerrainSection(Section))
         {
             Commits.FindOrAdd(McTerrain::RegionOf(Section, RegionWidth)).Add({
                 McTerrain::SlotOf(Section, MinY / 16, RegionWidth), MoveTemp(Data)});
         }
         LightCommits.Add(Section, MoveTemp(Staged.Lights));
-        if (bTrace && (Staged.bUrgent || BatchId != 0))
+        if ((bTrace && (Staged.bUrgent || BatchId != 0)) || Staged.CaptureStamp.Counter != 0)
         {
-            Traces.Add({Section, Staged.Token, Staged.ReceivedAt, BatchId});
+            Traces.Add({Section, Staged.Token, Staged.ReceivedAt, BatchId, Staged.CaptureStamp});
         }
         ++SectionRebuilds;
     };
 
-    for (int32 I = 0; I < 32 && !PendingRemoval.IsEmpty() && FPlatformTime::Seconds() < StartAt + 0.00025; ++I)
+    if (bOptimizeNearBridge)
     {
-        auto First = PendingRemoval.CreateIterator();
-        Removals.Add(*First);
-        First.RemoveCurrent();
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_SelectRemovalRegions);
+        TArray<FIntPoint, TInlineAllocator<4>> SelectedRegions;
+        const int32 RegionLimit = bBurst ? 4 : 2;
+        const int32 RemovalLimit = bBurst ? 64 : 32;
+        for (auto It = PendingRemoval.CreateIterator(); It && Removals.Num() < RemovalLimit; ++It)
+        {
+            if (FPlatformTime::Seconds() >= StartAt + 0.00025) break;
+            const FIntPoint Region = McTerrain::RegionOf(*It, RegionWidth);
+            if (!ShouldBatchNow(*It, Region, false)) continue;
+            if (!SelectedRegions.Contains(Region))
+            {
+                if (SelectedRegions.Num() == RegionLimit) continue;
+                SelectedRegions.Add(Region);
+            }
+            Removals.Add(*It);
+            It.RemoveCurrent();
+        }
+    }
+    else
+    {
+        for (int32 I = 0; I < 32 && !PendingRemoval.IsEmpty() && FPlatformTime::Seconds() < StartAt + 0.00025; ++I)
+        {
+            auto First = PendingRemoval.CreateIterator();
+            Removals.Add(*First);
+            First.RemoveCurrent();
+        }
     }
 
     int32 UploadedBytes = 0;
-    while (!DecodeJobs.IsEmpty() && FPlatformTime::Seconds() < StartAt + 0.001)
+    bool bReadyEditGroup = false;
+    if (bOptimizeNearBridge)
     {
+        for (const auto& Pair : TerrainEditBatches)
+        {
+            const FTerrainEditBatch& Batch = Pair.Value;
+            if (!Batch.Staged.IsEmpty() && (Batch.Staged.Num() == Batch.Members.Num() ||
+                TerrainEditClock - Batch.LastProgressAt >= TerrainEditIdleTimeout || TerrainEditClock - Batch.StartedAt >= TerrainEditMaxWait))
+            {
+                bReadyEditGroup = true;
+                break;
+            }
+        }
+    }
+    const double HarvestStop = CommitBudget.GetHarvestDeadline(bOptimizeNearBridge &&
+        (!TerrainEditBatches.IsEmpty() || !Removals.IsEmpty()));
+    while (!DecodeJobs.IsEmpty() && FPlatformTime::Seconds() < HarvestStop)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_HarvestDecode);
         int32 Near = INDEX_NONE;
         int32 Bulk = INDEX_NONE;
         int32 Stale = INDEX_NONE;
+        double NearScore = TNumericLimits<double>::Max();
+        double BulkScore = TNumericLimits<double>::Max();
+        const double Now = FPlatformTime::Seconds();
         for (int32 Index = 0; Index < DecodeJobs.Num(); ++Index)
         {
             const FSectionDecodeJob& Job = DecodeJobs[Index];
@@ -1070,22 +1465,35 @@ bool ABridgeViewer::UploadPendingSections()
             {
                 continue;
             }
-            const uint64* Revision = DecodingSections.Find(Job.Section);
-            if (!Revision || *Revision != Job.Revision || PendingSections.Contains(Job.Section))
+            const bool bCurrent = BridgeNear::IsCurrentGeneration(DecodingSections, Job.Section, Job.Revision);
+            if (!bCurrent || PendingSections.Contains(Job.Section))
             {
-                if (Revision && *Revision == Job.Revision)
+                if (bCurrent)
                 {
                     DecodingSections.Remove(Job.Section);
                 }
                 Stale = Index;
                 break;
             }
-            if (UploadedBytes == 0 || UploadedBytes + Job.PayloadBytes <= UploadBudgetBytes)
+            if (bReadyEditGroup)
+            {
+                const FSectionEdit* Edit = SectionEdits.Find(Job.Section);
+                if (!Edit || Edit->CommitBatch == 0) continue;
+            }
+            if (bGroupOuterRegions && !ShouldBatchNow(Job.Section, McTerrain::RegionOf(Job.Section, RegionWidth),
+                Job.bUrgent || SectionEdits.Contains(Job.Section) ||
+                (bGroupRayUploads && Now - Job.ReceivedAt >= 0.065), true)) continue;
+            if (bOptimizeNearBridge ? CommitBudget.CanRun(Now, 1, Job.PayloadBytes) :
+                UploadedBytes == 0 || UploadedBytes + Job.PayloadBytes <= UploadBudgetBytes)
             {
                 int32& Candidate = Job.bUrgent ? Near : Bulk;
-                if (Candidate == INDEX_NONE || Job.Revision < DecodeJobs[Candidate].Revision)
+                double& CandidateScore = Job.bUrgent ? NearScore : BulkScore;
+                const double Score = bOptimizeNearBridge && CameraFrames > 0 ? PriorityScore(Job.Section, Job.ReceivedAt) : 0.0;
+                if (Candidate == INDEX_NONE || Score < CandidateScore ||
+                    (Score == CandidateScore && Job.Revision < DecodeJobs[Candidate].Revision))
                 {
                     Candidate = Index;
+                    CandidateScore = Score;
                 }
             }
         }
@@ -1101,7 +1509,19 @@ bool ABridgeViewer::UploadPendingSections()
         }
         FSectionDecodeJob& Job = DecodeJobs[Selected];
         DecodingSections.Remove(Job.Section);
-        McTerrain::FSectionData Data = Job.Result.Consume();
+        FDecodedTerrainSection Decoded = Job.Result.Consume();
+        if (PerfCapture.Tracks(Job.CaptureStamp))
+        {
+            if (Decoded.DecodeStart) PerfCapture.Mark(FBridgePerfCommand::EStage::EditDecodeStart, SceneSerial, Job.Token, 0, Decoded.DecodeStart);
+            if (Decoded.DecodeEnd) PerfCapture.Mark(FBridgePerfCommand::EStage::EditDecodeEnd, SceneSerial, Job.Token, 0, Decoded.DecodeEnd);
+            PerfCapture.Mark(FBridgePerfCommand::EStage::EditHarvest, SceneSerial, Job.Token);
+        }
+        if (!Decoded.bLightsValid)
+        {
+            UE_LOG(LogTemp, Warning, TEXT("Rejected invalid Minecraft section lights %s."), *Job.Section.ToString());
+            return false;
+        }
+        McTerrain::FSectionData& Data = Decoded.Geometry;
         if (!Data.bValid)
         {
             UE_LOG(LogTemp, Warning, TEXT("Rejected invalid Minecraft section mesh %s."), *Job.Section.ToString());
@@ -1115,13 +1535,16 @@ bool ABridgeViewer::UploadPendingSections()
             Data.Layers[McTerrain::FoliageInner].Positions.Num(),
             Data.Layers[McTerrain::Water].Positions.Num(), Data.Layers[McTerrain::Translucent].Positions.Num(),
             Data.Layers[McTerrain::SmallEmitter].Positions.Num(), Data.SeparatedOverlays);
-        FStagedTerrainSection Staged{MoveTemp(Data), MoveTemp(Job.Lights), Job.Token, Job.ReceivedAt, Job.bUrgent};
+        FStagedTerrainSection Staged{MoveTemp(Data), MoveTemp(Decoded.Lights), Job.Token, Job.ReceivedAt,
+            Job.bUrgent, Job.PayloadBytes, Job.CaptureStamp};
         const FSectionEdit* Edit = SectionEdits.Find(Job.Section);
         if (Edit && Edit->CommitBatch != 0)
         {
             FTerrainEditBatch& Batch = TerrainEditBatches.FindChecked(Edit->CommitBatch);
             Batch.Staged.Add(Job.Section, MoveTemp(Staged));
             Batch.LastProgressAt = TerrainEditClock;
+            if (PerfCapture.Tracks(Job.CaptureStamp))
+                PerfCapture.Mark(FBridgePerfCommand::EStage::EditStaged, SceneSerial, Job.Token, Edit->CommitBatch);
             UE_CLOG(bTrace, LogTemp, Display,
                 TEXT("Terrain edit batch staged scene=%u batch=%llu token=%llu ready=%d expected=%d frame=%llu."),
                 SceneSerial, Edit->CommitBatch, Job.Token, Batch.Staged.Num(), Batch.Members.Num(), SubmitFrame);
@@ -1130,6 +1553,7 @@ bool ABridgeViewer::UploadPendingSections()
         {
             const uint64 LateBatch = Edit ? Edit->ExpectedBatch : 0;
             SectionEdits.Remove(Job.Section);
+            if (bOptimizeNearBridge) CommitBudget.Add(1, Job.PayloadBytes);
             CommitSection(Job.Section, MoveTemp(Staged), LateBatch);
         }
         ConsecutiveUrgentCommits = Job.bUrgent ? FMath::Min(ConsecutiveUrgentCommits + 1, 3) : 0;
@@ -1140,6 +1564,7 @@ bool ABridgeViewer::UploadPendingSections()
     const double BatchNow = TerrainEditClock;
     for (auto It = TerrainEditBatches.CreateIterator(); It; ++It)
     {
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CommitEditBatch);
         const uint64 Id = It.Key();
         FTerrainEditBatch& Batch = It.Value();
         const bool bComplete = Batch.Staged.Num() == Batch.Members.Num();
@@ -1148,10 +1573,19 @@ bool ABridgeViewer::UploadPendingSections()
         {
             continue;
         }
+        if (bOptimizeNearBridge && !Batch.Staged.IsEmpty())
+        {
+            int64 Bytes = 0;
+            for (const auto& Pair : Batch.Staged) Bytes += Pair.Value.PayloadBytes;
+            if (!CommitBudget.CanRun(FPlatformTime::Seconds(), Batch.Staged.Num(), Bytes)) continue;
+            CommitBudget.Add(Batch.Staged.Num(), Bytes);
+        }
         UE_CLOG(bTrace, LogTemp, Display,
             TEXT("Terrain edit batch submit scene=%u batch=%llu status=%s ready=%d expected=%d waitMs=%.1f frame=%llu."),
             SceneSerial, Id, bComplete ? TEXT("complete") : TEXT("timeout"), Batch.Staged.Num(), Batch.Members.Num(),
             (BatchNow - Batch.StartedAt) * 1000.0, SubmitFrame);
+        PerfCapture.Mark(FBridgePerfCommand::EStage::EditBatchCommit, SceneSerial, Id, Batch.Members.Num(),
+            0, Batch.Staged.Num());
 
         // A ready group crosses the frame boundary as a unit, even when larger than the ordinary upload budget.
         for (auto& Pair : Batch.Staged)
@@ -1172,11 +1606,22 @@ bool ABridgeViewer::UploadPendingSections()
 
     for (const FIntVector& Section : Removals)
     {
-        if (LightingLod) LightingLod->CommitSection(Section, nullptr, {});
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CommitRemoval);
+        if (!bOptimizeNearBridge && LightingLod) LightingLod->CommitSection(Section, nullptr, {});
         // A reloaded section that committed above supersedes its queued drop.
         if (LightCommits.Contains(Section))
         {
             continue;
+        }
+        if (bOptimizeNearBridge)
+        {
+            if (!CommitBudget.CanRun(FPlatformTime::Seconds(), 1, 0))
+            {
+                PendingRemoval.Add(Section);
+                continue;
+            }
+            CommitBudget.Add(1, 0);
+            if (LightingLod) LightingLod->CommitSection(Section, nullptr, {}, true);
         }
         if (HasTerrainSection(Section))
         {
@@ -1184,6 +1629,9 @@ bool ABridgeViewer::UploadPendingSections()
                 McTerrain::SlotOf(Section, MinY / 16, RegionWidth), {}});
         }
         if (WaterOptics) WaterOptics->RemoveSection(Section);
+        if (RasterFloodfill) RasterFloodfill->DropSection(Section);
+        if (LumenTerrain) LumenTerrain->RemoveSection(Section);
+        if (VoxelLighting) VoxelLighting->Window.Remove(Section);
         LightCommits.FindOrAdd(Section);
     }
 
@@ -1202,11 +1650,13 @@ bool ABridgeViewer::UploadPendingSections()
         UMcTerrainRegionComponent* Region = TerrainRegions.FindRef(Pair.Key);
         if (!Region)
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CreateTerrainRegion);
             if (!Pair.Value.ContainsByPredicate([](const McTerrain::FSectionUpdate& Update) { return Update.Data.Bounds.IsValid; }))
             {
                 continue;
             }
             Region = NewObject<UMcTerrainRegionComponent>(this);
+            if (bOptimizeNearBridge) Region->EnableOptimizedPipeline();
             Region->SetupAttachment(RootComponent);
             if (bSpaceTerrainHidden)
             {
@@ -1218,7 +1668,10 @@ bool ABridgeViewer::UploadPendingSections()
             {
                 Region->SetMaterial(Layer, TerrainMaterials[Layer]);
             }
-            Region->ApplyQualitySettings(BridgeQuality::OpaqueTerrainRayFoliage(), BridgeQuality::UsesRigidTerrainShadowCache());
+            const bool bAnimatedFoliageShadows = BridgeQuality::PresetTier() >= 4 && BridgeQuality::FoliageWindEnabled() &&
+                Environment && Environment->Dimension == BridgeWire::EDimension::Overworld;
+            Region->ApplyQualitySettings(BridgeQuality::OpaqueTerrainRayFoliage(), BridgeQuality::UsesRigidTerrainShadowCache(),
+                bAnimatedFoliageShadows);
             TerrainRegions.Add(Pair.Key, Region);
         }
         LoadedSections -= Region->GetSectionCount();
@@ -1226,34 +1679,43 @@ bool ABridgeViewer::UploadPendingSections()
         LoadedSections += Region->GetSectionCount();
         RegionCommits.Add({Pair.Key, Region, bInvalidateShadow});
     }
+    CSV_CUSTOM_STAT(NearBridge, TerrainRegionsUploaded, RenderUploads.Num(), ECsvCustomStatOp::Set);
     if (!RenderUploads.IsEmpty())
     {
         ENQUEUE_RENDER_COMMAND(UploadMinecraftTerrainFrame)(
             [Uploads = MoveTemp(RenderUploads), bTrace = bTrace && !Traces.IsEmpty(), SubmitFrame](FRHICommandListImmediate& RHICmdList) mutable
             {
+                TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_UploadTerrainFrameRT);
                 for (auto& Upload : Uploads) Upload(RHICmdList);
                 UE_CLOG(bTrace, LogTemp, Display, TEXT("Terrain render upload frame=%llu regions=%d."), SubmitFrame, Uploads.Num());
             });
     }
+    int32 MarkedTerrainTransforms = 0;
     for (const FRegionCommit& Commit : RegionCommits)
     {
         UMcTerrainRegionComponent* Region = Commit.Region;
         if (Region->GetSectionCount() == 0)
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_DestroyTerrainRegion);
             Region->DestroyComponent();
             TerrainRegions.Remove(Commit.Key);
         }
         else if (!Region->IsRegistered())
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_RegisterTerrainRegion);
             Region->RegisterComponent();
         }
         else if (Commit.bInvalidateShadow)
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_InvalidateTerrainTransform);
             Region->MarkRenderTransformDirty();
+            ++MarkedTerrainTransforms;
         }
     }
+    CSV_CUSTOM_STAT(NearBridge, TerrainTransformsMarked, MarkedTerrainTransforms, ECsvCustomStatOp::Set);
 
-    // Terrain uploads are queued before the same batch becomes visible to the game-thread light pool.
+    // The render pipe sees UploadMinecraftTerrainFrame, Add/RemovePrimitive and then
+    // the near-column audit/mask updates. The post-update clipmap tick follows this actor.
     bool bLightsChanged = false;
     TSet<FIntPoint> DroppedShellColumns;
     TSet<FIntPoint, DefaultKeyFuncs<FIntPoint>, TInlineSetAllocator<32>> CommittedColumns;
@@ -1266,6 +1728,20 @@ bool ABridgeViewer::UploadPendingSections()
             if (TerrainColumns.Contains(Column)) EndShellLod->SetColumnLive(Column, true);
             else DroppedShellColumns.Add(Column);
         }
+        // Separate lava emitters for geometry-aware clustering and native Lumen cards.
+        TArray<BridgeWire::FSectionLight> LavaSources;
+        for (int32 I = Pair.Value.Num() - 1; I >= 0; --I)
+        {
+            if (!Pair.Value[I].bLava) continue;
+            LavaSources.Add(MoveTemp(Pair.Value[I]));
+            Pair.Value.RemoveAtSwap(I, 1, EAllowShrinking::No);
+            bLightsChanged = true;
+        }
+        if (LavaLighting)
+        {
+            LavaLighting->CommitSection(Pair.Key, MoveTemp(LavaSources));
+        }
+        RebuildSectionLightRects(Pair.Key, Pair.Value);
         if (Pair.Value.IsEmpty())
         {
             bLightsChanged |= SectionLights.Remove(Pair.Key) != 0;
@@ -1296,11 +1772,23 @@ bool ABridgeViewer::UploadPendingSections()
         NextPointLightUpdate = 0.0;
     }
 
-    for (const auto& Trace : Traces)
+    using FRenderMarker = FBridgePerfCommand::FRenderMarker;
+    TArray<FRenderMarker> RenderMarkers;
+    for (auto& Trace : Traces)
     {
-        UE_LOG(LogTemp, Display, TEXT("V27 terrain near commit scene=%u token=%llu section=%s sinceDescriptorMs=%.3f batch=%llu frame=%llu."),
+        if (PerfCapture.Tracks(Trace.CaptureStamp)) RenderMarkers.Add({Trace.Token, Trace.BatchId});
+        if (Trace.CaptureStamp.Counter != 0) PerfCapture.CommitEdit(SceneSerial, Trace.Token, Trace.CaptureStamp);
+        UE_CLOG(bTrace, LogTemp, Display, TEXT("V27 terrain near commit scene=%u token=%llu section=%s sinceDescriptorMs=%.3f batch=%llu frame=%llu."),
             SceneSerial, Trace.Token, *Trace.Section.ToString(), (FPlatformTime::Seconds() - Trace.ReceivedAt) * 1000.0,
             Trace.BatchId, SubmitFrame);
+    }
+    if (!RenderMarkers.IsEmpty())
+    {
+        ENQUEUE_RENDER_COMMAND(RecordMinecraftTerrainEditAdoption)(
+            [Capture = PerfCapture.GetRenderTiming(), Scene = SceneSerial, SubmitFrame, Markers = MoveTemp(RenderMarkers)](FRHICommandListImmediate&)
+            {
+                FBridgePerfCommand::MarkTerrainRender(Capture, Scene, SubmitFrame, Markers);
+            });
     }
 
     for (const bool bUrgent : {true, false})
@@ -1323,60 +1811,107 @@ bool ABridgeViewer::UploadPendingSections()
         for (int32 Dispatched = 0; !PendingSections.IsEmpty() && ActiveJobs < MaxJobs &&
             (Dispatched == 0 || FPlatformTime::Seconds() < StopAt); ++Dispatched)
         {
-            FIntVector Section;
-            const FPendingSection* Next = nullptr;
-            for (const auto& Pair : PendingSections)
+            TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_DispatchDecode);
+            const TPair<FIntVector, FPendingSection>* Next = nullptr;
+            double NextScore = TNumericLimits<double>::Max();
+            for (auto& Pair : PendingSections)
             {
-                if (Pair.Value.bUrgent == bUrgent && (!Next || Pair.Value.Token < Next->Token))
+                if (Pair.Value.bUrgent != bUrgent) continue;
+                const double Score = bOptimizeNearBridge && CameraFrames > 0 ? PriorityScore(Pair.Key, Pair.Value.ReceivedAt) : 0.0;
+                if (!Next || Score < NextScore || (Score == NextScore && Pair.Value.Token < Next->Value.Token))
                 {
-                    Section = Pair.Key;
-                    Next = &Pair.Value;
+                    Next = &Pair;
+                    NextScore = Score;
                 }
             }
             if (!Next)
             {
                 break;
             }
-            const int32 Bytes = Next->MeshBytes + Next->LightBytes;
+            const int32 Bytes = Next->Value.MeshBytes + Next->Value.LightBytes;
             if (ActiveJobs != 0 && ActiveBytes + Bytes > Budget)
             {
                 break;
             }
-            const uint8* Data = TerrainShm.Resolve(Next->Offset, Bytes);
-            TArray<BridgeWire::FSectionLight> Lights;
-            if (!Data || !DecodeSectionLights({Data + Next->MeshBytes}, Next->LightBytes, Section, Lights))
-            {
-                UE_LOG(LogTemp, Warning, TEXT("Rejected invalid Minecraft section lights %s."), *Section.ToString());
-                return false;
-            }
-            TArray<uint8> Payload;
-            Payload.Append(Data + 12, Next->MeshBytes - 12);
-            const uint64 Revision = ++NextDecodeRevision;
-            const uint64 Token = Next->Token;
-            const double ReceivedAt = Next->ReceivedAt;
-            if (bTrace && bUrgent)
-            {
-                int32 BulkQueued = 0;
-                for (const auto& Pair : PendingSections)
-                {
-                    BulkQueued += !Pair.Value.bUrgent;
-                }
-                UE_LOG(LogTemp, Display, TEXT("V27 terrain near dispatch scene=%u token=%llu section=%s bulkPending=%d sinceDescriptorMs=%.3f."),
-                    SceneSerial, Token, *Section.ToString(), BulkQueued, (FPlatformTime::Seconds() - ReceivedAt) * 1000.0);
-            }
-            ReleaseTerrainLease(Token); // All subsequent work owns the local copy.
-            PendingSections.Remove(Section);
-            DecodingSections.Add(Section, Revision);
+            if (!DispatchTerrainDecode(Next->Key, RegionWidth, false)) return false;
             ++ActiveJobs;
             ActiveBytes += Bytes;
-            DecodeJobs.Add({Section, Revision, Token, Bytes, bUrgent, ReceivedAt, MoveTemp(Lights),
-                AsyncPool(*GThreadPool,
-                    [Section, MinSectionY = MinY / 16, RegionWidth, Payload = MoveTemp(Payload)]
-                    {
-                        return DecodeSection(Section, MinSectionY, RegionWidth, Payload);
-                    },
-                    nullptr, bUrgent ? EQueuedWorkPriority::High : EQueuedWorkPriority::Normal)});
         }
     }
+    return true;
+}
+
+bool ABridgeViewer::DispatchTerrainDecode(FIntVector Section, int32 RegionWidth, bool bEarly)
+{
+    FQueuedThreadPool* DecodePool = GThreadPool;
+#if PLATFORM_WINDOWS
+    if (FQueuedThreadPool* Dedicated = MinecraftVoxelClipmap::TerrainDecodePool()) DecodePool = Dedicated;
+#endif
+    FPendingSection* Next = &PendingSections.FindChecked(Section);
+    const int32 Bytes = Next->MeshBytes + Next->LightBytes;
+    const bool bUrgent = Next->bUrgent;
+    const bool bOwnsPayload = !Next->OwnedPayload.IsEmpty();
+    const uint8* Data = bOwnsPayload ? Next->OwnedPayload.GetData() : TerrainShm.Resolve(Next->Offset, Bytes);
+    TArray<BridgeWire::FSectionLight> Lights;
+    if (!Data || (!bOptimizeNearBridge &&
+        !DecodeSectionLights({Data + Next->MeshBytes}, Next->LightBytes, SceneSerial, Section, Lights)))
+    {
+        UE_LOG(LogTemp, Warning, TEXT("Rejected invalid Minecraft section lights %s."), *Section.ToString());
+        return false;
+    }
+    TArray<uint8> Payload;
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CopyTerrainShm);
+        if (bOwnsPayload)
+        {
+            OwnedTerrainBytes -= Next->OwnedPayload.Num();
+            Payload = MoveTemp(Next->OwnedPayload);
+        }
+        else if (bOptimizeNearBridge) Payload.Append(Data, Bytes);
+        else Payload.Append(Data + 12, Next->MeshBytes - 12);
+    }
+    const uint64 Revision = ++NextDecodeRevision;
+    const int32 MeshBytes = Next->MeshBytes;
+    const int32 LightBytes = Next->LightBytes;
+    const uint64 Token = Next->Token;
+    const double ReceivedAt = Next->ReceivedAt;
+    const auto CaptureStamp = Next->CaptureStamp;
+    const bool bTiming = PerfCapture.Tracks(CaptureStamp);
+    if (bTrace && bUrgent)
+    {
+        int32 BulkQueued = 0;
+        for (const auto& Pair : PendingSections)
+        {
+            BulkQueued += !Pair.Value.bUrgent;
+        }
+        UE_LOG(LogTemp, Display, TEXT("V27 terrain near dispatch scene=%u token=%llu section=%s bulkPending=%d sinceDescriptorMs=%.3f. early=%d"),
+            SceneSerial, Token, *Section.ToString(), BulkQueued, (FPlatformTime::Seconds() - ReceivedAt) * 1000.0, bEarly ? 1 : 0);
+    }
+    if (!bOwnsPayload) ReleaseTerrainLease(Token); // Workers only see the detached body.
+    PendingSections.Remove(Section);
+    DecodingSections.Add(Section, Revision);
+    const auto Cancelled = bOptimizeNearBridge ? MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false)
+        : TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe>();
+    if (bTiming) PerfCapture.Mark(FBridgePerfCommand::EStage::EditDecodeDispatched, SceneSerial, Token, bEarly ? 1 : 0);
+    DecodeJobs.Add({Section, Revision, Token, Bytes, bUrgent, ReceivedAt, CaptureStamp, Cancelled,
+        AsyncPool(*DecodePool,
+            [Section, MinSectionY = MinY / 16, RegionWidth, Scene = SceneSerial, MeshBytes, LightBytes,
+                bWorkerDecodeLights = bOptimizeNearBridge, bTiming, Cancelled, Lights = MoveTemp(Lights), Payload = MoveTemp(Payload)]() mutable
+            {
+                FDecodedTerrainSection Result;
+                if (Cancelled && Cancelled->Load()) return Result;
+                if (bTiming) Result.DecodeStart = FPlatformTime::Cycles64();
+                Result.Lights = MoveTemp(Lights);
+                if (bWorkerDecodeLights)
+                {
+                    Result.bLightsValid = DecodeSectionLights({Payload.GetData() + MeshBytes}, LightBytes, Scene, Section, Result.Lights);
+                }
+                if (Result.bLightsValid)
+                    Result.Geometry = DecodeSection(Section, MinSectionY, RegionWidth,
+                        Payload.GetData() + (bWorkerDecodeLights ? 12 : 0), MeshBytes - 12, Cancelled.Get());
+                if (bTiming) Result.DecodeEnd = FPlatformTime::Cycles64();
+                return Result;
+            },
+            nullptr, bUrgent ? EQueuedWorkPriority::High : EQueuedWorkPriority::Normal)});
     return true;
 }

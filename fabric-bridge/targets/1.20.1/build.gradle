@@ -1,0 +1,6 @@
+// There is no LevelLoadStatusManager or SectionCompiler in this client.
+// ReceivingLevelScreen and our 1.20.1 section worker own those operations.
+tasks.named('mapMainTypes', Sync) {
+    exclude 'dev/minecraftue/bridge/mixin/LoadStatusAccessor.java',
+            'dev/minecraftue/bridge/mixin/SectionCompilerMixin.java'
+}

@@ -4,7 +4,6 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.blockentity.BeaconRenderer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.entity.BeaconBlockEntity;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -58,7 +57,7 @@ final class BeaconSceneStream {
             }
             var pos = chunk.getPos();
             // The storage can still hold an entry from before a view-center update.
-            if (cache.getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false) != chunk) {
+            if (McChunks.loaded(cache, pos) != chunk) {
                 continue;
             }
             for (var block : chunk.getBlockEntities().values()) {
@@ -71,13 +70,21 @@ final class BeaconSceneStream {
                     for (int i = 0; i < beam.size(); ++i) {
                         var part = beam.get(i);
                         int height = i + 1 == beam.size() ? BeaconRenderer.MAX_RENDER_Y : part.getHeight();
-                        segments.add(new Segment(height, part.getColor() & 0xFFFFFF));
+                        segments.add(new Segment(height, beamRgb(part.getColor())));
                     }
                     beams.put(beacon.getBlockPos(), segments);
                 }
             }
         }
         return beams;
+    }
+
+    private static int beamRgb(int argb) { return argb & 0xFFFFFF; }
+
+    // The old beacon renderer consumes linear combinations of dye RGB triples.
+    private static int beamRgb(float[] channels) {
+        return Math.round(channels[0] * 255) << 16 | Math.round(channels[1] * 255) << 8
+                | Math.round(channels[2] * 255);
     }
 
     private static ByteBuffer encode(int scene, BlockPos base, List<Segment> segments) {

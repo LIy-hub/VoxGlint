@@ -339,26 +339,56 @@ float4 CompositePS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPS
     if (DebugMode == 6)
         return float4(HasVolume ? SampleVolume(Pixel, Segment) : 0.0.xxx, 1);
 
-    int2 SamplePixel = Pixel;
+    float2 SamplePixel = Pixel;
     float2 XY = (SvPosition.xy - PixelMin) / max(1.0.xx, float2(PixelMax - PixelMin));
-    [branch] if (DistortionPx > 0.0 && Segment.z > 0.0)
+    bool bFilmWarp = Film > 0.0 && Segment.z < 0.01;
+    bool bWetWarp = DistortionPx > 0.0 && Segment.z > 0.0 && !bFilmWarp;
+    [branch] if (bWetWarp)
     {
         float2 Warp = sin(float2(XY.y * 36.0 + Clock * 1.7, XY.x * 31.0 - Clock * 1.3));
-        int2 Probe = clamp(Pixel + int2(round(Warp * DistortionPx * Segment.z)), PixelMin, PixelMax);
-        float4 Other = WaterSegment.Load(int3(Probe, 0));
-        if (Other.z > 0.95 && abs(Other.y - Segment.y) < max(0.12, Segment.y * 0.025))
-            SamplePixel = Probe;
+        SamplePixel += Warp * DistortionPx * Segment.z;
     }
-    [branch] if (Film > 0.0 && Segment.z < 0.01)
+    else if (bFilmWarp)
     {
         float Slide = 1.0 - Film;
         float Ribbon = smoothstep(0.23, 0.5, abs(XY.x - 0.5)) *
             (0.5 + 0.5 * sin(XY.y * 22.0 - Slide * 9.0 + sin(XY.x * 37.0)));
-        int2 Probe = clamp(Pixel + int2(round(float2(sin(XY.y * 30.0) * 0.7, 6.0) * Ribbon * Film)), PixelMin, PixelMax);
-        if (WaterSegment.Load(int3(Probe, 0)).z < 0.01)
-            SamplePixel = Probe;
+        SamplePixel += float2(sin(XY.y * 30.0) * 0.7, 6.0) * Ribbon * Film;
     }
-    float4 Color = SceneColor.Load(int3(SamplePixel, 0));
+    [branch] if (any(SamplePixel != float2(Pixel)))
+    {
+        SamplePixel = clamp(SamplePixel, float2(PixelMin), float2(PixelMax));
+        const int2 Lo = int2(floor(SamplePixel));
+        const int2 Hi = int2(ceil(SamplePixel));
+        const float CenterZ = OpaqueDepth.Load(int3(Pixel, 0));
+        const float CenterDepth = CenterZ > 0.0 ? ConvertFromDeviceZ(CenterZ) : 0.0;
+        const float SceneTolerance = max(12.0, CenterDepth * 0.025);
+        const float SegmentTolerance = max(0.12, Segment.y * 0.025);
+        bool bSafe = true;
+        // Validate every contributing bilinear tap against the waterline and the opaque scene edge.
+        [unroll] for (int Y = 0; Y < 2; ++Y)
+        {
+            [unroll] for (int X = 0; X < 2; ++X)
+            {
+                const int2 Tap = int2(X == 0 ? Lo.x : Hi.x, Y == 0 ? Lo.y : Hi.y);
+                const float4 Other = WaterSegment.Load(int3(Tap, 0));
+                const float OtherZ = OpaqueDepth.Load(int3(Tap, 0));
+                const bool bSameSceneDepth = (CenterZ > 0.0 && OtherZ > 0.0)
+                    ? abs(ConvertFromDeviceZ(OtherZ) - CenterDepth) < SceneTolerance
+                    : CenterZ == OtherZ;
+                const bool bSameWater = bWetWarp
+                    ? Other.z > 0.95 && all(abs(Other.xy - Segment.xy) < SegmentTolerance)
+                    : Other.z < 0.01;
+                bSafe = bSafe && bSameSceneDepth && bSameWater;
+            }
+        }
+        if (!bSafe)
+            SamplePixel = Pixel;
+    }
+    uint SceneWidth, SceneHeight;
+    SceneColor.GetDimensions(SceneWidth, SceneHeight);
+    float2 SampleUV = (SamplePixel + 0.5) / float2(SceneWidth, SceneHeight);
+    float4 Color = SceneColor.SampleLevel(GlobalBilinearClampedSampler, SampleUV, 0);
     float3 InScatter = AmbientRadiance * View.PreExposure * Scattering / max(Extinction, 1e-5) * (1.0 - T);
     if (HasVolume && Segment.z > 0)
         InScatter += SampleVolume(Pixel, Segment);

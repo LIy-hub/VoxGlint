@@ -1,0 +1,55 @@
+#pragma once
+
+float4 McFilterTerrainAtlas(Texture2D Atlas, SamplerState AtlasSampler, float2 UV, float2 Size,
+    float Mode, float2 Dx, float2 Dy, float Span)
+{
+    // Only sharpen magnified axes. A wider transition would fold UV back toward
+    // each texel centre and introduce a jump at every half-texel boundary.
+    float2 TexelDx = Dx * Size;
+    float2 TexelDy = Dy * Size;
+    float2 Footprint = sqrt(TexelDx * TexelDx + TexelDy * TexelDy);
+    float2 CenterSpace = UV * Size - 0.5;
+    float2 Edge = (frac(CenterSpace) - 0.5) / clamp(Footprint, 1.e-5, 1.0);
+    float2 SharpenedUV = (floor(CenterSpace) + 0.5 + saturate(Edge + 0.5)) / Size;
+
+    if (Mode > 1.5)
+        return Texture2DSampleGrad(Atlas, AtlasSampler, SharpenedUV, Dx, Dy);
+
+    float4 Filtered = Texture2DSampleGrad(Atlas, GlobalTrilinearClampedSampler, SharpenedUV, Dx, Dy);
+    float Weight = smoothstep(1.0, 2.0, Span);
+    if (Mode < 0.5 || Weight <= 0.0) return Filtered;
+
+    float Lod = log2(max(1.0, Span));
+    const float2 Taps[4] = {
+        float2(0.125, 0.375), float2(-0.125, -0.375),
+        float2(0.375, -0.125), float2(-0.375, 0.125)
+    };
+    float4 Sum = 0.0;
+    [unroll] for (int Tap = 0; Tap < 4; ++Tap)
+        Sum += Texture2DSampleLevel(Atlas, GlobalTrilinearClampedSampler, UV + Taps[Tap] / Size, Lod);
+    return lerp(Filtered, Sum * 0.25, Weight);
+}
+
+float4 McSampleTerrainAtlas(Texture2D Atlas, SamplerState AtlasSampler, float2 UV, float2 Size,
+    float Mode, float2 Dx, float2 Dy)
+{
+    if (Mode > 2.5)
+        return Texture2DSampleLevel(Atlas, GlobalPointClampedSampler, UV, 0);
+
+    // Measure in texels so a non-square atlas doesn't bias either axis.
+    float2 X = Dx * Size, Y = Dy * Size;
+    float Span = sqrt(max(dot(X, X), dot(Y, Y)));
+    uint Width, Height, Levels;
+    Atlas.GetDimensions(0, Width, Height, Levels);
+    // Each sprite is aligned to the last native mip. As a pixel approaches
+    // that repeat size, AF would sample repeated edge padding or a neighbour
+    // on a gutterless atlas. Point sampling the already averaged cell avoids
+    // both. Keep short or disabled mip chains on the selected filter.
+    float Cell = exp2(float(Levels) - 1.0);
+    float Coarse = Levels >= 5u ? smoothstep(Cell * 0.5, Cell, Span) : 0.0;
+    [branch] if (Coarse >= 1.0)
+        return Texture2DSampleLevel(Atlas, GlobalPointClampedSampler, UV, Levels - 1u);
+    float4 Filtered = McFilterTerrainAtlas(Atlas, AtlasSampler, UV, Size, Mode, Dx, Dy, Span);
+    [branch] if (Coarse <= 0.0) return Filtered;
+    return lerp(Filtered, Texture2DSampleLevel(Atlas, GlobalPointClampedSampler, UV, Levels - 1u), Coarse);
+}

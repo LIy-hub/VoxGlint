@@ -3,6 +3,7 @@
   "voxglint.loading.starting": "正在启动 VoxGlint 渲染引擎…",
   "voxglint.loading.connecting": "正在建立画面桥接…",
   "voxglint.loading.first_frame": "正在准备首帧画面…",
+  "voxglint.loading.foreground": "请切回 Minecraft 窗口以完成交接",
   "voxglint.loading.warming": "首次启动正在预热着色器缓存，耗时稍长请稍候",
   "voxglint.loading.technology_credits": "Unreal Engine  ·  NVIDIA DLSS  ·  AMD FSR  ·  Intel XeSS",
   "voxglint.loading.continue": "以原版模式继续",

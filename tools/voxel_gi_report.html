@@ -1,0 +1,701 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoxGlint · 体素光照实测</title>
+<style>
+:root{color-scheme:dark;--bg:#101415;--paper:#1a2021;--line:#30393a;--soft:#aab7b8;--main:#eef4f1;--mint:#93e6ca;--sand:#ffbd86}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--main);font:15px/1.65 system-ui,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1160px,92vw);margin:auto;padding-bottom:70px}
+header,.flex,.controls,section>div.heading{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.flex,section>div.heading{justify-content:space-between}
+header{padding:26px 0;border-bottom:1px solid var(--line)}
+.logo{display:inline-flex;align-items:center;gap:11px;font-size:19px;font-weight:700;letter-spacing:-.02em}
+.logo:before{content:"";width:20px;height:22px;background:conic-gradient(from 60deg,#429f92 0 33%,#73cfb6 33% 67%,#c9fbe9 67%);clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%)}
+h1,h2,p{margin:0}
+h1{font-size:clamp(29px,4vw,46px);font-weight:650;letter-spacing:-.045em;line-height:1.24;margin:31px 0 8px}
+h2{font-size:23px;font-weight:590;letter-spacing:-.03em}
+a{color:var(--mint);text-underline-offset:4px;text-decoration-color:#5c8a7f}
+section{margin-top:36px;border-top:1px solid var(--line);padding-top:26px}
+p,small,.label,.dim{color:var(--soft)}
+small,.label{font-size:13px}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;border:1px solid var(--line);background:var(--line);margin:26px 0 0;border-radius:12px;overflow:hidden}
+.kpis>div{background:var(--paper);padding:20px 24px}
+.kpis strong{font-size:clamp(22px,2.7vw,34px);font-weight:560;letter-spacing:-.04em;display:block;margin:4px 0}
+.kpis strong:first-line{color:var(--main)}
+.kpis div:first-child strong:first-line,.new{color:var(--mint)}
+.old{color:var(--sand)}
+select,button{background:var(--paper);color:inherit;border:1px solid #465254;border-radius:7px;font:inherit;line-height:1.4;padding:8px 12px;cursor:pointer}
+button:hover,select:hover{border-color:var(--mint)}
+button:focus-visible,select:focus-visible,figure:focus-within{outline:2px solid var(--mint);outline-offset:3px}
+figure{--split:50%;position:relative;aspect-ratio:16/9;overflow:hidden;margin:16px 0 10px;background:var(--paper);border-radius:9px;isolation:isolate}
+figure img,figure canvas,figure input{width:100%;height:100%;position:absolute;inset:0;margin:0;user-select:none}
+#leftMask{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+figure.zoomed :is(img,canvas){transform:scale(3);transform-origin:var(--focus,50% 50%);image-rendering:pixelated}
+figure canvas{image-rendering:pixelated;pointer-events:none;display:none}
+figure.heat canvas{display:block}
+#legend:not([hidden]){display:flex;gap:9px 18px;flex-wrap:wrap;align-items:center;font-size:13px;color:var(--soft)}
+#legend output{color:var(--main)}
+#legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
+button[aria-pressed=true]{border-color:var(--mint);color:var(--mint)}
+#drag{opacity:0;cursor:ew-resize;z-index:3}
+#divider{position:absolute;top:0;bottom:0;left:var(--split);width:2px;background:white;transform:translateX(-1px);box-shadow:0 0 5px #0006}
+#divider:before{content:"‹  ›";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#f9fbfd;color:#141a1a;box-shadow:0 1px 9px #0004;border-radius:50%;width:37px;line-height:37px;font-size:23px;font-weight:500;text-align:center}
+.tag{position:absolute;left:16px;top:16px;color:white;background:#111b;backdrop-filter:blur(10px);border-radius:6px;padding:6px 13px}
+#right{right:16px;left:auto}
+#sequence:not([hidden]){display:flex;align-items:center;gap:14px;margin:16px 0}
+#scrub{flex:1;min-width:66px;accent-color:var(--mint);cursor:ew-resize}
+#position{font-variant-numeric:tabular-nums;min-width:74px;text-align:right;color:var(--mint)}
+#sequence button{min-width:36px;padding:5px 9px}
+#sequence button:disabled{opacity:.5;cursor:default}
+@media(max-width:520px){#sequence:not([hidden]){gap:6px;flex-wrap:wrap}#position{font-size:12px;min-width:57px}}
+#note,.hint{margin:7px 0 12px;font-size:14px;max-width:90ch}
+.scroll{overflow-x:auto;margin:12px 0}
+table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}
+tr{border-bottom:1px solid var(--line)}
+th,td{text-align:right;padding:10px 13px}
+th{font-weight:480;color:var(--soft);font-size:13px}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+th:last-child,td:last-child{padding-right:2px}
+tbody tr:hover{background:#ffffff05}
+#phases :is(td,th):nth-child(2){width:32%;text-align:left}
+.plot{position:relative;min-width:180px;padding-block:8px}
+.plot i{display:block;height:6px;border-radius:2px;background:var(--sand);margin:4px 0}
+.plot i+i{background:var(--mint)}
+.plot b{position:absolute;top:0;bottom:0;border-left:1px dashed #fff9}
+#graph{width:100%;background:var(--paper);border-radius:9px;display:block;margin:14px 0 7px}
+nav{display:flex;gap:21px;flex-wrap:wrap}
+nav a{text-decoration:none;color:inherit;font-size:14px}
+nav a:hover{color:var(--mint)}
+.meta{display:flex;flex-wrap:wrap;gap:8px 22px;margin:12px 0}
+.meta a{font-size:14px}
+@media(max-width:740px){.kpis{grid-template-columns:1fr 1fr}.kpis>div{padding:13px}header{padding:15px 0}h1{margin-top:23px}section{padding-top:17px;margin-top:24px}.tag{padding:3px 9px;left:7px;top:8px;font-size:12px}#right{right:7px}.controls{gap:7px}select,button{font-size:14px;padding:7px 9px}.flex{gap:8px}#divider:before{width:28px;line-height:28px;font-size:18px}.label{font-size:12px}nav{gap:16px}}
+@media(max-width:740px){
+  .scroll{scrollbar-width:thin}
+  td,th{padding:10px 8px;font-size:13px}
+  td:first-child,th:first-child{position:sticky;left:0;background:var(--bg);z-index:1}
+  #phases :is(td,th):nth-child(2){width:auto}
+  .plot{min-width:94px}
+  #phases::after{content:"横向滑动可查看 P95 和超时比例";color:var(--soft);font-size:12px}
+  #method{margin-top:8px}
+}
+@media(max-width:460px){
+  .controls{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.12fr);width:100%}
+  #kind,#scene{min-width:0}
+  .tag{max-width:46%;font-size:11px}
+}
+details summary{color:var(--mint);cursor:pointer;font-size:14px}
+</style>
+<main>
+<header><div class="logo">VoxGlint</div>
+<nav><a href="#compare">画面对照</a><a href="#timing">GPU 耗时</a><a href="#sampling">采样质量</a><a href="#sources">原始记录</a></nav></header>
+<h1>体素光照实测</h1>
+<p id="context"></p>
+<div class="kpis" id="kpis"></div>
+<section id="compare">
+<div class="heading"><h2>同机位对照</h2><div class="controls">
+<select id="kind" aria-label="对照方式"></select>
+<select id="scene" aria-label="机位"></select>
+<button id="zoom" type="button" aria-pressed="false">局部 3×</button>
+<button id="swap" type="button">交换左右</button></div></div>
+<figure id="stage">
+<img id="rightImage" alt=""><canvas id="rightMap" width="32" height="18" aria-hidden="true"></canvas>
+<div id="leftMask"><img id="leftImage" alt=""><canvas id="leftMap" width="32" height="18" aria-hidden="true"></canvas></div>
+<span id="left" class="tag"></span><span id="right" class="tag"></span>
+<div id="divider"></div><input type="range" min="0" max="1000" value="500" id="drag" aria-label="拖动比较左右画面">
+</figure>
+<div class="flex"><a id="openLeft" target="_blank" rel="noopener">打开左图</a><span class="label">拖动分界线，或用方向键微调</span><a id="openRight" target="_blank" rel="noopener">打开右图</a></div>
+<div id="sequence" hidden>
+<button id="play" type="button" aria-label="以每秒八帧循环查看" aria-pressed="false">播放</button>
+<button id="prevFrame" type="button" aria-label="前一个取样">‹</button>
+<input id="scrub" type="range" min="0" value="0" aria-label="逐帧对照">
+<button id="nextFrame" type="button" aria-label="后一个取样">›</button>
+<output id="position" for="scrub"></output>
+<button id="heat" type="button" aria-pressed="false" hidden>闪烁分布</button>
+</div>
+<div id="legend" hidden>
+<span id="quantity"></span>
+<span><i style="background:#26afa3"></i>0.25–1</span>
+<span><i style="background:#f2cd59"></i>1–4</span>
+<span><i style="background:#ff893d"></i>4–8</span>
+<span><i style="background:#fa4250"></i>≥ 8</span>
+<output id="reading"></output>
+</div>
+<p id="note"></p>
+<div id="reflections"></div>
+</section>
+<section id="timing">
+<div class="heading"><h2>整帧 GPU 耗时</h2><small><span class="old">软件 Lumen</span>　<span class="new">原生 DDA</span>　虚线为 33.33 ms</small></div>
+<div id="phases"></div>
+<p class="hint" id="method"></p>
+<div id="budgets"></div>
+</section>
+<section id="sampling"><h2>采样质量</h2><div id="filters"></div></section>
+<section id="edit"><h2>实景开关灯</h2><div id="edits"></div></section>
+<section id="sources"><h2>原始记录</h2>
+<p class="hint">所有图片均为 UE 离屏渲染的原始 PNG。主计时回放不读回图像。相机移动经过已加载地形，未测新区块生成、桌面呈现或 Windows。</p>
+<div id="links"></div></section>
+</main>
+<script>
+const captures=/* CAPTURES */
+const $=id=>document.getElementById(id)
+const names={idle:"起点静止",fly_out:"飞行去程",fly_back:"飞行返程",recovery:"急停过渡",stopped:"停车静止",skylight:"天窗房",lantern:"海晶灯房",orange:"橙蓝房",mirror:"金色长廊",shaft:"竖井",forge:"熔炉",grate:"格栅",colors:"彩色光源",metal:"金属",plaza:"广场",water:"水面",cathedral:"彩窗大厅",clouds:"云层",total:"全路线"}
+const num=(n,d=2)=>Number(n).toFixed(d)
+const ends=[24,44,54,66]
+for(const d of ends){names["closed_"+d]="封闭 · "+d+".5 格";names["open_"+d]="有天窗 · "+d+".5 格";names["dim_"+d]="弱光 · "+d+".5 格"}
+const pct=n=>num(n*100,1)+"%"
+const ms=n=>num(n)+" ms"
+const over=r=>pct(r.over_budget/r.n)
+const t=captures.timing, fresh=t.data.native, old=t.data.lumen, a=fresh.total,b=old.total
+const ratio=a.gpu_ms/b.gpu_ms-1
+$("context").textContent=["PrismFoundry",t.game&&"Minecraft "+t.game,t.bridge&&"桥接 "+t.bridge,t.device,"Metal SM5","主计时 High","输出 1280 × 720","内部 "+a.Width+" × "+a.Height,t.supply].filter(Boolean).join("　/　")
+function kpi(title,value,note){
+  const node=document.createElement("div")
+  for(const [el,content] of [["small",title],["strong",value],["small",note]]){
+    const tag=document.createElement(el);tag.textContent=content;node.append(tag)
+  }
+  $("kpis").append(node)
+}
+kpi("DDA · GPU 中位数",ms(a.gpu_ms),"软件 Lumen "+ms(b.gpu_ms))
+kpi("GPU 第 95 百分位",ms(a.gpu95_ms),"软件 Lumen "+ms(b.gpu95_ms))
+kpi("中位耗时变化",(ratio>0?"+":"")+pct(ratio),"按全路线有效帧合并计算")
+kpi("超过 33.33 ms",over(a),"软件 Lumen "+over(b))
+const pairs=[]
+names.gallery="彩窗大厅 · 地砖";names.aisle="彩窗大厅 · 侧廊"
+function pair(title,before,after,l,r,note,phase,tier="Cinematic"){
+  if(!before||!after)return
+  const keys=Object.keys(before).filter(k=>after[k])
+  if(keys.length)pairs.push({title,before,after,l,r,note,keys,phase,tier})
+}
+const v=captures.visual.views, f=captures.filter?.views, e=captures.edit?.views
+const noise=captures.noise,beforeNoise=captures.noise_before||noise,refNoise=captures.noise_ref||noise
+const beforeMode=noise?.paired?"legacygi":"native"
+const hasBefore=Boolean(noise?.paired||captures.noise_before)
+if(noise){
+  const b=beforeNoise.views[beforeMode],n=noise.views.native,r=refNoise.views.glossy16
+  if(hasBefore){
+    pair("反射降噪 · 静止",b.static,n.static,"修正前","修正后","同机位连续 16 帧。拖动时间轴或放大地砖、柱脚和暗墙，左右两侧均开启体素反射。","static")
+    pair("反射降噪 · 横移",b.move,n.move,"修正前","修正后","横移回到起点前的 16 帧。对比地面亮点、柱子边缘和倒影与视点的相对运动。","move")
+    pair("反射降噪 · 急停",b.stop,n.stop,"修正前","修正后","横移后停在原来的机位。时间轴取首帧和后续第 1、2、4、8、16、24、68–71 帧。")
+  }
+  pair("反射 · 高采样参照",r.static,n.static,"反射 16 条","反射 1 条","高采样参照使用内部全分辨率、每点 8 条漫反射和 16 条镜面射线，仍保留 TSR 和体素材质近似。",hasBefore?null:"static")
+  pair("反射 · 横移参照",r.move,n.move,"反射 16 条","反射 1 条","比较相同移动机位的地面、窗框和金属倒影。参照也使用场景的曝光和 TSR，会有少量残留噪声。",hasBefore?null:"move")
+  pair("反射 · 逐机位停稳",captures.poses?.views.move,n.move,"高采样停稳","实时横移","左侧将横移轨迹中每个机位单独停留 40 帧，显示最后一帧。右侧连续横移。比较倒影相对立柱的位置。下表以每个机位最后四帧的平均图为参照。")
+  pair("高采样 · 停稳与横移",captures.poses?.views.move,r.move,"高采样停稳","高采样横移","两侧均使用 8 条漫反射和 16 条反射射线。即使提高采样数，连续运动时的 TSR、历史滤波和曝光也会影响画面。")
+  pair("反射 · 急停参照",r.stop,n.stop,"反射 16 条","反射 1 条","同一时刻急停后，观察玻璃、立柱和金属中的轮廓如何稳定。时间轴按采集顺序排列，帧间距不等。")
+  pair("反射 · 来源排查",beforeNoise.views.diffuseview?.static,b.static,"隐藏体素镜面反射","全部体素光照","两侧追踪量相同。左图只在最后合成时去掉体素镜面反射，因此金属也会变暗。")
+  pair("间接光 · 来源排查",noise.views.nobounceview?.static,n.static,"隐藏体素间接光","全部体素光照","两侧都运行体素追踪。左图在合成时去掉体素漫反射和镜面反射。")
+}
+const highNoise=captures.noise_high
+if(highNoise){
+  const {legacygi:b,native:n,glossy16:r}=highNoise.views
+  for(const [phase,label] of [["static","静止"],["move","横移"],["stop","急停"]]){
+    pair("High · "+label,b?.[phase],n[phase],"修正前","修正后","两侧使用同一档位和机位，每个追踪点各一条漫反射和镜面射线。",phase==="stop"?null:phase,"High")
+    if(!b)pair("High · "+label+"参照",r[phase],n[phase],"高采样","实时","相同 High 设置。参照使用内部全分辨率、8 条漫反射和 16 条镜面射线。",phase==="stop"?null:phase,"High")
+  }
+  if(b)pair("High · 横移参照",r.move,n.move,"高采样","实时","相同 High 设置。参照使用内部全分辨率、8 条漫反射和 16 条镜面射线。",null,"High")
+}
+pair("光照方式",v.lumen,v.native,"软件 Lumen","原生 DDA","相同 High 设置和机位。试着切到金属展台看三色柱的倒影，再切到水面看远岸。DDA 追踪不透明表面，水面另外使用 SSR。间接光与自动曝光会一起影响亮度。")
+pair("降噪",f?.raw,f?.native,"未降噪","时空联合降噪","仅关闭体素路径的时域和空间滤波，两侧均保留 TSR 与辐照度缓存。")
+pair("空间滤波范围",f?.double,f?.native,"两轮空间滤波","增加自适应第三轮","第三轮根据亮度方差处理仍有噪声的区域，保留清晰镜面。")
+pair("间接反弹",f?.uncached,f?.native,"省略二次反弹","缓存二次反弹","相机和首轮射线预算相同。缓存补充二次反弹，不覆盖可见表面的首次追踪。")
+const bounce=captures.bounce
+pair("辐照度缓存",bounce?.views.perhit,bounce?.views.native,"逐命中追踪","复用辐照度","对同一类表面增加一次间接反弹。左侧命中后再发一条射线，右侧按世界坐标查询已积累的辐照度。")
+pair("逐命中高采样",bounce?.views.perhit8,bounce?.views.native,"逐命中 · 8 spp","缓存 · 1 spp","左图在内部全分辨率上计算，每条漫反射射线命中非发光表面后再追一次。两侧间接反弹强度系数相同。")
+pair("高采样参照",f?.reference,f?.native,"内部全分辨率 · 8 spp","High · 1 spp","左图使用同一套着色器和缓存，不能当作物理真值。两侧均使用 TSR。")
+if(captures.turn){
+  const t=captures.turn.views
+  pair("转身 · 修正前后",t.legacygi?.move,t.native.move,"修正前","修正后","同一进程、同一组旋转机位。观察地砖闪点和倒影边缘的变化。")
+  pair("转停 · 修正前后",t.legacygi?.stop,t.native.stop,"修正前","修正后","回到起点后停下，依次比较首帧、第 1、2、4、8、16、24、68–71 帧。")
+  pair("转身 · 倒影跟随",t.glossy16.move,t.native.move,"高采样","实时","眼睛位置固定，向右转 36° 后回到起点。每帧转 1.5°，取最后 16 帧。两侧均有 TSR 和历史滤波。")
+  pair("转身 · 急停",t.glossy16.stop,t.native.stop,"高采样","实时","转回起点后的首帧及第 1、2、4、8、16、24、68–71 帧。观察窗框和金属边缘。")
+}
+pair("横移急停",captures.settle?.views.arrival,captures.settle?.views.native,"停下首帧","停下 95 帧后","相机横移三格后保持同一视角，观察前景遮挡边缘、墙面和金属反射。两幅图都经过 TSR 和曝光处理。")
+names.mirror_room="铁墙与屏幕外光源"
+const shore=captures.shore
+Object.assign(names,{near:"贴近水面",right:"转向岸边",open:"开阔水域"})
+pair("水面 · 岸线遮挡",shore?.views.unmasked,shore?.views.native,"原天空补光","天空遮挡","同一 DDA 配置。比较建筑下方的倒影、浮冰周围的波纹和左侧开阔水面。")
+pair("水面 · 软件路径",shore?.views.lumen,shore?.views.native,"软件 Lumen","体素 GI + SSR","水面反射使用 UE 自己的渲染通道，明暗还会受到自动曝光影响。")
+const optics=captures.optics
+pair("倒影 · 遮挡与透色",optics?.views.diffuseview,optics?.views.native,"去掉反射","体素反射","铁墙反射相机背后的五组海晶灯。由左到右分别为整块遮挡、红玻璃、下半砖、蓝玻璃板和无遮挡。")
+pair("倒影 · 采样密度",optics?.views.glossy16,optics?.views.native,"高采样","实时","比较铁墙上三排半砖之间的亮缝，以及两侧染色玻璃后的倒影。")
+const tunnel=captures.tunnel,prior=captures.tunnel_before
+pair("隧道远场修正",prior?.views.linear||prior?.views.native,tunnel?.views.native,"修正前","修正后","白色混凝土隧道，测试原生追踪半径以外的环境光。切换带天窗的机位可以检查仍有日光的位置。")
+pair("隧道光照方式",tunnel?.views.lumen,tunnel?.views.native,"软件 Lumen","原生 DDA","存档副本内的三条白色隧道分别封闭、开天窗、在封闭的端墙前放置 1 级隐形光源。")
+const cineGI=captures.cine?.backend==="lumen"?"软件 Lumen":"体素 DDA"
+pair("画质预设",v.native,captures.cine?.views.preset,"High · DDA","Cinematic · "+cineGI,"两档输出尺寸相同。内部分辨率、光照、阴影和材质设置都可能变化。")
+pair("纯光栅高",v.native,captures.raster?.views.preset,"High · DDA","RasterHigh","同机位比较完整预设。分辨率、光照和阴影设置不同，不能据此单独评价 DDA 开销。")
+pair("原生方块编辑",e?.dim,e?.lit,"混凝土顶板","海晶灯顶板","在存档副本内替换九个方块，取明暗两段稳定帧。下方曲线显示整段响应。")
+pair("移动预算",captures.motion?.views.fixed,captures.motion?.views.native,"固定预算","动态预算","同一路线各段末帧。动态预算只在达到压力阈值后介入，静止时两侧可完全相同。")
+pair("晴天云采样",captures.sky?.views.native,captures.sky?.views.cloud192,"256 / 16","192 / 14","固定材质时间，保持云层数量和渲染分辨率。")
+pair("晴天空步长",captures.sky?.views.native,captures.sky?.views.cloudstep2,"空步长 1","空步长 2","两侧均保留 256 / 16 的采样上限。右侧在密度为零时多前进一步，可能跳过很薄的云边。")
+pair("多云空步长",captures.weather?.views.native,captures.weather?.views.cloudstep2,"空步长 1","空步长 2","多层云材质，视线与阴影采样上限均为 256 / 16。")
+pair("多云采样",captures.weather?.views.native,captures.weather?.views.cloud144,"256 / 16","144 / 12","多云材质的固定机位压力测试，不能与主路线混合计算。")
+let swap=false
+let heat=false,activeMap=null
+function showTiles(){
+  const p=pairs[+$("kind").value],key=$("scene").value
+  // The player displays the first pass of each mode. Show precisely its tiles.
+  activeMap=null
+  if(p.phase){
+    const signals=p.tier==="High"?[[highNoise,highNoise.paired?"legacygi":"glossy16"],[highNoise,"native"]]:
+      [hasBefore?[beforeNoise,beforeMode]:[refNoise,"glossy16"],[noise,"native"]]
+    const tiles=signals.map(([group,mode])=>
+      group.images.find(r=>r.mode.endsWith("-"+mode)&&r.view===key&&r.phase===p.phase)?.tile_deltas)
+    if(tiles.every(Boolean))activeMap=tiles.map(values=>values.trim().split(/\s+/).map(Number))
+  }
+  $("heat").hidden=!activeMap
+  const visible=heat&&!!activeMap
+  $("heat").setAttribute("aria-pressed",String(visible))
+  $("stage").classList.toggle("heat",visible)
+  $("legend").hidden=!visible
+  if(!visible)return
+  if(swap)activeMap.reverse()
+  $("quantity").textContent=(p.phase==="static"?"帧间差":"横移变化残差")+" · 每格 40 × 40 px"
+  $("reading").textContent="最差区域　左 "+num(Math.max(...activeMap[0]))+"　右 "+num(Math.max(...activeMap[1]))
+  for(const [i,side] of ["left","right"].entries()){
+    const c=$(side+"Map").getContext("2d")
+    c.clearRect(0,0,32,18)
+    activeMap[i].forEach((v,j)=>{
+      if(v<.25)return
+      c.fillStyle=v>=8?"#fa4250d8":v>=4?"#ff893dc8":v>=1?"#f2cd59ae":"#26afa37a"
+      c.fillRect(j%32,Math.floor(j/32),1,1)
+    })
+  }
+}
+$("heat").onclick=()=>{heat=!heat;showTiles()}
+$("stage").addEventListener("pointermove",event=>{
+  if(!heat||!activeMap)return
+  const rect=$("leftMap").getBoundingClientRect()
+  const x=Math.floor(32*(event.clientX-rect.left)/rect.width),y=Math.floor(18*(event.clientY-rect.top)/rect.height)
+  if(x<0||x>=32||y<0||y>=18)return
+  const index=y*32+x
+  $("reading").textContent="("+x*40+", "+y*40+")　左 "+num(activeMap[0][index],3)+"　右 "+num(activeMap[1][index],3)
+})
+let timer=0,loadToken=0,preloaded=[]
+function pause(){
+  clearInterval(timer);timer=0;loadToken++;preloaded=[]
+  $("play").textContent="播放";$("play").setAttribute("aria-pressed","false")
+}
+$("play").onclick=async()=>{
+  if(timer||preloaded.length){pause();return}
+  const p=pairs[+$("kind").value],key=$("scene").value,token=++loadToken
+  if(!Array.isArray(p.before[key]))return
+  $("play").textContent="载入"
+  preloaded=[...p.before[key],...p.after[key]].map(src=>{const im=new Image();im.src=src;return im})
+  try{await Promise.all(preloaded.map(im=>im.decode()))}
+  catch{if(token===loadToken){pause();$("note").textContent="部分图像无法加载，请核对原始 PNG 路径。"}return}
+  if(token!==loadToken)return
+  $("play").textContent="暂停";$("play").setAttribute("aria-pressed","true")
+  timer=setInterval(()=>{
+    $("scrub").value=(+$("scrub").value+1)%p.before[key].length;updateImages()
+  },125)
+}
+document.addEventListener("visibilitychange",()=>{if(document.hidden)pause()})
+function updateImages(){
+  const p=pairs[+$("kind").value],key=$("scene").value
+  const focus={gallery:"55% 75%",aisle:"48% 46%",skylight:"42% 23%",lantern:"42% 23%",metal:"51% 35%",water:"48% 70%"}
+  $("stage").style.setProperty("--focus",focus[key]||"50% 50%")
+  const frames=p.before[key],idx=+$("scrub").value
+  $("sequence").hidden=!Array.isArray(frames)
+  if(Array.isArray(frames)){
+    $("scrub").max=frames.length-1
+    $("prevFrame").disabled=idx===0
+    $("nextFrame").disabled=idx===frames.length-1
+    $("position").textContent=frames.length===11?"停后 +"+[0,1,2,4,8,16,24,68,69,70,71][idx]:"第 "+(idx+1)+" / "+frames.length+" 帧"
+  }
+  for(const side of ["left","right"]){
+    const first=(side==="left")!==swap
+    const src=(first?p.before:p.after)[key],label=first?p.l:p.r
+    const url=Array.isArray(src)?src[idx]:src
+    $(side+"Image").src=url;$(side+"Image").alt=names[key]+" · "+label
+    $(side).textContent=label
+    $(side==="left"?"openLeft":"openRight").href=url
+  }
+  $("note").textContent=(Array.isArray(frames)?p.tier+" · ":"")+p.note
+}
+function changePair(){
+  pause()
+  const p=pairs[+$("kind").value],keep=$("scene").value
+  $("scrub").value=0
+  $("scene").replaceChildren(...p.keys.map(k=>new Option(names[k],k)))
+  if(p.keys.includes(keep))$("scene").value=keep
+  updateImages();showTiles()
+}
+$("kind").replaceChildren(...pairs.map((p,i)=>new Option(p.title,i)))
+$("kind").onchange=changePair;$("scene").onchange=()=>{pause();updateImages();showTiles()}
+$("scrub").oninput=()=>{pause();updateImages()}
+$("prevFrame").onclick=()=>{pause();$("scrub").stepDown();updateImages()}
+$("nextFrame").onclick=()=>{pause();$("scrub").stepUp();updateImages()}
+$("swap").onclick=()=>{swap=!swap;updateImages();showTiles()}
+$("zoom").onclick=()=>{
+  const zoomed=$("stage").classList.toggle("zoomed")
+  $("zoom").setAttribute("aria-pressed",String(zoomed))
+  $("zoom").textContent=zoomed?"查看全图":"局部 3×"
+}
+$("drag").oninput=()=>{$("stage").style.setProperty("--split",+$("drag").value/10+"%")}
+changePair()
+function table(headers,rows){
+  const wrap=document.createElement("div");wrap.className="scroll"
+  const grid=document.createElement("table"),head=grid.createTHead().insertRow(),body=grid.createTBody()
+  for(const label of headers){const h=document.createElement("th");h.textContent=label;head.append(h)}
+  for(const values of rows){
+    const tr=body.insertRow()
+    for(const value of values){
+      const td=tr.insertCell()
+      if(value instanceof Node)td.append(value)
+      else td.textContent=value
+    }
+  }
+  wrap.append(grid);return wrap
+}
+function para(text){const p=document.createElement("p");p.className="hint";p.textContent=text;return p}
+function sub(text){const h=document.createElement("h3");h.textContent=text;return h}
+if(noise){
+  const host=$("reflections")
+  const mean=(group,view,mode,phase,key)=>{
+    const rows=group.images.filter(r=>r.mode.endsWith("-"+mode)&&r.view===view&&r.phase===phase)
+    return rows.reduce((s,row)=>s+Number(row[key]),0)/rows.length
+  }
+  const rows=[],motionRows=[],stopRows=[],lagRows=[],reflectionRows=[]
+  const revisions=hasBefore?[[beforeNoise,"修正前",beforeMode],[noise,"修正后","native"]]:[[noise,"实时","native"]]
+  for(const view of Object.keys(noise.views.native.static)){
+    for(const [group,label,mode] of revisions){
+      const get=(phase,key)=>mean(group,view,mode,phase,key)
+      const fixed=group.data[mode][view+"_static"],move=group.data[mode][view+"_move"]
+      rows.push([names[view],label,num(get("static","delta"),3),num(get("static","p999")),
+        num(get("static","pct_gt16"),4)+"%",num(get("static","worst40")),num(get("static","mean_y")),
+        num(get("static","edge_contrast"),3),num(fixed.gpu_ms)+" / "+num(fixed.gpu95_ms)])
+      motionRows.push([names[view],label,num(get("move","delta"),3),num(get("move","p999")),
+        num(get("move","mae_vs_reference")),num(get("move","edge_mae")),num(get("move","edge_contrast"),3),
+        num(move.gpu_ms)+" / "+num(move.gpu95_ms)])
+      stopRows.push([names[view],label,...["stop0","stop2","stop8","stop24","settled"].map(phase=>num(get(phase,"mae_vs_reference")))])
+      lagRows.push([names[view],label,num(get("move","lag_projection"),3),num(get("move","lag_mae")),
+        ...["stop0","stop2","stop8","stop24"].map(phase=>num(get(phase,"lag_projection"),3))])
+      if(view==="metal")for(const [phase,action] of [["static","静止"],["move","横移"],["stop0","停车首帧"],["settled","停稳"]]){
+        const count=get(phase,"reflection_n")
+        if(count>0)reflectionRows.push([action,label,num(get(phase,"reflection_contrast"),3),num(get(phase,"reflection_edge_mae")),count])
+      }
+    }
+    lagRows.push([names[view],"高采样","—","—",...["stop0","stop2","stop8","stop24"].map(phase=>num(mean(refNoise,view,"glossy16",phase,"lag_projection"),3))])
+  }
+  host.append(sub("Cinematic 静止时的闪点"),table(["机位","版本","帧间差","P99.9","差值 >16","最差 40×40","平均亮度","边缘对比度","GPU 中位 / P95"],rows),
+    para("亮度量程为 0–255。每轮取连续 16 帧，统计相邻帧的绝对差和超过 16 的像素比例。最差区域为固定 40×40 网格中平均帧间差最大的一格。边缘对比度是参考边缘上亮度梯度的投影比例，1 表示整体强度相近。"))
+  const more=document.createElement("details"),title=document.createElement("summary")
+  if([beforeNoise,noise].every(g=>g.images.some(r=>r.floor_grain)&&g.images.some(r=>r.mirror_lag))){
+    const residuals=[]
+    for(const [g,label,mode] of revisions){
+      const floor=key=>num(mean(g,"gallery",mode,"static",key),3)
+      const mirror=key=>mean(g,"metal",mode,"move",key)
+      residuals.push([label,floor("floor_grain"),floor("floor_fixed"),num(mirror("mirror_lag"),3),mirror("mirror_lag_n")])
+    }
+    host.append(sub("地砖颗粒与倒影残留"),
+      table(["版本","地砖单帧残差","地砖平均图残差","倒影横移投影","倒影运动样本"],residuals),
+      para("地砖取彩窗大厅内 160×120 像素。扣除高采样参照后，测中心与四周相距 4 像素处均值的绝对差。单帧残差按 16 帧平均，平均图残差先平均图像再测，能发现静止时持续存在的颗粒。倒影取金属展台的铁块后壁，正值表示误差偏向旧轮廓，不能换算成延迟帧数。"))
+  }
+  title.textContent="查看横移残差与停下后的收敛"
+  if(captures.poses){
+    const stable=[]
+    for(const view of Object.keys(noise.views.native.move)){
+      for(const [g,label,m] of [...revisions,[refNoise,"高采样横移","glossy16"]]){
+        const metric=k=>num(mean({images:g.poses},view,m,"move",k),3)
+        stable.push([names[view],label,metric("delta"),metric("mae_vs_reference"),metric("edge_mae"),metric("lag_projection"),
+          ...["reflection_edge_mae","reflection_contrast","mirror_lag"].map(k=>view==="metal"?metric(k):"—")])
+      }
+    }
+    host.append(sub("横移与逐机位停稳的差异"),
+      table(["机位","横移版本","变化残差","亮度误差","边缘误差","运动投影","倒影误差","倒影对比度","倒影投影"],stable),
+      para("用同一条轨迹的 64 个机位分别停稳 40 帧。每个机位以高采样最后四帧的平均图作参照，固定相机、天气和环境时间。最后三列只看铁块后壁。连续运动时的高采样画面也有历史滤波，故单列比较。"))
+  }
+  more.append(title,sub("金属展台的倒影"),
+    table(["阶段","版本","局部边缘对比度","边缘误差","边缘样本"],reflectionRows),
+    para("只统计铁块后壁上的参考边缘，避开外框和文字牌。静止取 16 帧均值，横移时按视角和墙面深度平移取样区，逐帧累计。对比度为 1 时整体强度与参照相近，误差越低越好。"),
+    sub("横移与急停"),table(["机位","版本","变化残差","P99.9","与参照的差","边缘误差","边缘对比度","GPU 中位 / P95"],motionRows),
+    para("横移残差为测试序列的有符号亮度变化减去相机轨迹相同的高采样序列变化，再取绝对值。残差仍包括参照噪声、遮挡和两次曝光的差异。"),
+    table(["机位","版本","停车首帧","+2 帧","+8 帧","+24 帧","稳态"],stopRows),
+    para("停车后比较当前帧与高采样稳态最后四帧均值的亮度平均绝对差。误差包含调光、采样和 TSR 的影响，不能单独解释为拖影。"),
+    sub("运动边缘残留"),
+    table(["机位","版本","横移投影","运动边缘误差","停车首帧","+2 帧","+8 帧","+24 帧"],lagRows),
+    para("横移时将亮度误差投影到参照的前后帧差上。停车后以各自稳态为基准，将残差投影到参照的最后一帧运动图与稳态图的差上。正值表示残差倾向于先前轮廓，负值表示反向偏差。越接近 0，方向相关性越弱。这些数值不等于延迟帧数。"))
+  const first=beforeNoise.data[beforeMode].total,last=noise.data.native.total
+  const pairTiming=r=>num(r.gpu_ms)+" / "+num(r.gpu95_ms)+" ms"
+  const runNote=noise.paired?"同一进程，"+noise.supply+"，逐帧校验了实际着色器版本。":
+    "修正前"+beforeNoise.supply+"，修正后"+noise.supply+"，跨进程差值还包含供电和系统负载的变化。"
+  if(hasBefore)host.append(more,para("两版均为 Cinematic，镜面每点一条射线。图像指标按重复回放取均值。GPU 时间取没有图像读回的窗口。合并四个机位后，整帧中位 / P95 由 "+pairTiming(first)+" 变为 "+pairTiming(last)+"。"+runNote))
+  else host.append(more,para("Cinematic 实时路径每点一条镜面射线，四个机位整帧中位 / P95 为 "+pairTiming(last)+"。参照每点追踪 8 条漫反射和 16 条镜面射线。"))
+}
+if(highNoise){
+  const rows=[],t=highNoise
+  const revisions=t.paired?[["legacygi","修正前"],["native","修正后"]]:[["native","实时"]]
+  for(const key of Object.keys(t.views.native.move)){
+    for(const [mode,label] of revisions){
+      const metric=(phase,field,decimals=3)=>{
+        const values=t.images.filter(r=>r.mode.endsWith("-"+mode)&&r.view===key&&r.phase===phase)
+        return num(values.reduce((s,r)=>s+Number(r[field]),0)/values.length,decimals)
+      }
+      const gpu=phase=>num(t.data[mode][key+"_"+phase].gpu_ms)
+      rows.push([names[key],label,metric("static","delta"),metric("static","pct_gt16",4)+"%",
+        metric("static","edge_contrast"),metric("move","delta"),metric("move","mae_vs_reference"),
+        metric("stop0","lag_projection"),metric("stop24","lag_projection"),gpu("static")+" / "+gpu("move")])
+    }
+  }
+  const size=t.data.native.gallery_static
+  $("reflections").append(sub("High 的低采样表现"),
+    table(["机位","版本","静止帧差","差值 >16","边缘对比度","横移残差","横移误差","急停投影","+24 帧","静止 / 横移 GPU"],rows),
+    para("内部渲染 "+size.Width+" × "+size.Height+"，"+t.supply+"。以同一 High 场景的高采样回放为参照。各档的材质、阴影与云层预算不同，表内只比较同一档位。GPU 数字是各段的中位耗时，单位 ms。"))
+}
+const keys=Object.keys(fresh).filter(k=>k!=="total")
+const max=Math.ceil(Math.max(35,...[...Object.values(fresh),...Object.values(old)].map(x=>x.gpu_ms))/5)*5
+$("phases").append(table(["机位","中位耗时 / ms","Lumen 中位","DDA 中位","Lumen P95","DDA P95","DDA 超时"],keys.map(k=>{
+  const d=fresh[k],l=old[k],bar=document.createElement("div")
+  bar.className="plot"
+  for(const m of [l,d]){const i=document.createElement("i");i.style.width=pct(m.gpu_ms/max);bar.append(i)}
+  const x=document.createElement("b");x.style.left=pct(1000/30/max);bar.append(x)
+  return [names[k],bar,num(l.gpu_ms),num(d.gpu_ms),num(l.gpu95_ms),num(d.gpu95_ms),over(d)]
+})))
+$("method").textContent="每轮预热后按相同路线回放，剔除机位切换边界。DDA 有效 "+a.n+" 帧，软件 Lumen 有效 "+b.n+" 帧。实际帧间隔中位数分别为 "+ms(a.wall_ms)+" 和 "+ms(b.wall_ms)+"，P95 分别为 "+ms(a.wall95_ms)+" 和 "+ms(b.wall95_ms)+"。回放时间轴使用固定步长，不能用来推算屏幕呈现帧率。"
+const perRun=document.createElement("details"),toggle=document.createElement("summary")
+$("method").textContent+=" 两条路径可分别触发自适应。重负载档在有效样本中分别占 "+pct(a.travel_frames/a.n)+" 和 "+pct(b.travel_frames/b.n)+"，只降云采样的帧不计入该档。"
+toggle.textContent="逐轮查看 GPU 耗时与实际帧间隔"
+perRun.append(toggle,table(["回放顺序","有效帧","GPU 中位","GPU P95","实际间隔中位","间隔 P95","超时比例"],t.runs.map((r,i)=>[
+  (i+1)+" · "+({native:"原生 DDA",lumen:"软件 Lumen"}[r.mode]||r.mode),r.n,ms(r.gpu_ms),ms(r.gpu95_ms),ms(r.wall_ms),ms(r.wall95_ms),over(r)])))
+$("method").after(perRun)
+const passes=document.createElement("details"),showPasses=document.createElement("summary")
+showPasses.textContent="查看主路线 GPU 通道耗时"
+const readGPU=(row,key)=>row[key]>0?num(row[key]):"—"
+const scopes=["VolumetricCloud","TemporalSuperResolution","SingleLayerWater","ShadowDepths"]
+passes.append(showPasses,table(["机位","体积云","TSR","单层水","阴影深度","Lumen 场景光照","Lumen 探针收集","Lumen 反射","DDA 路径 SSR"],
+  [...keys,"total"].map(k=>[names[k],...scopes.map(key=>readGPU(old[k],key)+" / "+readGPU(fresh[k],key)),
+    ...["LumenSceneLighting","LumenScreenProbeGather","LumenReflections"].map(key=>readGPU(old[k],key)),readGPU(fresh[k],"ScreenSpaceReflections")])),
+  para("前四项按软件 Lumen / 原生 DDA 排列。最后一列只统计 DDA 路径下的屏幕空间反射。各列是对应时段的 GPU 中位耗时，单位为 ms。通道可能重叠或共用编码器，不能相加。体素着色器另做分项诊断。"))
+perRun.after(passes)
+if(captures.turn){
+  const t=captures.turn,rows=[]
+  const revisions=t.paired?[["legacygi","修正前"],["native","修正后"]]:[["native","实时"]]
+  for(const view of Object.keys(t.views.native.move)){
+    for(const [mode,label] of revisions){
+      const metric=(phase,key)=>{
+        const a=t.images.filter(r=>r.view===view&&r.mode.endsWith("-"+mode)&&r.phase===phase)
+        return num(a.reduce((s,r)=>s+Number(r[key]),0)/a.length,3)
+      }
+      const gpu=t.data[mode][view+"_move"]
+      rows.push([names[view],label,metric("move","delta"),metric("move","edge_contrast"),metric("move","lag_projection"),
+        ...["stop0","stop8","stop24"].map(key=>metric(key,"mae_vs_reference")),num(gpu.gpu_ms)+" / "+num(gpu.gpu95_ms)])
+    }
+  }
+  const box=$("reflections")
+  box.append(sub("原地转身和急停"),table(["机位","版本","变化残差","边缘对比度","运动投影","停下首帧","+8 帧","+24 帧","GPU 中位 / P95"],rows),
+    para("按每帧 1.5° 原地转动。运动时以同路线高采样序列为参照，停车后以高采样稳态为参照。数字包括相机运动、时域滤波和曝光的影响。"))
+}
+const m=captures.motion,diag=captures.split,area=$("budgets")
+if(m){
+  area.append(sub("高速移动与恢复"))
+  const base=m.data.native?.idle||m.data.fixed?.idle
+  if(base)area.append(para("本组内部渲染 "+base.Width+" × "+base.Height+"，"+m.supply+"。主计时为 "+a.Width+" × "+a.Height+"，"+t.supply+"。对比同组策略，结果不并入主路线。"))
+  const lookup={fixed:"固定预算",fullclouds:"只调光照",native:"两级预算"}
+  area.append(table(["策略","去程 / ms","返程 / ms","返程重负载占比","返程采样间隔","返程云采样","停车后恢复 / 帧","恢复用时 / ms"],
+    Object.entries(m.data).map(([id,r])=>[lookup[id]||id,num(r.fly_out.gpu_ms),num(r.fly_back.gpu_ms),
+      pct(r.fly_back.travel_frames/r.fly_back.n),r.fly_back.Step,r.fly_back.CloudView+" / "+r.fly_back.CloudShadow,
+      m.runs.filter(x=>x.mode===id).map(x=>x.recovery_frames).join("、"),
+      m.runs.filter(x=>x.mode===id).map(x=>num(x.recovery_ms,0)).join("、")])))
+  area.append(para("耗时和采样设置取各段中位数。采样间隔越大，追踪点越少。最后两列按各次回放列出恢复帧数和用时，0 表示停车时已处于常规预算。"))
+  if(m.redraws){
+    area.append(sub("跨区块时的水体阴影重绘"),
+      table(["顶点读取","次数","阴影中位 / ms","阴影峰值 / ms","整帧 GPU / ms","帧间隔 / ms","超过 66.67 ms"],
+        m.redraws.map((r,i)=>[i?"修正后":"修正前",r.n,num(r.shadow,3),num(r.peak,3),num(r.gpu),num(r.wall),r.slow])),
+      para("使用同一条飞行路线，逐次匹配机位、区段和提交的四边形数。渲染线程与 GPU 的计时落在不同帧，取提交帧起连续四帧的最大值，再对各次最大值取中位数。窗口互不重叠，且不包含截图。最后一列统计实际帧间隔超过两倍目标的窗口数。"))
+  }
+}
+if(diag){
+  area.append(sub("体素通道分项 / ms"))
+  const rows=[]
+  for(const id of ["fixed","native"]){
+    const group=diag.data[id]
+    if(!group)continue
+    for(const key of ["total","idle","fly_out","fly_back","skylight","water"]){
+      const row=group[key]
+      const values=["Irradiance","Trace","Temporal","Spatial","Composite"].map(k=>row["McVoxel"+k]>0?num(row["McVoxel"+k]):"—")
+      rows.push([(id==="fixed"?"固定":"动态")+" · "+names[key],row.Step,...values])
+    }
+  }
+  area.append(table(["配置","间隔","辐照度","DDA","时域","空间","合成"],rows))
+  area.append(para("独立诊断回放使用小拷贝分开 Metal 编码器，额外开销未计入主测试。横线表示未分离出可靠数值，各项不能直接相加。"))
+}
+if(t.batches?.length){
+  const rows=[]
+  for(const [kind,label] of [["blocks","含方块"],["air","全空气"]]){
+    const batch=t.batches.filter(r=>r.kind===kind)
+    if(!batch.length)continue
+    const sum=key=>batch.reduce((s,r)=>s+r[key],0)
+    const count=sum("count")
+    const range=key=>{
+      const values=batch.map(r=>r[key]/1000)
+      return num(Math.min(...values),1)+"–"+num(Math.max(...values),1)
+    }
+    rows.push([label,count,num(sum("total_ns")/count/1000,1),range("p50_ns"),range("p95_ns"),num(sum("bytes")/count,0)])
+  }
+  area.append(sub("Fabric 体素提取"),table(["区段","采集次数","平均 / µs","各批中位范围 / µs","各批 P95 范围 / µs","平均字节数"],rows),
+    para("每 256 个区段记录一批，仅统计完整批次。每次计时包含读取方块或空气光照及打包 VXG1 数据，含线程调度等待。字节数仅计算新增体素数据。工作线程可并行执行，不能据此推算地图加载时间。"))
+}
+if(captures.cine){
+  const c=captures.cine.data.preset.total
+  const count=Object.keys(captures.cine.views.preset).length
+  const source=captures.cine.legacy_default?"旧版默认回退":captures.cine.automatic?"自动回退":"自定义光照"
+  const grid=captures.cine.backend==="native"?"内部输入 "+c.Width+" × "+c.Height+"，体素追踪网格 "+Math.ceil(c.Width/c.Step)+" × "+Math.ceil(c.Height/c.Step)+"，每点 "+c.Rays+" 条漫反射射线，空间滤波 "+c.Spatial+" 轮。":""
+  area.append(sub("Cinematic · "+cineGI+"（"+source+"）"),para(grid+count+" 个静态机位取 "+c.n+" 帧，GPU 中位数 "+ms(c.gpu_ms)+"，P95 为 "+ms(c.gpu95_ms)+"。这组回放的机位构成与主路线不同。"))
+}
+const filters=$("filters")
+if(captures.filter){
+  const images=captures.filter.images
+  const metric=(view,mode,key)=>{
+    const values=images.filter(r=>r.view===view&&r.mode.endsWith("-"+mode)&&r[key]).map(r=>Number(r[key]))
+    return values.length?num(values.reduce((a,b)=>a+b,0)/values.length,3):"—"
+  }
+  const tableRows=["skylight","lantern","forge","metal"].map(view=>[names[view],
+    ...["raw","temporal","native","reference"].map(id=>metric(view,id,"frame_delta")),
+    metric(view,"native","mae_vs_8spp"),metric(view,"uncached","mae_vs_8spp")])
+  filters.append(sub("静止画面的亮度变化"),table(["机位","未降噪","仅时域","联合降噪","8 spp","开启缓存误差","关闭缓存误差"],tableRows))
+  filters.append(para("前四列为最后四帧中相邻帧亮度的平均绝对差。后两列为与 8 spp 参照的四帧平均图亮度差。单位为 0–255 的 sRGB 亮度。重复回放取各轮平均。所有配置保留 TSR，参照也有噪声。"))
+  if(captures.filter.split_timing){
+    const times=[]
+    for(const [id,label] of [["raw","未降噪"],["temporal","仅时域"],["double","时域与两轮空间"],["native","时域与默认空间"],["reference","8 spp 参照"]]){
+      const c=captures.filter.data[id]?.total
+      if(!c)continue
+      const pass=k=>c[k]>0?num(c[k],3):"—"
+      times.push([label,c.n,c.Spatial,pass("McVoxelTemporal"),pass("McVoxelSpatial"),num(c.gpu_ms),num(c.gpu95_ms)])
+    }
+    filters.append(sub("不同降噪设置的 GPU 时间 / ms"),table(["配置","有效帧","空间轮数","时域","空间","整帧中位","整帧 P95"],times))
+    filters.append(para("同一进程交替回放四个固定机位，计时窗口剔除截图。分项计时会额外切换 Metal 编码器。横线表示通道关闭或未读到有效值。整帧时间还受云、灯光、TSR 等影响。"))
+  }
+  if(f.double){
+    const rows=[]
+    for(const id of ["skylight","lantern","forge","metal"]){
+      for(const [mode,label] of [["double","两轮"],["native","自适应三轮"]]){
+        rows.push([names[id],label,...["frame_delta","mae_vs_8spp","edge_mae","wall_delta_4px","wall_delta_20px"].map(key=>metric(id,mode,key))])
+      }
+    }
+    filters.append(sub("第三轮滤波的影响"),table(["机位","空间滤波","帧间变化","与 8 spp 的差","边缘误差","白墙 4 px 残差","白墙 20 px 残差"],rows))
+    filters.append(para("边缘误差只在参照图上水平或垂直两侧各 4 像素、亮度差至少为 16 的位置计算，包含材质纹理。白墙残差来自后墙平坦区域，取中心与上下左右等距像素均值之差的绝对值。较低的残差说明墙面更平滑，是否损失细节还需检查实景对照。"))
+  }
+}
+if(bounce){
+  const average=(id,mode,field)=>{
+    const xs=bounce.images.filter(x=>x.view===id&&x.mode.endsWith("-"+mode))
+    return xs.length?num(xs.reduce((s,x)=>s+Number(x[field]),0)/xs.length,3):"—"
+  }
+  const rows=[]
+  for(const id of ["skylight","lantern","forge","metal"]){
+    for(const [mode,label] of [["uncached","省略反弹"],["perhit","逐命中"],["native","复用缓存"],["perhit8","逐命中 8 spp"]]){
+      const c=bounce.data[mode][id]
+      rows.push([names[id],label,c.n,num(c.gpu_ms),num(c.gpu95_ms),average(id,mode,"frame_delta"),
+        average(id,mode,"mae_vs_8spp")])
+    }
+  }
+  filters.append(sub("缓存与逐命中追踪的代价"),table(["机位","反弹方式","有效帧","GPU 中位 / ms","GPU P95","帧间变化","与逐命中 8 spp 的差"],rows))
+  filters.append(para("前三种方法每个追踪点发一条漫反射射线。逐命中追踪和缓存方案都保留一次额外反弹，省略反弹只用于观察这部分光的贡献。右两列按各轮末四帧计算，再对重复回放取平均。耗时为剔除读回窗口后的整帧 GPU 时间。8 spp 参照不使用探针，仍有采样噪声和材质近似。"))
+}
+if(captures.settle){
+  const frames=captures.settle.images
+  const rows=[]
+  for(const id of ["skylight","forge","metal"]){
+    for(const [mode,label] of [["spatial","仅空间"],["temporal","仅时域"],["native","联合降噪"],["reference","8 spp"]]){
+      const series=frames.filter(x=>x.view===id&&x.mode.endsWith("-"+mode))
+      if(!series.length)continue
+      rows.push([names[id],label,...[0,2,8,24,95].map(n=>series.find(x=>+x.offset===n)?.mae_vs_8spp_settled??"—")])
+    }
+  }
+  filters.append(sub("横移急停后的画面变化"),table(["机位","配置","首帧","+2 帧","+8 帧","+24 帧","+95 帧"],rows))
+  filters.append(para("用 24 帧横移三格后停住。数字是各帧与 8 spp 停稳后最后四帧平均图的亮度平均绝对差，量程为 0–255。误差还包含 TSR、曝光和随机采样的变化，不能单独解释为拖影。"))
+}
+if(shore){
+  const rows=[]
+  for(const [view,area,title] of [["water","building","建筑倒影"],["water","sky","天空倒影"],["water","shore","岸线与浮冰"],["near","frame","低角度全帧"]]){
+    for(const [mode,label] of [["unmasked","原补光"],["native","遮挡"],["lumen","Lumen"]]){
+      const samples=shore.images.filter(r=>r.view===view&&r.area===area&&r.mode.endsWith("-"+mode))
+      const mean=k=>num(samples.reduce((n,r)=>n+Number(r[k]),0)/samples.length,3)
+      rows.push([title,label,mean("mean_y"),mean("frame_delta"),mean("pct_gt16")+"%",mean("mae_vs_lumen")])
+    }
+  }
+  const gpu=mode=>ms(shore.data[mode].total.SingleLayerWater)
+  filters.append(sub("水面反射与天空遮挡"),table(["区域","路径","亮度","逐帧变化","变化 > 16","与 Lumen 之差"],rows),
+    para("四个机位各取末 8 帧。逐帧变化包含水波运动。差值使用首组软件 Lumen 的 8 帧均值作为参照，无法据此判定物理准确度。单层水 GPU 中位耗时从 "+gpu("unmasked")+" 变为 "+gpu("native")+"，软件 Lumen 为 "+gpu("lumen")+"。"))
+}
+if(optics){
+  const rows=[]
+  for(const [spot,label] of Object.entries({opaque:"实心墙",red:"红玻璃",gap:"半砖空隙",slab:"半砖实心处",pane:"蓝玻璃板",open:"无遮挡"})){
+    const data=mode=>optics.images.find(r=>r.mode.endsWith("-"+mode)&&r.spot===spot)
+    const frame=data("native")
+    rows.push([label,...["diffuseview","native","glossy16"].map(key=>num(data(key).luma)),...["red","green","blue"].map(key=>num(frame[key],1))])
+  }
+  filters.append(sub("屏幕外光源的倒影"),table(["取样位置","去掉反射","常规反射","高采样","红","绿","蓝"],rows),
+    para("前三项是末四帧的区域平均亮度，后三项是常规模式的 sRGB 通道均值。所有数值为 0–255，含直射光和曝光，不能换算为材料的物理透射率。"))
+}
+if(tunnel){
+  const light=(group,k,id,metric="wall_y")=>group?.images.find(x=>x.view===k&&x.mode.endsWith("-"+id))?.[metric]??"—"
+  const priorMode=prior?.views.linear?"linear":"native"
+  const rows=[]
+  for(const kind of ["closed","open","dim"])for(const d of ends){
+    const k=kind+"_"+d
+    const bright=(data,id)=>kind==="open"?"—":light(data,k,id,"bright_pixels")
+    rows.push([names[k],light(tunnel,k,"lumen"),...(prior?[light(prior,k,priorMode)]:[]),light(tunnel,k,"native"),
+      ...(prior?[bright(prior,priorMode)]:[]),bright(tunnel,"native")])
+  }
+  filters.append(sub("白色隧道的端墙亮度"),table(["至端墙距离","软件 Lumen",...(prior?["修正前 DDA"]:[]),"当前 DDA",
+    ...(prior?["修正前亮像素"]:[]),"当前亮像素"],rows))
+  filters.append(para("取末四帧中央 60 × 60 像素的平均亮度，量程为 0–255。封闭走廊应接近黑色，有天窗的走廊检查日光保留情况，弱光走廊用于检查方块光和日光能否区分。"))
+  filters.append(para("为发现中央区域以外的漏光，另统计两条封闭隧道全图中亮度超过 32 的像素个数，取末四帧的最大值。阈值只用于这组固定场景。"))
+}
+for(const role of ["sky","weather"]){
+  const group=captures[role]
+  if(!group)continue
+  const rows=group.images.filter(x=>x.area==="all"&&x.view==="clouds").map(x=>{
+    const key=x.mode.split("-").at(-1),d=group.data[key].clouds
+    return [x.mode.split("-")[1],d.CloudView+" / "+d.CloudShadow,d.CloudStep||1,num(d.VolumetricCloud),num(d.gpu_ms),x.mae_vs_native,x.p95_abs_error]
+  })
+  filters.append(sub((role==="sky"?"晴天":"多云")+" · 仰视天空"),
+    table(["轮次","视线 / 阴影采样","空步长","云层 / ms","整帧 / ms","亮度平均差","亮度差 P95"],rows))
+  filters.append(para("同档重复用于估计自然波动。耗时按档合并，亮度差按轮次与第一轮四帧平均图比较。P95 取整。"))
+}
+if(!filters.childElementCount)$("sampling").hidden=true
+if(captures.edit){
+  const g=captures.edit,d=g.edits,box=$("edits"),ns="http://www.w3.org/2000/svg"
+  const graph=document.createElementNS(ns,"svg")
+  graph.id="graph";graph.setAttribute("viewBox","0 0 1100 128")
+  graph.setAttribute("aria-label","整段回放的墙面亮度曲线，竖线为对应区段上传")
+  const x=n=>16+n*1068/(d.n-1),limit=Math.max(1,...g.series.map(s=>s[1]))
+  for(const event of d.changes){
+    const tick=document.createElementNS(ns,"line")
+    tick.setAttribute("x1",x(event.upload));tick.setAttribute("x2",x(event.upload))
+    tick.setAttribute("y1",10);tick.setAttribute("y2",118);tick.setAttribute("stroke","#ffbd86")
+    graph.append(tick)
+  }
+  const line=document.createElementNS(ns,"polyline")
+  line.setAttribute("points",g.series.map(s=>x(s[0])+","+(110-s[1]*92/limit)).join(" "))
+  line.setAttribute("fill","none");line.setAttribute("stroke","#93e6ca");line.setAttribute("stroke-width",2.5)
+  graph.append(line)
+  box.append(para(d.n+" 帧回放里记录到 "+d.changes.length+" 次亮灭。共 "+d.frames_with_upload+" 帧上传了 "+d.uploads+" 个区段页，"+d.history_frames+" 帧允许复用历史。"),graph,
+    para("绿色曲线为墙面平均亮度，橙色竖线为每次亮灭附近的页上传。每 8 帧读回一次，不能判断单帧响应时间。"))
+}else $("edit").hidden=true
+const roles={timing:"主路线",motion:"动态预算",filter:"降噪与缓存",edit:"编辑",visual:"画面",cine:"Cinematic",split:"分项",sky:"晴天",weather:"多云",settle:"横移急停"}
+roles.tunnel="隧道";roles.tunnel_before="隧道修正前";roles.bounce="逐命中反弹"
+roles.noise_before="反射修正前";roles.noise=noise?.paired?"反射同进程对照":hasBefore?"反射修正后":"反射实测";roles.noise_ref="反射参照"
+roles.turn="原地转身"
+roles.noise_high="High 反射对照";roles.motion_before="水体阴影修正前"
+roles.optics="铁墙倒影"
+roles.shore="水面反射"
+roles.raster="纯光栅高"
+roles.poses="逐机位停稳"
+const versions=new Set(Object.values(captures).map(g=>g.bridge).filter(Boolean))
+if(versions.size>1)$("links").append(para("本页包含不同版本的独立测试。下列版本和供电状态取自每次运行的日志。"))
+if(t.atlas)$("links").append(para("主路线收到图集边界 · "+t.atlas+" · "+t.mips+" 级 mip · "+t.sprites+" 个纹理区域"))
+for(const [id,group] of Object.entries(captures)){
+  const row=document.createElement("div");row.className="meta";row.append([roles[id],group.bridge,group.supply].filter(Boolean).join(" · "))
+  for(const [key,title] of Object.entries({summary:"统计",raw:"原始 CSV",imageMetrics:"图像指标",poseMetrics:"停稳参照指标",batchData:"区段采集",power:"供电",log:"UE 日志",config:"回放配置"})){
+    if(!group[key])continue
+    const link=document.createElement("a");link.href=group[key];link.textContent=title;link.target="_blank";link.rel="noopener";row.append(link)
+  }
+  $("links").append(row)
+}
+</script>
+</html>

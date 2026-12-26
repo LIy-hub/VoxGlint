@@ -9,6 +9,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from PIL import Image, ImageStat
+from bridge_contracts import contract_root
 from bridge_v27_replay import BridgeReplay, frame
 from validate_v23_renderer import section
 from validate_water_p2 import capture, env, pose
@@ -129,10 +130,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--contracts", type=Path, default=Path(__file__).resolve().parents[2] /
-                        "fabric-bridge/build/tmp/verifySectionLighting")
+    parser.add_argument("--contracts", type=Path)
     parser.add_argument("--vanilla-jar", type=Path, help="Also render stock models with the verified Fabric masks")
     args = parser.parse_args()
+    args.contracts = args.contracts or contract_root(args.vanilla_jar) / "verifySectionLighting"
     lamp, mirror = [(args.contracts / name).read_bytes() for name in ("lamp.bin", "lamp-mirror.bin")]
     # The emissive geometry is outside this test. The receiving wall has no emissive texels or MC fill.
     wall = surface(3, ((4, -1, 7.75), (13, -1, 7.75), (13, 5, 7.75), (4, 5, 7.75)))

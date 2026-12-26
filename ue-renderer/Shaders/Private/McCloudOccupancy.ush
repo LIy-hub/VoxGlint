@@ -1,0 +1,4 @@
+// M_CloudStudy only. A zero extinction also has zero scattered and emitted
+// light. Reuse the two original float outputs on occupied samples. UE checks
+// only X for empty space and preserves YZW for material-specific data.
+return float4(Cumulus.x > 0.0 ? 1.0 : 0.0, Cumulus.xy, -1.0);

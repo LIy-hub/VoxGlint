@@ -1,0 +1,97 @@
+#pragma once
+
+#include "/MinecraftUEViewer/Private/McTerrainSkyLight.ush"
+
+float3 McTerrainLabNormal(float4 Encoded)
+{
+    return normalize(float3((Encoded.rg * 255.0 - 128.0) / 127.0, max(0.004, Encoded.b * 2.0 - 1.0)));
+}
+
+float McTerrainLabRoughness(float PackedRoughness)
+{
+    return sqrt(max(0.0016, PackedRoughness));
+}
+
+float3 McTerrainAmbientColor(float3 Albedo, float Block, float Sky, float TextureAO,
+    float FallbackBlock, float3 FallbackSky, float3 AmbientFloor, float SkyOcclusion, float LightingLodWeight)
+{
+    const float3 BlockFill = float3(1.0, 0.66, 0.37) * (FallbackBlock * (1.0 - saturate(LightingLodWeight)) * pow(Block, 3.0));
+    const float3 SkyFill = FallbackSky * (pow(Sky, 4.0) * TextureAO);
+    const float AmbientVisibility = lerp(1.0, McTerrainSkyVisibility(Sky), SkyOcclusion);
+    return Albedo * (BlockFill + SkyFill + AmbientFloor * AmbientVisibility);
+}
+
+// Directional three-band hemisphere skylight + single-bounce fake sun rebound for pure raster mode.
+// Strictly falls back to the 9-argument McTerrainAmbientColor when SkyZenith.a <= 0.001 so hardware
+// lighting and disabled toggle modes remain pixel-identical.
+float3 McTerrainAmbientColorDirectional(float3 Albedo, float Block, float Sky, float TextureAO,
+    float FallbackBlock, float3 FallbackSky, float3 AmbientFloor, float SkyOcclusion, float LightingLodWeight,
+    float3 WorldNormal, float4 SkyZenith, float4 SkyHorizon, float4 SkyGround, float4 SunBounce)
+{
+    if (SkyZenith.a <= 0.001)
+    {
+        return McTerrainAmbientColor(Albedo, Block, Sky, TextureAO,
+            FallbackBlock, FallbackSky, AmbientFloor, SkyOcclusion, LightingLodWeight);
+    }
+
+    const float SafeBlock = saturate(Block);
+    const float SafeSky = saturate(Sky);
+    const float SafeAO = saturate(TextureAO);
+    const float BlockPower = SafeBlock > 0.0 ? pow(SafeBlock, 3.0) : 0.0;
+    const float SkyPower = SafeSky > 0.0 ? pow(SafeSky, 3.6) : 0.0;
+    const float BounceSky = SafeSky > 0.0 ? pow(SafeSky, 2.5) : 0.0;
+
+    const float3 BlockFill = float3(1.0, 0.66, 0.37) *
+        (FallbackBlock * (1.0 - saturate(LightingLodWeight)) * BlockPower);
+
+    // UE Z-Up: N.z is the zenith/ground axis.
+    const float NLenSq = dot(WorldNormal, WorldNormal);
+    const float3 N = NLenSq > 1.0e-6 ? (WorldNormal * rsqrt(NLenSq)) : float3(0.0, 0.0, 1.0);
+    const float UpW = saturate(N.z);
+    const float DownW = saturate(-N.z);
+    const float SideW = saturate(1.0 - abs(N.z));
+
+    // Subtle horizontal face contrast (clamped to +/-8%) so orthogonal walls read crisply.
+    const float AxisShade = 1.0 + SideW * clamp(0.08 * N.x - 0.05 * N.y, -0.08, 0.08);
+    const float3 HemiSky = (
+        SkyZenith.rgb * (UpW * UpW * 0.65 + UpW * 0.35) +
+        SkyHorizon.rgb * (SideW * 0.78 + UpW * 0.22) +
+        SkyGround.rgb * DownW) * AxisShade;
+
+    // Single-bounce fake sun rebound warming shadowed vertical and underside faces.
+    const float SunLenSq = dot(SunBounce.rgb, SunBounce.rgb);
+    const float3 SunDir = SunLenSq > 1.0e-6 ? (SunBounce.rgb * rsqrt(SunLenSq)) : float3(0.0, 0.0, 1.0);
+    const float BackDot = saturate(dot(N, -SunDir) * 0.55 + 0.45);
+    const float SideGround = saturate(1.0 - max(N.z, 0.0) * 0.7);
+    const float BounceWeight = BounceSky * saturate(SkyGround.a) * BackDot * SideGround * 1.15;
+    const float3 BounceLight = SkyGround.rgb * BounceWeight;
+
+    // DebugView == 7: visualize directional hemisphere sky and rebound without albedo.
+    if (abs(SunBounce.a - 7.0) < 0.5)
+    {
+        return HemiSky * SkyPower + BounceLight;
+    }
+
+    const float3 SkyFill = HemiSky * (SkyPower * lerp(0.55, 1.0, SafeAO)) +
+        BounceLight * lerp(0.65, 1.0, SafeAO);
+    const float AmbientVisibility = lerp(1.0, McTerrainSkyVisibility(SafeSky), SkyOcclusion);
+    return Albedo * (BlockFill + SkyFill + AmbientFloor * AmbientVisibility);
+}
+
+float3 McLavaVisibleEmission(float3 Pigment, float3 Texel, float EmissiveMask, float VisibleGain, float DayResponse, float SkyLight)
+{
+    // Preserve dark cooled crust vs incandescent magma veins from animated lava_still / lava_flow & resource pack emission.
+    const float Luma = dot(Texel, float3(0.2126, 0.7152, 0.0722));
+    const float Peak = max(Texel.r, max(Texel.g, Texel.b));
+    const float Heat = saturate(0.55 * Peak + 0.45 * Luma);
+    // Contrast curve keeps dark crust rich dark-red/charcoal while letting bright veins glow hot.
+    const float CrustToCore = lerp(0.14, 1.0, smoothstep(0.06, 0.78, Heat));
+    const float Mask = max(EmissiveMask, smoothstep(0.032, 0.74, Heat));
+    const float Gain = VisibleGain * (1.0 + DayResponse * (SkyLight * SkyLight));
+    float3 Raw = Pigment * (Mask * CrustToCore * Gain);
+    // Chrominance-preserving soft HDR shoulder prevents ACES white-clipping while keeping fiery orange-gold hue & bloom.
+    const float SoftKnee = max(VisibleGain * 0.58, 12.0);
+    const float MaxComp = max(Raw.r, max(Raw.g, Raw.b));
+    const float Scale = MaxComp > SoftKnee ? (SoftKnee + (MaxComp - SoftKnee) / (1.0 + (MaxComp - SoftKnee) / (SoftKnee * 1.35))) / MaxComp : 1.0;
+    return Raw * Scale;
+}

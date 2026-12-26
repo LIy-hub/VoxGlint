@@ -1,6 +1,13 @@
 // Body of the Cloud Study volume material's Custom expression.
 // Inputs: Position (absolute Unreal centimeters), Height (normalized shell altitude), Lattice.
 // The material also includes McVolumeCloud.ush.
+#if CLOUD_LAYER_PIXEL_SHADER && defined(MC_CUMULUS_REUSE)
+// The cloud marcher initializes this field to all ones before evaluating the
+// conservative-density pin, then passes that pin's result to the material.
+// Only M_CloudStudy uses this layout. Weather transitions evaluate normally.
+if (Parameters.VolumeSampleConservativeDensity.w == -1.0)
+    return Parameters.VolumeSampleConservativeDensity.yz;
+#endif
 struct FCloudValueNoise
 {
     float Sample(Texture3D values, SamplerState valueSampler, float3 p)
@@ -17,12 +24,18 @@ struct FCloudValueNoise
 
 FCloudValueNoise noise;
 float h = saturate(Height);
+float profile = saturate(h / 0.20) * saturate((1.0 - h) / 0.20);
+const float densityCutoff = 0.5 * h + 0.1;
+const float maxFbm = 1.0 / 30.0 + 0.5 + 0.25 + 0.125 + 0.0625 + 0.03125;
+[branch] if ((2.0 * maxFbm - 0.9) * profile <= densityCutoff)
+    return float2(0.0, 0.84);
 float2 localKm = Position.xy * 1.0e-5 + float2(13.0, -13.0);
 float3 shapeP = float3(localKm, h * 1.50) * 0.45 + ShapeOffset.xyz;
 float3 weatherP = float3(localKm * 0.064 + WeatherOffset.xy, 19.85);
 float weather = noise.Sample(Lattice, LatticeSampler, weatherP);
 float coverage = 0.5 + 0.5 * saturate(3.0 * weather - 0.75);
-float profile = saturate(h / 0.20) * saturate((1.0 - h) / 0.20);
+[branch] if ((2.0 * maxFbm * coverage - 0.9) * profile <= densityCutoff)
+    return float2(0.0, 0.84);
 
 float fbm = 1.0 / 30.0;
 float amplitude = 0.5;
@@ -36,7 +49,6 @@ for (int octave = 0; octave < 2; ++octave)
 
 // Fade the high octaves toward their mean, preserving average coverage.
 const float detailMean = 0.5 * (0.125 + 0.0625 + 0.03125);
-const float densityCutoff = 0.5 * h + 0.1;
 float detail = detailMean;
 float detailWeight = McCloudDetailWeight(McCloudViewDistanceKm(Parameters));
 [branch] if (detailWeight >= 0.01)

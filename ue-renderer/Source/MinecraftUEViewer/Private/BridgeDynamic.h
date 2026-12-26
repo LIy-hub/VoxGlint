@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "BridgePerfCommand.h"
 
 namespace BridgeDynamic
 {
@@ -43,18 +44,41 @@ namespace BridgeDynamic
     {
         float VerticalFov = 0;
         double ReceivedAt = 0;
+        double SampleAt = 0;
+        FBridgePerfCommand::FStamp CaptureStamp;
         TArray<FInstance> Instances;
+    };
+
+    // One presentation timeline for every part in a world snapshot.
+    struct FWorldPlayback
+    {
+        double PreviousSample = 0;
+        double LastPresentedAt = 0;
+        double Deadline = 0;
+        double Delay = 0;
+        bool bTimed = false;
+
+        bool Advance(double SampleAt, double ReceivedAt, double Now);
     };
 
     struct FRigidMotion
     {
-        FInstance From;
-        FInstance To;
-        double Start;
-        double Duration;
+        struct FPoseKey
+        {
+            FVector Position;
+            FQuat Rotation;
+            float Scale;
+            double At;
+        };
+
+        FInstance To{};
+        double TargetAt = 0;
+        FPoseKey History[3]{};
+        int32 Count = 0;
         bool bRayTracing = false;
         uint64 MaterialKey = 0;
 
+        void Push(const FInstance& Pose, const FWorldPlayback& Clock, bool bContinuous);
         FInstance Sample(double Now) const;
     };
 
@@ -66,11 +90,13 @@ namespace BridgeDynamic
         TMap<uint32, FRigidMotion> Rigid;
         TArray<uint32> PartOrder;
         double LastBatchAt = 0;
+        FWorldPlayback Playback;
         double NextRigidTrace = 0;
         int32 ResidentVertices = 0;
         int32 LastInstances = 0;
         uint32 MeshFrames = 0;
         uint32 BatchFrames = 0;
+        uint32 PresentedScene = 0;
         uint32 RigidUploads = 0;
         uint32 RigidTransformUpdates = 0;
         uint32 RigidSnaps = 0;

@@ -10,4 +10,4 @@
 *.uasset binary
 
 /ue-renderer/EnginePatches/* text eol=lf
-/Start-Bridge-Mac.sh text eol=lf
+*.sh text eol=lf

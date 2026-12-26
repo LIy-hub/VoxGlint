@@ -30,7 +30,7 @@ final class OreEmission {
         String path = hostName(ore.name().getPath());
         if (path == null) return null;
         var own = atlas.get(ore.name().withPath(path));
-        return own != null ? own : atlas.get(Identifier.withDefaultNamespace(path));
+        return own != null ? own : atlas.get(McResources.vanilla(path));
     }
 
     static byte[] mask(TerrainAtlas.Sprite ore, TerrainAtlas.Sprite host) {
@@ -96,7 +96,7 @@ final class OreEmission {
 
     private static int peak(int p) { return Math.max(p>>16&255,Math.max(p>>8&255,p&255)); }
     private static int chroma(int p) { return peak(p)-Math.min(p>>16&255,Math.min(p>>8&255,p&255)); }
-    private static int pixel(TerrainAtlas.Sprite s,int x,int y) { return s.images()[0].getPixel(x,y); }
+    private static int pixel(TerrainAtlas.Sprite s,int x,int y) { return McAtlas.pixel(s.images()[0], x,y); }
     private static int bin(int argb) {
         return ((argb >> 19 & 31) << 10) | ((argb >> 11 & 31) << 5) | (argb >> 3 & 31);
     }

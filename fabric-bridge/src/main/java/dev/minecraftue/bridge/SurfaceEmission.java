@@ -14,9 +14,9 @@ import java.util.WeakHashMap;
 
 /** Area-weighted light emitted by the part of a sprite actually mapped onto a baked model face. */
 final class SurfaceEmission {
-    static final int MAX_PATCHES = 32;
-    static final int PATCH_BYTES = 23;
-    static final int SAMPLE_BYTES = 24; // Four atlas UVs, mode, RGB tint and effective model area.
+    static final int MAX_PATCHES = BridgeWire.SURFACE_MAX_PATCHES;
+    static final int PATCH_BYTES = BridgeWire.SURFACE_PATCH_BYTES;
+    static final int SAMPLE_BYTES = BridgeWire.SURFACE_SAMPLE_BYTES; // Four atlas UVs, mode, RGB tint and effective model area.
     private static final int MAX_EDGE = 32;
     record AtlasRect(double u0, double v0, double u1, double v1) {
         boolean contains(double u, double v) { return u>=u0 && v>=v0 && u<=u1 && v<=v1; }
@@ -62,9 +62,9 @@ final class SurfaceEmission {
         void finish() {
             if (rgb == null) return;
             for (int y = 0; y < height; y++) {
-                int rows = Math.ceilDiv((y + 1) * sourceHeight, height) - Math.ceilDiv(y * sourceHeight, height);
+                int rows = BridgeMath.ceilDiv((y + 1) * sourceHeight, height) - BridgeMath.ceilDiv(y * sourceHeight, height);
                 for (int x = 0; x < width; x++) {
-                    int cols = Math.ceilDiv((x + 1) * sourceWidth, width) - Math.ceilDiv(x * sourceWidth, width);
+                    int cols = BridgeMath.ceilDiv((x + 1) * sourceWidth, width) - BridgeMath.ceilDiv(x * sourceWidth, width);
                     int i = 3 * (y * width + x);
                     for (int c = 0; c < 3; c++) rgb[i + c] /= rows * cols;
                 }
@@ -155,12 +155,12 @@ final class SurfaceEmission {
 
         Face(Tile tile, BakedQuad quad) {
             this.tile = tile;
-            var sprite = quad.materialInfo().sprite();
+            var sprite = McQuads.material(quad).sprite();
             double[] u = new double[4], v = new double[4];
             for (int i = 0; i < 4; i++) {
-                var p = quad.position(i);
+                var p = McQuads.position(quad, i);
                 points[i] = new Vec3(p.x(), p.y(), p.z());
-                long uv = quad.packedUV(i);
+                long uv = McQuads.uv(quad, i);
                 atlasU[i] = UVPair.unpackU(uv);
                 atlasV[i] = UVPair.unpackV(uv);
                 u[i] = (atlasU[i] - sprite.getU0()) * tile.width / (sprite.getU1() - sprite.getU0());
@@ -169,7 +169,7 @@ final class SurfaceEmission {
             Vec3 edge = points[1].subtract(points[0]), diagonal = points[2].subtract(points[0]);
             Vec3 first = edge.cross(diagonal), second = diagonal.cross(points[3].subtract(points[0]));
             Vec3 n = first.add(second).normalize();
-            var facing = quad.direction();
+            var facing = McQuads.direction(quad);
             if (n.x * facing.getStepX() + n.y * facing.getStepY() + n.z * facing.getStepZ() < 0) n = n.scale(-1);
             normal = n;
             axis = edge.subtract(n.scale(edge.dot(n))).normalize();
@@ -180,8 +180,8 @@ final class SurfaceEmission {
             double area1 = first.length() / (w * h), area2 = second.length() / (w * h);
             for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
                 double s = (x + 0.5) / w, t = (y + 0.5) / h;
-                int sx = Math.clamp((int) Math.floor(interpolate(u, s, t)), 0, tile.width - 1);
-                int sy = Math.clamp((int) Math.floor(interpolate(v, s, t)), 0, tile.height - 1);
+                int sx = BridgeMath.clamp((int) Math.floor(interpolate(u, s, t)), 0, tile.width - 1);
+                int sy = BridgeMath.clamp((int) Math.floor(interpolate(v, s, t)), 0, tile.height - 1);
                 int src = 3 * (sy * tile.width + sx), dst = 3 * (y * w + x);
                 if (possible != null) possible[y*w+x] = tile.eligible.get(sy*tile.width+sx);
                 if (tile.rgb != null) for (int c = 0; c < 3; c++) samples[dst + c] = tile.rgb[src + c] * (s >= t ? area1 : area2);
@@ -189,7 +189,7 @@ final class SurfaceEmission {
         }
 
         private static int steps(double[] u, double[] v, int a, int b, int c, int d) {
-            return Math.clamp((int) Math.ceil(Math.max(Math.hypot(u[a] - u[b], v[a] - v[b]),
+            return BridgeMath.clamp((int) Math.ceil(Math.max(Math.hypot(u[a] - u[b], v[a] - v[b]),
                     Math.hypot(u[c] - u[d], v[c] - v[d])) - 0.0001), 1, MAX_EDGE);
         }
 
@@ -295,8 +295,8 @@ final class SurfaceEmission {
         }
 
         private int uv(double s, double t) {
-            int u = (int) Math.round(65535 * Math.clamp(interpolate(atlasU,s,t),0,1));
-            int v = (int) Math.round(65535 * Math.clamp(interpolate(atlasV,s,t),0,1));
+            int u = (int) Math.round(65535 * BridgeMath.clamp(interpolate(atlasU,s,t),0,1));
+            int v = (int) Math.round(65535 * BridgeMath.clamp(interpolate(atlasV,s,t),0,1));
             return u << 16 | v;
         }
 

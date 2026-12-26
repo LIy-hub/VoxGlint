@@ -1,0 +1,603 @@
+// Applied to one Loom subproject per game. Independent task paths keep Gradle from retiring
+// another version's classes as stale outputs when the requested game changes.
+import java.util.regex.Pattern
+
+def mcTarget = project.name.substring(2)
+def family = project.findProperty('bridge_family') ?: 'modern'
+if (!(family in ['modern', 'legacy'])) {
+    throw new GradleException("Unknown bridge_family for Minecraft $mcTarget: $family")
+}
+def remapped = family == 'legacy'
+def targetJava = (project.findProperty('bridge_java') ?: '25').toInteger()
+def loaderMinimum = loader_version
+def familyRoot = rootProject.file("src/$family")
+// Compatible patch releases can share sources. Each still resolves its own client,
+// compiles its own classes and runs the same contracts.
+def adapter = project.property('bridge_adapter')
+if (!(adapter ==~ /mc[0-9]+\.[0-9]+(\.[0-9]+)?/)) {
+    throw new GradleException("Invalid bridge_adapter for Minecraft $mcTarget: $adapter")
+}
+def mcRoot = rootProject.file("src/$adapter")
+if (!new File(mcRoot, 'resources/minecraft_ue_bridge.version.mixins.json').isFile()) {
+    throw new GradleException("Missing version mixins in adapter $adapter for Minecraft $mcTarget")
+}
+// A target may reuse one earlier adapter. Override by the same relative Java path.
+// Resources (especially required mixins) are always declared by the selected target.
+def baseAdapter = project.findProperty('bridge_base')
+if (baseAdapter && (!(baseAdapter ==~ /mc[0-9]+\.[0-9]+(\.[0-9]+)?/) ||
+        baseAdapter == adapter || !rootProject.file("src/$baseAdapter/java").isDirectory())) {
+    throw new GradleException("Invalid bridge_base for Minecraft $mcTarget: $baseAdapter")
+}
+def baseRoot = baseAdapter ? rootProject.file("src/$baseAdapter") : null
+def originalLayout = mcTarget == '26.2'
+layout.buildDirectory.set(rootProject.file(originalLayout ? 'build' : "build-mc$mcTarget"))
+version = mod_version
+group = 'dev.minecraftue'
+
+base {
+    archivesName = originalLayout ? 'voxglint' : "voxglint-mc$mcTarget"
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:$mcTarget"
+    if (remapped) mappings loom.officialMojangMappings()
+    def loader = "net.fabricmc:fabric-loader:$loaderMinimum"
+    if (remapped) modImplementation loader
+    else implementation loader
+}
+
+loom {
+    // Legacy access wideners use named descriptors that change with the individual game.
+    accessWidenerPath = new File(remapped ? mcRoot : familyRoot, 'resources/minecraft_ue_bridge.accesswidener')
+    runs {
+        client { runDir = originalLayout ? '../../run' : "../../run-mc$mcTarget" }
+        server { runDir = originalLayout ? '../../run' : "../../run-mc$mcTarget" }
+    }
+}
+
+// JDK 17 still defaults to the local ANSI code page on Windows.
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(targetJava)
+}
+
+tasks.named('runClient', JavaExec) {
+    if (rootProject.subprojects.size() != 1) {
+        doFirst { throw new GradleException('Select one Minecraft version to run a client') }
+    }
+    // Loom supplies native access for the Java 25 client. Older targets need it explicitly.
+    if (remapped) jvmArgs '--enable-native-access=ALL-UNNAMED'
+    project.findProperty('bridge_jvm_export')?.with { modulePackage ->
+        jvmArgs '--add-exports', "$modulePackage=ALL-UNNAMED"
+    }
+    if (providers.gradleProperty('singleWindow').isPresent()) {
+        systemProperty 'minecraftue.singleWindow', 'true'
+    }
+    if (providers.gradleProperty('offscreen').isPresent()) {
+        systemProperty 'minecraftue.offscreen', 'true'
+    }
+    if (providers.gradleProperty('externalRenderer').isPresent()) {
+        systemProperty 'minecraftue.renderer.autostart', 'false'
+    }
+    providers.gradleProperty('bridgeViewerPid').orNull?.with { pid ->
+        systemProperty 'minecraftue.viewerPid', pid
+    }
+    providers.gradleProperty('bridgePort').orNull?.with { port ->
+        systemProperty 'minecraftue.port', port
+    }
+    providers.gradleProperty('bridgeQuality').orNull?.with { quality ->
+        systemProperty 'minecraftue.quality', quality
+    }
+    providers.gradleProperty('clipmapRequestedNearRd').orNull?.with { rd ->
+        systemProperty 'minecraftue.clipmap.requestedNearRd', rd
+    }
+    providers.gradleProperty('clipmapExecutionPolicy').orNull?.with { policy ->
+        systemProperty 'minecraftue.clipmap.executionPolicy', policy
+    }
+    providers.gradleProperty('bridgeHudMaxFps').orNull?.with { fps ->
+        systemProperty 'minecraftue.hudMaxFps', fps
+    }
+    if (providers.gradleProperty('gradientNormals').isPresent()) {
+        systemProperty 'minecraftue.gradientNormals', 'true'
+    }
+}
+
+sourceSets {
+    // Java 17 is the compatibility floor for the wire format and public translator API.
+    // No Minecraft, loader, graphics or native dependency may enter either classpath.
+    core {
+        compileClasspath = files()
+        runtimeClasspath = output
+    }
+    api {
+        compileClasspath = files()
+        runtimeClasspath = output
+    }
+    coreContract {
+        compileClasspath = sourceSets.core.output
+        // The installer and handshake read only the packaged release metadata.
+        runtimeClasspath = output + sourceSets.core.output + files(tasks.named('processResources'))
+    }
+    apiContract {
+        compileClasspath = sourceSets.api.output
+        runtimeClasspath = output + sourceSets.api.output
+    }
+    main {
+        compileClasspath += sourceSets.api.output + sourceSets.core.output
+        runtimeClasspath += sourceSets.api.output + sourceSets.core.output
+    }
+    atlasContract {
+        compileClasspath += sourceSets.main.runtimeClasspath
+        runtimeClasspath += sourceSets.main.runtimeClasspath
+    }
+    translatorFixture {
+        compileClasspath += configurations.compileClasspath + sourceSets.api.output
+    }
+}
+
+// Map only imported type names and explicit JVM descriptors.
+// Keep each algorithm in one Java source. Do not rewrite control flow or method names.
+sourceSets.configureEach { source ->
+    source.java.setSrcDirs([rootProject.file("src/$source.name/java")])
+    source.resources.setSrcDirs([rootProject.file("src/$source.name/resources")])
+}
+def portableTests = ['verifyApiContract', 'verifySharedRuntime', 'verifyBridgeHandshake',
+                     'verifyRendererInstall', 'verifyRenderHandoff', 'verifyRigidPose']
+def portableJava = (project.findProperty('bridgeCoreJava') ?: targetJava).toInteger()
+tasks.register('verifySharedBridge') {
+    group = 'verification'
+    description = 'Exercise the bridge core and public API without the game, loader or native libraries.'
+    dependsOn portableTests
+}
+tasks.withType(JavaExec).configureEach {
+    if (name.startsWith('verify')) {
+        def runtimeJava = portableTests.contains(name) ? portableJava : targetJava
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(runtimeJava) }
+        // Parallel targets must not rotate the same Minecraft logs/latest.log on Windows.
+        workingDir temporaryDir
+    }
+}
+sourceSets.main.resources.srcDirs(new File(familyRoot, 'resources'), new File(mcRoot, 'resources'))
+def namespaceFiles = [familyRoot, baseRoot, mcRoot].findAll().collect {
+    new File(it, remapped ? 'types.properties' : 'gpu.properties')
+}.findAll { it.isFile() }
+['main', 'atlasContract', 'translatorFixture'].each { name ->
+    def sources = sourceSets[name].java
+    def familySources = new File(familyRoot, name == 'main' ? 'java' : "$name/java")
+    def roots = [rootProject.file("src/$name/java"), familySources]
+    if (name == 'main' && project.findProperty('bridge_window') == 'glfw') roots.add(rootProject.file('src/glfw/java'))
+    def path = name == 'main' ? 'java' : "$name/java"
+    def targetDir = new File(mcRoot, path)
+    if (namespaceFiles || baseRoot) {
+        def mappings = new Properties()
+        namespaceFiles.each { file -> file.withInputStream { mappings.load(it) } }
+        def replacements = [:]
+        def typeNames = [:]
+        mappings.each { oldName, newName ->
+            replacements["import $oldName;".toString()] = "import $newName;".toString()
+            replacements['L' + oldName.replace('.', '/') + ';'] = 'L' + newName.replace('.', '/') + ';'
+        }
+        mappings.each { oldName, newName ->
+            def oldType = oldName.tokenize('.').last()
+            def newType = newName.tokenize('.').last()
+            if (oldType != newType) typeNames["import $oldName;".toString()] = [oldType, newType]
+        }
+        def mapped = tasks.register("map${name.capitalize()}Types", Sync) {
+            inputs.files(namespaceFiles)
+            inputs.property('target', mcTarget)
+            if (baseRoot) {
+                // Only this explicit overlay can replace common classes. Gradle tracks
+                // the exclusion set too, so removing an override restores its base.
+                def overrides = fileTree(targetDir).matching { include '**/*.java' }.files.collect {
+                    targetDir.toPath().relativize(it.toPath()).toString().replace(File.separator, '/')
+                }
+                exclude overrides
+                from(new File(baseRoot, path))
+            }
+            from(roots)
+            into(layout.buildDirectory.dir("generated/gpu/$name"))
+            filteringCharset = 'UTF-8'
+            filesMatching('**/*.java') { details ->
+                // A simple name can identify an unrelated type in another compilation unit.
+                // Bind substitutions to the imports of this particular source, never to a global token list.
+                def aliases = [:]
+                if (typeNames) {
+                    details.file.eachLine('UTF-8') { line ->
+                        def pair = typeNames[line.trim()]
+                        if (pair) aliases[pair[0]] = pair[1]
+                    }
+                }
+                def tokens = aliases ? Pattern.compile(/"(?:\\.|[^"\\])*"|\/\/.*|\b(/ +
+                        aliases.keySet().collect { Pattern.quote(it) }.join('|') + /)\b/) : null
+                details.filter { String line ->
+                    if (line.startsWith('import ') || line.contains('Lcom/mojang/') || line.contains('Lnet/minecraft/')) {
+                        replacements.each { oldName, newName -> line = line.replace(oldName, newName) }
+                    }
+                    if (!tokens || line.startsWith('import ') || line.trim().startsWith('*')) return line
+                    line.replaceAll(tokens) { match, type -> type ? aliases[type] : match }
+                }
+            }
+        }
+        sources.setSrcDirs([mapped])
+        if (name == 'main' && remapped && targetJava > 17) {
+            // Compile the shared legacy path against Java 17 APIs. Resolve the selected game's
+            // adapter from compileJava, since its signatures may require its own JDK (e.g. SequencedMap).
+            def compatibility = tasks.register('verifyLegacyJava17', JavaCompile) {
+                group = 'verification'
+                description = 'Compile shared, GLFW and legacy production sources using only Java 17 language and JDK APIs.'
+                dependsOn tasks.named('compileJava')
+                source mapped
+                classpath = sourceSets.main.compileClasspath + sourceSets.main.output.classesDirs
+                destinationDirectory.set(layout.buildDirectory.dir('verification/java17'))
+                options.release = 17
+                options.annotationProcessorPath = files()
+            }
+            tasks.named('check').configure { dependsOn compatibility }
+        }
+    } else {
+        sources.setSrcDirs(roots)
+    }
+    sources.srcDir(targetDir)
+}
+
+tasks.named('compileTranslatorFixtureJava', JavaCompile) {
+    source rootProject.file('../skills/voxglint-translator/examples/BarrelIndicatorTranslator.java')
+}
+
+tasks.register('translatorFixtureJar', Jar) {
+    group = 'verification'
+    description = 'Build the independent Translator v1 compatibility fixture mod.'
+    archiveClassifier = remapped ? 'translator-fixture-dev' : 'translator-fixture'
+    from sourceSets.translatorFixture.output
+}
+
+tasks.named('compileCoreJava', JavaCompile) {
+    options.release = 17
+    options.annotationProcessorPath = files()
+    doFirst {
+        if (!classpath.empty) throw new GradleException('Bridge core must compile with an empty classpath')
+    }
+}
+
+tasks.named('compileApiJava', JavaCompile) {
+    options.release = 17
+    options.annotationProcessorPath = files()
+    doFirst {
+        if (!classpath.empty) throw new GradleException('The public API must compile with an empty classpath')
+    }
+}
+
+['core', 'api'].each { unit ->
+    tasks.named("compile${unit.capitalize()}ContractJava", JavaCompile) {
+        options.release = 17
+        options.annotationProcessorPath = files()
+        doFirst {
+            if (classpath.files != sourceSets[unit].output.files) {
+                throw new GradleException("The $unit contract must compile with only its own component output")
+            }
+        }
+    }
+}
+
+tasks.register('apiJar', Jar) {
+    archiveClassifier = 'api'
+    from sourceSets.api.output
+}
+
+tasks.register('verifyApiContract', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.apiContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.api.VoxGlintApiContract'
+}
+
+tasks.register('verifyTranslatorHost', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.TranslatorHostContract'
+}
+
+tasks.register('verifyDiagnostics', JavaExec) {
+    group = 'verification'
+    description = 'Check VoxGlint command routing, diagnostic sampling and JFR archives.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.DiagnosticsContract'
+    systemProperty 'voxglint.contract.java', targetJava
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    args temporaryDir.absolutePath
+    if (providers.gradleProperty('diagnosticsWireSmoke').isPresent()) args 'wire'
+}
+
+tasks.register('verifyTerrainAtlas', JavaExec) {
+    group = 'verification'
+    description = 'Check the terrain atlas wire format and LabPBR resource handling without a game window.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.TerrainAtlasContract'
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    systemProperty 'minecraftue.gradientNormals', providers.systemProperty('minecraftue.gradientNormals').getOrElse('true')
+    args temporaryDir.absolutePath
+}
+
+tasks.register('verifyProtocolParity', JavaExec) {
+    group = 'verification'
+    description = 'Check Java and Unreal wire IDs, capabilities, sizes and shared memory offsets.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.ProtocolParityContract'
+    def headers = ['BridgeWire.h', 'BridgeShmProtocol.h'].collect {
+        rootProject.file("../ue-renderer/Source/MinecraftUEViewer/Private/${it}")
+    }
+    inputs.files(headers)
+    args headers.collect { it.absolutePath }
+}
+
+tasks.register('verifyClipmapMaterials', JavaExec) {
+    group = 'verification'
+    description = 'Check clipmap material colors, wire replies and full-biome batching.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.ClipmapMaterialResolverContract'
+}
+
+tasks.register('verifyExternalLod', JavaExec) {
+    group = 'verification'
+    description = 'Check external LOD ring ownership, Voxy volumes, DH layered columns and water height.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.ExternalLodContract'
+    args temporaryDir.absolutePath
+}
+
+// The vendor ABI fixtures refer to the pinned 26.x Voxy and Distant Horizons builds.
+if (!remapped) {
+    tasks.register('verifyExternalLodVendor', JavaExec) {
+        group = 'verification'
+        description = 'Validate the exact Voxy and Distant Horizons release JAR signatures used for external LOD.'
+        dependsOn tasks.named('atlasContractClasses')
+        classpath = sourceSets.atlasContract.runtimeClasspath
+        mainClass = 'dev.minecraftue.bridge.ExternalLodVendorContract'
+        def voxyJar = providers.gradleProperty('voxyLodJar')
+        def dhJar = providers.gradleProperty('dhLodJar')
+        def sodiumJar = providers.gradleProperty('sodiumLodJar')
+        jvmArgs '--enable-native-access=ALL-UNNAMED'
+        doFirst {
+            if (!voxyJar.isPresent() || !dhJar.isPresent()) {
+                throw new GradleException('Provide -PvoxyLodJar and -PdhLodJar with the supported release JAR paths')
+            }
+            args rootProject.file(voxyJar.get()).absolutePath, rootProject.file(dhJar.get()).absolutePath
+            if (sodiumJar.isPresent()) {
+                args rootProject.file(sodiumJar.get()).absolutePath
+            }
+        }
+    }
+}
+
+tasks.register('verifySectionLighting', JavaExec) {
+    group = 'verification'
+    description = 'Check section light exposure flags and the v23 light record.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.SectionLightingContract'
+    args temporaryDir.absolutePath
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+}
+
+tasks.register('verifyHudProgress', JavaExec) {
+    group = 'verification'
+    description = 'Check HUD fence stall detection across pauses in capture.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.HudProgressContract'
+}
+
+tasks.register('verifyTerrainSharedMemory', JavaExec) {
+    group = 'verification'
+    description = 'Check the terrain mapping capacity, reservation and release contract.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.TerrainSharedMemoryContract'
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    onlyIf { ['Windows', 'Mac'].any { System.getProperty('os.name').startsWith(it) } }
+}
+
+tasks.register('verifyVisualEffectsSharedMemory', JavaExec) {
+    group = 'verification'
+    description = 'Check VisualEffectsSharedMemory layout, offsets, SeqLock, flags, and wire/capability constants.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.VisualEffectsSharedMemoryContract'
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    onlyIf { ['Windows', 'Mac'].any { System.getProperty('os.name').startsWith(it) } }
+}
+
+tasks.register('verifySettings', JavaExec) {
+    group = 'verification'
+    description = 'Check VoxGlint settings domains, persistence, Sodium detection, and C++ DetailSpecs parity.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.SettingsContract'
+    systemProperty 'voxglint.contract.root', rootProject.projectDir.absolutePath
+    args temporaryDir.absolutePath
+}
+
+tasks.register('verifyRendererInstall', JavaExec) {
+    group = 'verification'
+    description = 'Check renderer archive verification, installation, and repair in an isolated game directory.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.RendererInstallContract'
+    args temporaryDir.absolutePath
+    def archive = providers.gradleProperty('bridgeRendererArchive')
+    def gameDirectory = providers.gradleProperty('bridgeGameDirectory')
+    if (archive.isPresent() != gameDirectory.isPresent()) {
+        throw new GradleException('Set bridgeRendererArchive and bridgeGameDirectory together')
+    }
+    if (archive.isPresent()) {
+        args rootProject.file(archive.get()).absolutePath, rootProject.file(gameDirectory.get()).absolutePath
+    }
+}
+
+tasks.register('verifyBridgeHandshake', JavaExec) {
+    group = 'verification'
+    description = 'Check the packaged protocol version and the shared Java/Unreal handshake contract.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.BridgeHandshakeContract'
+    args rootProject.file('../ue-renderer/Source/MinecraftUEViewer/Private/BridgeWire.h').absolutePath
+}
+
+tasks.register('verifySectionGlass', JavaExec) {
+    group = 'verification'
+    description = 'Check resource-pack filters, Minecraft voxel thickness, and sparse section transport.'
+    dependsOn tasks.named('atlasContractClasses'), tasks.named('jar')
+    classpath = files(tasks.named('jar')) + sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.SectionGlassContract'
+    args temporaryDir.absolutePath
+}
+
+tasks.register('verifyWeatherTransport', JavaExec) {
+    group = 'verification'
+    description = 'Check precipitation types and cover with the target Minecraft biomes and heightmaps.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.WeatherTransportContract'
+    args temporaryDir.absolutePath
+}
+
+tasks.register('verifyNativeWeatherWorld', JavaExec) {
+    group = 'verification'
+    description = 'Run a headless vanilla GameTest world and export a real lightning bridge frame.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.NativeWeatherWorldContract'
+    workingDir temporaryDir
+    args temporaryDir.absolutePath
+    jvmArgs '-Djava.awt.headless=true', '--enable-native-access=ALL-UNNAMED'
+    maxHeapSize = '2g'
+}
+
+tasks.register('verifyDynamicOverlays', JavaExec) {
+    group = 'verification'
+    description = 'Check dynamic mesh normal reconstruction, coplanar overlay offsets, foil preservation, and text state flags.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.DynamicOverlayContract'
+}
+
+tasks.register('verifyRigidPose', JavaExec) {
+    group = 'verification'
+    description = 'Check dynamic rigid pose recovery and phased world capture sampling.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.RigidPoseContract'
+}
+
+tasks.register('verifyRemoteChunkCache', JavaExec) {
+    group = 'verification'
+    description = 'Check remote Anvil cache round trips, quota enforcement, and integrated preload policy.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.RemoteChunkCacheContract'
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    args temporaryDir.absolutePath
+}
+
+tasks.register('verifyRenderHandoff', JavaExec) {
+    group = 'verification'
+    description = 'Verify presentation ownership, cancellation, foreground checks and recovery.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.RenderHandoffContract'
+}
+
+tasks.register('verifyNearWindow', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.NearWindowContract'
+}
+
+tasks.register('verifySharedRuntime', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.SharedRuntimeContract'
+}
+
+tasks.register('verifyBridgeArtifact', JavaExec) {
+    group = 'verification'
+    description = 'Check the production namespace, Java floor, required classes and exact renderer pair in the shipped JAR.'
+    def production = tasks.named(remapped ? 'remapJar' : 'jar').flatMap { it.archiveFile }
+    dependsOn tasks.named('atlasContractClasses')
+    inputs.file(production)
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.BridgeArtifactContract'
+    args mcTarget, project.version, loaderMinimum, targetJava, remapped ? 'intermediary' : 'official'
+    doFirst { args production.get().asFile.absolutePath }
+}
+
+tasks.register('verifyMinecraftTarget', JavaExec) {
+    group = 'verification'
+    description = 'Verify required Mixin members, injection anchors and target metadata without starting a client.'
+    dependsOn tasks.named('atlasContractClasses'), tasks.named('jar')
+    classpath = files(tasks.named('jar')) + sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.MinecraftTargetContract'
+    args mcTarget
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('verifyMinecraftTarget'), tasks.named('verifyBridgeArtifact'), tasks.named('verifySharedRuntime')
+    dependsOn tasks.named('verifyNearWindow')
+    dependsOn tasks.named('verifyRenderHandoff')
+    dependsOn tasks.named('verifyDiagnostics')
+    dependsOn tasks.named('verifyApiContract'), tasks.named('verifyTranslatorHost')
+    dependsOn tasks.named('translatorFixtureJar')
+    dependsOn tasks.named('verifyRemoteChunkCache')
+    dependsOn tasks.named('verifySectionGlass'), tasks.named('verifyWeatherTransport'), tasks.named('verifyDynamicOverlays')
+    dependsOn tasks.named('verifyRigidPose')
+    dependsOn tasks.named('verifyTerrainAtlas'), tasks.named('verifySectionLighting'),
+        tasks.named('verifyProtocolParity'),
+        tasks.named('verifyClipmapMaterials'), tasks.named('verifyExternalLod'),
+            tasks.named('verifyHudProgress'), tasks.named('verifyTerrainSharedMemory'),
+            tasks.named('verifyVisualEffectsSharedMemory'),
+            tasks.named('verifySettings'), tasks.named('verifyRendererInstall'), tasks.named('verifyBridgeHandshake')
+}
+
+tasks.named('jar', Jar) {
+    from sourceSets.core.output
+    from sourceSets.api.output
+    metaInf {
+        from rootProject.files('../LICENSE', '../NOTICE', '../THIRD_PARTY_NOTICES.md')
+    }
+    manifest {
+        attributes('Implementation-Title': 'VoxGlint',
+                'Implementation-Version': project.version,
+                'VoxGlint-Protocol': bridge_protocol)
+    }
+}
+
+processResources {
+    inputs.property 'minecraftVersion', mcTarget
+    inputs.property 'version', project.version
+    inputs.property 'bridgeProtocol', bridge_protocol
+    inputs.property 'javaVersion', targetJava
+    inputs.property 'loaderMinimum', loaderMinimum
+    filesMatching(['fabric.mod.json', 'minecraft_ue_bridge*.mixins.json', 'assets/minecraft_ue_bridge/renderer-release.properties']) {
+        expand version: project.version, bridgeProtocol: bridge_protocol, minecraftVersion: mcTarget, javaVersion: targetJava, loaderMinimum: loaderMinimum
+    }
+}
+
+// Every target can pin a shared renderer when shipping paired updates with the same version and protocol.
+def manifestHash = providers.gradleProperty('bridgeRendererManifestSha256').orNull
+if (manifestHash != null) {
+    if (!(manifestHash ==~ /[0-9a-f]{64}/)) throw new GradleException('Invalid renderer manifest SHA-256')
+    tasks.named('processResources') {
+        inputs.property 'rendererManifestSha256', manifestHash
+        filesMatching('assets/minecraft_ue_bridge/renderer-release.properties') {
+            filter { String line -> line.startsWith('protocol=') ? line + '\nmanifestSha256=' + manifestHash : line }
+        }
+    }
+}
+
+tasks.named('processTranslatorFixtureResources') {
+    inputs.property 'minecraftVersion', mcTarget
+    inputs.property 'loaderVersion', loaderMinimum
+    inputs.property 'javaVersion', targetJava
+    filesMatching('fabric.mod.json') { expand minecraftVersion: mcTarget, loaderVersion: loaderMinimum, javaVersion: targetJava }
+}

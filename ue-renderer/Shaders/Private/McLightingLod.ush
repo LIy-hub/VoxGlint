@@ -48,10 +48,23 @@ float3 McLightingLodFill(FMaterialPixelParameters Parameters, Texture3D Cache, S
     // and sees more of its direct contribution than the probe centre does.
     const float Coverage = pow(saturate(Sample.a), lerp(1.15, 0.28, smoothstep(12.0, 14.0, Level)));
     const float Distance = length(Delta);
+    // Settings.x > 1.5 enables pure-raster 1-block floodfill handoff without changing the
+    // function signature: 2.0 = 128-block ring (48..60), 3.0 = 64-block ring (22..30).
+    const float EnabledGain = Settings.x > 1.5 ? 1.0 : Settings.x;
+    float FarHandoff = 1.0;
+#if !defined(MATERIALBLENDING_TRANSLUCENT) || !MATERIALBLENDING_TRANSLUCENT
+    if (Settings.x > 1.5 && MaterialReceivesDirect > 0.5)
+    {
+        const bool bSmallWindow = Settings.x > 2.5;
+        const float HandoffStart = bSmallWindow ? 22.0 : 48.0;
+        const float HandoffEnd = bSmallWindow ? 30.0 : 60.0;
+        FarHandoff = smoothstep(HandoffStart, HandoffEnd, Distance);
+    }
+#endif
     const float Fade = smoothstep(Settings.y, Settings.z, Distance);
     const float Weight = 1.0 - min(1.0 - Fade, Coverage * MaterialReceivesDirect);
     const float Luminance = max(0.26, dot(Tint, float3(0.2126, 0.7152, 0.0722)));
-    return Albedo * Tint * (Settings.w * Settings.x * Weight * Light / Luminance);
+    return Albedo * Tint * (Settings.w * EnabledGain * Weight * FarHandoff * Light / Luminance);
 }
 
 float3 McLightingLodClamp(FMaterialPixelParameters Parameters, float3 Surface, float3 EyeHigh, float3 EyeLow,

@@ -1,0 +1,108 @@
+#pragma once
+
+#include "/MinecraftUEViewer/Private/McLightingLod.ush"
+#include "/MinecraftUEViewer/Private/McBoundedTerrainAtlas.ush"
+#include "/MinecraftUEViewer/Private/McTerrainMaterialResponse.ush"
+
+float4 ClipmapWaterbedDerivatives(float2 FaceUV)
+{
+#if PIXELSHADER
+    // Differentiate before the receiver branch and before repeating the sprite.
+    return float4(ddx(FaceUV), ddy(FaceUV));
+#else
+    return 0.0;
+#endif
+}
+
+float4 ClipmapWaterbedAtlas(Texture2D Atlas, SamplerState AtlasSampler, float2 FaceUV, float4 Gradients,
+    float4 Rect, float2 AtlasSize, float Filter)
+{
+    const float2 Texel = clamp(Rect.xy + frac(FaceUV) * Rect.zw, Rect.xy + 0.5, Rect.xy + Rect.zw - 0.5);
+    const float2 UV = Texel / AtlasSize;
+#if PIXELSHADER
+    const float2 Dx = Gradients.xy * Rect.zw;
+    const float2 Dy = Gradients.zw * Rect.zw;
+    const float Footprint = max(length(Dx), length(Dy));
+    const float SpriteFootprint = min(Rect.z, Rect.w);
+    const float2 Scale = min(1.0, SpriteFootprint / max(Footprint, 1.0)) / AtlasSize;
+    return McSpriteSample(Atlas, AtlasSampler, UV, float3(AtlasSize, 8.0),
+        float4(Rect.xy, Rect.xy + Rect.zw), Filter, Dx * Scale, Dy * Scale);
+#else
+    return Texture2DSampleLevel(Atlas, AtlasSampler, UV, 0);
+#endif
+}
+
+float4 ClipmapWaterbedSourceRect(Texture2D SourceRects, uint Slice, float2 AtlasSize)
+{
+    uint Count, Rows;
+    SourceRects.GetDimensions(Count, Rows);
+    if (Slice >= Count) return 0.0;
+    const float4 Rect = SourceRects.Load(int3(Slice, 0, 0));
+    return all(Rect.zw >= 1.0) && all(Rect.xy >= 0.0) && all(Rect.xy + Rect.zw <= AtlasSize) ? Rect : 0.0;
+}
+
+bool ClipmapWaterbedAtlasMatches(Texture2D Atlas, float2 AtlasSize)
+{
+    uint Width, Height;
+    Atlas.GetDimensions(Width, Height);
+    return all(float2(Width, Height) == AtlasSize);
+}
+
+float4 ClipmapWaterbedRect(float Receiver, float UseSourceRects, float Slice,
+    Texture2D SourceRects, Texture2D AlbedoAtlas, float2 AtlasSize)
+{
+    [branch] if (Receiver < 0.5 || UseSourceRects < 0.5 || Slice >= 65534.5) return 0.0;
+    if (!ClipmapWaterbedAtlasMatches(AlbedoAtlas, AtlasSize)) return 0.0;
+    return ClipmapWaterbedSourceRect(SourceRects, uint(round(Slice)), AtlasSize);
+}
+
+float3 ClipmapWaterbedBase(float3 Color, float AmbientLight, float2 FaceUV, float4 Gradients, float PackedOverlay,
+    bool bKeepColor, float4 Rect, Texture2D SourceRects, Texture2D Atlas, SamplerState AtlasSampler,
+    float2 AtlasSize, float Filter)
+{
+    [branch] if (bKeepColor || Rect.z < 1.0) return Color * AmbientLight;
+    const uint Overlay = uint(round(max(0.0, PackedOverlay)));
+    float3 Pigment = ClipmapWaterbedAtlas(Atlas, AtlasSampler, FaceUV, Gradients, Rect, AtlasSize, Filter).rgb;
+    if ((Overlay & 1u) != 0u) Pigment *= Color;
+    const float4 OverlayRect = ClipmapWaterbedSourceRect(SourceRects, Overlay >> 1u, AtlasSize);
+    [branch] if (OverlayRect.z >= 1.0)
+    {
+        const float4 Tint = ClipmapWaterbedAtlas(Atlas, AtlasSampler, FaceUV, Gradients, OverlayRect, AtlasSize, Filter);
+        Pigment = lerp(Pigment, Tint.rgb * Color, Tint.a);
+    }
+    return Pigment * AmbientLight;
+}
+
+float4 ClipmapWaterbedAttributes(Texture2D Atlas, SamplerState AtlasSampler, float2 FaceUV, float4 Gradients,
+    float4 Rect, float2 AtlasSize, float Filter, float4 DefaultValue)
+{
+    [branch] if (Rect.z < 1.0 || !ClipmapWaterbedAtlasMatches(Atlas, AtlasSize)) return DefaultValue;
+    return ClipmapWaterbedAtlas(Atlas, AtlasSampler, FaceUV, Gradients, Rect, AtlasSize, Filter);
+}
+
+float3 ClipmapWaterbedResponse(float4 Packed, float2 Light, float BlockLight, float SkyOcclusion)
+{
+    const float AO = lerp(Packed.a, McTerrainSkyOcclusion(Packed.a, Light.y, BlockLight), SkyOcclusion);
+    return float3(McTerrainLabRoughness(Packed.r), Packed.g, AO);
+}
+
+float3 ClipmapWaterbedEmission(FMaterialPixelParameters Parameters, float Receiver, float3 BaseColor, float4 Packed,
+    float2 Light, float BlockLight, Texture3D LightCache, SamplerState LightCacheSampler, float3 EyeHigh, float3 EyeLow,
+    float4 LightingSettings, float4 CacheMin, float4 CacheWrap, float4 LightingPeaks,
+    float FallBackBlock, float3 FallBackSky, float3 AmbientFloor, float SkyOcclusion, float EmissiveBase,
+    float EmissiveDayBoost)
+{
+    [branch] if (Receiver < 0.5) return 0.0;
+    const float3 Ambient = McTerrainAmbientColor(BaseColor, BlockLight, Light.y, Packed.a,
+        FallBackBlock, FallBackSky, AmbientFloor, SkyOcclusion, LightingSettings.x);
+    float3 Emissive = BaseColor * (Packed.b * (EmissiveBase + EmissiveDayBoost * Light.y * Light.y));
+#if PIXELSHADER
+    Emissive = McLightingLodClamp(Parameters, Emissive, EyeHigh, EyeLow, LightingPeaks, 0.0);
+    // The near graph packs its block-light nibble below the state flags in the second UV set.
+    const float PackedBlockLight = BlockLight * (15.0 / 32.0) * (4096.0 / 65535.0);
+    const float3 Local = McLightingLodFill(Parameters, LightCache, LightCacheSampler, PackedBlockLight, BaseColor,
+        EyeHigh, EyeLow, LightingSettings, CacheMin, CacheWrap, 1.0);
+    Emissive += Local;
+#endif
+    return Ambient + Emissive;
+}

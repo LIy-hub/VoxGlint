@@ -16,7 +16,7 @@
 | --- | --- |
 | Minecraft 模型、资源包、HUD 和设置 | [Fabric 客户端源码](fabric-bridge/src/main/java/dev/minecraftue/bridge/) · [合约测试](fabric-bridge/src/atlasContract/java/dev/minecraftue/bridge/) |
 | UE 场景、输入、光照、水体和天气 | [UE C++](ue-renderer/Source/MinecraftUEViewer/) · [着色器](ue-renderer/Shaders/) · [回放和采集脚本](ue-renderer/Scripts/) |
-| TCP 消息和共享内存格式 | [v28 桥接协议](protocol/README.md) |
+| TCP 消息和共享内存格式 | [v30 桥接协议](protocol/README.md) |
 
 ## 构建和验证
 

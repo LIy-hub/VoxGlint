@@ -1,0 +1,16 @@
+#pragma once
+
+uint ClipmapReadSectionMask(Texture2D LoadedChunks, int2 Texel)
+{
+    const uint4 Bytes = uint4(round(LoadedChunks.Load(int3(Texel, 0)) * 255.0));
+    return Bytes.r | (Bytes.g << 8u) | (Bytes.b << 16u) | (Bytes.a << 24u);
+}
+
+bool ClipmapIsSectionLoaded(Texture2D LoadedChunks, int2 Texel, int Edge, uint SectionBit)
+{
+    if (any(Texel < 0) || any(Texel >= Edge))
+    {
+        return false;
+    }
+    return (ClipmapReadSectionMask(LoadedChunks, Texel) & SectionBit) != 0u;
+}

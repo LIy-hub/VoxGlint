@@ -19,7 +19,9 @@ final class BridgeGraphicsSettings {
     private static final String PHOTO_DIR_FILE = "minecraftue-photo-dir.txt";
     private static final Map<String, String> NO_RENDERER = Map.of();
     static final int FOLLOW = -1;
+    static final int DEFAULT_VOXEL_GI = 0;
     static final int DEFAULT_LIGHTING_LOD = 1;
+    static final int DEFAULT_GLASS_LIGHTING = 0;
     static final int DEFAULT_END_SKY_FLASH = 1;
 
     enum Domain {
@@ -51,6 +53,7 @@ final class BridgeGraphicsSettings {
         CONTACT_SHADOWS("contactShadows", "mcue.Shadows.ContactLength", 0, 1, Domain.QUALITY),
         SUN_SHADOW_SMOOTH("sunShadowSmooth", "SunShadowSmooth", 0, 1, Domain.QUALITY),
         HARDWARE_LIGHTING("hardwareLighting", "HWRT", 0, 2, Domain.QUALITY),
+        VOXEL_GI("voxelGi", "VoxelGi", 0, 1, Domain.QUALITY),
         HARDWARE_GI("hardwareGi", "HardGi", 0, 1, Domain.QUALITY),
         HARDWARE_REFLECTIONS("hardwareReflections", "HardReflections", 0, 1, Domain.QUALITY),
         REFLECTION_HARDWARE_TRACING("reflectionHardwareTracing", "r.Lumen.Reflections.HardwareRayTracing", 0, 1, Domain.QUALITY),
@@ -65,7 +68,8 @@ final class BridgeGraphicsSettings {
         MEGA_LIGHT_BUDGET("megaLightBudget", "mcue.PointLights.Max", 0, 2048, Domain.EXPERT),
         FALLBACK_LIGHT_BUDGET("fallbackLightBudget", "mcue.PointLights.FallbackMax", 0, 128, Domain.EXPERT),
         BLOCK_LIGHT_INTENSITY("blockLightIntensity", "BlockLightIntensity", 25, 250, Domain.PREFERENCE),
-        GLASS_LIGHTING("glassLighting", "mcue.Glass.Lighting", 0, 1, Domain.QUALITY),
+        COLORED_LIGHT_STRENGTH("coloredLightStrength", "ColoredLightStrength", 0, 250, Domain.PREFERENCE),
+        GLASS_LIGHTING("glassLighting", "mcue.Glass.Lighting", 0, 1, Domain.PREFERENCE),
         HIGH_VISUAL_GI("highVisualGi", "r.Lumen.ScreenProbeGather.HardwareRayTracing", 0, 2, Domain.QUALITY),
         HIGH_VISUAL_SHADOWS("highVisualShadows", "r.Shadow.Virtual.Enable", 0, 2, Domain.QUALITY),
         HIGH_VISUAL_PROBE_DOWNSAMPLE("highVisualProbeDownsample", "r.Lumen.ScreenProbeGather.DownsampleFactor", 8, 64, Domain.QUALITY),
@@ -78,12 +82,13 @@ final class BridgeGraphicsSettings {
         HIGH_VISUAL_OPAQUE_FOLIAGE("highVisualOpaqueFoliage", "mcue.HighVisual.OpaqueRayFoliage", 0, 1, Domain.EXPERT),
         HIGH_VISUAL_CSM_DISTANCE("highVisualCsmDistance", "HighVisualCsmDistanceBlocks", 48, 160, Domain.QUALITY),
         HIGH_VISUAL_CSM_CASCADES("highVisualCsmCascades", "r.Shadow.CSM.MaxCascades", 3, 4, Domain.QUALITY),
-        HIGH_VISUAL_CSM_RESOLUTION("highVisualCsmResolution", "r.Shadow.MaxCSMResolution", 1024, 2048, Domain.QUALITY),
+        HIGH_VISUAL_CSM_RESOLUTION("highVisualCsmResolution", "r.Shadow.MaxCSMResolution", 1024, 4096, Domain.QUALITY),
         HIGH_VISUAL_PROBE_INTEGRATE_DOWNSAMPLE("highVisualProbeIntegrateDownsample", "r.Lumen.ScreenProbeGather.IntegrateDownsampleFactor", 1, 2, Domain.QUALITY),
         HIGH_VISUAL_PROBE_TRACE_RESOLUTION("highVisualProbeTraceResolution", "r.Lumen.ScreenProbeGather.TracingOctahedronResolution", 4, 16, Domain.QUALITY),
         HIGH_VISUAL_WATER_REFLECTION_CHECKERBOARD("highVisualWaterReflectionCheckerboard", "r.Water.SingleLayer.Reflection.DownsampleCheckerboard", 0, 1, Domain.QUALITY),
+        HIGH_VISUAL_WATER_REFLECTION_DENOISING("highVisualWaterReflectionDenoising", "r.Water.SingleLayer.Reflection.Denoising", 0, 1, Domain.QUALITY),
         HIGH_VISUAL_REFLECTION_ASYNC("highVisualReflectionAsync", "r.Lumen.Reflections.AsyncCompute", 0, 1, Domain.QUALITY),
-        HIGH_VISUAL_ONE_FRAME_THREAD_LAG("highVisualOneFrameThreadLag", "r.OneFrameThreadLag", 0, 1, Domain.EXPERT),
+        HIGH_VISUAL_ONE_FRAME_THREAD_LAG("highVisualOneFrameThreadLag", "mcue.FrameSyncMode", 0, 2, Domain.EXPERT),
         HIGH_VISUAL_SHADOW_PAGE_CULL("highVisualShadowPageCull", "mcue.Shadows.CsmCullTerrainPages", 0, 1, Domain.QUALITY),
 
         // --- Sky, Atmosphere & Weather ---
@@ -96,6 +101,10 @@ final class BridgeGraphicsSettings {
         CLOUD_SHADOWS("cloudShadows", "CloudShadows", 0, 1, Domain.QUALITY),
         FOG_GRID("fogGrid", "r.VolumetricFog.GridPixelSize", 0, 32, Domain.QUALITY),
         FOG_DENSITY("fogDensity", "FogDensity", 0, 200, Domain.PREFERENCE),
+        WEATHER_LENS_FX("weatherLensFx", "WeatherLensFx", 0, 2, Domain.PREFERENCE),
+        FOLIAGE_WIND("foliageWind", "FoliageWind", 0, 1, Domain.PREFERENCE),
+        DYNAMIC_SNOW("dynamicSnow", "DynamicSnow", 0, 1, Domain.PREFERENCE),
+        CLOUD_LIGHT_RAYS("cloudLightRays", "CloudLightRays", 0, 1, Domain.PREFERENCE),
         RAIN_WETNESS("rainWetness", "RainWetness", 0, 2, Domain.PREFERENCE),
         PUDDLE_DEPRESSIONS("puddleDepressions", "PuddleDepressions", 0, 1, Domain.PREFERENCE),
         PRECIP_DENSITY("precipDensity", "PrecipDensity", 0, 150, Domain.PREFERENCE),
@@ -318,13 +327,13 @@ final class BridgeGraphicsSettings {
     }
 
     static int absorptionFromClarity(int clarityPercent) {
-        int clamped = Math.clamp(clarityPercent, 50, 400);
-        return Math.clamp(Math.round(10000.0f / clamped), Setting.WATER_ABSORPTION.min, Setting.WATER_ABSORPTION.max);
+        int clamped = BridgeMath.clamp(clarityPercent, 50, 400);
+        return BridgeMath.clamp(Math.round(10000.0f / clamped), Setting.WATER_ABSORPTION.min, Setting.WATER_ABSORPTION.max);
     }
 
     static int clarityFromAbsorption(int absorptionPercent) {
-        int clamped = Math.clamp(absorptionPercent, Setting.WATER_ABSORPTION.min, Setting.WATER_ABSORPTION.max);
-        return Math.clamp(Math.round(10000.0f / clamped), 50, 400);
+        int clamped = BridgeMath.clamp(absorptionPercent, Setting.WATER_ABSORPTION.min, Setting.WATER_ABSORPTION.max);
+        return BridgeMath.clamp(Math.round(10000.0f / clamped), 50, 400);
     }
 
     static Path photoDirectory() {

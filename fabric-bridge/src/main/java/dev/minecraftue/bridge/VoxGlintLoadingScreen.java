@@ -4,7 +4,6 @@ import com.mojang.logging.LogUtils;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.ARGB;
@@ -12,7 +11,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.util.Util;
 import org.slf4j.Logger;
 
-public final class VoxGlintLoadingScreen extends Screen {
+public final class VoxGlintLoadingScreen extends McScreen {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final String MOD_ID = "minecraft_ue_bridge";
     private static final int BACKGROUND = 0xFF0E1420;
@@ -27,7 +26,9 @@ public final class VoxGlintLoadingScreen extends Screen {
         STARTING("starting", 0.09f, 0.28f),
         CONNECTING("connecting", 0.36f, 0.59f),
         FIRST_FRAME("first_frame", 0.68f, 0.95f),
+        WAIT_FOREGROUND("foreground", 0.68f, 0.95f),
         PRESENTING("first_frame", 1.0f, 1.0f),
+        CANCELLED("continue", 0.0f, 0.0f),
         FAILED("failed", 0.0f, 0.0f);
 
         final String key;
@@ -42,7 +43,7 @@ public final class VoxGlintLoadingScreen extends Screen {
     }
 
     private final TitleScreen titleScreen;
-    private final LocalTransport transport;
+    private final Runnable cancelStartup;
     private final Component slowStart = text("warming");
     private final Component continueLabel = text("continue");
     private final Component technologyCredits = text("technology_credits");
@@ -59,10 +60,10 @@ public final class VoxGlintLoadingScreen extends Screen {
     private float progress = 0.045f;
     private Button continueButton;
 
-    VoxGlintLoadingScreen(TitleScreen titleScreen, LocalTransport transport) {
+    VoxGlintLoadingScreen(TitleScreen titleScreen, Runnable cancelStartup) {
         super(text("title"));
         this.titleScreen = titleScreen;
-        this.transport = transport;
+        this.cancelStartup = cancelStartup;
     }
 
     private static Component text(String key, Object... arguments) {
@@ -70,7 +71,7 @@ public final class VoxGlintLoadingScreen extends Screen {
     }
 
     public static float fade(float elapsedMs) {
-        float t = Mth.clamp(elapsedMs / CROSS_FADE_MS, 0.0f, 1.0f);
+        float t = BridgeMath.clamp(elapsedMs / CROSS_FADE_MS, 0.0f, 1.0f);
         return t * t * (3.0f - 2.0f * t);
     }
 
@@ -79,40 +80,55 @@ public final class VoxGlintLoadingScreen extends Screen {
         return stage != Stage.FAILED && leavingAt < 0 && shownAt >= 0 && Util.getMillis() - shownAt >= MIN_DISPLAY_MS;
     }
 
-    void update(boolean handedOff) {
+    void updateLegacy(LocalTransport transport, boolean handedOff) {
+        if (!handedOff && leavingAt < 0 && stage != Stage.FAILED && (transport.startupFailed()
+                || shownAt >= 0 && Util.getMillis() - shownAt >= RendererProcess.STARTUP_TIMEOUT.toMillis())) {
+            LOGGER.warn("VoxGlint renderer did not complete startup; returning to the Minecraft title screen");
+            cancelStartup.run();
+            update(Stage.FAILED, transport.incompatibleProtocol());
+            return;
+        }
+        update(handedOff ? Stage.PRESENTING : transport.current() != null ? Stage.FIRST_FRAME : Stage.CONNECTING, null);
+    }
+
+    void updateManaged(RenderHandoff.Phase phase, RenderHandoff.Focus focus, boolean failed, String incompatibleProtocol) {
+        // The managed session owns its transport, cancellation and all deadlines.
+        Stage next = switch (phase) {
+            case IRIS_FENCE -> Stage.STARTING;
+            case START_PROCESS -> Stage.CONNECTING;
+            case PREPARE_SCENE, GRANT, CANDIDATE -> Stage.FIRST_FRAME;
+            case WAIT_FOREGROUND -> focus == RenderHandoff.Focus.MINECRAFT ? Stage.FIRST_FRAME : Stage.WAIT_FOREGROUND;
+            case ACTIVE, BACKGROUND -> Stage.PRESENTING;
+            case DETACH, REDRAW, REPAIR, CLEANUP, ISOLATED, NATIVE -> failed ? Stage.FAILED : Stage.CANCELLED;
+        };
+        update(next, incompatibleProtocol);
+    }
+
+    private void update(Stage next, String incompatibleProtocol) {
         long now = Util.getMillis();
         if (leavingAt >= 0) {
             if (now - leavingAt >= CROSS_FADE_MS) {
-                minecraft.gui.setScreen(titleScreen);
+                McClient.setScreen(minecraft, titleScreen);
             }
             return;
         }
         if (stage == Stage.FAILED) {
-            if (minecraft.gui.overlay() == null && failureDrawnAt >= 0 && now - failureDrawnAt >= failureNoticeMs) {
+            if (McClient.overlay(minecraft) == null && failureDrawnAt >= 0 && now - failureDrawnAt >= failureNoticeMs) {
                 beginExit(now);
             }
             return;
         }
-        if (handedOff) {
-            changeStage(Stage.PRESENTING, now);
+        if (next == Stage.CANCELLED) {
             beginExit(now);
             return;
         }
-        if (transport.startupFailed() || (shownAt >= 0 && now - shownAt >= RendererProcess.STARTUP_TIMEOUT.toMillis())) {
-            LOGGER.warn("VoxGlint renderer did not complete startup; returning to the Minecraft title screen");
-            transport.close();
-            BridgePresentation.restoreNativeModeOnNextFrame();
-            changeStage(Stage.FAILED, now);
-            String incompatibleProtocol = RendererProcess.INSTANCE.incompatibleProtocol();
-            if (incompatibleProtocol != null) {
-                statusLabel = RendererSetupScreen.protocolMismatch(incompatibleProtocol);
-                failureNoticeMs = MISMATCH_NOTICE_MS;
-            }
-            return;
+        changeStage(next, now);
+        if (next == Stage.PRESENTING) {
+            beginExit(now);
+        } else if (next == Stage.FAILED && incompatibleProtocol != null) {
+            statusLabel = RendererSetupScreen.protocolMismatch(incompatibleProtocol);
+            failureNoticeMs = MISMATCH_NOTICE_MS;
         }
-        RendererProcess renderer = RendererProcess.INSTANCE;
-        changeStage(transport.current() != null ? Stage.FIRST_FRAME :
-                renderer.enabled() && !renderer.isListening() ? Stage.STARTING : Stage.CONNECTING, now);
     }
 
     private void changeStage(Stage next, long now) {
@@ -124,8 +140,7 @@ public final class VoxGlintLoadingScreen extends Screen {
     }
 
     private void continueInVanilla() {
-        transport.close();
-        BridgePresentation.restoreNativeModeOnNextFrame();
+        cancelStartup.run();
         LOGGER.info("Continuing in vanilla mode before VoxGlint window handoff");
         beginExit(Util.getMillis());
     }
@@ -138,27 +153,27 @@ public final class VoxGlintLoadingScreen extends Screen {
 
     private void resizeTitle() {
         if (titleScreen.width != width || titleScreen.height != height) {
-            titleScreen.resize(width, height);
+            McScreen.resizeTitle(titleScreen, width, height);
         }
     }
 
     @Override
     protected void init() {
         VoxGlintWordmark.load();
-        continueButton = addRenderableWidget(new Button(0, 0, font.width(continueLabel) + 16, 18, continueLabel,
+        continueButton = addRenderableWidget(new ContinueButton(0, 0, font.width(continueLabel) + 16, 18, continueLabel,
                 button -> continueInVanilla(), narration -> narration.get()) {
             @Override
             protected void extractContents(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
                 boolean highlighted = active && isHoveredOrFocused();
                 if (highlighted) {
-                    graphics.fill(getX(), getY(), getRight(), getBottom(), ARGB.color(alpha * 0.08f, TEXT_COLOR));
+                    graphics.fill(getX(), getY(), getX() + getWidth(), getY() + getHeight(), ARGB.color(alpha * 0.08f, TEXT_COLOR));
                     graphics.outline(getX(), getY(), getWidth(), getHeight(), ARGB.color(alpha * 0.32f, TEXT_COLOR));
                 }
                 graphics.text(font, getMessage(), getX() + 8, getY() + 5,
                         ARGB.color(alpha * (highlighted ? 1.0f : 0.61f), TEXT_COLOR), false);
             }
         });
-        continueButton.visible = false;
+        McWidgets.show(continueButton, false);
         continueButton.active = false;
         repositionElements();
     }
@@ -186,8 +201,7 @@ public final class VoxGlintLoadingScreen extends Screen {
     @Override
     public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
         if (leavingAt >= 0) {
-            titleScreen.extractBackground(graphics, -1, -1, partialTick);
-            titleScreen.extractRenderState(graphics, -1, -1, partialTick);
+            drawTitle(titleScreen, graphics, partialTick);
             graphics.nextStratum();
         }
         int background = minecraft.options.darkMojangStudiosBackground().get() ? 0xFF000000 : BACKGROUND;
@@ -197,7 +211,7 @@ public final class VoxGlintLoadingScreen extends Screen {
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
         // The resource-reload overlay renders above this screen and hides its contents.
-        if (minecraft.gui.overlay() != null) {
+        if (McClient.overlay(minecraft) != null) {
             return;
         }
         long now = Util.getMillis();
@@ -232,13 +246,15 @@ public final class VoxGlintLoadingScreen extends Screen {
         extractProgress(graphics, (width - contentWidth) / 2, barY, contentWidth, age, alpha);
         drawText(graphics, statusLabel, width / 2, barY + 18, width - 2 * CORNER_MARGIN, 1.0f, alpha, true);
 
-        float slowFade = stage == Stage.FAILED ? 0.0f : fade(age - SLOW_START_MS);
+        float slowFade = stage == Stage.FAILED || stage == Stage.WAIT_FOREGROUND ? 0.0f : fade(age - SLOW_START_MS);
         drawText(graphics, slowStart, width / 2, barY + 32, width - 2 * CORNER_MARGIN, 0.86f, alpha * slowFade * 0.63f, true);
         int versionMaxWidth = width - continueButton.getWidth() - 3 * CORNER_MARGIN;
         drawText(graphics, version, CORNER_MARGIN, height - CORNER_MARGIN - 7, versionMaxWidth, 0.82f, alpha * 0.35f, false);
-        continueButton.visible = slowFade > 0.01f;
-        continueButton.active = continueButton.visible && leavingAt < 0;
-        continueButton.setAlpha(alpha * slowFade);
+        float buttonFade = stage == Stage.WAIT_FOREGROUND ? 1.0f : slowFade;
+        boolean showContinue = buttonFade > 0.01f;
+        McWidgets.show(continueButton, showContinue);
+        continueButton.active = showContinue && leavingAt < 0;
+        continueButton.setAlpha(alpha * buttonFade);
         super.extractRenderState(graphics, mouseX, mouseY, partialTick);
     }
 
@@ -263,7 +279,7 @@ public final class VoxGlintLoadingScreen extends Screen {
         if (stage == Stage.FAILED || sweep >= 1_650) {
             return;
         }
-        int halfWidth = Mth.clamp(width / 28, 5, 28);
+        int halfWidth = BridgeMath.clamp(width / 28, 5, 28);
         float point = Mth.lerp(sweep / 1_650.0f, -halfWidth - 5, filled + halfWidth + 5);
         int highlight = ARGB.color(alpha * 0.17f, 0xF2FBFF);
         int clear = 0x00F2FBFF;

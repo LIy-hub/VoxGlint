@@ -3,15 +3,13 @@ package dev.minecraftue.bridge;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.UUID;
 
 /**
- * 64-byte cache-line aligned Windows shared memory for ultra-low-latency camera,
+ * 64-byte cache-line aligned shared memory for ultra-low-latency camera,
  * look-epoch arbitration, block selection outline, and first-person hand state.
  * Layout matches ue-renderer/Source/MinecraftUEViewer/Private/BridgeShmProtocol.h byte-for-byte.
  */
@@ -40,10 +38,10 @@ final class ControlSharedMemory implements AutoCloseable {
     // UeToMcLook.flags bits
     static final int LOOK_FLAG_ACTIVE = 1 << 0;
 
-    private static final long UE_CAPS = 16;
-    private static final long MAPPING_SIZE = 24;
-    private static final long UE_OUTPUT_FPS = 32;
-    private static final long CAP_WATER_BUBBLES = 1;
+    private static final int UE_CAPS = 16;
+    private static final int MAPPING_SIZE = 24;
+    private static final int UE_OUTPUT_FPS = 32;
+    static final long CAP_WATER_BUBBLES = 1L << 0;
     static final long CAP_COVERED_FACE_LIGHTS = 1L << 1;
     static final long CAP_SELECTION_OUTLINE = 1L << 2;
     static final long CAP_VEGETATION_SHADING = 1L << 3;
@@ -59,25 +57,44 @@ final class ControlSharedMemory implements AutoCloseable {
     static final long CAP_TERRAIN_EDIT_BATCH = 1L << 13;
     static final long CAP_WORLD_SAVE = 1L << 14;
     static final long CAP_CLIPMAP_SETTINGS = 1L << 15;
-    private static final long MC_SEQ = 64;
-    private static final long MC_DATA = 128;
-    private static final long LOOK_SEQ = 320;
-    private static final long LOOK_DATA = 384;
-    private static final long CAMERA_SEQ = 448;
-    private static final long CAMERA_DATA = 512;
-    private static final long SELECTION_SEQ = 640;
-    private static final long SELECTION_DATA = 704;
+    static final long CAP_NETHER_ATMOSPHERE = 1L << 16;
+    static final long CAP_VISUAL_EFFECTS_SHM = 1L << 17;
+    static final long CAP_CAMERA_BOB_RIGID = 1L << 18;
+    static final long CAP_SCREEN_EFFECTS_V1 = 1L << 19;
+    static final long CAP_LOD_CONTRACT = 1L << 20;
+    static final long CAP_DIRTY_CHUNKS = 1L << 21;
+    static final long CAP_EXTENDED_ATLAS = 1L << 22;
+    static final long CAP_RUNTIME_PRESENTATION = 1L << 23;
+    static final long CAP_CLIPMAP_MATERIAL_LOOKUP = 1L << 24;
+    static final long CAP_API_LIGHTS = 1L << 25;
+    static final long CAP_PERF_CAPTURE_CONTROL = 1L << 26;
+    static final long CAP_EXTENDED_DYNAMIC_LIMITS = 1L << 27;
+    static final long CAP_EXTERNAL_LOD_SHM = 1L << 28;
+    static final long CAP_EXTERNAL_LOD_FLUID_CORNERS = 1L << 29;
+    static final long CAP_EXTERNAL_LOD_VOXY_MODELS = 1L << 30;
+    static final long CAP_FRAME_TIMING = 1L << 31;
+    static final long CAP_WATER_BODIES = 1L << 32;
+    static final long CAP_ATLAS_SPRITE_BOUNDS = 1L << 33;
+    static final long CAP_VOXEL_LIGHTING = 1L << 34;
+    static final long CAP_LAVA = 1L << 35;
+    static final long CAP_LAVA_FLOW = 1L << 36;
+    private static final int MC_SEQ = 64;
+    private static final int MC_DATA = 128;
+    private static final int LOOK_SEQ = 320;
+    private static final int LOOK_DATA = 384;
+    private static final int CAMERA_SEQ = 448;
+    private static final int CAMERA_DATA = 512;
+    private static final int SELECTION_SEQ = 640;
+    private static final int SELECTION_DATA = 704;
     private static final int MAX_SELECTION_EDGES = 256;
     private static final int SELECTION_HEADER_BYTES = 8;
     private static final int SELECTION_EDGE_BYTES = 6 * Float.BYTES;
     private static final long TOTAL_BYTES =
             (SELECTION_DATA + SELECTION_HEADER_BYTES + MAX_SELECTION_EDGES * SELECTION_EDGE_BYTES + 63L) & ~63L;
 
-    private static final VarHandle VH_INT = ValueLayout.JAVA_INT.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
-    private static final VarHandle VH_LONG = ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
     private final UUID id = UUID.randomUUID();
     private final SharedMemory memory;
-    private final MemorySegment segment;
+    private final ByteBuffer segment;
     private final ByteBuffer stateBytes = ByteBuffer.allocate(192).order(ByteOrder.LITTLE_ENDIAN);
     private final ByteBuffer lookBytes = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
     private final ByteBuffer selectionBytes = ByteBuffer.allocate(
@@ -91,26 +108,30 @@ final class ControlSharedMemory implements AutoCloseable {
 
     ControlSharedMemory(long nonce) {
         memory = SharedMemory.create(id, TOTAL_BYTES);
-        segment = memory.segment();
-        VH_INT.set(segment, 0L, MAGIC);
-        VH_INT.set(segment, 4L, VERSION);
-        VH_LONG.set(segment, 8L, nonce);
-        VH_LONG.set(segment, MAPPING_SIZE, TOTAL_BYTES);
+        segment = memory.buffer();
+        SharedWords.INT.set(segment, 0, MAGIC);
+        SharedWords.INT.set(segment, 4, VERSION);
+        SharedWords.LONG.set(segment, 8, nonce);
+        SharedWords.LONG.set(segment, MAPPING_SIZE, TOTAL_BYTES);
     }
 
     boolean supportsWaterBubbles() {
         return supports(CAP_WATER_BUBBLES);
     }
 
-    synchronized boolean supports(long capability) {
-        return !closed && ((long) VH_LONG.getAcquire(segment, UE_CAPS) & capability) != 0;
+    boolean supports(long capability) {
+        return (peerCapabilities() & capability) != 0;
+    }
+
+    synchronized long peerCapabilities() {
+        return closed ? 0 : (long) SharedWords.LONG.getAcquire(segment, UE_CAPS);
     }
 
     synchronized float readOutputFps(int scene) {
         if (closed) {
             return -1;
         }
-        long sample = (long) VH_LONG.getAcquire(segment, UE_OUTPUT_FPS);
+        long sample = (long) SharedWords.LONG.getAcquire(segment, UE_OUTPUT_FPS);
         if (sample == 0 || (int) (sample >>> 32) != scene) {
             return -1;
         }
@@ -137,7 +158,7 @@ final class ControlSharedMemory implements AutoCloseable {
                 .putFloat(s.offHandSwing).putFloat(s.offHandEquip).putFloat(s.useProgress)
                 .put(s.hitFace).put(s.useAction).putShort((short) revision)
                 .putLong(s.mainHandModelHash).putLong(s.offHandModelHash).putDouble(s.eyeX).putDouble(s.eyeY).putDouble(s.eyeZ);
-        mcSeq = publishWords(MC_SEQ, MC_DATA, mcSeq, stateBytes, stateBytes.capacity());
+        mcSeq = SharedWords.publish(segment, MC_SEQ, MC_DATA, mcSeq, stateBytes, stateBytes.capacity());
     }
 
     private int publishSelectionOutline(VoxelShape outline) {
@@ -151,7 +172,7 @@ final class ControlSharedMemory implements AutoCloseable {
             }
             selectionRevision = selectionRevision % 0xffff + 1;
             selectionBytes.putShort(0, (short) selectionRevision).putShort(2, (short) edgeCount).putInt(4, 0);
-            selectionSeq = publishWords(SELECTION_SEQ, SELECTION_DATA, selectionSeq,
+            selectionSeq = SharedWords.publish(segment, SELECTION_SEQ, SELECTION_DATA, selectionSeq,
                     selectionBytes, SELECTION_HEADER_BYTES + edgeCount * SELECTION_EDGE_BYTES);
             lastSelectionOutline = outline;
         }
@@ -171,21 +192,8 @@ final class ControlSharedMemory implements AutoCloseable {
 
     synchronized void publishCamera(ByteBuffer pose) {
         if (!closed) {
-            cameraSeq = publishWords(CAMERA_SEQ, CAMERA_DATA, cameraSeq, pose, pose.capacity());
+            cameraSeq = SharedWords.publish(segment, CAMERA_SEQ, CAMERA_DATA, cameraSeq, pose, pose.capacity());
         }
-    }
-
-    // Write independently atomic aligned words between odd and even sequence values.
-    private long publishWords(long seqOffset, long dataOffset, long seq, ByteBuffer data, int bytes) {
-        VH_LONG.setOpaque(segment, seqOffset, seq + 1);
-        VarHandle.storeStoreFence();
-        for (int offset = 0; offset < bytes; offset += Long.BYTES) {
-            long word = data.getLong(offset);
-            VH_LONG.setOpaque(segment, dataOffset + offset,
-                    data.order() == ByteOrder.LITTLE_ENDIAN ? word : Long.reverseBytes(word));
-        }
-        VH_LONG.setRelease(segment, seqOffset, seq + 2);
-        return seq + 2;
     }
 
     synchronized boolean readUeLook(LookSample out) {
@@ -193,15 +201,15 @@ final class ControlSharedMemory implements AutoCloseable {
             return false;
         }
         for (int retry = 0; retry < 4; retry++) {
-            long before = (long) VH_LONG.getAcquire(segment, LOOK_SEQ);
+            long before = (long) SharedWords.LONG.getAcquire(segment, LOOK_SEQ);
             if (before == 0L || (before & 1L) != 0L) {
                 continue;
             }
             for (int offset = 0; offset < lookBytes.capacity(); offset += Long.BYTES) {
-                lookBytes.putLong(offset, (long) VH_LONG.getOpaque(segment, LOOK_DATA + offset));
+                lookBytes.putLong(offset, (long) SharedWords.LONG.getOpaque(segment, LOOK_DATA + offset));
             }
             VarHandle.loadLoadFence();
-            if (before != (long) VH_LONG.getOpaque(segment, LOOK_SEQ)) {
+            if (before != (long) SharedWords.LONG.getOpaque(segment, LOOK_SEQ)) {
                 continue;
             }
             lookBytes.clear();

@@ -2,11 +2,12 @@
 #include "BridgeFrameGeneration.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
-#if PLATFORM_WINDOWS
-#include "BatchedElements.h"
-#include "BridgeQuality.h"
 #include "CanvasItem.h"
 #include "Engine/Canvas.h"
+#include "Engine/Texture2D.h"
+
+#if PLATFORM_WINDOWS
+#include "BatchedElements.h"
 #include "GlobalShader.h"
 #include "ID3D12DynamicRHI.h"
 #include "Misc/CommandLine.h"
@@ -27,7 +28,8 @@ namespace
     constexpr int32 FenceHandleOffset = 184;
     constexpr int32 StatusOffset = 0;
     constexpr int32 AbandonedOffset = 4;
-    constexpr int32 TargetFpsOffset = 8;
+    constexpr int32 LegacyTargetFpsOffset = 8;
+    constexpr int32 LegacyMaxHudFps = 250;
     constexpr int32 DrawnOffset = 16;
     constexpr int32 PublishedOffset = 24;
     constexpr int32 DroppedOffset = 32;
@@ -45,6 +47,7 @@ namespace
             SHADER_PARAMETER_TEXTURE(Texture2D, HudTexture)
             SHADER_PARAMETER_SAMPLER(SamplerState, HudSampler)
             SHADER_PARAMETER(uint32, HudOpaque)
+            SHADER_PARAMETER(uint32, HudNeedsSRGBDecode)
             SHADER_PARAMETER(float, OutputGamma)
         END_SHADER_PARAMETER_STRUCT()
 
@@ -59,8 +62,8 @@ namespace
     class FHudCompositeParameters : public FBatchedElementParameters
     {
     public:
-        FHudCompositeParameters(bool bInOpaque, bool bInWriteCoverage)
-            : bOpaque(bInOpaque), bWriteCoverage(bInWriteCoverage) {}
+        FHudCompositeParameters(bool bInOpaque, bool bInWriteCoverage, bool bInNeedsSRGBDecode)
+            : bOpaque(bInOpaque), bWriteCoverage(bInWriteCoverage), bNeedsSRGBDecode(bInNeedsSRGBDecode) {}
 
         void BindShaders(FRHICommandList& RHICmdList, FGraphicsPipelineStateInitializer& Pipeline, ERHIFeatureLevel::Type FeatureLevel,
             const FMatrix& Transform, float Gamma, const FMatrix&, const FTexture* Texture) override
@@ -81,6 +84,7 @@ namespace
             Parameters.HudTexture = Texture->TextureRHI;
             Parameters.HudSampler = Texture->SamplerStateRHI;
             Parameters.HudOpaque = bOpaque ? 1 : 0;
+            Parameters.HudNeedsSRGBDecode = bNeedsSRGBDecode ? 1 : 0;
             Parameters.OutputGamma = Gamma;
             SetShaderParameters(RHICmdList, PixelShader, PixelShader.GetPixelShader(), Parameters);
         }
@@ -88,6 +92,7 @@ namespace
     private:
         bool bOpaque;
         bool bWriteCoverage;
+        bool bNeedsSRGBDecode;
     };
 }
 
@@ -139,10 +144,6 @@ struct ABridgeViewer::FGpuUi
             return false;
         }
 
-        if (FParse::Value(FCommandLine::Get(), TEXT("BridgeHudMaxFps="), HudFpsOverride))
-        {
-            HudFpsOverride = FMath::Clamp(HudFpsOverride, 10, 250);
-        }
         Size = Dimensions;
         D3D12_HEAP_PROPERTIES Heap{};
         Heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -184,21 +185,11 @@ struct ABridgeViewer::FGpuUi
         return true;
     }
 
-    int32 MaxFps() const
-    {
-        return HudFpsOverride > 0 ? HudFpsOverride : BridgeQuality::HudFpsLimit();
-    }
-
-    int32 TargetFps(uint16 ViewerLimit) const
-    {
-        return ViewerLimit ? FMath::Min<int32>(ViewerLimit, MaxFps()) : MaxFps();
-    }
-
     FPlatformMemory::FSharedMemoryRegion* Mailbox = nullptr;
     FSlot Slots[BridgeWire::UiSlots];
     FIntPoint Size = FIntPoint::ZeroValue;
     uint32 Generation = 0;
-    int32 HudFpsOverride = 0;
+    uint64 TimingPool = 0;
     bool bVulkan = false;
     int32 DisplayedSlot = INDEX_NONE;
     uint64 DisplayedSequence = 0;
@@ -246,6 +237,7 @@ bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
     }
     ResetGpuUi();
     Offer->Generation = Generation;
+    Offer->TimingPool = (uint64(Id.A) << 32) | Id.B;
     const bool bOffered = Offer->Create(Name, Dimensions, Adapter, Nodes);
     Offer->bVulkan = Backend == 1;
     if (bOffered && Offer->bVulkan)
@@ -259,13 +251,13 @@ bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
                 reinterpret_cast<uint64>(Offer->Slots[Index].FenceHandle), std::memory_order_relaxed);
         }
     }
-    Offer->At<int32>(TargetFpsOffset).store(Offer->TargetFps(FpsLimit),
-        std::memory_order_relaxed);
+    // Older v30 clients clamp a zero hint to 10 FPS.
+    Offer->At<int32>(LegacyTargetFpsOffset).store(LegacyMaxHudFps, std::memory_order_relaxed);
     Offer->At<int32>(StatusOffset).store(bOffered ? 1 : -1, std::memory_order_release);
     if (bOffered)
     {
-        UE_LOG(LogTemp, Display, TEXT("Minecraft UE HUD: offered %s/D3D12 shared textures %dx%d (max %d FPS)."),
-            Offer->bVulkan ? TEXT("Vulkan") : TEXT("OpenGL"), Dimensions.X, Dimensions.Y, Offer->MaxFps());
+        UE_LOG(LogTemp, Display, TEXT("Minecraft UE HUD: offered %s/D3D12 shared textures %dx%d."),
+            Offer->bVulkan ? TEXT("Vulkan") : TEXT("OpenGL"), Dimensions.X, Dimensions.Y);
         GpuUi = MoveTemp(Offer);
     }
 #endif
@@ -286,9 +278,6 @@ void ABridgeViewer::PollGpuUi()
         ResetGpuUi();
         return;
     }
-    Pool.At<int32>(TargetFpsOffset).store(Pool.TargetFps(FpsLimit),
-        std::memory_order_release);
-
     // Only consider frames whose producer writes have finished. Never queue a wait for a future frame.
     uint64 Ready[BridgeWire::UiSlots]{};
     int32 Latest = Pool.DisplayedSlot;
@@ -328,6 +317,8 @@ void ABridgeViewer::PollGpuUi()
         }
         auto& Slot = Pool.Slots[Index];
         Slot.Retiring = Ready[Index];
+        if (Ready[Index] != Pool.LastDrawnSequence)
+            PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuSuperseded, SceneSerial, Ready[Index], Pool.TimingPool);
         // This render command follows Canvas work from previous frames. The RHI
         // adds the fence signal after the draws have been submitted to graphics.
         ENQUEUE_RENDER_COMMAND(ReleaseMinecraftHudSlot)(
@@ -340,11 +331,24 @@ void ABridgeViewer::PollGpuUi()
                 });
             });
     }
+    if (LatestSequence != Pool.DisplayedSequence)
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuReady, SceneSerial, LatestSequence, Pool.TimingPool);
     Pool.DisplayedSlot = Latest;
     Pool.DisplayedSequence = LatestSequence;
     if (Latest != INDEX_NONE && MatchesViewportGeneration(Pool.Generation))
     {
         bUiOpaque = Pool.At<int32>(SlotsOffset + Latest * SlotBytes + OpaqueOffset).load(std::memory_order_relaxed) != 0;
+    }
+#endif
+}
+
+void ABridgeViewer::RefreshGpuUiForDraw()
+{
+#if PLATFORM_WINDOWS
+    // Pick up HUD work that finished during world updates before queuing this frame's Canvas work.
+    if (GpuUi && GpuUi->At<uint64>(PublishedOffset).load(std::memory_order_acquire) > GpuUi->DisplayedSequence)
+    {
+        PollGpuUi();
     }
 #endif
 }
@@ -358,7 +362,7 @@ bool ABridgeViewer::HasGpuUi() const
 #endif
 }
 
-void ABridgeViewer::DrawGpuUi(UCanvas* Canvas)
+void ABridgeViewer::DrawGpuUi(UCanvas* Canvas, bool bWriteAlpha)
 {
 #if PLATFORM_WINDOWS
     FGpuUi& Pool = *GpuUi;
@@ -366,14 +370,35 @@ void ABridgeViewer::DrawGpuUi(UCanvas* Canvas)
     FCanvasTileItem Overlay(FVector2D::ZeroVector, &Texture, FVector2D(Canvas->SizeX, Canvas->SizeY),
         FVector2D(0, 1), FVector2D(1, 0), FLinearColor::White);
     Overlay.BlendMode = bUiOpaque ? SE_BLEND_Opaque : SE_BLEND_Translucent;
-    Overlay.BatchedElementParameters = new FHudCompositeParameters(bUiOpaque, BridgeFrameGeneration::WritesHudCoverage());
+    Overlay.BatchedElementParameters = new FHudCompositeParameters(bUiOpaque, bWriteAlpha, true);
     Canvas->DrawItem(Overlay);
     if (Pool.LastDrawnSequence != Pool.DisplayedSequence)
     {
         Pool.LastDrawnSequence = Pool.DisplayedSequence;
         ++Pool.Composited;
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuComposite, SceneSerial, Pool.DisplayedSequence, Pool.TimingPool);
     }
 #endif
+}
+
+void ABridgeViewer::DrawCpuUi(UCanvas* Canvas, const UTexture2D& Ui, bool bWriteAlpha)
+{
+    FCanvasTileItem Overlay(FVector2D::ZeroVector, Ui.GetResource(), FVector2D(Canvas->SizeX, Canvas->SizeY),
+        FVector2D(0, 1), FVector2D(1, 0), FLinearColor::White);
+    Overlay.BlendMode = bUiOpaque ? SE_BLEND_Opaque : bWriteAlpha ? SE_BLEND_AlphaBlend : SE_BLEND_Translucent;
+#if PLATFORM_WINDOWS
+    if (bUiOpaque && bWriteAlpha)
+    {
+        // Opaque menu readbacks can have arbitrary alpha bytes. The CPU upload already decodes sRGB on sampling.
+        Overlay.BatchedElementParameters = new FHudCompositeParameters(true, true, false);
+    }
+#endif
+    Canvas->DrawItem(Overlay);
+    if (PerfCapture.ContainsCounter(UploadedCpuHudCounter))
+    {
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuComposite, SceneSerial, UploadedCpuHudKey, UploadedCpuHudDetail);
+        UploadedCpuHudCounter = 0;
+    }
 }
 
 void ABridgeViewer::ResetGpuUi()
@@ -403,8 +428,8 @@ void ABridgeViewer::TraceGpuUi(double Now)
     if (Pool.TraceTime > 0 && Now > Pool.TraceTime)
     {
         const double Interval = Now - Pool.TraceTime;
-        UE_LOG(LogTemp, Display, TEXT("HUD path=gpu backend=%s size=%dx%d target=%d mcDrawFps=%.1f publishFps=%.1f compositeFps=%.1f noSlotFps=%.1f"),
-            Pool.bVulkan ? TEXT("Vulkan") : TEXT("OpenGL"), Pool.Size.X, Pool.Size.Y, Pool.At<int32>(TargetFpsOffset).load(std::memory_order_relaxed),
+        UE_LOG(LogTemp, Display, TEXT("HUD path=gpu backend=%s size=%dx%d mcDrawFps=%.1f publishFps=%.1f compositeFps=%.1f noSlotFps=%.1f"),
+            Pool.bVulkan ? TEXT("Vulkan") : TEXT("OpenGL"), Pool.Size.X, Pool.Size.Y,
             (Drawn - Pool.TraceDrawn) / Interval, (Published - Pool.TracePublished) / Interval,
             (Pool.Composited - Pool.TraceComposited) / Interval, (Dropped - Pool.TraceDropped) / Interval);
     }

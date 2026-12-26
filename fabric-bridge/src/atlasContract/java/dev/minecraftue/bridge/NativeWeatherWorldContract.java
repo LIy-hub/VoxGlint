@@ -1,23 +1,13 @@
 package dev.minecraftue.bridge;
 
 import net.minecraft.SharedConstants;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.gametest.framework.GameTestServer;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.network.protocol.Packet;
-import net.minecraft.network.protocol.game.ClientGamePacketListener;
-import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
-import net.minecraft.resources.Identifier;
-import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.commands.SummonCommand;
-import net.minecraft.server.level.ServerEntity;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.util.Util;
-import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.storage.LevelStorageSource;
@@ -27,8 +17,6 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Optional;
-import java.util.function.Predicate;
 
 final class NativeWeatherWorldContract {
     public static void main(String[] args) throws Exception {
@@ -45,7 +33,7 @@ final class NativeWeatherWorldContract {
         Path saves = Files.createTempDirectory(output, "isolated-native-world-");
         var access = LevelStorageSource.createDefault(saves).createAccess("weather-test");
         var packs = ServerPacksSource.createPackRepository(access);
-        try (var server = GameTestServer.create(Thread.currentThread(), access, packs, Optional.empty(), false, 1)) {
+        try (var server = TestLightning.create(access, packs)) {
             var init = GameTestServer.class.getDeclaredMethod("initServer");
             init.setAccessible(true);
             check((boolean) init.invoke(server), "GameTest world initialization");
@@ -53,16 +41,16 @@ final class NativeWeatherWorldContract {
             var tickWeather = ServerLevel.class.getDeclaredMethod("advanceWeatherCycle");
             tickWeather.setAccessible(true);
 
-            server.setWeatherParameters(6000, 0, false, false);
+            TestLightning.weather(server, 6000, 0, false, false);
             ticks(tickWeather, world, 120);
             weather(world, "clear", 3);
-            server.setWeatherParameters(0, 6000, true, false);
+            TestLightning.weather(server, 0, 6000, true, false);
             ticks(tickWeather, world, 10);
             weather(world, "ramping-in", 3);
             check(world.getRainLevel(1) > 0, "Rain visually ramps before gameplay condition");
             ticks(tickWeather, world, 110);
             weather(world, "rain", 7);
-            server.setWeatherParameters(0, 6000, true, true);
+            TestLightning.weather(server, 0, 6000, true, true);
             ticks(tickWeather, world, 60);
             weather(world, "thunder-ramping-in", 7);
             check(world.getThunderLevel(1) > 0, "Thunder visually ramps before gameplay condition");
@@ -73,22 +61,14 @@ final class NativeWeatherWorldContract {
             final double struckX = -4.125;
             final double struckY = 76.5;
             final double struckZ = 5.875;
-            var type = BuiltInRegistries.ENTITY_TYPE.getOrThrow(
-                    ResourceKey.create(Registries.ENTITY_TYPE, Identifier.withDefaultNamespace("lightning_bolt")));
+            var type = TestLightning.type();
             var spawned = SummonCommand.createEntity(server.createCommandSourceStack(), type,
                     new Vec3(struckX, struckY, struckZ), new CompoundTag(), true);
             if (!(spawned instanceof LightningBolt serverBolt)) {
                 throw new AssertionError("Server command implementation must create a LightningBolt entity");
             }
-            var tracking = new ServerEntity(world, serverBolt, 1, false, new ServerEntity.Synchronizer() {
-                @Override public void sendToTrackingPlayers(Packet<? super ClientGamePacketListener> packet) {}
-                @Override public void sendToTrackingPlayersAndSelf(Packet<? super ClientGamePacketListener> packet) {}
-                @Override public void sendToTrackingPlayersFiltered(Packet<? super ClientGamePacketListener> packet,
-                        Predicate<ServerPlayer> filter) {}
-            });
-            var packet = (ClientboundAddEntityPacket) serverBolt.getAddEntityPacket(tracking);
-            check(packet.getType() == EntityTypes.LIGHTNING_BOLT, "Server's AddEntity packet has the lightning type");
-            var copiedBolt = new LightningBolt(EntityTypes.LIGHTNING_BOLT, world);
+            var packet = TestLightning.packet(world, serverBolt);
+            var copiedBolt = TestLightning.receive(world, packet);
             copiedBolt.recreateFromPacket(packet);
             var life = LightningBolt.class.getDeclaredField("life");
             var flashes = LightningBolt.class.getDeclaredField("flashes");
@@ -115,7 +95,7 @@ final class NativeWeatherWorldContract {
                 dim.setThunderLevel(1.0f);
                 weather(dim, "raw-storm-without-weather", 1);
             }
-            server.setWeatherParameters(6000, 0, false, false);
+            TestLightning.weather(server, 6000, 0, false, false);
             ticks(tickWeather, world, 120);
             weather(world, "clear-after-thunder", 3);
             System.out.println("Native world weather and lightning probe passed.");
@@ -125,7 +105,7 @@ final class NativeWeatherWorldContract {
     private static void weather(ServerLevel level, String label, int expected) {
         int flags = EnvironmentState.weatherFlags(level);
         check(flags == expected, "Unexpected flags " + flags + " for " + label + ", expected " + expected);
-        System.out.printf("%s %s rain=%.3f thunder=%.3f flags=0x%02x%n", level.dimension().identifier(), label,
+        System.out.printf("%s %s rain=%.3f thunder=%.3f flags=0x%02x%n", McWorld.id(level.dimension()), label,
                 level.getRainLevel(1), level.getThunderLevel(1), flags);
     }
 

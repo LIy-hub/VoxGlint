@@ -1,0 +1,75 @@
+#pragma once
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/OctahedralCommon.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+int2 PixelMin;
+int2 PixelSize;
+int2 WorkSize;
+int PixelStep;
+float3 SkyLightRGB;
+float FarSkyVisibility;
+float ReflectionLimit;
+
+float3 McAxes(float3 V)
+{
+    return float3(-V.y, V.z, V.x);
+}
+
+float3 McEyeRay(uint2 Pixel, float Depth)
+{
+    float3 W = SvPositionToTranslatedWorld(float4(float2(Pixel) + 0.5, Depth, 1.0));
+    return McAxes(W - View.TranslatedWorldCameraOrigin) * 0.01;
+}
+
+bool McLit(FGBufferData Surface)
+{
+    return Surface.ShadingModelID != SHADINGMODELID_UNLIT &&
+        Surface.ShadingModelID != SHADINGMODELID_SINGLELAYERWATER;
+}
+
+float McSpecularWeight(float Roughness)
+{
+    return ReflectionLimit > 0.0 ? 1.0 - smoothstep(ReflectionLimit * 0.8, ReflectionLimit, Roughness) : 0.0;
+}
+
+float3 McFarSky(float3 N)
+{
+    return SkyLightRGB * (0.54 + 0.46 * N.y);
+}
+
+#if !FORWARD_SHADING && !SUBSTRATE_ENABLED && !ALLOW_STATIC_LIGHTING
+uint McSkyCode(FGBufferData Surface)
+{
+    return uint(round(Surface.GBufferAO * 255.0)) & 3u;
+}
+
+uint McSkyNeighbor(int2 P)
+{
+    FGBufferData G = GetGBufferDataUint(uint2(clamp(P, PixelMin, PixelMin + PixelSize - 1)), false);
+    return McLit(G) ? McSkyCode(G) : 0u;
+}
+#endif
+
+float McReceiverSkyVisibility(FGBufferData Surface, int2 Pixel)
+{
+#if !FORWARD_SHADING && !SUBSTRATE_ENABLED && !ALLOW_STATIC_LIGHTING
+    // McTerrainSkyOcclusion packs sky into the low two AO bits, independently
+    // of block light. A bright doorway can be seen from a fully enclosed room.
+    uint Code = McSkyCode(Surface);
+    float Visibility = smoothstep(0.0, 3.0, float(Code));
+    [branch] if (Code > 0u && FarSkyVisibility < .99)
+    {
+        // At far depth the low bits can flicker on a single silhouette pixel.
+        // Require support in both axes for daylight seen from a dark interior.
+        // Never extend the bright region, or modify a real voxel light sample.
+        uint X = max(McSkyNeighbor(Pixel - int2(1,0)), McSkyNeighbor(Pixel + int2(1,0)));
+        uint Y = max(McSkyNeighbor(Pixel - int2(0,1)), McSkyNeighbor(Pixel + int2(0,1)));
+        float Supported = smoothstep(0.0, 3.0, float(min(Code, min(X,Y))));
+        Visibility = lerp(Supported, Visibility, FarSkyVisibility);
+    }
+    return Visibility;
+#else
+    return FarSkyVisibility;
+#endif
+}

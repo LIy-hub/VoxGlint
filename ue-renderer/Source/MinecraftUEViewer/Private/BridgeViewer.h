@@ -3,29 +3,63 @@
 #include "CoreMinimal.h"
 #include "Async/Future.h"
 #include "GameFramework/Actor.h"
+#include "AnvilDynamicMaterials.h"
 #include "HAL/PlatformMemory.h"
 #include "BridgeAtlasCache.h"
+#include "BridgeApiLights.h"
 #include "BridgeAurora.h"
+#include "BridgeAtmosphereBus.h"
+#include "BridgeWeatherEffects.h"
 #include "BridgeDynamic.h"
+#include "BridgeEyeMotion.h"
 #include "BridgeEndShellLod.h"
 #include "BridgeEndSky.h"
+#include "BridgeNetherAtmosphere.h"
 #include "BridgeGlassLighting.h"
+#include "BridgeLavaLighting.h"
+#include "BridgeLumenTerrain.h"
+#include "BridgeVoxelLighting.h"
 #include "BridgeShmProtocol.h"
 #include "BridgeSurfaceWetness.h"
 #include "BridgeUdsCloud.h"
 #include "BridgeUdwWeather.h"
+#include "BridgeWaterGrid.h"
 #include "BridgeWaterSim.h"
+#include "BridgeClipmapTextures.h"
 #include "BridgeWaterOptics.h"
 #include "BridgeLightingLod.h"
+#include "BridgeRasterCommon.h"
+#include "BridgeRasterFloodfill.h"
+#include "BridgeRasterIndirect.h"
+#include "BridgeRasterVolumetrics.h"
+#include "BridgeLodContract.h"
+#include "BridgePerfCommand.h"
+#include "BridgeScenePresentation.h"
+#include "BridgeShotCapture.h"
 #include "BridgeWaterParticles.h"
 #include "BridgeWire.h"
+#include "ClipmapExternalLod.h"
 #include "McTerrainRegionComponent.h"
 #include "MinecraftWeatherSubsystem.h"
 #include "BridgeViewer.generated.h"
 
+namespace BridgeDynamic
+{
+    struct FLimits
+    {
+        int32 Vertices;
+        int32 Instances;
+        float Scale;
+        bool AcceptsScale(float Value) const { return Value > 0 && Value <= Scale; }
+    };
+    FLimits Limits(int32 Space, uint64 Capabilities);
+}
+
 class ACameraActor;
 class AVoxelClipmapActor;
 class FBridgeGlassCapture;
+class FBridgeShotCapture;
+class FViewport;
 class UBridgeViewportClient;
 class UDirectionalLightComponent;
 class UExponentialHeightFogComponent;
@@ -84,7 +118,9 @@ public:
     bool IsTextInput() const { return InputMode == BridgeWire::EInputMode::Text; }
     const UTexture2D* GetUiTexture() const;
     bool HasGpuUi() const;
-    void DrawGpuUi(UCanvas* Canvas);
+    void RefreshGpuUiForDraw();
+    void DrawGpuUi(UCanvas* Canvas, bool bWriteAlpha);
+    void DrawCpuUi(UCanvas* Canvas, const UTexture2D& Ui, bool bWriteAlpha);
     bool IsUiOpaque() const { return bUiOpaque; }
     bool CanDrawHud() const { return bUiOpaque || MatchesViewportGeneration(CameraAspectGeneration); }
 
@@ -101,14 +137,22 @@ public:
     uint8 GetViewDistance() const { return ViewDistance; }
     bool IsDrawingTerrain() const { return Height > 0 && CameraFrames > 0 && !bUiOpaque; }
     bool IsPhotoReady() const { return IsDrawingTerrain() && LoadedSections > 0; }
+    void StripPhotoWeather(FPostProcessSettings& Settings) const { WeatherEffects.StripLens(Settings); }
     void SetDebugPanelBottom(uint16 Bottom);
     const TOptional<BridgeWire::FEnvironmentState>& GetEnvironmentState() const { return Environment; }
     const FBridgeEndSky* GetEndSky() const { return EndSky && EndSky->GetMaterial() ? &EndSky.GetValue() : nullptr; }
     const TMap<FIntVector, TArray<BridgeWire::FSectionLight>>& GetSectionLights() const { return SectionLights; }
+    bool IsShotActive() const;
+    bool IsShotHideHud() const;
+    bool IsShotHideHand() const;
+    void CaptureShotViewportFrame(FViewport* InViewport);
+    bool ShouldRender3dCrosshair() const;
+    FQuat GetCameraOrientationUE() const;
 
 private:
     friend class UMinecraftWeatherSubsystem;
     friend class FBridgeLightingLod;
+    friend class FBridgeShotCapture;
 #if !UE_BUILD_SHIPPING
     friend void PollBridgeWeatherProbe(const UMinecraftWeatherSubsystem& Weather, const ABridgeViewer& Viewer);
 #endif
@@ -122,45 +166,72 @@ private:
     bool ApplyFrame(const uint8* Data, int32 Size);
     void Disconnect();
     void ClearTerrain();
+    bool EnqueueAuxFrame(TArray<uint8>&& FramedBytes);
+    bool FlushAuxOutbound();
+    void DrainCloseOnShutdown();
+    bool CanStartOutboundFrame() const;
+    bool CanStartAuxOutbound() const;
+    void ResetAuxOutbound();
 
     bool ApplyReset(BridgeWire::FReader Reader, int32 Size);
     bool ApplyWorld(BridgeWire::FReader Reader, int32 Size);
     bool ApplyWindow(BridgeWire::FReader Reader, int32 Size);
     bool ApplyWindowMode(BridgeWire::FReader Reader, int32 Size);
+    bool ApplyRuntimePresentation(BridgeWire::FReader Reader, int32 Size);
+    bool FlushPresentationReply();
     bool ApplyVideoSettings(BridgeWire::FReader Reader, int32 Size);
     void UpdateFrameRateLimit();
     bool ApplyAtlasRows(BridgeWire::ETerrainAtlas Kind, BridgeWire::FReader Reader, int32 Size);
     bool ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size);
+    bool ApplyAtlasSpriteBounds(BridgeWire::FReader Reader, int32 Size);
     bool ApplyAtlasReference(BridgeWire::FReader Reader, int32 Size);
     bool ApplyAtlasUse(BridgeWire::FReader Reader, int32 Size);
     bool PollAtlasCache();
     void ResetAtlasOffer();
+    void ReleaseReusableTerrainAtlases();
     void SetAtlasReply(BridgeWire::EAtlasCacheStatus Status);
-    void BuildTerrainMaterials();
+    bool BuildTerrainMaterials();
+    bool BuildAtlasBoundsTexture();
     void StartTerrainTexture(FBridgeTerrainAtlasUpload& Atlas, int32 Width, int32 HeightPx,
         int32 MipCount, bool bAlbedo);
-    void FinishTerrainAtlases();
+    bool FinishTerrainAtlases();
     void RefreshEnvironmentQuality();
     uint32 AppliedQualityRevision = MAX_uint32;
     void UpdateTerrainFiltering();
     bool ApplyTerrainShm(BridgeWire::FReader Reader, int32 Size);
     bool ApplyTerrainEditBatch(BridgeWire::FReader Reader, int32 Size);
     void ReleaseTerrainLease(uint64 Token);
-    void CancelPendingSection(const FIntVector& Section);
+    void CancelPendingSection(const FIntVector& Section, bool bDropped = false);
     void DropSectionEdit(const FIntVector& Section);
     void ClearPendingSections();
     bool IsSectionInWorld(const FIntVector& Section) const;
-    bool DecodeSectionLights(BridgeWire::FReader Reader, int32 Size, const FIntVector& Section,
-        TArray<BridgeWire::FSectionLight>& OutLights) const;
+    static bool DecodeSectionLights(BridgeWire::FReader Reader, int32 Size, uint32 Scene,
+        const FIntVector& Section, TArray<BridgeWire::FSectionLight>& OutLights);
     bool ApplySectionGlass(BridgeWire::FReader Reader, int32 Size);
     void UpdateGlassLighting();
+    void UpdateRasterPipeline();
     bool ApplyEnvironmentState(BridgeWire::FReader Reader, int32 Size);
     void TickOfflineClipmap();
+    bool ApplyExternalLodShm(BridgeWire::FReader Reader, int32 Size);
+    void TickExternalClipmap(bool bEnabled, bool bBuiltinAvailable);
+    void ResetExternalClipmap();
+    void TickClipmapMaterialQueries();
+    MinecraftVoxelClipmap::FExternalLodStatus GetExternalClipmapStatus() const;
     void ReportSceneStatus();
     void ResetOfflineClipmap();
     void UnloadOfflineClipmap();
     bool ApplyClipmapSettings(BridgeWire::FReader Reader, int32 Size);
+    bool ApplyClipmapBlockTextures(BridgeWire::FReader Reader, int32 Size);
+    bool ApplyClipmapMaterialReply(BridgeWire::FReader Reader, int32 Size);
+    void UpdateClipmapMaterialTextures();
+    bool ApplyLodContractRequest(BridgeWire::FReader Reader, int32 Size);
+    bool ApplyLodClientNearState(BridgeWire::FReader Reader, int32 Size);
+    bool ApplyDirtyChunkBatch(BridgeWire::FReader Reader, int32 Size);
+    void TickLodContract();
     void RefreshOfflineClipmapColumn(FIntPoint Column);
+    void RebuildClipmapRing0AtlasIfReady();
+    void PushRing0Atlas(AVoxelClipmapActor* Actor, bool& bPushed);
+    void PushClipmapRuntimeState(bool bForceRing0Push = false, AVoxelClipmapActor* ExternalActor = nullptr);
     bool HasOfflineEndTerrain() const;
     bool ApplyChunkPrecipitation(BridgeWire::FReader Reader, int32 Size);
     bool ApplyLightningStrike(BridgeWire::FReader Reader, int32 Size);
@@ -176,7 +247,7 @@ private:
     TOptional<FRoofSample> SampleRoofCoverage() const;
     float UpdateCaveOutdoorLighting(float DeltaSeconds, bool bOverworldAir, const TOptional<FRoofSample>& Roof);
     void CheckExposureTeleport(const FVector& EyeMC);
-    void UpdateCaveHitLighting(float OutdoorLighting, bool bEnd, const TOptional<FRoofSample>& Roof);
+    void UpdateCaveHitLighting(float OutdoorLighting, bool bEnd, bool bNether, const TOptional<FRoofSample>& Roof);
     float SampleWaterSkyExposure() const;
     void UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, bool bOverworld, bool bAir, float WaterWeight);
     void PresentEnvironment(const BridgeWire::FEnvironmentState& State);
@@ -206,6 +277,7 @@ private:
     void UpdateWaterGrid();
     void UpdateWaterInteractions(UMaterialInstanceDynamic& Material, float DeltaSeconds, int32 Tier, float StormRain);
     void ResetWaterInteractions();
+    bool ApplyWaterBodies(BridgeWire::FReader Reader, int32 Size);
     void FindWaterfallImpacts(const FVector& EyeMC, int32 Limit);
     bool ApplyChunkWaterGrid(BridgeWire::FReader Reader, int32 Size);
     bool ApplyChunkWaterBubbles(BridgeWire::FReader Reader, int32 Size);
@@ -215,7 +287,7 @@ private:
     void InvalidatePrecipGrid();
     void TickPrecipitation(float DeltaSeconds, bool bUdwPrecipitation);
     void TickLightning(float DeltaSeconds);
-    void PushEnvironmentMaterialParameters(float DeltaSeconds);
+    void PushEnvironmentMaterialParameters(float DeltaSeconds, float OrbitNightUnlock);
     void ApplyLightFallback(UMaterialInstanceDynamic& Material, bool bUsesPackedLighting = false) const;
     void TraceEnvironment() const;
     bool ApplyDrop(BridgeWire::FReader Reader, int32 Size);
@@ -229,6 +301,8 @@ private:
     bool ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size);
     bool ApplyInstanceBatch(BridgeWire::FReader Reader, int32 Size);
     void PresentDynamicMeshes();
+    bool ApplyApiLights(BridgeWire::FReader Reader, int32 Size);
+    void PresentApiLights(float DeltaSeconds);
     void ResetDynamicMeshes();
     bool ApplyBeaconBeam(BridgeWire::FReader Reader, int32 Size);
     void PresentBeaconBeams();
@@ -237,10 +311,14 @@ private:
     UMaterialInstanceDynamic* GetDynamicMaterial(uint64 Key);
     bool ApplyInputAvailability(BridgeWire::FReader Reader, int32 Size);
     bool ApplyControlShm(BridgeWire::FReader Reader, int32 Size);
+    bool ApplyVisualEffectsShm(BridgeWire::FReader Reader, int32 Size);
     void EncodeSessionReply();
     bool FlushSessionReply();
-    void ResetShmPositionState();
     void PollControlShm();
+    void PollVisualEffectsShm();
+    void ResetVisualEffectsState();
+    void RequestCameraCut();
+    void UpdateHandPresentation();
     void PublishLocalLook(uint32 LookSerial, bool bActive);
     bool IsZeroLatencyLookReady() const;
     bool ApplyUi(BridgeWire::FReader Reader, int32 Size);
@@ -258,7 +336,9 @@ private:
     void EncodeInput(double Now);
     void SampleDebugStats(double Now);
 
-    bool UploadPendingSections();
+    bool UploadPendingSections(double FrameStart);
+    bool DispatchTerrainDecode(FIntVector Section, int32 RegionWidth, bool bEarly);
+    bool ShouldBurstNearPreflight() const;
     bool HasTerrainSection(const FIntVector& Section) const;
     int32 GetPendingSectionCount() const;
     void TickBlockEffects();
@@ -269,7 +349,37 @@ private:
     void Trace();
 
     FSocket* Listener = nullptr;
-    FSocket* Client = nullptr;
+    struct FAuxOutbound
+    {
+        static constexpr int32 MaxQueuedFrames = 16;
+        TArray<TArray<uint8>> Queue;
+        int32 Offset = 0;
+
+        bool Enqueue(TArray<uint8>&& FramedBytes);
+        bool Flush(TFunctionRef<int32(TConstArrayView<uint8>)> Send);
+        bool DrainAndClose(bool bClosePending, TFunctionRef<int32(TConstArrayView<uint8>)> Send,
+            TFunctionRef<bool()> DrainOther, TFunctionRef<bool()> HasTime, TFunctionRef<void()> Wait);
+        void Reset();
+    };
+    FAuxOutbound AuxOutbound;
+    FBridgePerfCommand PerfCapture;
+    TOptional<BridgeWire::FPerfCaptureResult> PendingPerfResult;
+
+    // BridgeViewerInput.cpp also writes outside Tick when the user closes the window.
+    struct FClientWriter
+    {
+        ABridgeViewer* Owner = nullptr;
+        FSocket* Socket = nullptr;
+        int32 InputWireOffset = 0;
+
+        explicit operator bool() const { return Socket != nullptr; }
+        FClientWriter* operator->() { return this; }
+        bool Send(const uint8* Data, int32 Size, int32& Sent);
+    };
+    FClientWriter Client = {this};
+    bool bAuxClosePending = false;
+
+    friend class FBridgeWave1AuxChannelTest;
     uint64 SessionNonce = 0;
     bool bSessionResetReceived = false;
     bool bProtocolRejected = false;
@@ -294,28 +404,38 @@ private:
     double LastLookInputAt = 0;
     double PendingLookInputAt = 0;
     double EncodedLookInputAt = 0;
+    uint64 PendingRemoteLookCounter = 0;
     struct FLookStamp { uint32 Serial = 0; double At = 0; };
     FLookStamp LookStamps[256]{};
     TArray<double> LookRoundTrips;
     BridgeShm::FControlShmClient ControlShm;
+    BridgeShm::FVisualEffectsShmClient VisualEffectsShm;
     BridgeShm::FMcToUeState McState{};
+    BridgeShm::FVisualEffectsState VisualEffects{};
+    uint64 LastVisualEffectsSequence = 0;
+    uint32 LastCameraEntityEpoch = 0;
+    BridgeWire::ELocalPlayerView LastCutPlayerView = BridgeWire::ELocalPlayerView::None;
+    bool bHasVisualEffects = false;
+    bool bForceAuthoritativeCamera = false;
+    bool bAllowFirstPersonLocalPlayer = false;
+    bool bVisualHandsVisible = true;
+    bool bVisualItemActivationActive = false;
+    float VisualEffectClock = 0.0f;
+    FVector CameraBasePosUE = FVector::ZeroVector;
+    FQuat CameraBaseQuatUE = FQuat::Identity;
+    bool bHasCameraBasePose = false;
     BridgeShm::FSelectionOutline SelectionOutline{};
     uint64 SelectionOutlineSequence = 0;
+    FIntVector LastSelectionOutlineBlock = FIntVector(INT32_MIN, INT32_MIN, INT32_MIN);
+    uint32 LastSelectionOutlineRevision = MAX_uint32;
+    int32 LastSelectionOutlineEdgeCount = -1;
+    FVector LastSelectionOutlineEye = FVector(DBL_MAX, DBL_MAX, DBL_MAX);
     bool bHasMcState = false;
     bool bLocalLookSynced = false;
     bool bLocalLookDirty = false;
     uint64 LastAckOverrideEpoch = 0;
     uint32 LastTeleportEpoch = 0;
-    uint64 LastShmTickId = 0;
-    uint64 LastShmTickTimeNs = 0;
-    double LastShmTickArrivalAt = 0.0;
-    double EstimatedTickIntervalSec = 0.05;
-    double FrozenShmAlpha = 1.0;
-    bool bHasShmTickPose = false;
-    bool bSnapShmTickPose = false;
-    bool bWasShmPaused = false;
-    FVector ShmPrevEyeMC = FVector::ZeroVector;
-    FVector ShmCurrEyeMC = FVector::ZeroVector;
+    FBridgeEyeMotion EyeMotion;
     float LocalYawDeg = 0.0f;
     float LocalPitchDeg = 0.0f;
     TArray<uint8> ReceiveBuffer;
@@ -325,6 +445,19 @@ private:
     bool bWindowReceived = false;
     bool bSingleWindow = false;
     bool bCloseSent = false;
+    bool bRuntimePresentation = false;
+    bool bPresentationGranted = false;
+    bool bPresentationDetaching = false;
+    uint32 PresentationTransition = 0;
+    uint32 EncodedCandidateTransition = 0;
+    uint32 EncodedCandidateScene = 0;
+    uint32 EncodedCandidateReadyScene = 0;
+    uint32 EncodedCandidateViewport = 0;
+    bool bCandidateEncoded = false;
+    bool bCandidateSent = false;
+    void RecordCandidateSent();
+    uint8 PresentationReply[5 + BridgeWire::RuntimePresentationBytes]{};
+    int32 PresentationReplyOffset = sizeof(PresentationReply);
     bool bPendingUiOpaque = false;
     bool bUiOpaque = false;
     uint32 SceneSerial = 0;
@@ -340,6 +473,12 @@ private:
     FIntPoint PendingUiSize = FIntPoint::ZeroValue;
     uint32 PendingUiGeneration = 0;
     uint32 UiTextureGeneration = 0;
+    uint64 PendingCpuHudKey = 0;
+    uint64 PendingCpuHudDetail = 0;
+    uint64 PendingCpuHudCounter = 0;
+    uint64 UploadedCpuHudKey = 0;
+    uint64 UploadedCpuHudDetail = 0;
+    uint64 UploadedCpuHudCounter = 0;
     FPlatformMemory::FSharedMemoryRegion* UiMemory = nullptr;
     FGuid UiMemoryId;
     struct FUiUpload;
@@ -359,6 +498,7 @@ private:
     double NextInputHeartbeat = 0;
     bool bInputDirty = false;
     bool bInputPending = false;
+    bool bInputWriteFailed = false;
     int32 InputOffset = 0;
     int32 InputSize = 0;
     uint8 InputBytes[BridgeWire::MaxInputFrameBytes]{};
@@ -383,7 +523,32 @@ private:
     int32 Height = 0;
     TOptional<BridgeWire::FEnvironmentState> Environment;
     TOptional<BridgeWire::FEnvironmentState> PendingEnvironment;
+    struct FMergedLightRect
+    {
+        FIntVector Anchor;
+        FVector Center;
+        FVector WidthAxis;
+        int32 SourceIndex;
+        int32 Count;
+        uint8 GeometricFace;
+        float Width;
+        float Height;
+    };
+
+    struct FSectionLightRects
+    {
+        TArray<FMergedLightRect> Rects;
+        TArray<int16> Membership;
+    };
+
+    void RebuildSectionLightRects(const FIntVector& Section, TConstArrayView<BridgeWire::FSectionLight> Lights, FSectionLightRects* LavaGroups = nullptr);
+    TMap<FIntVector, FSectionLightRects> SectionLightRects;
+    TUniquePtr<FBridgeLavaLighting> LavaLighting;
+    TUniquePtr<FBridgeLumenTerrain> LumenTerrain;
+    TUniquePtr<FBridgeVoxelLighting> VoxelLighting;
+    int32 SectionLightRectMode = 1;
     TMap<FIntVector, TArray<BridgeWire::FSectionLight>> SectionLights;
+    int32 ActiveMergedLavaLightCount = 0;
     bool bHardwareSceneLighting = false;
     FBridgeGlassLighting GlassLighting;
     TSharedPtr<FBridgeGlassCapture, ESPMode::ThreadSafe> GlassCapture;
@@ -394,8 +559,10 @@ private:
     float EmissiveBaseLuminance = 48.0f;
     float EmissiveDayBoostLuminance = 0.0f;
     BridgeDynamic::FSpace DynamicSpaces[BridgeWire::DynamicSpaceCount];
+    FBridgeApiLights ApiLights;
+    uint64 DynamicCapabilities = 0;
     BridgeDynamic::FTextureUpload DynamicTextureUpload;
-    int32 DynamicTexturePixels = 0;
+    int64 DynamicTexturePixels = 0;
     float HandVerticalFov = 70.0f;
     BridgeWire::ELocalPlayerView LocalPlayerView = BridgeWire::ELocalPlayerView::None;
     FVector PlayerFeetMC = FVector::ZeroVector;
@@ -403,6 +570,8 @@ private:
     bool bPlayerGroundedForFootsteps = false;
     UPROPERTY()
     TObjectPtr<USceneComponent> LocalPlayerRoot;
+    UPROPERTY()
+    TObjectPtr<USceneComponent> HandRoot;
     UPROPERTY()
     TArray<TObjectPtr<UMaterialInterface>> DynamicMaterialBases;
 
@@ -422,6 +591,7 @@ private:
     UPROPERTY()
     TObjectPtr<UMaterialInstanceDynamic> BeaconBeamMaterial;
     TSet<FIntPoint> TerrainColumns;
+    friend class FNearBridgeQueuedMaskTest;
     struct FPendingSection
     {
         uint64 Token;
@@ -430,6 +600,8 @@ private:
         int32 LightBytes;
         bool bUrgent;
         double ReceivedAt;
+        TArray<uint8> OwnedPayload;
+        FBridgePerfCommand::FStamp CaptureStamp{};
     };
 
     BridgeShm::FTerrainShmClient TerrainShm;
@@ -437,7 +609,16 @@ private:
     TArray<uint64> TerrainReleases;
     int32 EncodedTerrainReleaseCount = 0;
     TMap<FIntVector, FPendingSection> PendingSections;
+    int64 OwnedTerrainBytes = 0;
     TSet<FIntVector> PendingRemoval;
+    struct FDecodedTerrainSection
+    {
+        McTerrain::FSectionData Geometry;
+        TArray<BridgeWire::FSectionLight> Lights;
+        bool bLightsValid = true;
+        uint64 DecodeStart = 0;
+        uint64 DecodeEnd = 0;
+    };
     struct FSectionDecodeJob
     {
         FIntVector Section;
@@ -446,8 +627,9 @@ private:
         int32 PayloadBytes;
         bool bUrgent;
         double ReceivedAt;
-        TArray<BridgeWire::FSectionLight> Lights;
-        TFuture<McTerrain::FSectionData> Result;
+        FBridgePerfCommand::FStamp CaptureStamp;
+        TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Cancelled;
+        TFuture<FDecodedTerrainSection> Result;
     };
     TArray<FSectionDecodeJob> DecodeJobs;
     TMap<FIntVector, uint64> DecodingSections;
@@ -458,6 +640,8 @@ private:
         uint64 Token;
         double ReceivedAt;
         bool bUrgent;
+        int32 PayloadBytes;
+        FBridgePerfCommand::FStamp CaptureStamp;
     };
     struct FTerrainEditBatch
     {
@@ -477,6 +661,8 @@ private:
     double TerrainEditClock = 0.0;
     double LastTerrainEditTickAt = 0.0;
     bool bTerrainEditClockPaused = false;
+    bool bOptimizeNearBridge = true;
+    TOptional<FVector> PreviousNearPriorityEye;
     uint64 NextDecodeRevision = 0;
     int32 ConsecutiveUrgentCommits = 0;
     int32 LoadedSections = 0;
@@ -489,14 +675,50 @@ private:
     TMap<FIntPoint, TObjectPtr<UMcTerrainRegionComponent>> TerrainRegions;
 
     bool bSpaceTerrainHidden = false;
+    bool bDimensionAllowsOrbit = false;
     FString OfflineSaveDirectory;
     FString OfflineDimension;
+    TSharedPtr<MinecraftVoxelClipmap::FExternalLodStream, ESPMode::ThreadSafe> ExternalLod;
+    FGuid ExternalLodMappingId;
+    bool bExternalLodVoxyModels = false;
+    TWeakObjectPtr<AVoxelClipmapActor> ExternalClipmap;
+    TArray<FIntPoint> ExternalMaterialDirty;
+    bool bShowExternalClipmap = false, bExternalClipmapRing0Pushed = false;
+    TSet<FIntPoint> OfflineSavedColumns;
+    TSet<FIntPoint> OfflineMaterialRegions;
     uint32 OfflineWorldEpoch = 0;
     bool bReceivedClipmapSettings = false;
     double NextOfflineSaveProbe = 0;
     double NextSceneStatusAt = 0;
     TWeakObjectPtr<AVoxelClipmapActor> OfflineClipmap;
     TSet<FIntPoint> OfflineLoadedChunks;
+    TMap<FIntPoint, bool> OfflineMaskDelta;
+    TMap<FIntPoint, uint32> OfflineLoadedSectionMasks;
+    TMap<FIntPoint, uint32> OfflineSectionMaskDelta;
+    uint64 OfflineColumnsRevision = 0;
+#if PLATFORM_WINDOWS
+    FBridgeClipmapTextureRegistry ClipmapTextures;
+    TSharedPtr<MinecraftAnvil::FDynamicMaterialRegistry, ESPMode::ThreadSafe> DynamicClipmapMaterials;
+    TMap<FString, MinecraftAnvil::FBiomeColors> InitialClipmapBiomes;
+    TMap<uint32, MinecraftAnvil::FDynamicMaterialQueries> ClipmapMaterialInFlight;
+    uint32 SampledClipmapTextureRevision = 0;
+    TWeakObjectPtr<UTexture2D> SampledClipmapTextureAtlas;
+    uint32 NextClipmapMaterialRequest = 0;
+    uint32 PushedClipmapMaterialRevision = 0;
+    uint32 BuiltClipmapMaterialRevision = 0;
+    bool bReceivedClipmapMaterialPush = false;
+    TStrongObjectPtr<UTexture2DArray> ClipmapRing0AtlasArray;
+    FBridgeRing0TexturePool Ring0Pool;
+    TArray<FClipmapRing0FaceLutEntry> ClipmapRing0FaceLut;
+    uint32 BuiltClipmapTextureRevision = 0;
+    TWeakObjectPtr<UTexture2D> BuiltClipmapTextureAtlas;
+    bool bClipmapRing0Pushed = false;
+    TUniquePtr<FBridgeLodContract> LodContract;
+    FDelegateHandle LodPostActorTickHandle;
+    FIntPoint LodCoverageCenter = FIntPoint::ZeroValue;
+    uint64 LodCoverageRevision = MAX_uint64;
+    int32 LodCoverageRadius = 0, LodCoverageRequired = 0, LodCoverageRendered = 0;
+#endif
     bool bOfflineMaskDirty = false;
     bool bTrackOfflineChunks = false;
 
@@ -508,6 +730,9 @@ private:
 
     UPROPERTY()
     TObjectPtr<UDirectionalLightComponent> TerrainMoon;
+
+    FLinearColor ClipmapMoonIlluminance{0, 0, 0, 0};
+    FLinearColor ClipmapMoonDirection{0, 0, 1, 0};
 
     UPROPERTY()
     TObjectPtr<UDirectionalLightComponent> EndKeyLight;
@@ -635,6 +860,8 @@ private:
     FIntPoint WaterGridOrigin = FIntPoint::ZeroValue;
     bool bWaterGridReady = false;
     uint64 WaterGridRevision = 0;
+    uint64 WaterShadowGridRevision = 0;
+    BridgeWaterGrid::FCache WaterGridCache;
     TMap<FIntVector, TArray<McTerrain::FWaterfallContact>> WaterfallSections;
     TArray<McTerrain::FWaterfallContact> NearbyWaterfalls;
     float WaterfallScanIn = 0.0f;
@@ -643,6 +870,16 @@ private:
     FIntPoint LastRippleCameraBlock{INT32_MIN, INT32_MIN};
     int32 LastRippleTier = 0;
     bool bRippleHasWater = false;
+    enum class EWaterBodyKind : uint8 { Body, Item, Hull };
+    struct FWaterBody
+    {
+        uint32 Id = 0;
+        FVector Contact;
+        float Radius = 0.0f;
+        float Height = 0.0f;
+        EWaterBodyKind Kind = EWaterBodyKind::Body;
+    };
+    TOptional<TArray<FWaterBody>> WaterBodies;
     struct FWaterMover
     {
         FVector Position = FVector::ZeroVector;
@@ -650,6 +887,7 @@ private:
         float Surface = 0.0f;
         float PeakFallSpeed = 0.0f;
         float EntryCooldown = 0.0f;
+        float SecondsSinceMove = 0.0f;
         bool bWet = false;
         bool bValid = false;
     };
@@ -657,7 +895,8 @@ private:
     TMap<uint32, FWaterMover> EntityWaterMovers;
     FRandomStream RippleRainRandom{172693};
     float RainRippleCarry = 0.0f;
-    float RainCrownIn = 0.0f;
+    float RainCrownCarry = 0.0f;
+    FRandomStream RainCrownRandom{76291};
     float RippleActivity = 0.0f;
     FIntPoint PrecipGridOriginChunk = FIntPoint(INT32_MIN, INT32_MIN);
     bool bPrecipGridDirty = false;
@@ -710,6 +949,10 @@ private:
         FVector4f LightningPosIntensity = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
     };
     FWeatherSimulation WeatherSim;
+    FBridgeAtmosphereBus AtmosphereBus;
+    FBridgeWeatherEffects WeatherEffects;
+    void UpdateTerrainFabWeatherTextures();
+    BridgeScene::FTerrainWeatherBinding TerrainWeatherBinding;
 
     struct FExposureSimulation
     {
@@ -720,6 +963,8 @@ private:
         float UnderRoofBlend = 0.0f;
         float CaveOutdoorTarget = 1.0f;
         float CaveOutdoorLighting = 1.0f;
+        float IndoorMetering = 0.0f;
+        float CaveSkyRadiance = 1.0f;
         float SmoothedFixedEV = 10.5f;
         FVector2f AutoBoundsEV{2.0f, 12.6f};
     };
@@ -727,9 +972,16 @@ private:
     TUniquePtr<FBridgeWaterSim> WaterSim;
     TUniquePtr<FBridgeWaterOptics> WaterOptics;
     TUniquePtr<FBridgeLightingLod> LightingLod;
+    TSharedPtr<BridgeRaster::FSharedRenderState> RasterSharedState;
+    TUniquePtr<FBridgeRasterFloodfill> RasterFloodfill;
+    TUniquePtr<FBridgeRasterIndirect> RasterIndirect;
+    TUniquePtr<FBridgeRasterVolumetrics> RasterVolumetrics;
+    uint32 RasterFrameCounter = 0;
+    uint32 LastRasterMaterialParamHash = MAX_uint32;
     TUniquePtr<FBridgeAurora> Aurora;
     TOptional<FBridgeEndSky> EndSky;
     TOptional<FBridgeEndShellLod> EndShellLod;
+    TUniquePtr<FBridgeNetherAtmosphere> NetherAtmosphere;
     TUniquePtr<FBridgeWaterParticles> WaterParticles;
     TArray<BridgeWire::FLightningStrike> ActiveLightningStrikes;
     TArray<FMinecraftLightningEvent, TInlineAllocator<8>> PendingUdwLightning;
@@ -750,23 +1002,29 @@ private:
     struct FActiveBlockLight
     {
         FIntVector Block = FIntVector::ZeroValue;
+        FVector CenterMC = FVector::ZeroVector;
         int32 Slot = INDEX_NONE;
         int32 AlternateSlot = INDEX_NONE;
         float Admission = 0.0f;
         float BaseIntensity = 0.0f;
         float TargetIntensity = 0.0f;
         float ShadowMix = 0.0f;
+        uint8 MergedWidthX = 0;
+        uint8 MergedWidthZ = 0;
         bool bSelected = false;
         bool bFadeSelected = true;
         bool bFadePending = false;
         bool bShadowEligible = false;
         bool bKeepShadowBlend = false;
+        bool bHandoffPriority = false;
+        int32 MergedSourceCount = 1;
     };
 
     TMap<FIntVector, FActiveBlockLight> ActivePointLights;
     int32 ActiveShadowBlends = 0;
     int32 PointLightFadeStart = 0;
     FVector LastLightFadePosition = FVector::ZeroVector;
+    FVector LastPointLightForwardMC = FVector::ZeroVector;
     float LastLightFadeNearDistance = 0.0f;
     TArray<int32> FreePointLights;
     TArray<int32> FreeProfiledLights;
@@ -785,6 +1043,12 @@ private:
     FBridgeTerrainAtlasUpload TerrainAtlases[3];
     UPROPERTY()
     FBridgeTerrainAtlasUpload ReusableTerrainAtlases[3];
+    FIntPoint AtlasBoundsSize = FIntPoint::ZeroValue;
+    int32 AtlasBoundsMips = 0;
+    TArray<FIntRect> AtlasSpriteBounds;
+    UPROPERTY(Transient)
+    TObjectPtr<UTexture2D> AtlasBoundsTexture;
+
     FString ReusableAtlasIdentity;
     FString AtlasOfferIdentity;
     uint32 AtlasReplyScene = 0;
@@ -792,10 +1056,18 @@ private:
     TSharedPtr<FThreadSafeBool, ESPMode::ThreadSafe> AtlasReadCancelled;
     TFuture<TUniquePtr<FBridgeAtlasFile>> AtlasRead;
     TUniquePtr<FBridgeAtlasFile> PreparedAtlasFile;
+    struct FPendingAtlasOffer
+    {
+        uint32 Scene = 0;
+        FString Root;
+        FString Key;
+        TArray<uint8> Reference;
+    };
+    TOptional<FPendingAtlasOffer> PendingAtlasOffer;
     int32 AtlasCacheIndex = 0;
     int32 AtlasCacheMip = 0;
     int32 AtlasCacheRow = 0;
-    int32 AtlasCacheOffset = 0;
+    int64 AtlasCacheOffset = 0;
     bool bAtlasUseDisk = false;
     bool bAtlasStaging = false;
     uint32 AtlasPatchFrames = 0;
@@ -803,6 +1075,12 @@ private:
     uint32 DynamicAtlasPatchRegions = 0;
     uint32 BlockAtlasPatchMips = 0;
     uint64 AtlasPatchPixelBytes = 0;
+
+    UPROPERTY()
+    TObjectPtr<UMaterialInterface> SelectionOutlineMaterial;
+
+    UPROPERTY()
+    TObjectPtr<UProceduralMeshComponent> SelectionOutlineMesh;
 
     UPROPERTY()
     TArray<TObjectPtr<UMaterialInstanceDynamic>> CrackMaterials;
@@ -829,4 +1107,5 @@ private:
     int32 SectionRebuilds = 0;
     bool bTrace = false;
     double NextTraceAt = 0;
+    TUniquePtr<FBridgeShotCapture> ShotCapture;
 };

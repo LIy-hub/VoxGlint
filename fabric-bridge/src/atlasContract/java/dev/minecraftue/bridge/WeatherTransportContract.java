@@ -6,20 +6,18 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.Registry;
-import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.ProtoChunk;
-import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.nio.ByteBuffer;
@@ -43,7 +41,16 @@ final class WeatherTransportContract {
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-        var defaults = VanillaRegistries.createLookup().lookupOrThrow(Registries.BIOME);
+        var defaults = McFixtures.worldLookup().lookupOrThrow(Registries.BIOME);
+        // 26.3 heightmaps test vanilla block tags. Bootstrap alone leaves those tags empty.
+        var vanilla = TestPacks.vanilla();
+        vanilla.reload();
+        vanilla.setSelected(List.of("vanilla"));
+        try (var packs = new MultiPackResourceManager(PackType.SERVER_DATA, vanilla.openAllSelected())) {
+            TestWorld.blocks(packs);
+        }
+        check(Heightmap.Types.MOTION_BLOCKING.isOpaque().test(Blocks.STONE.defaultBlockState()),
+                "Vanilla stone must block motion before sampling the test chunk");
         var biomes = new MappedRegistry<Biome>(Registries.BIOME, Lifecycle.stable());
         defaults.listElements().forEach(biome -> Registry.register(biomes, biome.key(), biome.value()));
         biomes.freeze();
@@ -62,23 +69,83 @@ final class WeatherTransportContract {
 
         Path output = Files.createDirectories(Path.of(args[0]));
         testChunk(biomes, output);
+        verifyNetherEnvironmentState(biomes);
         System.out.println("Weather transport contract passed.");
+    }
+
+    private static void verifyNetherEnvironmentState(Registry<Biome> biomes) {
+        check(ControlSharedMemory.CAP_NETHER_ATMOSPHERE == (1L << 16), "CAP_NETHER_ATMOSPHERE bit must be 16");
+        check(BridgeWire.ENVIRONMENT_STATE_BYTES == 72 && BridgeWire.ENVIRONMENT_STATE_NETHER_BYTES == 80,
+                "EnvironmentState base/extended sizes must be 72/80");
+        check(EnvironmentState.netherBiome(TestWorld.biome(biomes, Biomes.NETHER_WASTES)) == EnvironmentState.NETHER_BIOME_WASTES,
+                "nether_wastes -> 1");
+        check(EnvironmentState.netherBiome(TestWorld.biome(biomes, Biomes.CRIMSON_FOREST)) == EnvironmentState.NETHER_BIOME_CRIMSON_FOREST,
+                "crimson_forest -> 2");
+        check(EnvironmentState.netherBiome(TestWorld.biome(biomes, Biomes.WARPED_FOREST)) == EnvironmentState.NETHER_BIOME_WARPED_FOREST,
+                "warped_forest -> 3");
+        check(EnvironmentState.netherBiome(TestWorld.biome(biomes, Biomes.SOUL_SAND_VALLEY)) == EnvironmentState.NETHER_BIOME_SOUL_SAND_VALLEY,
+                "soul_sand_valley -> 4");
+        check(EnvironmentState.netherBiome(TestWorld.biome(biomes, Biomes.BASALT_DELTAS)) == EnvironmentState.NETHER_BIOME_BASALT_DELTAS,
+                "basalt_deltas -> 5");
+        check(EnvironmentState.netherBiome(TestWorld.biome(biomes, Biomes.PLAINS)) == EnvironmentState.NETHER_BIOME_UNKNOWN,
+                "plains -> 0");
+        check(EnvironmentState.netherBiome(null) == EnvironmentState.NETHER_BIOME_UNKNOWN, "null biome -> 0");
+
+        check(EnvironmentState.fireResistanceStrength(true, -1, 0.5f) == 1.0f, "infinite fire resistance -> 1.0");
+        check(EnvironmentState.fireResistanceStrength(false, 200, 0.5f) == 1.0f, ">100 ticks fire resistance -> 1.0");
+        check(EnvironmentState.fireResistanceStrength(false, 100, 0.0f) == 1.0f, "100 ticks partial 0 -> 1.0");
+        check(Math.abs(EnvironmentState.fireResistanceStrength(false, 100, 0.5f) - 0.995f) < 1e-6f,
+                "100 ticks partial 0.5 -> 0.995");
+        check(Math.abs(EnvironmentState.fireResistanceStrength(false, 50, 0.0f) - 0.5f) < 1e-6f,
+                "50 ticks -> 0.5");
+        check(EnvironmentState.fireResistanceStrength(false, 0, 0.5f) == 0.0f, "expired clamps to 0.0");
+
+        var state = new EnvironmentState(
+                EnvironmentState.NETHER, 2, 3, 0x01,
+                1.25f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                0x330808, 0.25f, 0.05f, 0.12f,
+                42.5f, 0.0f, 0.0f, 0.0f, 0.0f,
+                new EnvironmentState.HeldLight(15, 1, 1850),
+                EnvironmentState.NETHER_BIOME_WARPED_FOREST,
+                EnvironmentState.NETHER_FLAG_FIRE_RESISTANCE,
+                0.75f);
+
+        ByteBuffer legacyDefault = state.encode(SCENE);
+        ByteBuffer legacyExplicit = state.encode(SCENE, false);
+        check(legacyDefault.equals(legacyExplicit), "single-arg encode defaults to 72-byte base packet");
+        check(legacyDefault.remaining() == 5 + 72, "72-byte base wire frame size");
+        check(legacyDefault.getInt() == 1 + 72 && Byte.toUnsignedInt(legacyDefault.get()) == BridgeWire.ENVIRONMENT_STATE,
+                "72-byte frame length and type");
+        byte[] basePayload = new byte[72];
+        legacyDefault.get(basePayload);
+        check(!legacyDefault.hasRemaining(), "72-byte frame consumed");
+
+        ByteBuffer extended = state.encode(SCENE, true);
+        check(extended.remaining() == 5 + 80, "80-byte extended wire frame size");
+        check(extended.getInt() == 1 + 80 && Byte.toUnsignedInt(extended.get()) == BridgeWire.ENVIRONMENT_STATE,
+                "80-byte frame length and type");
+        byte[] extendedPrefix = new byte[72];
+        extended.get(extendedPrefix);
+        check(java.util.Arrays.equals(basePayload, extendedPrefix), "80-byte prefix matches 72-byte payload byte-for-byte");
+        check(Byte.toUnsignedInt(extended.get()) == EnvironmentState.NETHER_BIOME_WARPED_FOREST, "netherBiome byte");
+        check(Byte.toUnsignedInt(extended.get()) == EnvironmentState.NETHER_FLAG_FIRE_RESISTANCE, "netherFlags byte");
+        check(Short.toUnsignedInt(extended.getShort()) == 0, "reserved u16 must be 0");
+        check(Math.abs(extended.getFloat() - 0.75f) < 1e-6f, "fireResistance float");
+        check(!extended.hasRemaining(), "80-byte frame consumed");
     }
 
     private static void expectBiome(Registry<Biome> biomes, ResourceKey<Biome> key, int y, int bits) {
         BlockPos pos = new BlockPos(-23, y, 71);
-        var holder = biomes.getOrThrow(key);
+        var holder = TestWorld.biome(biomes, key);
         int encoded = Short.toUnsignedInt(PrecipitationGridStream.encodeColumn(y - MIN_Y, holder, pos, SEA_LEVEL));
         check(encoded == (VALID | bits | (y - MIN_Y)), "Incorrect column bits for " + key + " at y=" + y);
-        System.out.printf("%s y=%d native=%s cell=0x%04x%n", key.identifier(), y,
-                holder.value().getPrecipitationAt(pos, SEA_LEVEL), encoded);
+        System.out.printf("%s y=%d native=%s cell=0x%04x%n", McWorld.id(key), y,
+                McWorld.precipitation(holder.value(), pos, SEA_LEVEL), encoded);
     }
 
     private static void testChunk(Registry<Biome> biomes, Path output) throws Exception {
         ChunkPos chunkPos = new ChunkPos(-2, 3);
-        var registries = new RegistryAccess.ImmutableRegistryAccess(List.of(biomes));
-        var chunk = new ProtoChunk(chunkPos, UpgradeData.EMPTY, LevelHeightAccessor.create(MIN_Y, HEIGHT),
-                PalettedContainerFactory.create(registries), null);
+        var chunk = TestWorld.chunk(chunkPos, LevelHeightAccessor.create(MIN_Y, HEIGHT), biomes);
         place(chunk, 4, 63, 4, Blocks.STONE);
         place(chunk, 12, 63, 4, Blocks.SAND);
         place(chunk, 4, 63, 12, Blocks.ICE);
@@ -87,12 +154,12 @@ final class WeatherTransportContract {
         place(chunk, 5, 319, 4, Blocks.STONE);
         Heightmap.primeHeightmaps(chunk, Set.of(Heightmap.Types.MOTION_BLOCKING));
 
-        var plains = biomes.getOrThrow(Biomes.PLAINS);
-        var desert = biomes.getOrThrow(Biomes.DESERT);
-        var snow = biomes.getOrThrow(Biomes.SNOWY_PLAINS);
-        var swamp = biomes.getOrThrow(Biomes.SWAMP);
+        var plains = TestWorld.biome(biomes, Biomes.PLAINS);
+        var desert = TestWorld.biome(biomes, Biomes.DESERT);
+        var snow = TestWorld.biome(biomes, Biomes.SNOWY_PLAINS);
+        var swamp = TestWorld.biome(biomes, Biomes.SWAMP);
         BiomeManager interpolator = new BiomeManager((x, y, z) -> {
-            if (QuartPos.toSection(x) != chunkPos.x() || QuartPos.toSection(z) != chunkPos.z()) {
+            if (QuartPos.toSection(x) != McWorld.x(chunkPos) || QuartPos.toSection(z) != McWorld.z(chunkPos)) {
                 return null;
             }
             if ((z & 3) < 2) {
@@ -101,7 +168,7 @@ final class WeatherTransportContract {
             return (x & 3) < 2 ? snow : swamp;
         }, 74631L);
         var cursor = new BlockPos.MutableBlockPos();
-        short[] cells = PrecipitationGridStream.sampleChunk(chunk, SEA_LEVEL, interpolator, cursor);
+        short[] cells = PrecipitationGridStream.sampleChunk(chunk, SEA_LEVEL, (source, pos) -> interpolator.getBiome(pos), cursor);
         expectCell(cells, 4, 4, VALID | RAIN | 128);
         expectCell(cells, 12, 4, VALID | DRY | 128);
         expectCell(cells, 4, 12, VALID | SNOW | COLD | 128);
@@ -114,7 +181,7 @@ final class WeatherTransportContract {
         }
         check(missing > 0 && missing < 100, "Missing biome sources must leave only the affected border columns invalid");
         short[] loaded = PrecipitationGridStream.sampleChunk(chunk, SEA_LEVEL,
-                interpolator.withDifferentSource((x, y, z) -> plains), cursor);
+                (source, pos) -> plains, cursor);
         for (short cell : loaded) {
             check((cell & VALID) != 0, "Complete source data must leave no invalid columns");
         }
@@ -132,13 +199,13 @@ final class WeatherTransportContract {
 
         place(chunk, 12, 70, 12, Blocks.AIR);
         chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING).update(12, 70, 12, Blocks.AIR.defaultBlockState());
-        expectCell(PrecipitationGridStream.sampleChunk(chunk, SEA_LEVEL, interpolator, cursor), 12, 12,
+        expectCell(PrecipitationGridStream.sampleChunk(chunk, SEA_LEVEL, (source, pos) -> interpolator.getBiome(pos), cursor), 12, 12,
                 VALID | RAIN | HUMID | 128);
         System.out.printf("Chunk=(-2,3) scene=%d missing=%d glassTop=71 openTop=64 maxTop=320%n", SCENE, missing);
     }
 
     private static void place(ProtoChunk chunk, int x, int y, int z, net.minecraft.world.level.block.Block block) {
-        chunk.setBlockState(chunk.getPos().getBlockAt(x, y, z), block.defaultBlockState(), 0);
+        TestWorld.place(chunk, chunk.getPos().getBlockAt(x, y, z), block);
     }
 
     private static void expectCell(short[] cells, int x, int z, int expected) {

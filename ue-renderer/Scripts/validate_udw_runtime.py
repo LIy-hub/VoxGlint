@@ -198,6 +198,74 @@ def replay_weather(stream, probe, trace):
             (3, next_scene, 10437, first_seed, position)]
 
 
+def check_fab_replay(log_path, tier, builtin=False, missing=False, quick=False):
+    """Validate actual D3D12 lake replay. Never accept a fallback frame as Fab rendering."""
+    log = log_path.read_text(encoding="utf-8", errors="replace")
+    errors = [line[:350] for line in log.splitlines() if any(message in line for message in (
+        "Failed to compile Material", "Fatal error", "Ensure condition failed", "LogNiagara: Error:",
+        "LogMaterial: Error:", "LogShaderCompilers: Error:", "LogWindows: Error:"))]
+    if errors:
+        raise AssertionError(errors[:8])
+    if builtin or missing:
+        assert "WeatherBackend effective=1" not in log and "CloudBackend effective=1" not in log
+        if missing:
+            assert "WeatherBackend effective=0" in log and "CloudBackend effective=0" in log
+        print("FAB_FALLBACK_PASS" if missing else "BUILTIN_PASS")
+        return
+
+    assert "WeatherBackend effective=1" in log and "Fab V10 UDW bound" in log
+    if tier == "Performance":
+        assert "CloudBackend effective=1" not in log
+    else:
+        layers = 1 if tier == "Balanced" else 2
+        assert any("CloudBackend effective=1" in line and f"layers={layers}" in line
+                   for line in log.splitlines()), "UDS cloud variant not ready"
+    if tier in ("Ultra", "Cinematic"):
+        assert "UDS god rays:" in log and "UDS Niagara light rays unavailable" not in log, "Missing UDS light rays"
+    chunks = {}
+    start = 0
+    for line in log.splitlines(keepends=True):
+        key = "Bridge screenshot requested: "
+        if key in line:
+            end = log.index(line, start)
+            chunks[line.split(key)[-1].strip().rstrip(".")] = log[start:end]
+            start = end + len(line)
+
+    def last(label, prefix="Fab UDW frame "):
+        records = UdwTrace.rows(chunks[label], prefix)
+        assert records, f"{prefix}missing for {label}"
+        return {k: float(v) for k, v in records[-1].items()}
+
+    rain = last("storm")
+    assert rain["rainActive"] and rain["grid"] and not rain["covered"], rain
+    storm = UdwTrace.rows(chunks["storm"], "Fab UDW frame ")
+    for event in ("splashes", "drips", "waterSkips", "debrisActive"):
+        assert any(int(row[event]) > 0 for row in storm), f"No storm {event}"
+    rain_paths = {"High": 3072, "Ultra": 3584, "Cinematic": 4096}
+    if tier in rain_paths:
+        assert 24.0 <= rain["rainTilt"] <= 35.0 and rain["rainPaths"] == rain_paths[tier], rain
+    assert any("Fab UDW sheet " in line and "active=1" in line for line in log.splitlines()), "No active sheet lightning"
+    assert "presented=1" in log, "Missing ground lightning"
+    cave = last("cave")
+    indoor = last("cave", "Atmosphere ")
+    assert cave["covered"] and not cave["splashes"] and not cave["drips"], cave
+    assert not any(indoor[k] for k in ("exposed", "mist", "drops", "blizzard", "frost")), indoor
+    if not quick:
+        for view in ("under-eave", "under-glass"):
+            if view in chunks:
+                roof = last(view)
+                assert roof["grid"] and roof["covered"] and roof["roofSkips"] > 0, roof
+                assert not any(roof[k] for k in ("splashes", "drips")), roof
+        assert last("dust")["dustActive"] and not last("dust")["rainActive"]
+        assert last("snow")["snowActive"] and last("snow", "Atmosphere ")["blizzard"] > .05
+        above = last("snow-above")
+        assert not any(above[k] for k in ("rainActive", "snowActive", "dustActive", "debrisActive")), above
+        assert last("after-rain")["rainbow"] and last("after-rain")["rainbowStrength"] > .05
+        assert "UDW adapter stopped" in chunks["nether"] and "Fab UDW frame " not in chunks["end"]
+        assert "WeatherBackend effective=1" in chunks["return"] and last("return")["grid"]
+    print(f"FAB_RUNTIME_PASS {tier} {len(chunks)} views")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)

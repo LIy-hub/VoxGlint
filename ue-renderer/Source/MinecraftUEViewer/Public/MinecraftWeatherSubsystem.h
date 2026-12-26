@@ -213,6 +213,12 @@ public:
     UFUNCTION(BlueprintPure, Category="Minecraft|Weather")
     FMinecraftPrecipitationGrid GetPrecipitationGrid() const;
 
+    /** Exact block top and exposed water surface for short-range precipitation impacts. */
+    bool SampleWeatherSurfaceColumn(FIntPoint Column, int32& TopY, EMinecraftPrecipitation& Type, bool& bOpenWater) const;
+
+    /** Bit 0 is rain, bit 1 is snow, using the known columns in a square around Center. */
+    uint8 GetNearbyPrecipitationMask(FIntPoint Center, int32 RadiusInBlocks) const;
+
     /** Most recent Minecraft lightning entity event in this scene, or false after a world reset. */
     UFUNCTION(BlueprintPure, Category="Minecraft|Weather")
     bool GetLastLightningEvent(FMinecraftLightningEvent& Event) const;

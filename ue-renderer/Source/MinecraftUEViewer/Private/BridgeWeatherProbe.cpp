@@ -6,6 +6,7 @@
 #include "DynamicRHI.h"
 #include "Engine/Texture2D.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "Math/Float16Color.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
@@ -118,12 +119,33 @@ void PollBridgeWeatherProbe(const UMinecraftWeatherSubsystem& Weather, const ABr
     const bool bReadback = Readback.Size > 0 && Readback.Pixels.Num() == FMath::Square(Readback.Size);
     FMinecraftPrecipitationGrid WetGrid = Grid;
     WetGrid.Texture = Viewer.TerrainWetHistoryTexture;
-    WetGrid.bValid = Grid.bValid && Viewer.bTerrainWetHistoryReady && BridgeQuality::RainWetnessMode() >= 1;
+    WetGrid.bValid = Grid.bValid && Viewer.bTerrainWetHistoryReady &&
+        (BridgeQuality::RainWetnessMode() >= 1 || BridgeQuality::DynamicSnowEnabled());
     const FWeatherGridReadback WetReadback = bWantsGpu ? ReadWeatherGrid(WetGrid, LastWetGrid) : FWeatherGridReadback{};
     const bool bWetReadback = WetReadback.Size > 0 && WetReadback.Pixels.Num() == FMath::Square(WetReadback.Size);
     FMinecraftLightningEvent Strike;
     const bool bStrike = Weather.GetLastLightningEvent(Strike);
     FString Response = FString::Printf(TEXT("request\t%lld\n"), Id);
+    if (RequestMode.StartsWith(TEXT("vsm=")))
+    {
+        int32 RequestedFrames = 0;
+        IConsoleVariable* Capture = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.AccumulateStats"));
+        const IConsoleVariable* VirtualShadows = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
+        const bool bVsmReady = Capture && VirtualShadows && VirtualShadows->GetInt() != 0 &&
+            BridgeQuality::PresetTier() == 2 && BridgeQuality::UsesRigidTerrainShadowCache();
+        const bool bStart = bVsmReady &&
+            LexTryParseString(RequestedFrames, *RequestMode.Mid(4)) && RequestedFrames >= 240 && RequestedFrames <= 1200;
+        if (bStart)
+        {
+            // UE's accumulator decrements its render-thread reference without resetting the
+            // cached console value. Each replay call follows the previous CSV write.
+            Capture->Set(0, ECVF_SetByCode);
+            Capture->Set(RequestedFrames, ECVF_SetByCode);
+        }
+        const FString ProfilingDirectory = FPaths::ConvertRelativePathToFull(FPaths::ProfilingDir());
+        Response += FString::Printf(TEXT("vsm-capture\t%d\t%d\t%d\t%s\n"), bStart, bVsmReady,
+            BridgeQuality::FoliageWindEnabled(), *ProfilingDirectory);
+    }
     Response += FString::Printf(TEXT("world\t%d\t%lld\t%lld\t%d\t%d\t%d\t%.9g\t%.9g\t%.9g\t%d\t%d\t%.9g\t%.9g\t%.9g\n"),
         Snapshot.bHasWorld, Snapshot.WorldGeneration, Snapshot.SceneSerial, int32(Snapshot.Dimension),
         int32(Snapshot.Condition), int32(Snapshot.Capability), Snapshot.GlobalPrecipitation, Snapshot.Thunder,
@@ -140,6 +162,10 @@ void PollBridgeWeatherProbe(const UMinecraftWeatherSubsystem& Weather, const ABr
         Viewer.TerrainPuddleStepCount, Viewer.TerrainPuddleImpacts.Num(), Viewer.TerrainPuddleSeconds);
     Response += FString::Printf(TEXT("teleport-epoch\t%u\n"), Viewer.LastTeleportEpoch);
     Response += FString::Printf(TEXT("wet-history-uploads\t%llu\n"), Viewer.TerrainWetHistoryUploads);
+    const auto& Binding = Viewer.TerrainWeatherBinding;
+    Response += FString::Printf(TEXT("terrain-weather-bindings\t%llu\t%llu\t%d\t%d\t%d\t%d\n"),
+        Binding.MaterialGeneration, Binding.AppliedGeneration, Binding.bReady, Binding.bFab,
+        Binding.Textures.bSnowNormal, Binding.Textures.bGlassDroplets);
     Response += FString::Printf(TEXT("puddle-depressions\t%d\n"), BridgeQuality::PuddleDepressionsEnabled());
     Response += FString::Printf(TEXT("player-feet\t%.17g\t%.17g\t%.17g\n"),
         Viewer.PlayerFeetMC.X, Viewer.PlayerFeetMC.Y, Viewer.PlayerFeetMC.Z);
@@ -178,6 +204,7 @@ void PollBridgeWeatherProbe(const UMinecraftWeatherSubsystem& Weather, const ABr
             int32(Sample.Climate), int32(Sample.ColumnType), int32(Sample.Precipitation), Sample.Intensity,
             Weights.Temperate, Weights.Dry, Weights.Cold, Weights.Humid, Weights.Unknown);
         Response += FString::Printf(TEXT("moisture\t%s\t%.9g\t%.9g\n"), *Parts[0], Moisture.Wetness, Moisture.Puddles);
+        Response += FString::Printf(TEXT("snow-moisture\t%s\t%.9g\t%.9g\n"), *Parts[0], Moisture.SnowCover, Moisture.SnowMelt);
         const FIntPoint Texel = Sample.ColumnXZ - Readback.Origin;
         if (bReadback && Texel.X >= 0 && Texel.Y >= 0 && Texel.X < Readback.Size && Texel.Y < Readback.Size)
         {
@@ -190,6 +217,7 @@ void PollBridgeWeatherProbe(const UMinecraftWeatherSubsystem& Weather, const ABr
         {
             const FLinearColor Pixel = WetReadback.Pixels[WetTexel.Y * WetReadback.Size + WetTexel.X].GetFloats();
             Response += FString::Printf(TEXT("wet-texel\t%s\t%.9g\t%.9g\n"), *Parts[0], Pixel.R, Pixel.G);
+            Response += FString::Printf(TEXT("snow-texel\t%s\t%.9g\t%.9g\n"), *Parts[0], Pixel.B, Pixel.A);
         }
     }
 

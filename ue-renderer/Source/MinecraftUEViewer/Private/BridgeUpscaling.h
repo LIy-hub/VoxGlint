@@ -4,7 +4,7 @@
 
 namespace BridgeUpscaling
 {
-    enum class EMethod : uint8 { TSR, DLSS, FSR, XeSS, Pending };
+    enum class EMethod : uint8 { TSR, DLSS, FSR, XeSS, Pending, MetalFXSpatial, TemporalAA };
 
     struct FSettings
     {

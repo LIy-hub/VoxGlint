@@ -1,0 +1,7 @@
+{
+  "multipart": [
+    {
+      "apply": { "model": "voxglint_fixture:block/machine_base" }
+    }
+  ]
+}

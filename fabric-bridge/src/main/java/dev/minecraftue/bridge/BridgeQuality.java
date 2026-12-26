@@ -8,7 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 enum BridgeQuality {
-    Startup, Performance, Balanced, High, Ultra, Cinematic;
+    Startup, Performance, Balanced, High, Ultra, Cinematic, RasterHigh;
 
     String id() {
         return name();
@@ -40,6 +40,7 @@ enum BridgeQuality {
             case "2", "4", "high", "baseline", "2k_highvisual_40plus" -> High;
             case "3", "ultra" -> Ultra;
             case "cinematic" -> Cinematic;
+            case "5", "rasterhigh", "raster-high", "raster_high" -> RasterHigh;
             default -> fallback;
         };
     }

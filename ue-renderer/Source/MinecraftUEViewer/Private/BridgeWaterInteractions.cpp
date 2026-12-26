@@ -107,9 +107,43 @@ void ABridgeViewer::ResetWaterInteractions()
     LastRippleTier = 0;
     bRippleHasWater = false;
     PlayerWaterMover = {};
+    WaterBodies.Reset();
     EntityWaterMovers.Reset();
     RippleRainRandom.Reset();
-    RainRippleCarry = RainCrownIn = RippleActivity = 0.0f;
+    RainCrownRandom.Reset();
+    RainRippleCarry = RainCrownCarry = RippleActivity = 0.0f;
+}
+
+bool ABridgeViewer::ApplyWaterBodies(BridgeWire::FReader Reader, int32 Size)
+{
+    constexpr int32 HeaderBytes = 6;
+    constexpr int32 BodyBytes = 37;
+    if (!(DynamicCapabilities & BridgeShm::CapWaterBodies) || Size < HeaderBytes) return false;
+    if (Reader.U32() != SceneSerial) return true;
+    const uint16 Count = Reader.U16();
+    if (Count > 128 || Size != HeaderBytes + Count * BodyBytes) return false;
+    TArray<FWaterBody> Next;
+    Next.Reserve(Count);
+    TSet<uint32> Ids;
+    for (uint16 Index = 0; Index < Count; ++Index)
+    {
+        FWaterBody& Body = Next.AddDefaulted_GetRef();
+        Body.Id = Reader.U32();
+        Body.Contact.X = Reader.Double();
+        Body.Contact.Y = Reader.Double();
+        Body.Contact.Z = Reader.Double();
+        Body.Radius = Reader.Float();
+        Body.Height = Reader.Float();
+        Body.Kind = EWaterBodyKind(Reader.Byte());
+        if (!FMath::IsFinite(Body.Contact.X) || !FMath::IsFinite(Body.Contact.Y) || !FMath::IsFinite(Body.Contact.Z) ||
+            Body.Contact.GetAbsMax() > BridgeWire::MaxBlockCoordinate ||
+            !(Body.Radius >= 0.08f && Body.Radius <= 2.0f && Body.Height > 0.0f && Body.Height <= 32.0f) ||
+            Body.Kind > EWaterBodyKind::Hull || Ids.Contains(Body.Id)) return false;
+        Ids.Add(Body.Id);
+    }
+    if (!WaterBodies.IsSet()) EntityWaterMovers.Reset();
+    WaterBodies.Emplace(MoveTemp(Next));
+    return true;
 }
 
 void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, float DeltaSeconds, int32 Tier, float StormRain)
@@ -121,7 +155,7 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
     {
         PlayerWaterMover = {};
         EntityWaterMovers.Reset();
-        RippleActivity = RainRippleCarry = RainCrownIn = 0.0f;
+        RippleActivity = RainRippleCarry = RainCrownCarry = 0.0f;
         if (WaterParticles) WaterParticles->TickSurfaceEffects(DeltaSeconds, false, {});
         WaterSim->UpdateRipples(Material, MoveTemp(Frame));
         return;
@@ -136,7 +170,7 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
     {
         PlayerWaterMover = {};
         EntityWaterMovers.Reset();
-        WaterfallScanIn = RippleActivity = 0.0f;
+        WaterfallScanIn = RippleActivity = RainCrownCarry = 0.0f;
     }
     Frame.Domain = FBridgeRippleDomain::Around(Eye, Tier);
     Frame.DeltaSeconds = Dt;
@@ -179,7 +213,8 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
     };
 
     const bool bTraceP3 = FParse::Param(FCommandLine::Get(), TEXT("BridgeWaterP3Trace"));
-    const auto MoveThroughWater = [&](FWaterMover& Mover, const FVector& Contact, float Radius, bool bPlayer, bool bHull)
+    const auto MoveThroughWater = [&](FWaterMover& Mover, const FVector& Contact, float Radius, bool bPlayer,
+        bool bHull, const FWaterBody* Body = nullptr)
     {
         const FWaterMover Previous = Mover;
         Mover.Position = Contact;
@@ -187,9 +222,11 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
         Mover.bWet = false;
         Mover.EntryCooldown = FMath::Max(0.0f, Previous.EntryCooldown - Dt);
         const FVector Travel = Contact - Previous.Position;
-        const bool bContinuous = Previous.bValid && Dt > UE_SMALL_NUMBER && Travel.SizeSquared() <= 9.0;
+        const bool bContinuous = Previous.bValid && Dt > UE_SMALL_NUMBER && Travel.SizeSquared() <= (Body ? 64.0 : 9.0);
         const bool bMoved = bContinuous && Travel.SizeSquared() > 1e-10;
-        const FVector Instant = bMoved ? (Travel / FMath::Max(0.001f, DeltaSeconds)).GetClampedToMaxSize(18.0)
+        const float SampleDt = DeltaSeconds + (Body ? Previous.SecondsSinceMove : 0.0f);
+        Mover.SecondsSinceMove = bMoved || !bContinuous ? 0.0f : FMath::Min(0.12f, SampleDt);
+        const FVector Instant = bMoved ? (Travel / FMath::Max(0.001f, SampleDt)).GetClampedToMaxSize(18.0)
                                        : FVector::ZeroVector;
         if (!bContinuous)
         {
@@ -198,7 +235,7 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
         }
         else if (bMoved)
         {
-            Mover.Velocity = FMath::Lerp(Previous.Velocity, Instant, FMath::Min(1.0f, 25.0f * Dt));
+            Mover.Velocity = FMath::Lerp(Previous.Velocity, Instant, FMath::Min(1.0f, 25.0f * SampleDt));
             Mover.PeakFallSpeed = Instant.Y < -0.25
                 ? FMath::Max(Previous.PeakFallSpeed, float(-Instant.Y))
                 : FMath::Max(0.0f, Previous.PeakFallSpeed - 14.0f * Dt);
@@ -209,30 +246,73 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
             Mover.Velocity = Previous.Velocity * FMath::Exp(-8.0f * Dt);
             Mover.PeakFallSpeed = FMath::Max(0.0f, Previous.PeakFallSpeed - 10.0f * Dt);
         }
-        const uint32 Cell = WaterColumn(WaterBlock(Contact));
-        if ((Cell & SurfaceFlags) != SurfaceFlags) return;
-        const float Top = SurfaceY(Cell, MinY);
-        const float Bottom = FMath::CeilToFloat(Top) - float((Cell >> 17) & 31u);
-        const double Depth = Top - Contact.Y;
-        Mover.Surface = Top;
-        const double SurfaceMargin = bPlayer ? -0.02 : -0.09;
-        Mover.bWet = Depth >= SurfaceMargin && Depth <= (bPlayer ? 2.1 : bHull ? 0.75 : 0.85) && Contact.Y >= Bottom - 0.26;
-        if (!Mover.bWet || !bContinuous) return;
+        const double SurfaceMargin = bPlayer ? 0.02 : bHull ? 0.14 : 0.05;
+        const double SurfaceReach = Body && !bHull ? double(Body->Height) + 0.12 : bPlayer ? 2.1 : bHull ? 0.75 : 0.85;
+        const auto ContactSurface = [&](const FVector& P) -> TOptional<FVector>
+        {
+            const uint32 Cell = WaterColumn(WaterBlock(P));
+            if ((Cell & SurfaceFlags) != SurfaceFlags) return {};
+            const float Top = SurfaceY(Cell, MinY);
+            const float Bottom = FMath::CeilToFloat(Top) - float((Cell >> 17) & 31u);
+            return P.Y <= Top + SurfaceMargin && P.Y >= Top - SurfaceReach && P.Y >= Bottom - 0.26
+                ? TOptional<FVector>(FVector(P.X, Top, P.Z)) : TOptional<FVector>();
+        };
+        TOptional<FVector> Surface = ContactSurface(Contact);
+        if (!Surface.IsSet() && Body && Radius > 0.18f)
+        {
+            const float Reach = Radius * 0.8f;
+            for (const FVector& Offset : {FVector(Reach, 0, 0), FVector(-Reach, 0, 0),
+                 FVector(0, 0, Reach), FVector(0, 0, -Reach)})
+            {
+                Surface = ContactSurface(Contact + Offset);
+                if (Surface.IsSet()) break;
+            }
+        }
+        Mover.bWet = Surface.IsSet();
+        if (Mover.bWet) Mover.Surface = Surface->Y;
+        if (!bContinuous) return;
 
         const FVector2f Lateral(float(Mover.Velocity.X), float(Mover.Velocity.Z));
         const float Speed = Lateral.Size();
         const float DownSpeed = FMath::Max3(float(-Instant.Y), float(-Previous.Velocity.Y), Previous.PeakFallSpeed);
         const float LateralSpeed = FMath::Max(Speed, float(FVector2f(float(Instant.X), float(Instant.Z)).Size()));
-        const bool bCrossedFromAbove = Previous.Position.Y > Top + (bPlayer ? 0.01 : 0.05);
-        const bool bEntry = Mover.EntryCooldown <= 0.0f &&
-            (!Previous.bWet || FMath::Abs(Previous.Surface - Top) > 0.52f) &&
-            ((bCrossedFromAbove && DownSpeed > 0.45f) || (bPlayer && LateralSpeed > 1.8f));
-        if (bEntry)
+        TOptional<FVector> Entry;
+        if (Mover.EntryCooldown <= 0.0f)
+        {
+            // Sweep fast downward motion even when the next sample is fully submerged.
+            if (Body && !Previous.bWet && Travel.Y < -0.001 && DownSpeed > 0.45f)
+            {
+                const int32 Steps = FMath::Clamp(FMath::CeilToInt32(Travel.Size() / 0.35), 1, 24);
+                for (int32 Step = 0; Step <= Steps; ++Step)
+                {
+                    const FVector P = FMath::Lerp(Previous.Position, Contact, double(Step) / Steps);
+                    const uint32 Cell = WaterColumn(WaterBlock(P));
+                    if ((Cell & SurfaceFlags) != SurfaceFlags) continue;
+                    const float Top = SurfaceY(Cell, MinY);
+                    if (Previous.Position.Y <= Top + SurfaceMargin || Contact.Y > Top + SurfaceMargin) continue;
+                    FVector At = FMath::Lerp(Previous.Position, Contact,
+                        FMath::Clamp((Top - Previous.Position.Y) / Travel.Y, 0.0, 1.0));
+                    const uint32 AtCell = WaterColumn(WaterBlock(At));
+                    if ((AtCell & SurfaceFlags) != SurfaceFlags || FMath::Abs(SurfaceY(AtCell, MinY) - Top) > 0.03) continue;
+                    At.Y = SurfaceY(AtCell, MinY);
+                    Entry = At;
+                    break;
+                }
+            }
+            if (!Entry.IsSet() && Surface.IsSet() &&
+                (!Previous.bWet || FMath::Abs(Previous.Surface - Surface->Y) > 0.52f) &&
+                ((Previous.Position.Y > Surface->Y + (bPlayer ? 0.01 : SurfaceMargin) && DownSpeed > 0.45f) ||
+                 LateralSpeed > (bPlayer ? 1.8f : Body ? 0.45f : TNumericLimits<float>::Max())))
+            {
+                Entry = Surface;
+            }
+        }
+        if (Entry.IsSet())
         {
             const float Impact = bPlayer
                 ? FMath::Clamp(DownSpeed * 0.65f + LateralSpeed * 0.24f, 1.25f, 6.2f)
                 : FMath::Clamp(DownSpeed * 0.42f + LateralSpeed * 0.15f, 0.35f, 4.2f);
-            const FVector At(Contact.X, Top, Contact.Z);
+            const FVector At = Entry.GetValue();
             if (bPlayer)
             {
                 const float T = FMath::Clamp((Impact - 1.25f) / 4.75f, 0.0f, 1.0f);
@@ -244,7 +324,7 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
             }
             else
             {
-                AddImpulse(At, Radius * 1.95f, -Impact,
+                AddImpulse(At, FMath::Max(0.27f, Radius * 1.95f), -Impact,
                     FMath::Clamp(Impact * (0.28f + Radius * 0.30f), 0.15f, 0.95f), FVector2f::ZeroVector);
             }
             if (WaterParticles && (Impact > 0.4f || bPlayer))
@@ -258,24 +338,29 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
             Mover.EntryCooldown = bPlayer ? 0.22f : 0.15f;
             UE_CLOG(bTraceP3, LogTemp, Display, TEXT("WaterP3 %s entry impulse=%.2f radius=%.2f"),
                 bPlayer ? TEXT("player") : TEXT("entity"), Impact, Radius);
+            UE_CLOG(bTraceP3 && Body, LogTemp, Display, TEXT("WaterP3 body id=%u kind=%u impact=%.2f submerged=%d"),
+                Body->Id, uint32(Body->Kind), Impact, !Mover.bWet);
             return;
         }
+        if (!Surface.IsSet()) return;
+        const float Top = Surface->Y;
+        const double Depth = Top - Contact.Y;
         Mover.PeakFallSpeed = 0.0f;
-        const float VerticalStir = bPlayer && Depth < 1.35 ? FMath::Abs(float(Mover.Velocity.Y)) * 0.75f : 0.0f;
+        const float VerticalStir = (bPlayer || Body) && Depth < 1.35 ? FMath::Abs(float(Mover.Velocity.Y)) * 0.75f : 0.0f;
         const float StirSpeed = FMath::Max(Speed, VerticalStir);
         if (StirSpeed < (bHull ? 0.65f : 0.22f)) return;
         if (bHull)
         {
             const float Wake = FMath::Clamp((Speed - 0.6f) / 4.2f, 0.10f, 1.45f);
-            AddImpulse(FVector(Contact.X, Top, Contact.Z), FMath::Clamp(Radius * 4.6f, 2.7f, 4.2f),
+            AddImpulse(*Surface, FMath::Clamp(Radius * 4.6f, 2.7f, 4.2f),
                 -16.5f * Dt * Wake, 6.2f * Dt * Wake, Lateral.GetSafeNormal());
         }
-        else if (bPlayer || Radius > 0.23f)
+        else if (bPlayer || Body || Radius > 0.23f)
         {
             const float Strength = bPlayer
                 ? FMath::Clamp(StirSpeed / 2.6f, 0.14f, 2.1f)
-                : FMath::Clamp(Speed / 3.1f, 0.10f, 1.7f);
-            const float MoveRadius = bPlayer ? Radius * 1.42f : Radius * 1.15f;
+                : FMath::Clamp(StirSpeed / 3.1f, 0.10f, 1.7f) * FMath::Min(1.0f, Radius / 0.3f);
+            const float MoveRadius = bPlayer ? Radius * 1.42f : FMath::Max(0.23f, Radius * 1.15f);
             const float MoveGain = bPlayer ? -15.5f : -9.5f;
             const float FoamGain = bPlayer ? 2.1f : 1.1f;
             const int32 Segments = FMath::Clamp(FMath::CeilToInt32(Travel.Size() / 0.32), 1, 4);
@@ -283,8 +368,9 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
             {
                 const FVector Point = FMath::Lerp(Previous.Position, Contact, double(I) / Segments);
                 const uint32 AtCell = WaterColumn(WaterBlock(Point));
-                if ((AtCell & SurfaceFlags) != SurfaceFlags || FMath::Abs(SurfaceY(AtCell, MinY) - Top) > 0.52f) continue;
-                AddImpulse(FVector(Point.X, SurfaceY(AtCell, MinY), Point.Z), MoveRadius,
+                const FVector At = (AtCell & SurfaceFlags) == SurfaceFlags && FMath::Abs(SurfaceY(AtCell, MinY) - Top) <= 0.52f
+                    ? FVector(Point.X, SurfaceY(AtCell, MinY), Point.Z) : *Surface;
+                AddImpulse(At, MoveRadius,
                     MoveGain * Dt * Strength / Segments, FoamGain * Dt * FMath::Square(Strength) / Segments, FVector2f::ZeroVector);
             }
         }
@@ -306,7 +392,22 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
             float Scale = 1.0f;
         };
         TMap<FVector, FBody> Bodies;
-        if (Now - World.LastBatchAt < 0.6)
+        TSet<uint32> PresentBodies;
+        if (WaterBodies.IsSet())
+        {
+            for (const FWaterBody& Body : *WaterBodies)
+            {
+                const FVector2d Local = FVector2d(Body.Contact.X, Body.Contact.Z) - Origin;
+                if (Local.X < -Body.Radius || Local.Y < -Body.Radius || Local.X > Width + Body.Radius ||
+                    Local.Y > Width + Body.Radius || FMath::Abs(Body.Contact.Y - Eye.Y) > 18.0) continue;
+                const bool bHull = Body.Kind == EWaterBodyKind::Hull;
+                FWaterMover& Mover = EntityWaterMovers.FindOrAdd(Body.Id);
+                MoveThroughWater(Mover, Body.Contact, Body.Radius, false, bHull, &Body);
+                Hulls += bHull && Mover.bWet && Mover.Velocity.SizeSquared() > 0.5;
+                PresentBodies.Add(Body.Id);
+            }
+        }
+        else if (Now - World.LastBatchAt < 0.6)
         {
             for (const auto& Pair : World.Rigid)
             {
@@ -322,7 +423,6 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
                 Body.Bounds += Mesh->Bounds;
             }
         }
-        TSet<uint32> PresentBodies;
         for (const auto& Pair : Bodies)
         {
             const FBody& Body = Pair.Value;
@@ -376,37 +476,55 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
     if (WaterParticles) WaterParticles->TickSurfaceEffects(Dt, true, ImpactFX);
 
     const int32 FallImpulses = Frame.Impulses.Num() - BodyImpulses;
-    RainCrownIn -= Dt;
     const float Rain = FMath::SmoothStep(0.61f, 0.92f, StormRain);
+    int32 CrownsSpawned = 0;
     if (Rain > 0.0f && bRippleHasWater && bPrecipGridReady)
     {
+        const auto OpenRainWater = [&](FVector& At)
+        {
+            const FIntPoint Block = WaterBlock(At);
+            const uint32 Cell = WaterColumn(Block);
+            if ((Cell & (SurfaceFlags | OpenSky)) != (SurfaceFlags | OpenSky)) return false;
+            At.Y = SurfaceY(Cell, MinY);
+            int32 PrecipTop = 0;
+            uint8 PrecipType = 0;
+            return SamplePrecipColumn(Block.X, Block.Y, PrecipTop, PrecipType) && PrecipType == 1 &&
+                PrecipTop <= FMath::CeilToInt32(At.Y);
+        };
         RainRippleCarry += 0.80f * Rain * Width * Width * Dt;
         const int32 Count = FMath::Min(84, FMath::FloorToInt32(RainRippleCarry));
         RainRippleCarry -= Count;
         for (int32 I = 0; I < Count; ++I)
         {
             FVector At(Origin.X + RippleRainRandom.FRand() * Width, 0.0, Origin.Y + RippleRainRandom.FRand() * Width);
-            const FIntPoint Block = WaterBlock(At);
-            const uint32 Cell = WaterColumn(Block);
-            if ((Cell & (SurfaceFlags | OpenSky)) != (SurfaceFlags | OpenSky)) continue;
-            At.Y = SurfaceY(Cell, MinY);
-            int32 PrecipTop = 0;
-            uint8 PrecipType = 0;
-            if (!SamplePrecipColumn(Block.X, Block.Y, PrecipTop, PrecipType) || PrecipType != 1 ||
-                PrecipTop > FMath::CeilToInt32(At.Y)) continue;
+            if (!OpenRainWater(At)) continue;
             const float Size = RippleRainRandom.FRandRange(0.22f, 0.34f);
             AddImpulse(At, Size, -RippleRainRandom.FRandRange(0.27f, 0.64f), 0.0f, FVector2f::ZeroVector);
-            if (RainCrownIn <= 0.0f && WaterParticles && FVector::DistSquared(Eye, At) <= FMath::Square(18.0))
+        }
+
+        if (WaterParticles && WaterParticles->CanSpawnRainCrown())
+        {
+            constexpr float CrownsPerSecond[] = {18.0f, 24.0f, 112.0f, 136.0f, 164.0f};
+            RainCrownCarry += CrownsPerSecond[FMath::Min(Tier, 4)] * Rain * FMath::Clamp(DeltaSeconds, 0.0f, 0.1f);
+            const int32 Requested = FMath::FloorToInt32(RainCrownCarry);
+            RainCrownCarry -= Requested;
+            // Keep sprite crowns inside the nearby precipitation columns while ripple
+            // impulses cover the entire simulated water domain.
+            for (int32 Attempt = 0; Attempt < 5 * Requested && CrownsSpawned < Requested &&
+                 WaterParticles->CanSpawnRainCrown(); ++Attempt)
             {
-                WaterParticles->SpawnSurfaceSplash(ToUnreal(At) + FVector(0, 0, 1.5), true,
-                    RippleRainRandom.FRandRange(0.72f, 1.23f));
-                RainCrownIn = Tier >= 4 ? 0.032f : (Tier >= 2 ? 0.042f : 0.065f);
+                const double Radius = 18.0 * FMath::Sqrt(double(RainCrownRandom.FRand()));
+                const double Bearing = UE_TWO_PI * RainCrownRandom.FRand();
+                FVector At = Eye + Radius * FVector(FMath::Cos(Bearing), 0.0, FMath::Sin(Bearing));
+                if (!OpenRainWater(At) || FVector::DistSquared(Eye, At) > FMath::Square(18.0)) continue;
+                WaterParticles->SpawnSurfaceSplash(ToUnreal(At) + FVector(0, 0, 1.5), true, RainCrownRandom.FRandRange(0.72f, 1.23f));
+                ++CrownsSpawned;
             }
         }
     }
     else
     {
-        RainRippleCarry = 0.0f;
+        RainRippleCarry = RainCrownCarry = 0.0f;
     }
     Material.SetScalarParameterValue(TEXT("WaterRippleRain"), Rain);
     if (!Frame.Impulses.IsEmpty()) RippleActivity = 5.5f;
@@ -414,9 +532,9 @@ void ABridgeViewer::UpdateWaterInteractions(UMaterialInstanceDynamic& Material, 
     Frame.bActive = bRippleHasWater && RippleActivity > 0.0f;
     if (bTraceP3 && FMath::FloorToInt32(WeatherSim.Clock * 2.0f) != FMath::FloorToInt32((WeatherSim.Clock - Dt) * 2.0f))
     {
-        UE_LOG(LogTemp, Display, TEXT("WaterP3 %dx%d domain=%.1fm active=%d bodies=%d hulls=%d falls=%d fallImpulses=%d rain=%d"),
+        UE_LOG(LogTemp, Display, TEXT("WaterP3 %dx%d domain=%.1fm active=%d bodies=%d hulls=%d falls=%d fallImpulses=%d rain=%d crowns=%d"),
             Frame.Domain.Size, Frame.Domain.Size, Width, Frame.bActive, BodyImpulses, Hulls, ImpactFX.Num(), FallImpulses,
-            Frame.Impulses.Num() - BodyImpulses - FallImpulses);
+            Frame.Impulses.Num() - BodyImpulses - FallImpulses, CrownsSpawned);
     }
     WaterSim->UpdateRipples(Material, MoveTemp(Frame));
 }

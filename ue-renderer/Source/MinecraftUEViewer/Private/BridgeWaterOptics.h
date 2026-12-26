@@ -1,12 +1,39 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "BridgeWaterBoundaryTint.h"
 
 namespace McTerrain { struct FSectionData; }
 class FBridgeUnderwaterView;
 class FBridgeWaterSun;
 struct FBridgeWaterSunInputs;
+class UTexture2D;
 class UWorld;
+
+struct FBridgeScreenEffects
+{
+    FVector4f Strengths = FVector4f(0.0f); // NightVision, Blindness, Darkness, BossFog
+    float FogRangeBlocks = 128.0f;
+    bool bPowderSnow = false;
+    bool bUnderwater = false;
+    bool bCustomFluidFog = false;
+    FVector3f CustomFluidColor = FVector3f::ZeroVector;
+
+    float VignetteDarkness = 0.0f;
+    float WorldBorderWarning = 0.0f;
+    float PortalIntensity = 0.0f;
+    float NauseaIntensity = 0.0f;
+    float ScreenEffectScale = 1.0f;
+    float SpinningPhaseRad = 0.0f;
+    float MenuBlurRadius = 0.0f;
+    float HurtFlash = 0.0f;
+    float FireOpacity = 0.0f;
+    FVector4f FireUV = FVector4f(0.0f);
+    FVector4f SuffocateUV = FVector4f(0.0f);
+    uint32 PostFilterId = 0;
+    float EffectClock = 0.0f;
+    UTexture2D* BlockAtlasTexture = nullptr;
+};
 
 class FBridgeWaterOptics
 {
@@ -19,6 +46,8 @@ public:
     bool UseSceneCaustics() const { return bSceneCaustics; }
     void UpdateLighting(const FBridgeWaterSunInputs& Input);
     void SetGameplayViewEffects(FVector4f Strengths, bool bPowderSnow, bool bUnderwater, float FogRangeBlocks, float DeltaSeconds);
+    void SetScreenEffects(const FBridgeScreenEffects& Effects, float DeltaSeconds);
+    void RequestCameraCut();
 
     void CommitSection(const FIntVector& Section, int32 RegionWidth, int32 MinY, const McTerrain::FSectionData& Data);
     void RemoveSection(const FIntVector& Section);
@@ -29,6 +58,7 @@ public:
 
     bool IsEyeWet() const { return bEyeWet; }
     float GetExposureWeight() const { return ExposureWeight; }
+    FBridgeWaterBoundaryTint& GetBoundaryTint() { return BoundaryTint; }
 
 private:
     struct FWaterQuad
@@ -40,6 +70,7 @@ private:
     };
 
     TMap<FIntVector, TArray<FWaterQuad>> Sections;
+    FBridgeWaterBoundaryTint BoundaryTint;
     TSharedPtr<FBridgeUnderwaterView, ESPMode::ThreadSafe> Extension;
     TUniquePtr<FBridgeWaterSun> Sun;
     FVector LastEye = FVector::ZeroVector;

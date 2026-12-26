@@ -28,7 +28,7 @@ final class WaterBubbleCapture {
 
         ByteBuffer runs = ByteBuffer.allocate(MAX_RUNS * RUN_BYTES);
         BlockPos.MutableBlockPos block = new BlockPos.MutableBlockPos();
-        int minY = level.getMinY();
+        int minY = McWorld.minY(level);
         int height = level.getHeight();
         int baseX = chunk.getPos().getMinBlockX();
         int baseZ = chunk.getPos().getMinBlockZ();

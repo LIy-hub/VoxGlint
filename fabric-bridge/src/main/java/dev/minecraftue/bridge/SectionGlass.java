@@ -66,7 +66,7 @@ final class SectionGlass {
         if (boxes.size() > MAX_BOXES) {
             throw capacityExceeded(section);
         }
-        int partCount = Math.max(1, Math.ceilDiv(boxes.size(), MAX_SECTION_GLASS_BOXES_PER_PART));
+        int partCount = Math.max(1, BridgeMath.ceilDiv(boxes.size(), MAX_SECTION_GLASS_BOXES_PER_PART));
         var parts = new ArrayList<ByteBuffer>(partCount);
         MessageDigest digest = newDigest();
         for (int partIndex = 0; partIndex < partCount; partIndex++) {

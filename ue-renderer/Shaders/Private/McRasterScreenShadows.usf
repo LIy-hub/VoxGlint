@@ -1,0 +1,131 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+// Half-resolution distant & shadow-edge Screen-Space Shadows (Reversed-Z).
+// Output (PF_R16F): directional key-light visibility in [0, 1].
+
+Texture2D<float> OpaqueDepth;
+
+int2 DepthMin;
+int2 DepthSize;
+int2 HalfSize;
+uint FrameCounter;
+float3 KeyLightDirectionUE;
+float KeyLightStrength;
+float ShadowDistanceBlocks;
+
+float ShadowIgn(float2 PixelCoord)
+{
+    return frac(52.9829189 * frac(dot(PixelCoord, float2(0.06711056, 0.00583715))));
+}
+
+float MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    if (UVAndScreenPos.x < 0.0 || KeyLightStrength <= 0.01)
+    {
+        return 1.0;
+    }
+
+    const int2 HalfPixel = clamp(int2(SvPosition.xy), int2(0, 0), max(HalfSize - int2(1, 1), int2(0, 0)));
+    const int2 DepthMax = DepthMin + max(DepthSize - int2(1, 1), int2(0, 0));
+    const int2 DepthPixel = clamp(DepthMin + HalfPixel * 2, DepthMin, DepthMax);
+
+    const float CenterDeviceZ = OpaqueDepth.Load(int3(DepthPixel, 0));
+    if (CenterDeviceZ <= 0.0)
+    {
+        return 1.0;
+    }
+
+    const float2 BufferUv = (float2(DepthPixel) + 0.5) * View.BufferSizeAndInvSize.zw;
+    const FGBufferData Surface = GetGBufferData(BufferUv, false);
+    if (Surface.ShadingModelID == SHADINGMODELID_UNLIT || Surface.ShadingModelID == SHADINGMODELID_SINGLELAYERWATER)
+    {
+        return 1.0;
+    }
+
+    const float NormalLenSq = dot(Surface.WorldNormal, Surface.WorldNormal);
+    if (NormalLenSq < 1.0e-6 || !all(isfinite(Surface.WorldNormal)))
+    {
+        return 1.0;
+    }
+    const float3 N = Surface.WorldNormal * rsqrt(NormalLenSq);
+    if (dot(N, KeyLightDirectionUE) <= 0.01)
+    {
+        return 1.0;
+    }
+
+    const float3 CenterTranslated = SvPositionToTranslatedWorld(float4(float2(DepthPixel) + 0.5, CenterDeviceZ, 1.0));
+    const float3 RelPos = CenterTranslated - View.TranslatedWorldCameraOrigin;
+    const float DistCm = length(RelPos);
+    if (!isfinite(DistCm) || DistCm <= 1.0)
+    {
+        return 1.0;
+    }
+
+    // Concentrate screen-space shadows beyond the CSM/VSM radius to avoid double-shadowing nearby blocks.
+    const float ShadowDistCm = max(0.0, ShadowDistanceBlocks * 100.0);
+    const float DistFade = (ShadowDistCm <= 1.0)
+        ? 1.0
+        : smoothstep(ShadowDistCm * 0.72, ShadowDistCm * 0.96, DistCm);
+    if (DistFade <= 0.002)
+    {
+        return 1.0;
+    }
+
+    const float StartBiasCm = clamp(6.0 + DistCm * 0.0025, 6.0, 180.0);
+    const float3 RayOrigin = CenterTranslated + N * (StartBiasCm * 0.75) + KeyLightDirectionUE * (StartBiasCm * 0.25);
+
+    const float BaseStepCm = clamp(35.0 + DistCm * 0.0035, 35.0, 160.0);
+    const float Jitter = ShadowIgn(float2(HalfPixel));
+
+    float StepCm = BaseStepCm;
+    float TravelCm = StepCm * (0.35 + 0.65 * Jitter);
+    float Occlusion = 0.0;
+
+    // 12 exponential raymarch steps cover ~109+ blocks at shadow edge and ~265 blocks on distant mountains.
+    [unroll]
+    for (int StepIdx = 0; StepIdx < 12; ++StepIdx)
+    {
+        const float3 SampleTranslated = RayOrigin + KeyLightDirectionUE * TravelCm;
+        const float4 Clip = mul(float4(SampleTranslated, 1.0), View.TranslatedWorldToClip);
+        if (Clip.w <= 1.0e-3)
+        {
+            break;
+        }
+
+        const float2 NDC = Clip.xy / Clip.w;
+        const float2 SampleViewUv = float2(NDC.x * 0.5 + 0.5, 0.5 - NDC.y * 0.5);
+        if (any(SampleViewUv <= 0.0) || any(SampleViewUv >= 1.0))
+        {
+            break;
+        }
+
+        const int2 SamplePixel = clamp(DepthMin + int2(SampleViewUv * float2(DepthSize)), DepthMin, DepthMax);
+        const float SampleDeviceZ = OpaqueDepth.Load(int3(SamplePixel, 0));
+        if (SampleDeviceZ > 0.0)
+        {
+            const float RayLinearDepth = Clip.w;
+            const float SampleLinearDepth = ConvertFromDeviceZ(SampleDeviceZ);
+            const float ZDelta = RayLinearDepth - SampleLinearDepth;
+
+            // Adaptive thickness grows with ray step and view distance to prevent mountain leaks and striping.
+            const float MinBias = 4.0 + StepCm * 0.015 + RayLinearDepth * 0.0008;
+            const float MaxThickness = 180.0 + StepCm * 1.15 + RayLinearDepth * 0.025;
+            if (ZDelta > MinBias && ZDelta < MaxThickness)
+            {
+                const float Enter = smoothstep(MinBias, MinBias + max(18.0, StepCm * 0.12), ZDelta);
+                const float Exit = 1.0 - smoothstep(MaxThickness * 0.65, MaxThickness, ZDelta);
+                const float EdgeFade = saturate(min(min(SampleViewUv.x, 1.0 - SampleViewUv.x), min(SampleViewUv.y, 1.0 - SampleViewUv.y)) * 16.0);
+                const float StepFade = lerp(1.0, 0.55, smoothstep(9.0, 12.0, float(StepIdx)));
+                Occlusion = max(Occlusion, Enter * Exit * EdgeFade * StepFade);
+            }
+        }
+
+        TravelCm += StepCm;
+        StepCm *= 1.45;
+    }
+
+    const float Visibility = lerp(1.0, 1.0 - saturate(Occlusion), DistFade);
+    return isfinite(Visibility) ? saturate(Visibility) : 1.0;
+}

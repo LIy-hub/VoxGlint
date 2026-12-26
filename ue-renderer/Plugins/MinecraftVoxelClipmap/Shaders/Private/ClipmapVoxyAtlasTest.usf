@@ -1,0 +1,29 @@
+#include "/Engine/Private/Common.ush"
+#include "/Plugin/MinecraftVoxelClipmap/Private/ClipmapVoxyProjection.ush"
+
+Texture2D Atlas;
+RWStructuredBuffer<uint> Results;
+
+[numthreads(32, 1, 1)]
+void ProbeClipmapVoxyAtlas(uint3 Thread : SV_DispatchThreadID)
+{
+    const uint Mip = Thread.x % 4u;
+    const uint Face = Thread.x / 4u % 6u;
+    const uint Slot = 126u + Thread.x / 24u;
+    const float4 Pixel = ClipmapLoadVoxyTexel(Atlas, Slot, Face, Mip, float2(0.25, 0.75));
+    const uint4 Bytes = uint4(round(Pixel * 255.0));
+    Results[3u * Thread.x] = Bytes.x | (Bytes.y << 8u) | (Bytes.z << 16u) | (Bytes.w << 24u);
+
+    // The hardware bilinear footprint must stay inside this face at every mip.
+    const float4 Corner = ClipmapFilterVoxyFace(Atlas, Slot, Face, float2(1, 0),
+        float(1u << Mip), 0u, 1.0, false, false);
+    const uint4 Edge = uint4(round(Corner * 255.0));
+    Results[3u * Thread.x + 1u] = Edge.x | (Edge.y << 8u) | (Edge.z << 16u) | (Edge.w << 24u);
+
+    // A subpixel cutout should keep its coverage and colour as the view moves.
+    // The test face alternates solid green and transparent red.
+    const float2 UV = frac(float2(0.311, 0.713) * Thread.x);
+    const float4 Distant = ClipmapFilterVoxyFace(Atlas, 130u, Face & 1u, UV, 16.0 + Mip, 0u, 1.0, true, false);
+    const uint4 Masked = uint4(round(Distant * 255.0));
+    Results[3u * Thread.x + 2u] = Masked.x | (Masked.y << 8u) | (Masked.z << 16u) | (Masked.w << 24u);
+}

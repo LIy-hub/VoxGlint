@@ -1,6 +1,6 @@
 param(
     [string]$OutputDirectory,
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
+    [string]$EngineRoot = 'D:\Program Files\Epic Games\UE_5.8',
     [string]$ProjectPath = (Join-Path $PSScriptRoot '..\MinecraftUEViewer.uproject'),
     [switch]$OfflineBudget,
     [switch]$RealSave,

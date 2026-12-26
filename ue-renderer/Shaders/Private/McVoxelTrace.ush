@@ -1,0 +1,187 @@
+#pragma once
+
+// VXG1. Traversal uses camera-window-relative Minecraft coordinates, including for
+// distant saves where the absolute world position has already lost sub-block precision.
+StructuredBuffer<uint> VoxelCells;
+StructuredBuffer<uint2> VoxelPages;
+int3 GridMin;
+
+#define MC_VOXEL_SHAPE 0x80000000u
+#define MC_VOXEL_SOLID 0x40000000u
+#define MC_VOXEL_LAVA 0x20000000u
+#define MC_VOXEL_FILTER 0x10000000u
+#define MC_SHAPE_LIGHT  0x00080000u
+
+bool McInsideGrid(int3 P)
+{
+    return all(uint3(P) < uint3(128, 96, 128));
+}
+
+uint2 McPage(int3 P)
+{
+    uint3 S = uint3(P) >> 4;
+    return VoxelPages[(S.y * 8u + S.z) * 8u + S.x];
+}
+
+uint McCell(int3 P, uint Base)
+{
+    uint3 L = uint3(P) & 15u;
+    return VoxelCells[Base + (L.y << 8) + (L.z << 4) + L.x];
+}
+
+float3 McUnpack(uint Word)
+{
+    return float3(uint3(Word, Word >> 8, Word >> 16) & 255u);
+}
+
+uint McReceiverLight(int3 P)
+{
+    if (!McInsideGrid(P)) return 256u;
+    uint Page = McPage(P).x;
+    if (Page == 0u) return 256u;
+    uint Word = McCell(P, Page - 1u);
+    if ((Word & (MC_VOXEL_SHAPE | MC_SHAPE_LIGHT)) == (MC_VOXEL_SHAPE | MC_SHAPE_LIGHT))
+        return (Word >> 11) & 255u;
+    return min(Word, 256u);
+}
+
+float McSkyGate(uint Light, float Unknown)
+{
+    if (Light > 255u) return Unknown;
+    float Sky = float(Light & 15u) * (1.0 / 15.0);
+    return Sky * Sky;
+}
+
+float3 McColor(uint Word)
+{
+    return McUnpack(Word).zyx * (1.0 / 255.0);
+}
+
+float3 McTransmission(uint Material, float Thickness)
+{
+    // Filter materials use the non-emitting level nibble for a reference length.
+    // Preserve the exact zero endpoint even for sub-pixel path lengths.
+    int Code = int((Material >> 24) & 15u);
+    float Units = exp2(float(Code <= 8 ? Code : 8 - Code));
+    float3 T = McColor(Material);
+    return select(T > 0, pow(max(T, 1e-6), Thickness * Units), 0.0);
+}
+
+float3 McEntryNormal(float3 Crossed, float3 Direction)
+{
+    // Ties cross every coincident plane, but the surface normal must stay unit length.
+    if (Crossed.x > 0.0) return float3(-Direction.x, 0, 0);
+    if (Crossed.y > 0.0) return float3(0, -Direction.y, 0);
+    return float3(0, 0, -Direction.z);
+}
+
+struct FMcHit
+{
+    uint Material;
+    float Distance;
+    float3 Normal;
+    float3 Transmission;
+    uint Light;
+};
+
+// Intersect the disjoint boxes in state.getShape, clipped to this cell's DDA interval.
+// A glass pane attenuates only the length actually crossed, never the rest of its cell.
+bool McIntersectShape(uint Address, float3 Local, float3 D, float3 InvDir, float Enter, float Leave,
+    inout FMcHit Hit)
+{
+    uint Material = VoxelCells[Address];
+    uint Count = VoxelCells[Address + 1u];
+    float Near = Leave;
+    float3 N = 0;
+    float Thickness = 0;
+    [loop] for (uint I = 0; I < Count; ++I)
+    {
+        float3 Lo = McUnpack(VoxelCells[Address + 2u + I * 2u]) * (1.0 / 128.0);
+        float3 Hi = McUnpack(VoxelCells[Address + 3u + I * 2u]) * (1.0 / 128.0);
+        bool3 Parallel = abs(D) < 1e-7;
+        if ((Parallel.x && (Local.x < Lo.x || Local.x >= Hi.x)) ||
+            (Parallel.y && (Local.y < Lo.y || Local.y >= Hi.y)) ||
+            (Parallel.z && (Local.z < Lo.z || Local.z >= Hi.z))) continue;
+        float3 A = (Lo - Local) * InvDir;
+        float3 B = (Hi - Local) * InvDir;
+        float3 First = select(Parallel, -1e8, min(A, B));
+        float3 Last = select(Parallel, 1e8, max(A, B));
+        float T = max(First.x, max(First.y, First.z));
+        float Start = max(Enter, T);
+        float End = min(Leave, min(Last.x, min(Last.y, Last.z)));
+        if (End <= Start + 1e-6) continue;
+        Thickness += End - Start;
+        if (Start < Near)
+        {
+            Near = Start;
+            N = McEntryNormal(step(T, First), sign(D));
+        }
+    }
+    if (Near >= Leave) return false;
+    if (Material & MC_VOXEL_FILTER)
+    {
+        Hit.Transmission *= McTransmission(Material, Thickness);
+        return false;
+    }
+    Hit.Material = Material;
+    Hit.Distance = Near;
+    Hit.Normal = N;
+    return true;
+}
+
+FMcHit McTrace(float3 Origin, float3 D, float Range)
+{
+    FMcHit Hit = (FMcHit)0;
+    Hit.Distance = Range;
+    Hit.Transmission = 1.0;
+    Hit.Light = 256u; // no light sample yet (an absent section can be entirely air)
+    float3 DirSign = sign(D);
+    float3 InvDir = DirSign / max(abs(D), 1e-7);
+    float3 Delta = abs(InvDir);
+    int3 Cell = int3(floor(Origin));
+    float3 Next = (float3(Cell) + step(0.0, D) - Origin) * InvDir;
+    Next = select(abs(D) < 1e-7, 1e8, Next);
+    float Enter = 0.0;
+    float3 Crossed = step(max(abs(D.x), max(abs(D.y), abs(D.z))), abs(D));
+    // Unit rays cross <= sqrt(3)*range + 3 cells. Hard bound also protects degenerate inputs.
+    [loop] for (uint I = 0; I < 96u; ++I)
+    {
+        if (!McInsideGrid(Cell)) break;
+        float Leave = min(Next.x, min(Next.y, Next.z));
+        float End = min(Range, Leave);
+        uint Page = McPage(Cell).x;
+        if (Page != 0u && End > Enter + 1e-6)
+        {
+            uint Word = McCell(Cell, Page - 1u);
+            if (Word & MC_VOXEL_SHAPE)
+            {
+                uint Shape = Page - 1u + 4096u + (Word & 2047u);
+                bool Blocked = McIntersectShape(Shape, Origin - float3(Cell), D, InvDir, Enter, End, Hit);
+                // A ray in the open half of a slab can hit another surface
+                // without crossing an air voxel. Keep the previous light for
+                // an exterior face struck exactly on entry to the cell.
+                if ((Word & MC_SHAPE_LIGHT) && (!Blocked || Hit.Distance > Enter + 1e-6))
+                    Hit.Light = (Word >> 11) & 255u;
+                if (Blocked) return Hit;
+            }
+            else if (Word & MC_VOXEL_FILTER)
+            {
+                Hit.Transmission *= McTransmission(Word, End - Enter);
+            }
+            else if (Word & MC_VOXEL_SOLID)
+            {
+                Hit.Material = Word;
+                Hit.Distance = Enter;
+                Hit.Normal = McEntryNormal(Crossed, DirSign);
+                return Hit;
+            }
+            else Hit.Light = Word;
+        }
+        if (Leave >= Range) break;
+        Crossed = step(Next, Leave + 1e-6);
+        Cell += int3(Crossed * DirSign);
+        Next += Crossed * Delta;
+        Enter = Leave;
+    }
+    return Hit;
+}

@@ -15,11 +15,22 @@ public:
 
     struct FGpuStages
     {
+        struct FLighting
+        {
+            float ShadowMs = 0;
+            float LumenMs = 0;
+            float MegaLightsMs = 0;
+            float CloudFogMs = 0;
+            float WaterTransMs = 0;
+            float SkyMs = 0;
+            float OtherMs = 0;
+        };
         float SetupMs = 0;
         float BaseMs = 0;
         float LightingMs = 0;
         float PostMs = 0;
         TOptional<FFsrStages> Fsr;
+        TOptional<FLighting> Lighting;
     };
 
     struct FSample
@@ -58,6 +69,7 @@ private:
     void AfterPostRenderDelegates(FRDGBuilder& GraphBuilder);
     void Mark(FRDGBuilder& GraphBuilder, EMarker Marker);
     void ReadGpuQueries(double Now);
+    void Publish(FGpuStages Stages, double Now);
 
     FSample Sample;
     double NextSampleAt = 0;
@@ -75,6 +87,9 @@ private:
     const FSceneViewFamily* MeasuredFamily = nullptr;
     const FRDGBuilder* MeasuredGraph = nullptr;
     uint32 RecordedMarkers = 0;
+    uint32 BaseEndScope = 0;
+    uint32 LightingSample = 0;
+    uint32 LightingCounters = 0;
     double NextGpuSampleAt = 0;
     bool bMeasuringFsr = false;
     uint64 FsrSetupStartCycles = 0;

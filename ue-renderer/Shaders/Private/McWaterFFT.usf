@@ -101,8 +101,8 @@ void SpectrumCS(uint3 Id : SV_DispatchThreadID)
         * exp(-1.25 * RatioSq * RatioSq) * PeakEnhancement * TmaCorrection(Omega * sqrt(Depth / Gravity));
     // Transform from frequency/angle to a discrete 2-D wavenumber spectrum.
     float Energy = Spectrum * (GroupSpeed / K) * (DeltaK * DeltaK) * CascadeBand(K, Id.z, DeltaK);
-    // Reduce capillary amplitude at centimetre wavelengths where viscosity damps the spectrum.
-    Energy *= Id.z == 2 ? 0.42 * exp(-K * 0.0035) : 1.0;
+    // Dampen the short capillary tail before it reaches the normal map.
+    Energy *= Id.z == 2 ? 0.30 * exp(-K * 0.030) : 1.0;
     float AlongWind = dot(Direction, WindDirection);
     float Spread = Id.z == 2 ? 0.55 : 0.19;
     float Forward = Spread + 4.0 * (1.0 - Spread) * max(0.0, AlongWind) * max(0.0, AlongWind);

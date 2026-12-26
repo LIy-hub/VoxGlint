@@ -1,0 +1,370 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+// Half-resolution 32-bit Visibility Bitmask Horizon-Based AO + 1-bounce SSGI (SSILVB).
+// Output (PF_FloatRGBA):
+//   RGB = 1-bounce indirect diffuse irradiance (unmultiplied by receiver BaseColor, in View.PreExposure space)
+//   A   = Directional visibility ambient occlusion in [0, 1] (1 = fully open, 0 = occluded)
+
+Texture2D<float> OpaqueDepth;
+Texture2D<float4> PrevLitScene;
+SamplerState PrevLitSceneSampler;
+
+int2 DepthMin;
+int2 DepthSize;
+int2 HalfSize;
+float2 PrevQuarterInvSize;
+uint FrameCounter;
+uint bHasHistory;
+float PrevPreExposure;
+float3 DeltaPreViewTranslation;
+float4x4 PrevTranslatedWorldToClip;
+
+static const float RasterPi = 3.14159265;
+static const float RasterHalfPi = 1.57079633;
+static const float RasterInvPi = 0.31830989;
+static const float3 RasterRec709Luma = float3(0.2126, 0.7152, 0.0722);
+
+float RasterIgn(float2 PixelCoord)
+{
+    return frac(52.9829189 * frac(dot(PixelCoord, float2(0.06711056, 0.00583715))));
+}
+
+float RasterWrapPi(float Angle)
+{
+    if (Angle > RasterPi)
+    {
+        Angle -= 2.0 * RasterPi;
+    }
+    else if (Angle < -RasterPi)
+    {
+        Angle += 2.0 * RasterPi;
+    }
+    return Angle;
+}
+
+uint BuildSectorMask(float UMin, float UMax)
+{
+    const float ClampedMin = saturate(UMin);
+    const float ClampedMax = saturate(UMax);
+    if (ClampedMax <= ClampedMin)
+    {
+        return 0u;
+    }
+    const uint StartBit = (uint)clamp(floor(ClampedMin * 32.0), 0.0, 31.0);
+    const uint BitCount = (uint)clamp(ceil((ClampedMax - ClampedMin) * 32.0), 1.0, 32.0 - float(StartBit));
+    const uint HighMask = (BitCount >= 32u) ? 0xFFFFFFFFu : ((1u << BitCount) - 1u);
+    return HighMask << StartBit;
+}
+
+float3 ReconstructTranslatedWorld(float2 SvPixelCenter, float DeviceZ)
+{
+    return SvPositionToTranslatedWorld(float4(SvPixelCenter, DeviceZ, 1.0));
+}
+
+float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    if (UVAndScreenPos.x < 0.0)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    const int2 HalfPixel = clamp(int2(SvPosition.xy), int2(0, 0), max(HalfSize - int2(1, 1), int2(0, 0)));
+    const int2 DepthMax = DepthMin + max(DepthSize - int2(1, 1), int2(0, 0));
+    const int2 DepthPixel = clamp(DepthMin + HalfPixel * 2, DepthMin, DepthMax);
+
+    const float CenterDeviceZ = OpaqueDepth.Load(int3(DepthPixel, 0));
+    if (CenterDeviceZ <= 0.0)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    const float2 BufferUv = (float2(DepthPixel) + 0.5) * View.BufferSizeAndInvSize.zw;
+    const FGBufferData Surface = GetGBufferData(BufferUv, false);
+    if (Surface.ShadingModelID == SHADINGMODELID_UNLIT || Surface.ShadingModelID == SHADINGMODELID_SINGLELAYERWATER)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    const float NormalLenSq = dot(Surface.WorldNormal, Surface.WorldNormal);
+    if (NormalLenSq < 1.0e-6 || !all(isfinite(Surface.WorldNormal)))
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    const float3 N = Surface.WorldNormal * rsqrt(NormalLenSq);
+
+    const float2 CenterSvPos = float2(DepthPixel) + 0.5;
+    const float3 CenterTranslated = ReconstructTranslatedWorld(CenterSvPos, CenterDeviceZ);
+    const float3 RelPos = CenterTranslated - View.TranslatedWorldCameraOrigin;
+    const float CenterDistCm = length(RelPos);
+    if (CenterDistCm < 1.0 || !isfinite(CenterDistCm))
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    const float FarFade = 1.0 - smoothstep(12000.0, 22000.0, CenterDistCm);
+    if (FarFade <= 0.002)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    const float3 V = -RelPos / CenterDistCm;
+
+    // Estimate exact screen-to-world scale at the current pixel depth using adjacent depth-plane offsets.
+    const float3 DeltaRight = ReconstructTranslatedWorld(CenterSvPos + float2(1.0, 0.0), CenterDeviceZ) - CenterTranslated;
+    const float3 DeltaDown = ReconstructTranslatedWorld(CenterSvPos + float2(0.0, 1.0), CenterDeviceZ) - CenterTranslated;
+    const float CmPerPx = max(0.5 * (length(DeltaRight) + length(DeltaDown)), 0.05);
+
+    // Reconstruct geometric face normal from depth (choosing the smaller-gradient side to stay clean at silhouettes)
+    // so normal-mapped flat surfaces (lava, stone bricks) never self-occlude or self-bounce off coplanar neighbors.
+    const int2 PxL = clamp(DepthPixel + int2(-1, 0), DepthMin, DepthMax);
+    const int2 PxR = clamp(DepthPixel + int2( 1, 0), DepthMin, DepthMax);
+    const int2 PxU = clamp(DepthPixel + int2( 0,-1), DepthMin, DepthMax);
+    const int2 PxD = clamp(DepthPixel + int2( 0, 1), DepthMin, DepthMax);
+    const float ZL = OpaqueDepth.Load(int3(PxL, 0));
+    const float ZR = OpaqueDepth.Load(int3(PxR, 0));
+    const float ZU = OpaqueDepth.Load(int3(PxU, 0));
+    const float ZD = OpaqueDepth.Load(int3(PxD, 0));
+    const float3 PosL = (ZL > 0.0) ? ReconstructTranslatedWorld(float2(PxL) + 0.5, ZL) : (CenterTranslated - DeltaRight);
+    const float3 PosR = (ZR > 0.0) ? ReconstructTranslatedWorld(float2(PxR) + 0.5, ZR) : (CenterTranslated + DeltaRight);
+    const float3 PosU = (ZU > 0.0) ? ReconstructTranslatedWorld(float2(PxU) + 0.5, ZU) : (CenterTranslated - DeltaDown);
+    const float3 PosD = (ZD > 0.0) ? ReconstructTranslatedWorld(float2(PxD) + 0.5, ZD) : (CenterTranslated + DeltaDown);
+    const float3 dPosX = (abs(ZR - CenterDeviceZ) < abs(ZL - CenterDeviceZ)) ? (PosR - CenterTranslated) : (CenterTranslated - PosL);
+    const float3 dPosY = (abs(ZD - CenterDeviceZ) < abs(ZU - CenterDeviceZ)) ? (PosD - CenterTranslated) : (CenterTranslated - PosU);
+    float3 GeoN = cross(dPosY, dPosX);
+    const float GeoLenSq = dot(GeoN, GeoN);
+    GeoN = (GeoLenSq > 1.0e-8) ? (GeoN * rsqrt(GeoLenSq)) : N;
+    if (dot(GeoN, V) < 0.0)
+    {
+        GeoN = -GeoN;
+    }
+    if (dot(GeoN, N) < 0.45)
+    {
+        GeoN = N;
+    }
+
+    const float AoRadiusCm = clamp(320.0 + CenterDistCm * 0.075, 320.0, 760.0);
+    const float GiRadiusCm = AoRadiusCm * 1.45;
+    const float MaxScreenRadiusPx = clamp(AoRadiusCm / CmPerPx, 6.0, 72.0);
+    const float ThicknessCm = clamp(65.0 + CenterDistCm * 0.015, 65.0, 120.0);
+
+    // Temporally-locked spatial IGN eliminates 60Hz AO/SSGI shimmer under bright skylight.
+    const float BaseAngle = RasterIgn(float2(HalfPixel)) * RasterPi;
+    const float RadialJitter = RasterIgn(float2(HalfPixel) + float2(19.3, 47.7));
+
+    const float CurPreExp = max(View.PreExposure, 1.0e-4);
+    const float ExposureScale = clamp(CurPreExp / max(PrevPreExposure, 1.0e-4), 0.125, 8.0);
+    const float2 HalfHistoryTexel = 0.5 * PrevQuarterInvSize;
+
+    float SliceAoSum = 0.0;
+    float SliceWeightSum = 0.0;
+    float3 IndirectSum = 0.0;
+
+    // 4 evenly spaced azimuth slices * 2 sides (+/-) * 2 radial steps = 16 depth taps per half-res pixel.
+    [unroll]
+    for (int SliceIdx = 0; SliceIdx < 4; ++SliceIdx)
+    {
+        const float Phi = BaseAngle + float(SliceIdx) * (RasterPi * 0.25);
+        const float CosPhi = cos(Phi);
+        const float SinPhi = sin(Phi);
+        const float2 DirPx = float2(CosPhi, SinPhi);
+
+        const float3 SliceRaw = CosPhi * DeltaRight + SinPhi * DeltaDown;
+        const float SliceRawLenSq = dot(SliceRaw, SliceRaw);
+        if (SliceRawLenSq < 1.0e-10)
+        {
+            continue;
+        }
+        const float3 SliceDir3D = SliceRaw * rsqrt(SliceRawLenSq);
+        const float3 SliceOrthoRaw = cross(V, SliceDir3D);
+        const float SliceOrthoLenSq = dot(SliceOrthoRaw, SliceOrthoRaw);
+        if (SliceOrthoLenSq < 1.0e-8)
+        {
+            continue;
+        }
+        const float3 SliceOrtho = SliceOrthoRaw * rsqrt(SliceOrthoLenSq);
+        const float3 T = normalize(cross(SliceOrtho, V));
+
+        float3 NProj = N - SliceOrtho * dot(N, SliceOrtho);
+        const float NProjLen = length(NProj);
+        if (NProjLen < 1.0e-4)
+        {
+            continue;
+        }
+        NProj /= NProjLen;
+
+        const float ThetaN = atan2(dot(NProj, T), dot(NProj, V));
+
+        uint AoBitmask = 0u;
+        uint GiBitmask = 0u;
+        float SliceOcc = 0.0;
+
+        [unroll]
+        for (int Side = -1; Side <= 1; Side += 2)
+        {
+            const float SideJitter = (Side > 0) ? 0.5 : 0.0;
+
+            [unroll]
+            for (int StepIdx = 0; StepIdx < 3; ++StepIdx)
+            {
+                const float StepNoise = frac(RadialJitter + float(SliceIdx) * 0.25 + SideJitter + float(StepIdx) * 0.13);
+                const float StepFrac = (float(StepIdx) + 0.25 + 0.65 * StepNoise) * (1.0 / 3.0);
+                const float RadiusPx = max(1.5, MaxScreenRadiusPx * pow(saturate(StepFrac), 1.35));
+
+                const int2 SamplePx = int2(round(CenterSvPos + DirPx * (float(Side) * RadiusPx) - 0.5));
+                if (any(SamplePx < DepthMin) || any(SamplePx > DepthMax))
+                {
+                    continue;
+                }
+
+                const float SampleDeviceZ = OpaqueDepth.Load(int3(SamplePx, 0));
+                if (SampleDeviceZ <= 0.0)
+                {
+                    continue;
+                }
+
+                const float3 SampleTranslated = ReconstructTranslatedWorld(float2(SamplePx) + 0.5, SampleDeviceZ);
+                const float3 DeltaS = SampleTranslated - CenterTranslated;
+                const float DistSq = dot(DeltaS, DeltaS);
+                if (DistSq < 16.0 || !isfinite(DistSq))
+                {
+                    continue;
+                }
+                const float SampleDist = sqrt(DistSq);
+                if (SampleDist > GiRadiusCm)
+                {
+                    continue;
+                }
+
+                const float3 DirFront = DeltaS / SampleDist;
+                // Require at least ~3.5-4.0 degrees above BOTH the shading normal and the geometric face plane
+                // so normal-mapped flat floors/lava never self-occlude or self-bounce off coplanar neighbors.
+                const float FrontNoL = dot(N, DirFront);
+                const float GeoNoL = dot(GeoN, DirFront);
+                if (FrontNoL <= 0.06 || GeoNoL <= 0.07)
+                {
+                    continue;
+                }
+
+                // Project front/back horizon angles within the normal's upper hemisphere [-pi/2, +pi/2].
+                // Finite thin-shell thickness pushes away from camera along view ray (-V) so fences/foliage avoid solid black halos.
+                const float3 DeltaBack = DeltaS - V * min(ThicknessCm, SampleDist * 0.75);
+                const float3 DirBack = DeltaBack * rsqrt(max(dot(DeltaBack, DeltaBack), 1.0e-4));
+
+                const float ThetaF = atan2(dot(DirFront, T), dot(DirFront, V));
+                const float ThetaB = atan2(dot(DirBack, T), dot(DirBack, V));
+                const float RawDiffF = RasterWrapPi(ThetaF - ThetaN);
+                if (abs(RawDiffF) >= RasterHalfPi - 1.0e-3)
+                {
+                    continue;
+                }
+                const float DiffF = clamp(RawDiffF, -RasterHalfPi, RasterHalfPi);
+                // Keep the back horizon on the same side of the surface normal as the front sample (never wrapping across zenith).
+                const float RawDiffB = RasterWrapPi(ThetaB - ThetaN);
+                float DiffB;
+                if (DiffF >= 0.0)
+                {
+                    DiffB = (RawDiffB >= DiffF) ? min(RawDiffB, RasterHalfPi) : RasterHalfPi;
+                }
+                else
+                {
+                    DiffB = (RawDiffB <= DiffF) ? max(RawDiffB, -RasterHalfPi) : -RasterHalfPi;
+                }
+
+                const float U0 = min(DiffF, DiffB) * RasterInvPi + 0.5;
+                const float U1 = max(DiffF, DiffB) * RasterInvPi + 0.5;
+                const uint SectorMask = BuildSectorMask(U0, U1);
+                if (SectorMask == 0u)
+                {
+                    continue;
+                }
+
+                if (SampleDist <= AoRadiusCm)
+                {
+                    const uint NewOccBits = SectorMask & ~AoBitmask;
+                    const uint NewOccCount = countbits(NewOccBits);
+                    if (NewOccCount > 0u)
+                    {
+                        const float AoDistFade = 1.0 - smoothstep(AoRadiusCm * 0.65, AoRadiusCm, SampleDist);
+                        // Grazing-angle attenuation softens thin creases without blacking out near-parallel tunnel walls.
+                        const float GrazingFade = smoothstep(0.06, 0.22, FrontNoL);
+                        SliceOcc += float(NewOccCount) * AoDistFade * GrazingFade;
+                        AoBitmask |= SectorMask;
+                    }
+                }
+
+                if (bHasHistory != 0u)
+                {
+                    const uint NewGiBits = SectorMask & ~GiBitmask;
+                    const uint NewGiCount = countbits(NewGiBits);
+                    if (NewGiCount > 0u)
+                    {
+                        GiBitmask |= SectorMask;
+                        const float NoL = FrontNoL;
+                        if (NoL > 0.06)
+                        {
+                            // Double-precision delta from C++ keeps LWC reprojection jitter-free far from origin.
+                            const float4 PrevClip = mul(float4(SampleTranslated + DeltaPreViewTranslation, 1.0), PrevTranslatedWorldToClip);
+                            if (PrevClip.w > 1.0)
+                            {
+                                const float2 PrevNDC = PrevClip.xy / PrevClip.w;
+                                const float2 PrevUV = float2(PrevNDC.x * 0.5 + 0.5, 0.5 - PrevNDC.y * 0.5);
+                                if (all(PrevUV > 0.002) && all(PrevUV < 0.998))
+                                {
+                                    const float2 SafeUV = clamp(PrevUV, HalfHistoryTexel, 1.0 - HalfHistoryTexel);
+                                    const float4 HistorySample = PrevLitScene.SampleLevel(PrevLitSceneSampler, SafeUV, 0.0);
+                                    // Alpha stores previous linear depth in meters/blocks to stay strictly within FP16 range.
+                                    const float PrevLinDepthCm = HistorySample.a * 100.0;
+                                    const float DepthToleranceCm = max(55.0, PrevClip.w * 0.16);
+                                    if (HistorySample.a > 0.01 && abs(PrevLinDepthCm - PrevClip.w) <= DepthToleranceCm &&
+                                        all(isfinite(HistorySample.rgb)))
+                                    {
+                                        float3 SampleRadiance = max(HistorySample.rgb, 0.0) * ExposureScale;
+                                        // Clamp in pre-exposed space (middle grey ~0.18 across all EVs) so daylight sunlit walls keep full bounce.
+                                        const float SampleLumaPre = dot(SampleRadiance, RasterRec709Luma);
+                                        if (SampleLumaPre > 4.5)
+                                        {
+                                            SampleRadiance *= (4.5 / SampleLumaPre);
+                                        }
+                                        const float GiDistFade = 1.0 - smoothstep(AoRadiusCm * 0.70, GiRadiusCm, SampleDist);
+                                        const float SectorFrac = float(NewGiCount) * (1.0 / 32.0);
+                                        // Analytical Lambertian slice weight: constant radiance L=1 integrates to irradiance PI.
+                                        IndirectSum += SampleRadiance * (SectorFrac * NoL * RasterHalfPi * RasterPi * NProjLen * GiDistFade);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const float SliceVis = saturate(1.0 - SliceOcc * (1.0 / 32.0));
+        SliceAoSum += SliceVis * NProjLen;
+        SliceWeightSum += NProjLen;
+    }
+
+    float Ao = (SliceWeightSum > 1.0e-4) ? saturate(SliceAoSum / SliceWeightSum) : 1.0;
+    float3 Indirect = (SliceWeightSum > 1.0e-4) ? (IndirectSum / SliceWeightSum) : float3(0.0, 0.0, 0.0);
+
+    Ao = lerp(1.0, Ao, FarFade);
+    Indirect *= FarFade;
+
+    if (!all(isfinite(Indirect)))
+    {
+        Indirect = float3(0.0, 0.0, 0.0);
+    }
+    if (!isfinite(Ao))
+    {
+        Ao = 1.0;
+    }
+
+    const float OutLumaPre = dot(max(Indirect, 0.0), RasterRec709Luma);
+    if (OutLumaPre > 3.0)
+    {
+        Indirect *= (3.0 / OutLumaPre);
+    }
+
+    return float4(max(Indirect, 0.0), saturate(Ao));
+}

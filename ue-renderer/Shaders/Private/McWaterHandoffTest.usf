@@ -1,0 +1,16 @@
+#include "/Engine/Public/Platform.ush"
+#include "/MinecraftUEViewer/Private/McWaterHandoff.ush"
+
+Texture2D LoadedSections;
+StructuredBuffer<float4> Samples;
+RWStructuredBuffer<float> Weights;
+uint SampleCount;
+
+[numthreads(16, 1, 1)]
+void MainCS(uint3 DispatchId : SV_DispatchThreadID)
+{
+    const uint Index = DispatchId.x;
+    if (Index >= SampleCount) return;
+    const float4 Sample = Samples[Index];
+    Weights[Index] = McWaterHandoffWeight(LoadedSections, Sample.xyz, int(Sample.w));
+}

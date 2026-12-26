@@ -1,9 +1,6 @@
 package dev.minecraftue.bridge;
 
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.Map;
@@ -20,12 +17,10 @@ final class TerrainSharedMemory implements AutoCloseable {
     static final int TOTAL_BYTES = HEADER_BYTES + (BULK_PAGES + PRIORITY_PAGES + LARGE_PAGES) * PAGE_BYTES;
     static final int MAX_LEASES = 96 + 32 + 1;
     private static final int FRAME_HEADER_BYTES = Integer.BYTES + 1;
-    private static final ValueLayout.OfInt U32 = ValueLayout.JAVA_INT.withOrder(ByteOrder.LITTLE_ENDIAN);
-    private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private final UUID id = UUID.randomUUID();
     private final SharedMemory memory;
-    private final MemorySegment segment;
+    private final ByteBuffer segment;
     private final Lane bulk = new Lane(0, BULK_PAGES, 96);
     private final Lane priority = new Lane(BULK_PAGES, PRIORITY_PAGES, 32);
     private final Lane large = new Lane(BULK_PAGES + PRIORITY_PAGES, LARGE_PAGES, 1);
@@ -35,19 +30,23 @@ final class TerrainSharedMemory implements AutoCloseable {
 
     TerrainSharedMemory(long nonce) {
         memory = SharedMemory.create(id, TOTAL_BYTES);
-        segment = memory.segment();
-        segment.set(U32, 0, BridgeWire.MAGIC);
-        segment.set(U32, 4, BridgeWire.VERSION);
-        segment.set(U32, 8, TOTAL_BYTES);
-        segment.set(U32, 12, HEADER_BYTES);
-        segment.set(U64, 16, nonce);
+        segment = memory.buffer();
+        segment.putInt(0, BridgeWire.MAGIC);
+        segment.putInt(4, BridgeWire.VERSION);
+        segment.putInt(8, TOTAL_BYTES);
+        segment.putInt(12, HEADER_BYTES);
+        segment.putLong(16, nonce);
     }
 
     UUID id() {
         return id;
     }
 
-    synchronized ByteBuffer publish(int scene, boolean urgent, long batch, ByteBuffer mesh, ByteBuffer lights) {
+    ByteBuffer publish(int scene, boolean urgent, long batch, ByteBuffer mesh, ByteBuffer lights) {
+        return publish(scene, urgent, batch, mesh, lights, null);
+    }
+
+    synchronized ByteBuffer publish(int scene, boolean urgent, long batch, ByteBuffer mesh, ByteBuffer lights, FrameStamp stamp) {
         if (closed) {
             return null;
         }
@@ -69,8 +68,8 @@ final class TerrainSharedMemory implements AutoCloseable {
         }
         int offset = HEADER_BYTES + (lease.lane.firstPage + lease.page) * PAGE_BYTES;
         try {
-            MemorySegment.copy(MemorySegment.ofBuffer(mesh), FRAME_HEADER_BYTES, segment, offset, meshBytes);
-            MemorySegment.copy(MemorySegment.ofBuffer(lights), FRAME_HEADER_BYTES, segment, offset + meshBytes, lightBytes);
+            segment.put(offset, mesh, mesh.position() + FRAME_HEADER_BYTES, meshBytes);
+            segment.put(offset + meshBytes, lights, lights.position() + FRAME_HEADER_BYTES, lightBytes);
         } catch (RuntimeException failure) {
             lease.lane.release(lease);
             throw failure;
@@ -78,10 +77,11 @@ final class TerrainSharedMemory implements AutoCloseable {
         long token = ++nextToken;
         leases.put(token, lease);
         int descriptorBytes = batch == 0 ? BridgeWire.TERRAIN_SHM_BYTES : BridgeWire.TERRAIN_SHM_BATCHED_BYTES;
-        ByteBuffer descriptor = BridgeWire.frame(BridgeWire.TERRAIN_SHM, descriptorBytes)
+        ByteBuffer descriptor = BridgeWire.frame(BridgeWire.TERRAIN_SHM, descriptorBytes + FrameStamp.bytes(stamp))
                 .putInt(scene).putLong(token).putInt(offset).putInt(meshBytes).putInt(lightBytes)
                 .put((byte) (urgent ? 1 : 0));
         if (batch != 0) descriptor.putLong(batch);
+        if (stamp != null) stamp.write(descriptor);
         return descriptor.flip();
     }
 

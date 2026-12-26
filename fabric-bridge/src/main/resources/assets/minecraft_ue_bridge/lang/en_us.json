@@ -3,6 +3,7 @@
   "voxglint.loading.starting": "Starting VoxGlint Renderer…",
   "voxglint.loading.connecting": "Establishing Display Bridge…",
   "voxglint.loading.first_frame": "Preparing First Frame…",
+  "voxglint.loading.foreground": "Return to Minecraft to finish switching windows",
   "voxglint.loading.warming": "Warming shader cache on first launch, please wait…",
   "voxglint.loading.technology_credits": "Unreal Engine  ·  NVIDIA DLSS  ·  AMD FSR  ·  Intel XeSS",
   "voxglint.loading.continue": "Continue in Vanilla",

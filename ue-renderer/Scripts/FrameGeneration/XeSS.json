@@ -1,0 +1,94 @@
+{
+  "plugin": "XeSS",
+  "version": "3.2.1",
+  "files": [
+    {
+      "file": "Source/XeFG/Public/XeFGModule.h",
+      "original": "8cb1161feec326c101ff6916b3e6687e6d06747d7a7f6306531b68dc55a53c8b",
+      "patched": "0c3bbde2329e871b861ae67e812b9bb352396bfa7c6922d14679641af9af99ab",
+      "edits": [
+        {
+          "line": 26,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "#include \"RHIResources.h\"",
+            ""
+          ]
+        },
+        {
+          "line": 28,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "class SWindow;",
+            ""
+          ]
+        },
+        {
+          "line": 47,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\tusing FGameUiTextureProvider = FTextureRHIRef (*)(SWindow&, FRHITexture*);",
+            "\tstatic XEFGCORE_API void SetGameUiTextureProvider(FGameUiTextureProvider Provider);",
+            "",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "file": "Source/XeFG/Private/XeFGBackBufferHandler.cpp",
+      "original": "3bc80913bfff03f565371bb2467c7cf7897cb78c2b8905c5789854b11d4ffebe",
+      "patched": "1963498e17b3b077e615a0885ba1a026a607f3c0406a3210b29e08449a750e8c",
+      "edits": [
+        {
+          "line": 36,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "static TAtomic<FXeFGModule::FGameUiTextureProvider> GameUiTextureProvider{nullptr};",
+            "",
+            "void FXeFGModule::SetGameUiTextureProvider(FGameUiTextureProvider Provider)",
+            "{",
+            "\tGameUiTextureProvider.Store(Provider);",
+            "}",
+            "",
+            ""
+          ]
+        },
+        {
+          "line": 49,
+          "column": 0,
+          "remove": 56,
+          "insert": [
+            "RDG_TEXTURE_ACCESS(UIColorAndAlpha, ERHIAccess::UAVCompute)"
+          ]
+        },
+        {
+          "line": 84,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\tconst auto Provider = GameUiTextureProvider.Load();",
+            "\tconst FTextureRHIRef GameUi = Provider ? Provider(InWindow, InBackBuffer) : nullptr;",
+            ""
+          ]
+        },
+        {
+          "line": 102,
+          "column": 1,
+          "remove": 0,
+          "insert": [
+            "if (GameUi)",
+            "\t{",
+            "\t\tUITexture = RegisterExternalTexture(GraphBuilder, GameUi, TEXT(\"XeFG::GameUiTexture\"));",
+            "\t}",
+            "\telse "
+          ]
+        }
+      ]
+    }
+  ]
+}

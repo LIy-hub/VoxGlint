@@ -167,7 +167,7 @@ float McWaterExitDepth(float2 UV)
 
 float3 McWaterExitColor(float2 UV)
 {
-    return SingleLayerWater.SceneColorWithoutSingleLayerWaterTexture.SampleLevel(GlobalPointClampedSampler, UV, 0).rgb
+    return SingleLayerWater.SceneColorWithoutSingleLayerWaterTexture.SampleLevel(GlobalBilinearClampedSampler, UV, 0).rgb
         * ResolvedView.OneOverPreExposure;
 }
 
@@ -204,7 +204,7 @@ float McWaterScreenReflectionDistance(FMaterialPixelParameters P, float Flat)
 }
 
 bool McWaterFindAirHit(float3 Origin, float3 AirNormal, float3 Ray, float4 Start, float4 Direction,
-    float4 Bounds, float TraceLimit, uint Steps, uint Refinements, out float2 UV)
+    float4 Bounds, float TraceLimit, uint Steps, uint Refinements, float2 StepGrowth, out float2 UV)
 {
     UV = 0.0;
     float PreviousDistance = 0.0;
@@ -229,6 +229,7 @@ bool McWaterFindAirHit(float3 Origin, float3 AirNormal, float3 Ray, float4 Start
                 float4 Probe = Start + Direction * Mid;
                 float2 ProbeUV;
                 McWaterExitProjection(Probe, Bounds, ProbeUV);
+                ProbeUV = clamp(ProbeUV, Bounds.xy, Bounds.zw);
                 float ProbeZ = McWaterExitDepth(ProbeUV);
                 if (ProbeZ <= Probe.z / Probe.w)
                     Near = Mid;
@@ -250,7 +251,7 @@ bool McWaterFindAirHit(float3 Origin, float3 AirNormal, float3 Ray, float4 Start
             break;
         RayWasVisible = RayIsVisible;
         PreviousDistance = Distance;
-        Distance = min(Distance * 1.7 + 8.0, TraceLimit);
+        Distance = min(Distance * StepGrowth.x + StepGrowth.y, TraceLimit);
     }
     return false;
 }
@@ -276,7 +277,7 @@ float McWaterSkyVisibility(FMaterialPixelParameters P, float3 Ray)
 
     float2 UV;
     if (Limit <= 0.0 || !McWaterFindAirHit(Origin, normalize(P.TangentToWorld[2]), Ray,
-        Start, Direction, Bounds, Limit, 15, 8, UV))
+        Start, Direction, Bounds, Limit, 15, 8, float2(1.7, 8.0), UV))
         return 1.0;
 
     // Fade screen-space confidence to the column openness fallback over the last few pixels.
@@ -305,7 +306,8 @@ float3 McWaterTraceAir(FMaterialPixelParameters P, float3 Ray, float4 Site)
             return McWaterExitColor(UV);
     }
 
-    if (McWaterFindAirHit(Origin, AirNormal, Ray, Start, Direction, Bounds, 1e6, 13, 5, UV))
+    // Denser near the surface while retaining the previous trace's far reach.
+    if (McWaterFindAirHit(Origin, AirNormal, Ray, Start, Direction, Bounds, 1e6, 16, 6, float2(1.54, 6.0), UV))
         return McWaterExitColor(UV);
 
     if (McWaterExitProjection(Direction, Bounds, UV) && ConvertFromDeviceZ(McWaterExitDepth(UV)) > 1000000.0)

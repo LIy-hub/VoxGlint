@@ -89,14 +89,14 @@ bool ABridgeViewer::ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size)
         {
             auto& Mip = Data->Mips[Patch.Mip];
             auto* Pixels = static_cast<uint8*>(Mip.BulkData.Lock(LOCK_READ_WRITE));
-            const uint32 AtlasPitch = Mip.SizeX * 4;
+            const int64 AtlasPitch = int64(Mip.SizeX) * 4;
             const FUpdateTextureRegion2D& Region = Patch.Region;
-            uint8* Dest = Pixels + Region.DestY * AtlasPitch + Region.DestX * 4;
+            uint8* Dest = Pixels + int64(Region.DestY) * AtlasPitch + int64(Region.DestX) * 4;
             const uint8* Src = Payload + Patch.Offset;
             bool bAlphaChanged = false;
             for (uint32 Row = 0; Row < Region.Height; ++Row)
             {
-                uint8* DestRow = Dest + Row * AtlasPitch;
+                uint8* DestRow = Dest + int64(Row) * AtlasPitch;
                 const uint8* SrcRow = Src + Row * Patch.Pitch;
                 for (int32 A = 3; !bAlphaChanged && A < Patch.Pitch; A += 4)
                 {

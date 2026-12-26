@@ -4,15 +4,10 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.network.chat.Component;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
-import net.minecraft.server.packs.PackLocationInfo;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.PathPackResources;
-import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
-import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -28,7 +23,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.TreeSet;
 
 final class SectionGlassContract {
@@ -61,7 +55,7 @@ final class SectionGlassContract {
                 var block = BuiltInRegistries.BLOCK.getOptional(entry.getKey()).orElseThrow();
                 check(materials.forState(block.defaultBlockState()).equals(entry.getValue()), "every vanilla id resolves");
                 if (entry.getKey().getPath().endsWith("_pane")) {
-                    var solidId = Identifier.withDefaultNamespace(entry.getKey().getPath().replace("_pane", ""));
+                    var solidId = McResources.vanilla(entry.getKey().getPath().replace("_pane", ""));
                     check(entry.getValue().equals(entries.get(solidId)), "pane and block use the same reference material");
                 }
             }
@@ -114,10 +108,10 @@ final class SectionGlassContract {
             check(materials.forState(vanilla("red_stained_glass")).thickness() == 1,
                     "invalid reference thickness leaves built-in material");
             var entries = GlassFilterMaterials.loadEntries(resourceManager);
-            check(entries.containsKey(Identifier.parse("glassworks:decor/small_glass"))
-                            && entries.containsKey(Identifier.parse("glassworks:decor/another_glass")),
+            check(entries.containsKey(McResources.parse("glassworks:decor/small_glass"))
+                            && entries.containsKey(McResources.parse("glassworks:decor/another_glass")),
                     "namespaces are isolated and distinct declarations merge by block path");
-            check(entries.containsKey(Identifier.parse("minecraft:blue_stained_glass")), "a namespace cannot edit another");
+            check(entries.containsKey(McResources.parse("minecraft:blue_stained_glass")), "a namespace cannot edit another");
         }
         try (var resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of())) {
             var reloaded = GlassFilterMaterials.load(resources);
@@ -132,7 +126,7 @@ final class SectionGlassContract {
         var world = new Fixture();
         world.states.put(pos, GREEN_BLOCK);
         var cube = SectionGlass.capture(SCENE, section, world, materials);
-        var part = parse(cube.parts().getFirst(), section, 0, 1);
+        var part = parse(cube.parts().get(0), section, 0, 1);
         check(part.materials().equals(List.of(GREEN)) && part.boxes().equals(List.of(
                 new SectionGlass.Box(0xfff, GREEN, new SectionGlass.Bounds(0, 0, 0, 1, 1, 1)))),
                 "unit glass cube with signed section coordinates and end-of-section local position");
@@ -141,7 +135,7 @@ final class SectionGlassContract {
 
         world.states.put(pos, GREEN_PANE);
         var pane = SectionGlass.capture(SCENE, section, world, materials);
-        var centre = parse(pane.parts().getFirst(), section, 0, 1).boxes().getFirst().bounds();
+        var centre = parse(pane.parts().get(0), section, 0, 1).boxes().get(0).bounds();
         check(centre.maxZ() - centre.minZ() == 2.0f / 16 && centre.maxX() - centre.minX() == 2.0f / 16,
                 "disconnected pane uses its two-texel post, not the full cell");
         var attached = GREEN_PANE.setValue(BlockStateProperties.EAST, true)
@@ -149,7 +143,7 @@ final class SectionGlassContract {
         world.states.put(pos, attached);
         world.states.put(pos.east(), GREEN_PANE.setValue(BlockStateProperties.WEST, true));
         var modified = SectionGlass.capture(SCENE, section, world, materials);
-        var bounds = parse(modified.parts().getFirst(), section, 0, 1).boxes().stream().map(SectionGlass.Box::bounds).toList();
+        var bounds = parse(modified.parts().get(0), section, 0, 1).boxes().stream().map(SectionGlass.Box::bounds).toList();
         check(bounds.stream().anyMatch(box -> box.maxX() == 1)
                         && bounds.stream().anyMatch(box -> box.maxZ() == 1),
                 "pane arms reach the changed neighbours");
@@ -163,7 +157,7 @@ final class SectionGlassContract {
             }
         }
         var adjacent = SectionGlass.capture(SCENE, SectionPos.of(pos.east()), world, materials);
-        check(parse(adjacent.parts().getFirst(), SectionPos.of(pos.east()), 0, 1).boxes().getFirst().localPos() == 0xff0,
+        check(parse(adjacent.parts().get(0), SectionPos.of(pos.east()), 0, 1).boxes().get(0).localPos() == 0xff0,
                 "neighbouring section starts at local X=0");
         var invalidated = new TreeSet<Long>();
         SectionPos.aroundAndAtBlockPos(pos.east().asLong(), invalidated::add);
@@ -224,7 +218,7 @@ final class SectionGlassContract {
                 "last part starts a new material table and preserves out-of-cell geometry");
         write(output, "multipart", multipart.parts());
         writeTransactionalReplay(output, cube);
-        var tooMany = Collections.nCopies(max * BridgeWire.MAX_SECTION_GLASS_PARTS + 1, boxes.getFirst());
+        var tooMany = Collections.nCopies(max * BridgeWire.MAX_SECTION_GLASS_PARTS + 1, boxes.get(0));
         try {
             SectionGlass.snapshot(SCENE, ORIGIN, tooMany);
             throw new AssertionError("more than 256 parts must fail explicitly");
@@ -291,11 +285,11 @@ final class SectionGlassContract {
     }
 
     private static PathPackResources pack(String name, Path root) {
-        return new PathPackResources(new PackLocationInfo(name, Component.literal(name), PackSource.DEFAULT, Optional.empty()), root);
+        return TestPacks.open(name, root);
     }
 
     private static BlockState vanilla(String id) {
-        return BuiltInRegistries.BLOCK.getOptional(Identifier.withDefaultNamespace(id)).orElseThrow().defaultBlockState();
+        return BuiltInRegistries.BLOCK.getOptional(McResources.vanilla(id)).orElseThrow().defaultBlockState();
     }
 
     private static void check(boolean value, String message) {
@@ -306,7 +300,7 @@ final class SectionGlassContract {
 
     private record Part(List<GlassFilterMaterials.Material> materials, List<SectionGlass.Box> boxes) {}
 
-    private static final class Fixture implements BlockGetter {
+    private static final class Fixture implements TestBlocks {
         private final Map<BlockPos, BlockState> states = new HashMap<>();
 
         @Override
@@ -329,9 +323,5 @@ final class SectionGlassContract {
             return 384;
         }
 
-        @Override
-        public int getMinY() {
-            return -64;
-        }
     }
 }

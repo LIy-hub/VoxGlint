@@ -16,15 +16,31 @@ public class MinecraftUEViewer : ModuleRules
             "ApplicationCore", "Slate", "SlateCore", "RenderCore", "Renderer", "RHI", "ImageCore", "Niagara", "AssetRegistry"
         });
         PrivateIncludePaths.Add(System.IO.Path.Combine(EngineDirectory, "Source/Runtime/Renderer/Internal"));
+        // Installed builds may omit Renderer private headers. Never select the
+        // plugin GI method unless this engine exports the hook used by VoxGlint.
+        string RendererPrivate = Path.Combine(EngineDirectory, "Source/Runtime/Renderer/Private");
+        bool HasGiDelegate = File.Exists(Path.Combine(RendererPrivate, "DeferredShadingRenderer.h"));
+        bool HasNativeLights = File.Exists(Path.Combine(RendererPrivate, "ColoredTransmissionParameters.h"))
+            && File.Exists(Path.Combine(EngineDirectory, "Shaders/Private/ColoredTransmission.ush"));
+        if (HasGiDelegate || HasNativeLights) PrivateIncludePaths.Add(RendererPrivate);
+        PrivateDefinitions.Add("VOXGLINT_GI_DELEGATE=" + (HasGiDelegate ? "1" : "0"));
+        PrivateDefinitions.Add("VOXGLINT_NATIVE_LIGHTS=" + (HasNativeLights ? "1" : "0"));
+        if (Target.Platform == UnrealTargetPlatform.Mac)
+        {
+            PrivateDependencyModuleNames.Add("MetalRHI");
+            PrivateIncludePathModuleNames.Add("MetalCPP");
+            PublicFrameworks.Add("MetalFX");
+        }
         if (Target.bBuildEditor)
         {
             PrivateDependencyModuleNames.AddRange(new[] { "UnrealEd", "NiagaraShader" });
             PrivateIncludePaths.Add(System.IO.Path.Combine(EngineDirectory, "Plugins/FX/Niagara/Source/Niagara/Internal"));
             PrivateIncludePaths.Add(System.IO.Path.Combine(EngineDirectory, "Plugins/FX/Niagara/Source/NiagaraShader/Internal"));
         }
+        PrivateDependencyModuleNames.AddRange(new[] { "MinecraftAnvil", "MinecraftVoxelClipmap", "Json", "Projects" });
         if (Target.Platform == UnrealTargetPlatform.Win64)
         {
-            PrivateDependencyModuleNames.AddRange(new[] { "D3D12RHI", "MinecraftVoxelClipmap" });
+            PrivateDependencyModuleNames.Add("D3D12RHI");
             PublicSystemLibraries.Add("dwmapi.lib");
         }
         var EnabledGraphicsPlugins = new HashSet<string>(Target.EnablePlugins, StringComparer.OrdinalIgnoreCase);
@@ -41,10 +57,10 @@ public class MinecraftUEViewer : ModuleRules
         }
         EnabledGraphicsPlugins.ExceptWith(Target.DisablePlugins);
         AddOptionalGraphicsPlugin(Target, EnabledGraphicsPlugins, "DLSS", "MCUE_WITH_DLSS", "DLSSBlueprint");
-        AddOptionalGraphicsPlugin(Target, EnabledGraphicsPlugins, "XeSS", "MCUE_WITH_XESS", "XeSSBlueprint", "XeFGBlueprint", "XeFGRHI");
+        AddOptionalGraphicsPlugin(Target, EnabledGraphicsPlugins, "XeSS", "MCUE_WITH_XESS", "XeSSBlueprint", "XeFGBlueprint", "XeFGRHI", "XeFGCore");
         AddOptionalGraphicsPlugin(Target, EnabledGraphicsPlugins, "FSR", "MCUE_WITH_FSR", "FFXFrameInterpolation", "FFXShared");
         AddOptionalGraphicsPlugin(Target, EnabledGraphicsPlugins, "StreamlineDLSSG", "MCUE_WITH_DLSSG",
-            "StreamlineDLSSGBlueprint", "StreamlineReflexBlueprint");
+            "StreamlineDLSSGBlueprint", "StreamlineReflexBlueprint", "StreamlineCore");
     }
 
     private void AddOptionalGraphicsPlugin(ReadOnlyTargetRules Target, HashSet<string> Selected, string Plugin,

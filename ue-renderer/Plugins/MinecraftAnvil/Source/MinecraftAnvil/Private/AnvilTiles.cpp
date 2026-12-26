@@ -20,7 +20,7 @@ constexpr int32 MaxExternalFiles = PageChunkCount + PageWidth * 4;
 constexpr int32 MaxCacheFileBytes = MaxPageSamples * sizeof(FSurfaceVoxel) + 16 * 1024;
 constexpr uint32 CacheMagic = 0x4c564e41; // ANVL
 // Includes the extraction rules, built-in materials and binary layout.
-constexpr uint32 CacheVersion = 3;
+constexpr uint32 CacheVersion = 4; // Surface samples carry saved block light in the high sky-light nibble.
 
 struct FPageRegionStamp
 {
@@ -233,7 +233,7 @@ private:
     static constexpr int32 BufferedRowWidth = PageWidth + 2;
     bool ReadPageCache(const FString& Path, FIntPoint Base, const FPageSources& Sources);
     bool WritePageCache(const FString& Path, FIntPoint Base, const FPageSources& Sources);
-    bool BuildPage(FIntPoint Base, const FPageSources& Sources);
+    bool BuildPage(FIntPoint Base, const FPageSources& Sources, FLoadStats& Stats);
     bool LoadPage(FIntPoint Base, FLoadStats& Stats);
     void AddPageToWindow(FIntPoint First, FLoadResult& Result, bool bCacheHit);
 
@@ -308,7 +308,7 @@ bool FWindowWorker::WritePageCache(const FString& Path, FIntPoint Base, const FP
     return false;
 }
 
-bool FWindowWorker::BuildPage(FIntPoint Base, const FPageSources& Sources)
+bool FWindowWorker::BuildPage(FIntPoint Base, const FPageSources& Sources, FLoadStats& Stats)
 {
     Page.External.Reset();
     Page.Samples.Reset();
@@ -332,6 +332,8 @@ bool FWindowWorker::BuildPage(FIntPoint Base, const FPageSources& Sources)
     bool bCacheable = true;
     for (int32 Row = 0; Row < PageWidth + 2; ++Row)
     {
+        int32 Decompressions[4]{};
+        check(LaneCount <= UE_ARRAY_COUNT(Decompressions));
         FDecodedChunk* Next = ChunkRows.GetData() + (Row % 3) * BufferedRowWidth;
         const auto Decode = [&](int32 LaneIndex)
         {
@@ -347,7 +349,8 @@ bool FWindowWorker::BuildPage(FIntPoint Base, const FPageSources& Sources)
                 const FIntPoint Position = Base + FIntPoint(Col - 1, Row - 1);
                 if (!InPageWithHalo(Position, Base)) { Chunk.Status = EChunkStatus::Missing; continue; }
                 FBytes Nbt;
-                Chunk.Status = Input.ForChunk(Position).ReadChunk(RegionDirectory, Position, Buffer, Inflate, Nbt, ExternalStamps);
+                Chunk.Status = Input.ForChunk(Position).ReadChunk(RegionDirectory, Position, Buffer, Inflate, Nbt,
+                    ExternalStamps, &Decompressions[LaneIndex]);
                 if (Chunk.Status == EChunkStatus::Loaded && !DecodeChunk.Decode(Nbt, Position, Chunk))
                 {
                     Chunk.Status = EChunkStatus::Skipped;
@@ -360,6 +363,7 @@ bool FWindowWorker::BuildPage(FIntPoint Base, const FPageSources& Sources)
         };
         if (LaneCount == 1) Decode(0);
         else ParallelFor(TEXT("MinecraftAnvil_DecodeRow"), LaneCount, 1, Decode, EParallelForFlags::BackgroundPriority);
+        for (const int32 Count : Decompressions) Stats.McaDecompressions += Count;
         if (IsCancelled()) { return false; }
         for (int32 Col = 0; Col < BufferedRowWidth; ++Col)
         {
@@ -459,7 +463,7 @@ bool FWindowWorker::LoadPage(FIntPoint Base, FLoadStats& Stats)
         }
 
         const double ParseStart = FPlatformTime::Seconds();
-        const bool bCacheable = BuildPage(Base, Sources);
+        const bool bCacheable = BuildPage(Base, Sources, Stats);
         Stats.ParseMs += (FPlatformTime::Seconds() - ParseStart) * 1000.0;
         if (IsCancelled()) { return false; }
         const bool bUnchanged = Sources.IsUnchanged(Page.External);

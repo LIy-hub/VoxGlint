@@ -1,8 +1,5 @@
 package dev.minecraftue.bridge;
 
-import com.mojang.blaze3d.opengl.GlTexture;
-import com.mojang.blaze3d.textures.GpuTexture;
-import com.mojang.blaze3d.vulkan.VulkanGpuTexture;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.logging.LogUtils;
 import org.lwjgl.opengl.GL;
@@ -12,8 +9,6 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.Platform;
 import org.slf4j.Logger;
 
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.Locale;
@@ -38,7 +33,6 @@ final class GpuUiCapture {
     private static final int FENCE_HANDLE_BASE = 184;
     private static final int STATUS = 0;
     private static final int ABANDONED = 4;
-    private static final int TARGET_FPS = 8;
     private static final int DRAWN = 16;
     private static final int PUBLISHED = 24;
     private static final int DROPPED = 32;
@@ -46,18 +40,20 @@ final class GpuUiCapture {
     private static final int SLOT_BYTES = 32;
     private static final int RELEASED = 8;
     private static final int OPAQUE = 16;
-    private static final VarHandle INT = ValueLayout.JAVA_INT.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
-    private static final VarHandle LONG = ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
+    private static final VarHandle INT = SharedWords.INT;
+    private static final VarHandle LONG = SharedWords.LONG;
 
     private Pool pool;
+    private final java.util.concurrent.atomic.AtomicInteger retiringVulkanPools =
+            new java.util.concurrent.atomic.AtomicInteger();
     private boolean disabled;
     private final RetryPolicy retryPolicy = new RetryPolicy();
 
-    boolean capture(LocalTransport.Connection connection, RenderTarget target, int generation, boolean opaque, long now) {
+    boolean capture(LocalTransport.Connection connection, RenderTarget target, int generation, boolean opaque, long now,
+                    BridgeLatencyCapture.Session timing, long contentAt) {
         if (disabled || !retryPolicy.ready(now)) {
             return false;
         }
-        GpuTexture source = target.getColorTexture();
         if (Platform.get() != Platform.WINDOWS || Boolean.getBoolean("minecraftue.cpuHud")) {
             disabled = true;
             return false;
@@ -67,11 +63,11 @@ final class GpuUiCapture {
                 closePool();
             }
             if (pool == null) {
-                pool = new Pool(connection, target.width, target.height, generation, now, source);
+                pool = new Pool(connection, target.width, target.height, generation, now, target);
             }
             Pool current = pool;
-            INT.setRelease(current.mailbox, (long) DRAWN, ++current.drawn);
-            int status = (int) INT.getAcquire(current.mailbox, (long) STATUS);
+            INT.setRelease(current.mailbox, DRAWN, ++current.drawn);
+            int status = (int) INT.getAcquire(current.mailbox, STATUS);
             if (status < 0) {
                 throw new IllegalStateException("D3D12 did not offer compatible shared textures");
             }
@@ -84,7 +80,7 @@ final class GpuUiCapture {
             if (!current.imported) {
                 current.importObjects();
             }
-            boolean submitted = current.submit(source, opaque, now);
+            boolean submitted = current.submit(target, opaque, now, timing, contentAt);
             if (current.reclaimed && retryPolicy.hasPendingRetries()) {
                 retryPolicy.succeeded();
                 LOGGER.info("Minecraft UE HUD: recovered {}/D3D12 shared textures {}x{}",
@@ -112,7 +108,8 @@ final class GpuUiCapture {
 
     void afterFrameSubmit() {
         if (pool != null && pool.pendingSlot >= 0) {
-            pool.publish(pool.pendingSlot, pool.pendingOpaque);
+            pool.publish(pool.pendingSlot, pool.pendingOpaque, pool.pendingTiming, pool.pendingContentAt);
+            pool.pendingTiming = null;
             pool.pendingSlot = -1;
         }
     }
@@ -130,13 +127,6 @@ final class GpuUiCapture {
         return pool != null && pool.sequence != 0;
     }
 
-    int frameLimit() {
-        if (!active()) {
-            return UiCapture.TARGET_FPS;
-        }
-        return Math.clamp((int) INT.getAcquire(pool.mailbox, (long) TARGET_FPS), 10, 250);
-    }
-
     void reset() {
         closePool();
         disabled = false;
@@ -145,10 +135,15 @@ final class GpuUiCapture {
 
     private void closePool() {
         if (pool != null) {
-            pool.close();
+            if (pool.vulkan != null) {
+                retiringVulkanPools.incrementAndGet();
+            }
+            pool.close(retiringVulkanPools::decrementAndGet);
             pool = null;
         }
     }
+
+    boolean retired() { return retiringVulkanPools.get() == 0; }
 
     private static final class TransientInteropException extends RuntimeException {
         TransientInteropException(String message) {
@@ -214,13 +209,13 @@ final class GpuUiCapture {
         }
     }
 
-    private static final class Pool implements AutoCloseable {
+    private static final class Pool {
         final int width;
         final int height;
         final int generation;
         final String name;
         final Win32SharedMemory memory;
-        final MemorySegment mailbox;
+        final java.nio.ByteBuffer mailbox;
         final Slot[] slots = {new Slot(), new Slot(), new Slot()};
         int drawn;
         long sequence;
@@ -230,17 +225,19 @@ final class GpuUiCapture {
         final ProgressWatchdog watchdog = new ProgressWatchdog();
         boolean imported;
         boolean reclaimed;
-        final VulkanHudInterop vulkan;
+        final HudInterop vulkan;
         int pendingSlot = -1;
         boolean pendingOpaque;
+        BridgeLatencyCapture.Session pendingTiming;
+        long pendingContentAt;
+        final long timingPool;
 
-        Pool(LocalTransport.Connection connection, int width, int height, int generation, long now, GpuTexture source) {
+        Pool(LocalTransport.Connection connection, int width, int height, int generation, long now, RenderTarget source) {
             Adapter adapter;
-            if (source instanceof VulkanGpuTexture vkSource) {
-                vulkan = new VulkanHudInterop(vkSource);
-                adapter = vulkan.adapter;
-            } else if (source instanceof GlTexture && supportsOpenGl()) {
-                vulkan = null;
+            vulkan = McGpu.vulkanInterop(source).orElse(null);
+            if (vulkan != null) {
+                adapter = vulkan.adapter();
+            } else if (McGpu.texture(source) > 0 && supportsOpenGl()) {
                 try (MemoryStack stack = MemoryStack.stackPush()) {
                     var luid = stack.malloc(8).order(ByteOrder.LITTLE_ENDIAN);
                     EXTMemoryObject.glGetUnsignedBytevEXT(EXTMemoryObjectWin32.GL_DEVICE_LUID_EXT, luid);
@@ -255,11 +252,12 @@ final class GpuUiCapture {
             this.generation = generation;
             offeredAt = now;
             UUID id = UUID.randomUUID();
+            timingPool = id.getMostSignificantBits();
             String guid = id.toString().toUpperCase(Locale.ROOT);
             name = "MCUE-HUD-" + guid;
             memory = Win32SharedMemory.create("{" + guid + "}", MAILBOX_BYTES);
-            mailbox = memory.segment();
-            mailbox.fill((byte) 0);
+            mailbox = memory.buffer();
+            for (int i = 0; i < mailbox.capacity(); i += Long.BYTES) mailbox.putLong(i, 0L);
             connection.sendUi(BridgeWire.frame(BridgeWire.GPU_UI, BridgeWire.GPU_UI_OFFER_BYTES)
                     .putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits())
                     .putShort((short) width).putShort((short) height)
@@ -272,10 +270,10 @@ final class GpuUiCapture {
                 long[] textures = new long[slots.length];
                 long[] fences = new long[slots.length];
                 for (int i = 0; i < slots.length; ++i) {
-                    textures[i] = (long) LONG.get(mailbox, TEXTURE_HANDLE_BASE + i * 8L);
-                    fences[i] = (long) LONG.get(mailbox, FENCE_HANDLE_BASE + i * 8L);
+                    textures[i] = (long) LONG.get(mailbox, TEXTURE_HANDLE_BASE + i * 8);
+                    fences[i] = (long) LONG.get(mailbox, FENCE_HANDLE_BASE + i * 8);
                 }
-                vulkan.importObjects(width, height, (int) INT.get(mailbox, (long) RENDERER_PID), textures, fences);
+                vulkan.importObjects(width, height, (int) INT.get(mailbox, RENDERER_PID), textures, fences);
                 imported = true;
                 return;
             }
@@ -301,13 +299,14 @@ final class GpuUiCapture {
             }
         }
 
-        boolean submit(GpuTexture source, boolean opaque, long now) {
+        boolean submit(RenderTarget source, boolean opaque, long now, BridgeLatencyCapture.Session timing, long contentAt) {
             if (pendingSlot >= 0) {
+                if (timing != null) timing.event("hudGpuPending", 0, timingPool, 0);
                 return true;
             }
             for (int index = 0; index < slots.length; index++) {
                 Slot slot = slots[index];
-                long offset = SLOT_BASE + (long) index * SLOT_BYTES;
+                int offset = SLOT_BASE + index * SLOT_BYTES;
                 if ((long) LONG.getAcquire(mailbox, offset + RELEASED) != slot.sequence) {
                     continue;
                 }
@@ -316,9 +315,11 @@ final class GpuUiCapture {
                 }
                 long next = sequence + 1;
                 if (vulkan != null) {
-                    vulkan.copy((VulkanGpuTexture) source, index, slot.sequence, next, width, height);
+                    vulkan.copy(source, index, slot.sequence, next, width, height);
                     pendingSlot = index;
                     pendingOpaque = opaque;
+                    pendingTiming = timing;
+                    pendingContentAt = contentAt;
                     return true;
                 }
                 try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -329,7 +330,7 @@ final class GpuUiCapture {
                         glSemaphoreParameterui64EXT(slot.fence, GL_D3D12_FENCE_VALUE_EXT, 2 * slot.sequence);
                         glWaitSemaphoreEXT(slot.fence, buffers, texture, layout);
                     }
-                    glCopyImageSubData(((GlTexture) source).glId(), GL_TEXTURE_2D, 0, 0, 0, 0, slot.texture, GL_TEXTURE_2D,
+                    glCopyImageSubData(McGpu.texture(source), GL_TEXTURE_2D, 0, 0, 0, 0, slot.texture, GL_TEXTURE_2D,
                             0, 0, 0, 0, width, height, 1);
                     glSemaphoreParameterui64EXT(slot.fence, GL_D3D12_FENCE_VALUE_EXT, 2 * next - 1);
                     glSignalSemaphoreEXT(slot.fence, buffers, texture, layout);
@@ -338,17 +339,18 @@ final class GpuUiCapture {
                         checkGl("copying the first shared HUD frame");
                     }
                 }
-                publish(index, opaque);
+                publish(index, opaque, timing, contentAt);
                 return true;
             }
-            LONG.setRelease(mailbox, (long) DROPPED, ++dropped);
+            LONG.setRelease(mailbox, DROPPED, ++dropped);
+            if (timing != null) timing.event("hudGpuNoSlot", 0, timingPool, 0);
             if (watchdog.waiting(now)) {
                 throw new TransientInteropException("shared HUD fences stopped making progress");
             }
             return true;
         }
 
-        void publish(int index, boolean opaque) {
+        void publish(int index, boolean opaque, BridgeLatencyCapture.Session timing, long contentAt) {
             if (sequence == 0) {
                 LOGGER.info("Minecraft UE HUD: {}/D3D12 shared textures {}x{}", vulkan == null ? "OpenGL" : "Vulkan", width, height);
             }
@@ -363,22 +365,25 @@ final class GpuUiCapture {
             long next = ++sequence;
             slots[index].sequence = next;
             watchdog.progressed();
-            long offset = SLOT_BASE + (long) index * SLOT_BYTES;
+            int offset = SLOT_BASE + index * SLOT_BYTES;
             INT.set(mailbox, offset + OPAQUE, opaque ? 1 : 0);
+            if (timing != null) {
+                timing.eventAt(contentAt, "hudGpuContent", next, timingPool, 0);
+                timing.event("hudGpuPublished", next, timingPool, 0);
+            }
             LONG.setRelease(mailbox, offset, next);
-            LONG.setRelease(mailbox, (long) PUBLISHED, next);
+            LONG.setRelease(mailbox, PUBLISHED, next);
         }
 
-        @Override
-        public void close() {
-            INT.setRelease(mailbox, (long) ABANDONED, 1);
+        void close(Runnable vulkanRetired) {
+            INT.setRelease(mailbox, ABANDONED, 1);
             for (Slot slot : slots) {
                 if (slot.texture != 0) glDeleteTextures(slot.texture);
                 if (slot.fence != 0) glDeleteSemaphoresEXT(slot.fence);
                 if (slot.memory != 0) glDeleteMemoryObjectsEXT(slot.memory);
             }
             if (vulkan != null) {
-                vulkan.close();
+                vulkan.close(vulkanRetired);
             }
             memory.close();
         }

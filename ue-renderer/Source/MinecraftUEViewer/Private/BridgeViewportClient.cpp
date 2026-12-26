@@ -1,6 +1,7 @@
 #include "BridgeViewportClient.h"
 
 #include "BridgeFrameGeneration.h"
+#include "BridgeFrameGenerationHud.h"
 #include "BridgePerformanceHud.h"
 #include "BridgePhotoCapture.h"
 #include "BridgeQuality.h"
@@ -12,6 +13,7 @@
 #include "Engine/Engine.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/Texture2D.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/IConsoleManager.h"
 #include "Input/DragAndDrop.h"
@@ -23,6 +25,7 @@
 #include "Misc/Parse.h"
 #include "SceneView.h"
 #include "Slate/SceneViewport.h"
+#include "TextureResource.h"
 #include "UnrealClient.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/SWindow.h"
@@ -155,6 +158,7 @@ void UBridgeViewportClient::Init(FWorldContext& WorldContext, UGameInstance* Own
 {
     BridgeFrameGeneration::PrepareGameViewport();
     Super::Init(WorldContext, OwningGameInstance, bCreateNewAudioDevice);
+    bDisableWorldRendering = FParse::Param(FCommandLine::Get(), TEXT("BridgeRuntimePresentation"));
     PerformanceHud = FSceneViewExtensions::NewExtension<FBridgePerformanceHud>();
     PerformanceHud->BindBeforeEnginePostInit();
 #if !UE_BUILD_SHIPPING
@@ -169,7 +173,7 @@ void UBridgeViewportClient::Init(FWorldContext& WorldContext, UGameInstance* Own
         const TSharedPtr<GenericApplication> App = FSlateApplication::Get().GetPlatformApplication();
         if (App)
         {
-            WindowsInput = MakeShared<FBridgeWindowsInput>(StaticCastSharedRef<FWindowsApplication>(App.ToSharedRef()), this);
+            WindowsInput = FBridgeWindowsInput::ForViewport(StaticCastSharedRef<FWindowsApplication>(App.ToSharedRef()), this);
         }
     }
 #elif PLATFORM_MAC
@@ -764,12 +768,13 @@ void UBridgeViewportClient::Tick(float DeltaTime)
     }
 }
 
-void UBridgeViewportClient::ReleaseControl(const TCHAR* Reason)
+void UBridgeViewportClient::ReleaseControl(const TCHAR* Reason, bool bRearmAutoCapture)
 {
     if (!bCaptured)
     {
         return;
     }
+    if (bRearmAutoCapture) bAutoCaptureOnFocus = true;
     bCaptured = false;
     bGameplayMouse = false;
     PendingMouseX = 0.0f;
@@ -802,17 +807,78 @@ void UBridgeViewportClient::ReleaseControl(const TCHAR* Reason)
     }
 }
 
+void UBridgeViewportClient::Draw(FViewport* InViewport, FCanvas* SceneCanvas)
+{
+    if (ABridgeViewer* Target = Viewer.Get())
+    {
+        Target->RefreshGpuUiForDraw();
+    }
+    Super::Draw(InViewport, SceneCanvas);
+    if (ABridgeViewer* Target = Viewer.Get())
+    {
+        Target->CaptureShotViewportFrame(InViewport);
+    }
+}
+
 void UBridgeViewportClient::DrawMinecraftUi(UCanvas* Canvas)
+{
+    if (!BridgeFrameGeneration::UsesIsolatedHud())
+    {
+        FrameGenerationHudTarget = nullptr;
+        DrawMinecraftUiOverlay(Canvas, false);
+        return;
+    }
+
+    const TSharedPtr<SWindow> GameWindow = GetWindow();
+    if (!GameWindow || !Viewport || !Canvas || !Canvas->SceneView || !Canvas->Canvas ||
+        Viewport->GetSizeXY().GetMin() <= 0)
+    {
+        return;
+    }
+
+    const FIntPoint Size = Viewport->GetSizeXY();
+    FCanvas& SceneCanvas = *Canvas->Canvas;
+    const bool bHDR = Viewport->GetSceneHDREnabled();
+    const float Gamma = bHDR ? 1.0f : SceneCanvas.GetRenderTarget()->GetDisplayGamma();
+    if (!FrameGenerationHudTarget || FrameGenerationHudTarget->SizeX != Size.X ||
+        FrameGenerationHudTarget->SizeY != Size.Y || FrameGenerationHudTarget->TargetGamma != Gamma)
+    {
+        const FName Name = MakeUniqueObjectName(this, UTextureRenderTarget2D::StaticClass(), TEXT("MinecraftFrameGenerationHud"));
+        FrameGenerationHudTarget = NewObject<UTextureRenderTarget2D>(this, Name, RF_Transient);
+        FrameGenerationHudTarget->ClearColor = FLinearColor::Transparent;
+        FrameGenerationHudTarget->TargetGamma = Gamma;
+        FrameGenerationHudTarget->InitCustomFormat(Size.X, Size.Y, PF_FloatRGBA, true);
+    }
+
+    FTextureRenderTargetResource* HudTarget = FrameGenerationHudTarget->GameThread_GetRenderTargetResource();
+    if (!ensure(HudTarget))
+    {
+        return;
+    }
+    FCanvas HudCanvas(HudTarget, nullptr, SceneCanvas.GetTime(), Canvas->SceneView->GetFeatureLevel(), SceneCanvas.GetDPIScale());
+    HudCanvas.CopyTransformStack(SceneCanvas);
+    HudCanvas.SetWriteDestinationAlpha(true);
+    HudCanvas.Clear(FLinearColor::Transparent);
+    {
+        TGuardValue<FCanvas*> RestoreSceneCanvas(Canvas->Canvas, &HudCanvas);
+        DrawMinecraftUiOverlay(Canvas, true);
+    }
+    HudCanvas.Flush_GameThread();
+    BridgeFrameGeneration::QueueHud(*HudTarget, GameWindow.ToSharedRef(), *Viewport);
+}
+
+void UBridgeViewportClient::DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolated)
 {
     UiRect = FIntRect(0, 0, 0, 0);
     ABridgeViewer* Target = Viewer.Get();
+    const bool bShotActive = Target && Target->IsShotActive();
     if (PerformanceHud)
     {
-        PerformanceHud->Update(bDebugPanelVisible && Target && Target->IsDrawingTerrain());
+        PerformanceHud->Update(!bShotActive && bDebugPanelVisible && Target && Target->IsDrawingTerrain());
     }
     const UTexture2D* Ui = Target ? Target->GetUiTexture() : nullptr;
     const bool bGpuUi = Target && Target->HasGpuUi();
-    if (Target && Target->CanDrawHud() && (bGpuUi || (Ui && Ui->GetResource())) &&
+    if (Target && !Target->IsShotHideHud() && Target->CanDrawHud() && (bGpuUi || (Ui && Ui->GetResource())) &&
         Viewport && Canvas && Canvas->SceneView && Canvas->SizeX > 0 && Canvas->SizeY > 0)
     {
         // UE has already set the origin and dimensions to the letterboxed player view.
@@ -821,21 +887,43 @@ void UBridgeViewportClient::DrawMinecraftUi(UCanvas* Canvas)
         UiRect = FIntRect(Origin, Origin + FIntPoint(Canvas->SizeX, Canvas->SizeY));
         if (bGpuUi)
         {
-            Target->DrawGpuUi(Canvas);
+            Target->DrawGpuUi(Canvas, bIsolated);
         }
         else
         {
-            FCanvasTileItem Overlay(FVector2D::ZeroVector, Ui->GetResource(), FVector2D(Canvas->SizeX, Canvas->SizeY),
-                FVector2D(0, 1), FVector2D(1, 0), FLinearColor::White);
-            Overlay.BlendMode = Target->IsUiOpaque() ? SE_BLEND_Opaque :
-                BridgeFrameGeneration::WritesHudCoverage() ? SE_BLEND_AlphaBlend : SE_BLEND_Translucent;
-            Canvas->DrawItem(Overlay);
+            Target->DrawCpuUi(Canvas, *Ui, bIsolated);
         }
         bDrewMinecraftUi = true;
     }
+    if (Target && Target->ShouldRender3dCrosshair() && Canvas && Canvas->SizeX > 0 && Canvas->SizeY > 0)
+    {
+        const FVector2D Center(Canvas->SizeX * 0.5, Canvas->SizeY * 0.5);
+        const double AxisLen = FMath::Clamp(FMath::Min(Canvas->SizeX, Canvas->SizeY) * 0.022, 10.0, 28.0);
+        const FQuat CamQuat = Target->GetCameraOrientationUE();
+        // MC world axes (+X East -> UE -Y, +Y Up -> UE +Z, +Z South -> UE +X).
+        const FVector AxesUE[3] = {FVector(0.0, -1.0, 0.0), FVector(0.0, 0.0, 1.0), FVector(1.0, 0.0, 0.0)};
+        const FLinearColor Colors[3] = {
+            FLinearColor(1.0f, 0.25f, 0.25f, 1.0f),
+            FLinearColor(0.25f, 1.0f, 0.25f, 1.0f),
+            FLinearColor(0.35f, 0.55f, 1.0f, 1.0f)
+        };
+        for (int32 I = 0; I < 3; ++I)
+        {
+            const FVector Local = CamQuat.UnrotateVector(AxesUE[I]);
+            const FVector2D End = Center + FVector2D(Local.Y * AxisLen, -Local.Z * AxisLen);
+            FCanvasLineItem Outline(Center, End);
+            Outline.SetColor(FLinearColor::Black);
+            Outline.LineThickness = 3.0f;
+            Canvas->DrawItem(Outline);
+            FCanvasLineItem Line(Center, End);
+            Line.SetColor(Colors[I]);
+            Line.LineThickness = 1.5f;
+            Canvas->DrawItem(Line);
+        }
+    }
     if (Target)
     {
-        Target->SetDebugPanelBottom(DrawDebugPanel(Canvas, *Target));
+        Target->SetDebugPanelBottom(bShotActive ? 0 : DrawDebugPanel(Canvas, *Target));
     }
     if (Canvas && Canvas->SceneView && Photo)
     {
@@ -864,7 +952,7 @@ uint16 UBridgeViewportClient::DrawDebugPanel(UCanvas* Canvas, const ABridgeViewe
     }
 
     const ABridgeViewer::FDebugStats& Stats = Target.GetDebugStats();
-    TArray<FString, TInlineAllocator<11>> Lines;
+    TArray<FString, TInlineAllocator<12>> Lines;
     Lines.Add(Stats.FrameMs > 0 ? FString::Printf(TEXT("UE %.0f FPS  |  %.1f ms"), 1000.0 / Stats.FrameMs, Stats.FrameMs)
                                : TEXT("UE -- FPS  |  -- ms"));
     if (Stats.PresentedFPS > 0.0f)
@@ -890,8 +978,27 @@ uint16 UBridgeViewportClient::DrawDebugPanel(UCanvas* Canvas, const ABridgeViewe
             : FString::Printf(TEXT("GPU %.1f ms"), Perf.GpuMs));
         if (const auto& GpuStages = Perf.GpuStages)
         {
-            Lines.Add(FString::Printf(TEXT("GPU  Setup %.1f | Base %.1f ms"), GpuStages->SetupMs, GpuStages->BaseMs));
-            Lines.Add(FString::Printf(TEXT("GPU  Light/FX %.1f | Post %.1f ms"), GpuStages->LightingMs, GpuStages->PostMs));
+            Lines.Add(FString::Printf(TEXT("GPU  Setup %.1f | Base %.1f | Post %.1f ms"),
+                GpuStages->SetupMs, GpuStages->BaseMs, GpuStages->PostMs));
+            if (const auto& Fx = GpuStages->Lighting)
+            {
+                // Round cumulative boundaries so the displayed tenths also add up.
+                const int32 Shadow = FMath::RoundToInt(10 * Fx->ShadowMs);
+                const int32 LumenEnd = FMath::RoundToInt(10 * (Fx->ShadowMs + Fx->LumenMs));
+                const int32 MegaLightsEnd = FMath::RoundToInt(10 * (Fx->ShadowMs + Fx->LumenMs + Fx->MegaLightsMs));
+                const int32 CloudEnd = FMath::RoundToInt(10 * (Fx->ShadowMs + Fx->LumenMs + Fx->MegaLightsMs + Fx->CloudFogMs));
+                const int32 WaterEnd = FMath::RoundToInt(10 * (GpuStages->LightingMs - Fx->SkyMs - Fx->OtherMs));
+                const int32 SkyEnd = FMath::RoundToInt(10 * (GpuStages->LightingMs - Fx->OtherMs));
+                const int32 Total = FMath::RoundToInt(10 * GpuStages->LightingMs);
+                Lines.Add(FString::Printf(TEXT("FX %.1f | Shadow %.1f | Lumen %.1f | ML %.1f ms"),
+                    Total * 0.1, Shadow * 0.1, (LumenEnd - Shadow) * 0.1, (MegaLightsEnd - LumenEnd) * 0.1));
+                Lines.Add(FString::Printf(TEXT("Cloud/Fog %.1f | Water %.1f | Sky %.1f | Other %.1f"),
+                    (CloudEnd - MegaLightsEnd) * 0.1, (WaterEnd - CloudEnd) * 0.1, (SkyEnd - WaterEnd) * 0.1, (Total - SkyEnd) * 0.1));
+            }
+            else
+            {
+                Lines.Add(FString::Printf(TEXT("FX %.1f ms | breakdown unavailable"), GpuStages->LightingMs));
+            }
         }
         Lines.Add(FString::Printf(TEXT("Draws %d | Primitives %d"), Perf.Draws, Perf.Primitives));
     }
@@ -916,7 +1023,7 @@ uint16 UBridgeViewportClient::DrawDebugPanel(UCanvas* Canvas, const ABridgeViewe
     const double Scale = FMath::Min(FMath::Clamp(Canvas->SizeY / 540.0, 1.0, 2.5), MaxScale);
     const FVector2D Origin(Canvas->SizeX - (Width + Margin) * Scale, Margin * Scale);
     FCanvasTileItem Background(Origin, FVector2D(Width, Height) * Scale, FLinearColor(0.055f, 0.055f, 0.055f, 0.62f));
-    Background.BlendMode = SE_BLEND_Translucent;
+    Background.BlendMode = Canvas->Canvas->IsWriteDestinationAlphaSet() ? SE_BLEND_AlphaBlend : SE_BLEND_Translucent;
     Canvas->DrawItem(Background);
 
     FVector2D Position = Origin + FVector2D(Padding, Padding) * Scale;
@@ -939,6 +1046,11 @@ FIntPoint UBridgeViewportClient::GetBridgeViewportSize() const
 
 void UBridgeViewportClient::ApplyInitialMinecraftWindow(FIntPoint Position, FIntPoint Size)
 {
+    if (Viewer.IsValid() && Viewer->IsShotActive())
+    {
+        bInitialWindowHandled = true;
+        return;
+    }
     FSceneViewport* SceneViewport = GetGameViewport();
     const TSharedPtr<SWindow> GameWindow = GetWindow();
     if (bInitialWindowHandled || !SceneViewport || !GameWindow)
@@ -956,6 +1068,10 @@ void UBridgeViewportClient::ApplyInitialMinecraftWindow(FIntPoint Position, FInt
 
 void UBridgeViewportClient::ResizeMinecraftWindow(FIntPoint Size)
 {
+    if (Viewer.IsValid() && Viewer->IsShotActive())
+    {
+        return;
+    }
     FSceneViewport* SceneViewport = GetGameViewport();
     const TSharedPtr<SWindow> GameWindow = GetWindow();
     if (!SceneViewport || !GameWindow || Size.X <= 0 || Size.Y <= 0)
@@ -989,6 +1105,10 @@ void UBridgeViewportClient::ResizeMinecraftWindow(FIntPoint Size)
 
 void UBridgeViewportClient::SetMinecraftFullscreen(bool bFullscreen)
 {
+    if (Viewer.IsValid() && Viewer->IsShotActive())
+    {
+        return;
+    }
     if (const TSharedPtr<SWindow> GameWindow = GetWindow())
     {
         const EWindowMode::Type Mode = bFullscreen ? EWindowMode::WindowedFullscreen : EWindowMode::Windowed;
@@ -1013,11 +1133,21 @@ uint64 UBridgeViewportClient::PollMinecraftPresentation()
     if (!bHandoffFenceStarted)
     {
         WindowsInput->SetWindow(Native);
-        // The previous frame queued the Minecraft canvas draw and Slate present.
+        // The previous frame queued the Minecraft HUD draw and window present.
         HandoffFence.BeginFence(FRenderCommandFence::ESyncDepth::RHIThread);
         bHandoffFenceStarted = true;
+        UE_LOG(LogTemp, Display, TEXT("VoxGlint presentation first UI submitted, waiting for RHI fence."));
     }
-    if (HandoffFence.IsFenceComplete() && WindowsInput->RevealWindow())
+    if (!HandoffFence.IsFenceComplete())
+    {
+        return 0;
+    }
+    if (!bHandoffFenceReported)
+    {
+        bHandoffFenceReported = true;
+        UE_LOG(LogTemp, Display, TEXT("VoxGlint presentation RHI fence complete, revealing candidate window."));
+    }
+    if (WindowsInput->RevealWindow())
     {
         UE_LOG(LogTemp, Display, TEXT("Minecraft UI presented; UE window ready for handoff."));
         return reinterpret_cast<UPTRINT>(Native->GetOSWindowHandle());
@@ -1045,11 +1175,42 @@ void UBridgeViewportClient::ResetMinecraftPresentation()
 {
     bDrewMinecraftUi = false;
     bHandoffFenceStarted = false;
+    bHandoffFenceReported = false;
     bAutoCaptureOnFocus = true;
+}
+
+void UBridgeViewportClient::HoldMinecraftWorld(bool bHeld)
+{
+    bDisableWorldRendering = bHeld;
+}
+
+void UBridgeViewportClient::ReleaseMinecraftPresentation()
+{
+    HoldMinecraftWorld(true);
+    CancelPhoto(TEXT("VoxGlint mode switch"));
+    ReleaseControl(TEXT("VoxGlint mode switch"));
+    bAutoCaptureOnFocus = false;
+#if PLATFORM_WINDOWS
+    if (WindowsInput)
+    {
+        WindowsInput->Reset();
+        WindowsInput->RetireWindow();
+    }
+    uint32 ParentPid = 0;
+    if (LexTryParseString(ParentPid, *FPlatformMisc::GetEnvironmentVariable(TEXT("MCUE_PARENT_PID"))) && ParentPid != 0)
+    {
+        ::AllowSetForegroundWindow(ParentPid);
+    }
+#endif
 }
 
 void UBridgeViewportClient::BeginDestroy()
 {
+    if (FrameGenerationHudTarget)
+    {
+        BridgeFrameGeneration::ReleaseHudOutput();
+        FrameGenerationHudTarget = nullptr;
+    }
     PerformanceHud.Reset();
     Photo.Reset();
 #if PLATFORM_MAC

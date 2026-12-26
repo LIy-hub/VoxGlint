@@ -16,9 +16,9 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -31,17 +31,25 @@ final class LocalTransport {
         Integer.getInteger("minecraftue.port", BridgeWire.PORT));
 
     private final Thread worker;
+    private final RendererProcess renderer;
     private volatile boolean running = true;
+    private volatile boolean retiring;
+    private volatile boolean gameClosing;
     private volatile boolean startupFailed;
+    private volatile BridgeWire.ProtocolMismatch protocolMismatch;
     private volatile Connection current;
-    private final AtomicBoolean closeRequested = new AtomicBoolean();
+    private final RenderHandoff.CloseRequests<Connection> closeRequests = new RenderHandoff.CloseRequests<>();
 
-    LocalTransport() {
-        worker = Thread.ofPlatform().daemon().name("Minecraft UE Bridge").unstarted(this::run);
+    LocalTransport(RendererProcess renderer) {
+        this.renderer = renderer;
+        worker = BridgeThreads.daemon("Minecraft UE Bridge", this::run);
         worker.start();
     }
 
-    boolean takeCloseRequest() { return closeRequested.getAndSet(false); }
+    void commitPresentation(Connection peer) { closeRequests.commit(peer); }
+    Connection takeCloseRequest() { return closeRequests.take(); }
+
+    boolean retired() { return !worker.isAlive(); }
 
     Connection current() {
         Connection connection = current;
@@ -49,26 +57,45 @@ final class LocalTransport {
     }
 
     boolean startupFailed() {
-        return startupFailed || RendererProcess.INSTANCE.startupFailure() != null;
+        return startupFailed || protocolMismatch != null || (renderer != null && renderer.startupFailure() != null);
+    }
+
+    String incompatibleProtocol() {
+        if (renderer != null && renderer.incompatibleProtocol() != null) {
+            return renderer.incompatibleProtocol();
+        }
+        BridgeWire.ProtocolMismatch mismatch = protocolMismatch;
+        return mismatch != null ? mismatch.rendererProtocol : null;
     }
 
     void close() {
         close(false);
     }
 
-    void close(boolean waitForRenderer) {
+    void close(boolean gameClosing) {
+        this.gameClosing = gameClosing;
         running = false;
+        if (renderer != null) {
+            renderer.cancelStartup();
+        }
         Connection active = current;
         if (active != null) {
             active.selector.wakeup();
         }
         LockSupport.unpark(worker);
-        RendererProcess.INSTANCE.close(waitForRenderer);
+    }
+
+    void retire() {
+        retiring = true;
+        Connection active = current;
+        if (active != null) {
+            active.selector.wakeup();
+        }
+        LockSupport.unpark(worker);
     }
 
     private void run() {
-        RendererProcess renderer = RendererProcess.INSTANCE;
-        boolean managed = renderer.enabled();
+        boolean managed = renderer != null;
         InetSocketAddress endpoint = ENDPOINT;
         if (managed) {
             int port = renderer.start();
@@ -79,54 +106,57 @@ final class LocalTransport {
             endpoint = new InetSocketAddress("127.0.0.1", port);
         }
         boolean reportedHandshakeFailure = false;
-        while (running && (!managed || renderer.isRunning())) {
+        while (running && !retiring && (!managed || renderer.isRunning())) {
             try (SocketChannel socket = SocketChannel.open(); Selector selector = Selector.open()) {
                 startConnect(socket, endpoint);
                 long deadline = System.nanoTime() + 500_000_000L;
                 while (running && !socket.finishConnect() && System.nanoTime() < deadline) {
                     LockSupport.parkNanos(2_000_000L);
                 }
-                if (running && socket.isConnected()) {
+                if (running && !retiring && socket.isConnected()) {
                     long nonce = ThreadLocalRandom.current().nextLong();
                     try (ControlSharedMemory control = new ControlSharedMemory(nonce);
                          TerrainSharedMemory terrain = new TerrainSharedMemory(nonce)) {
-                        Connection connection = new Connection(selector, nonce, control, terrain);
+                        Connection connection = new Connection(selector, nonce, control, terrain, managed);
                         try {
                             pump(connection, socket.register(selector, SelectionKey.OP_READ), endpoint);
                         } finally {
-                            if (!connection.ready && running && !reportedHandshakeFailure) {
+                            if (!connection.ready && running && !retiring && !reportedHandshakeFailure) {
                                 LOGGER.warn("Minecraft UE Bridge handshake at {} ended before protocol {} and shared mappings were confirmed",
                                         endpoint, BridgeWire.VERSION);
                                 reportedHandshakeFailure = true;
                             }
                             connection.valid = false;
                             current = null;
+                            connection.stopExternalLod();
+                            connection.closeVisualEffectsShm();
                         }
                     }
                 }
             } catch (BridgeWire.ProtocolMismatch e) {
                 if (running) {
-                    renderer.rejectProtocol(e);
+                    protocolMismatch = e;
+                    startupFailed = true;
                     if (managed) {
-                        renderer.close();
+                        renderer.rejectProtocol(e);
+                        renderer.forceStop();
+                    } else {
+                        LOGGER.warn("VoxGlint renderer is incompatible: {}", e.getMessage());
                     }
                 }
                 return;
             } catch (IOException e) {
-                if (running) {
+                if (running && !retiring) {
                     LOGGER.debug("Minecraft UE Bridge connection closed", e);
                 }
             } catch (RuntimeException e) {
-                if (running) {
+                if (running && !retiring) {
                     startupFailed = true;
                     LOGGER.error("Minecraft UE Bridge could not initialize the session shared memory", e);
-                    if (managed) {
-                        renderer.close();
-                    }
                 }
                 return;
             }
-            if (running) {
+            if (running && !retiring) {
                 LockSupport.parkNanos(500_000_000L);
             }
         }
@@ -153,6 +183,7 @@ final class LocalTransport {
         int streamTurn = 0;
         int dynamicSlot = -1;
         int sendingTerrainBytes = 0;
+        BridgeLatencyCapture.FrameRef timingTerrain = null;
         FrameTransfer sendingTerrain = null;
         while (running && connection.valid && readInput(socket, incoming, connection)) {
             if (current == null && connection.ready) {
@@ -162,13 +193,16 @@ final class LocalTransport {
             }
             long now = System.nanoTime();
             if (outgoing == null && connection.ready) {
-                outgoing = connection.control.poll();
-                if (outgoing == null) {
-                    outgoing = connection.environment.getAndSet(null);
+                outgoing = connection.presentation.poll();
+                if (!retiring && outgoing == null) {
+                    outgoing = connection.control.poll();
+                    if (outgoing == null) {
+                        outgoing = connection.environment.getAndSet(null);
+                    }
                 }
                 // Round robin over the bounded streams at message boundaries. Control retains priority.
                 int streamCount = 2 + BridgeWire.DYNAMIC_TRANSFER_COUNT;
-                for (int attempt = 0; outgoing == null && attempt < streamCount; attempt++) {
+                for (int attempt = 0; !retiring && outgoing == null && attempt < streamCount; attempt++) {
                     int turn = streamTurn;
                     streamTurn = (streamTurn + 1) % streamCount;
                     if (turn == 0) {
@@ -180,6 +214,7 @@ final class LocalTransport {
                         if (sendingTerrain != null) {
                             outgoing = sendingTerrain.nextFrame();
                             sendingTerrainBytes = outgoing.remaining();
+                            timingTerrain = BridgeLatencyCapture.terrainFrame(connection, outgoing);
                         }
                     } else {
                         FrameTransfer transfer = connection.dynamic.get(turn - 2);
@@ -197,6 +232,10 @@ final class LocalTransport {
                 if (!outgoing.hasRemaining()) {
                     outgoing = null;
                     if (sendingTerrainBytes > 0) {
+                        if (timingTerrain != null) {
+                            BridgeLatencyCapture.descriptorSent(timingTerrain);
+                            timingTerrain = null;
+                        }
                         connection.terrainBytes.addAndGet(-sendingTerrainBytes);
                         if (!sendingTerrain.hasMore()) {
                             connection.terrainSent++;
@@ -226,7 +265,7 @@ final class LocalTransport {
                 connection.selector.selectedKeys().clear();
             }
         }
-        if (!running && (outgoing == null || outgoing.position() == 0)) {
+        if (!running && gameClosing && !retiring && (outgoing == null || outgoing.position() == 0)) {
             socket.write(BridgeWire.frame(BridgeWire.CLOSE, 0).flip());
         }
     }
@@ -246,6 +285,13 @@ final class LocalTransport {
             if (size < 1 || size > BridgeWire.MAX_FILE_DROP_SIZE) {
                 return false;
             }
+            if (incoming.hasRemaining()) {
+                int pendingType = Byte.toUnsignedInt(incoming.get(incoming.position()));
+                if ((pendingType == BridgeWire.CLIPMAP_MATERIAL_QUERY && size - 1 > BridgeWire.MAX_CLIPMAP_MATERIAL_QUERY_BYTES)
+                        || (pendingType == BridgeWire.PERF_CAPTURE_RESULT && size - 1 > BridgeWire.MAX_PERF_CAPTURE_RESULT_BYTES)) {
+                    return false;
+                }
+            }
             if (incoming.remaining() < size) {
                 incoming.reset();
                 break;
@@ -259,13 +305,33 @@ final class LocalTransport {
                 continue;
             }
             if (type == BridgeWire.CLOSE && size == 1) {
-                closeRequested.set(true);
+                closeRequests.receive(connection, retiring, renderer == null && connection.inputAllowed);
                 return false;
+            }
+            if (type == BridgeWire.RUNTIME_PRESENTATION) {
+                if (size != 1 + BridgeWire.RUNTIME_PRESENTATION_BYTES
+                        || Byte.toUnsignedInt(incoming.get()) != BridgeWire.PRESENTATION_RELEASED) {
+                    return false;
+                }
+                connection.presentationReleased = new RenderHandoff.Release(incoming.getInt(), System.nanoTime());
+                continue;
             }
             if (type == BridgeWire.FILE_DROP) {
                 int payload = size - 1;
                 if (!readFileDrop(incoming.slice(incoming.position(), payload), connection)) {
                     return false;
+                }
+                incoming.position(incoming.position() + payload);
+                continue;
+            }
+            if (type == BridgeWire.CLIPMAP_MATERIAL_QUERY || type == BridgeWire.PERF_CAPTURE_RESULT) {
+                int payload = size - 1;
+                var frame = incoming.slice(incoming.position(), payload);
+                boolean accepted = type == BridgeWire.CLIPMAP_MATERIAL_QUERY
+                        ? connection.materialQueries.offer(BridgeWire.decodeClipmapMaterialQuery(frame))
+                        : connection.perfCaptureResults.offer(BridgeWire.decodePerfCaptureResult(frame));
+                if (!accepted) {
+                    throw new IOException("Auxiliary bridge receive queue is full for message " + type);
                 }
                 incoming.position(incoming.position() + payload);
                 continue;
@@ -332,11 +398,18 @@ final class LocalTransport {
             if (!connection.input.update(debugScene, capture, mouseX, mouseY, lookSerial, events)) {
                 return false;
             }
+            long receivedAt = System.nanoTime();
+            var previous = connection.presentationSample;
+            long candidateAt = presentingWindow == 0 ? 0
+                    : presentingWindow == previous.window() ? previous.candidateReceivedAt() : receivedAt;
+            connection.presentationSample = new RenderHandoff.PresentationSample(
+                    previous.sequence() + 1, receivedAt, candidateAt, readyScene, debugScene,
+                    viewportGeneration, presentingWindow);
             if (Float.isFinite(frameMs) && frameMs >= 0 && loadedSections >= 0 && pendingSections >= 0
                     && viewDistance <= BridgeWire.MAX_VIEW_DISTANCE && vsync <= 1) {
                 connection.debugStats = new WorldBridge.DebugStats(debugScene, frameMs, loadedSections,
                         pendingSections, receivedColumns, viewDistance, fpsLimit, vsync == 1,
-                        debugPanelBottom, System.nanoTime());
+                        debugPanelBottom, receivedAt);
             }
         }
         incoming.compact();
@@ -373,7 +446,7 @@ final class LocalTransport {
                 return false;
             }
         }
-        return !frame.hasRemaining() && connection.fileDrops.offer(new DroppedFiles(scene, List.copyOf(paths)));
+        return !frame.hasRemaining() && connection.acceptFileDrop(scene, paths);
     }
 
     record DroppedFiles(int scene, List<Path> paths) {}
@@ -419,8 +492,14 @@ final class LocalTransport {
         private final Selector selector;
         private final long nonce;
         final ControlSharedMemory controlShm;
+        // Client thread only. Zero disables profiling, not the negotiated world motion clock.
+        int timingRequest;
         private final TerrainSharedMemory terrainShm;
+        private VisualEffectsSharedMemory visualEffectsShm;
+        private volatile ExternalLodStream externalLod;
+        private boolean visualEffectsClosed;
         private boolean ready; // Published to the client only after renderer acknowledgement.
+        private final ArrayBlockingQueue<ByteBuffer> presentation = new ArrayBlockingQueue<>(4);
         private final ArrayBlockingQueue<ByteBuffer> control = new ArrayBlockingQueue<>(64);
         private static final int TERRAIN_QUEUE_BUDGET_BYTES = 8 * 1024 * 1024;
         private final AtomicLong terrainBytes = new AtomicLong();
@@ -432,6 +511,8 @@ final class LocalTransport {
         private final AtomicInteger availableUiSlots = new AtomicInteger((1 << BridgeWire.UI_SLOTS) - 1);
         final InputMailbox input = new InputMailbox();
         final ArrayBlockingQueue<DroppedFiles> fileDrops = new ArrayBlockingQueue<>(4);
+        private final ArrayBlockingQueue<BridgeWire.ClipmapMaterialQuery> materialQueries = new ArrayBlockingQueue<>(16);
+        private final ArrayBlockingQueue<BridgeWire.PerfCaptureResult> perfCaptureResults = new ArrayBlockingQueue<>(16);
         private int appliedLookSerial;
         private int appliedLookCapture;
         private long terrainQueued; // Published by the client thread.
@@ -439,15 +520,39 @@ final class LocalTransport {
         private volatile boolean valid = true;
         volatile Viewport viewport = new Viewport(0, 0);
         volatile long presentingWindow;
+        volatile RenderHandoff.PresentationSample presentationSample = RenderHandoff.PresentationSample.EMPTY;
+        volatile RenderHandoff.Release presentationReleased = RenderHandoff.Release.NONE;
         volatile int readyScene;
         volatile long atlasReply;
         volatile WorldBridge.DebugStats debugStats;
 
-        private Connection(Selector selector, long nonce, ControlSharedMemory controlShm, TerrainSharedMemory terrainShm) {
+        private volatile boolean inputAllowed;
+
+        private Connection(Selector selector, long nonce, ControlSharedMemory controlShm, TerrainSharedMemory terrainShm,
+                           boolean managed) {
             this.selector = selector;
             this.nonce = nonce;
             this.controlShm = controlShm;
             this.terrainShm = terrainShm;
+            setManagedInputAllowed(!managed);
+        }
+
+        synchronized void setManagedInputAllowed(boolean allowed) {
+            inputAllowed = allowed;
+            input.setAllowed(allowed);
+            if (!allowed) fileDrops.clear();
+        }
+
+        synchronized boolean acceptFileDrop(int scene, List<Path> paths) {
+            return !inputAllowed || fileDrops.offer(new DroppedFiles(scene, List.copyOf(paths)));
+        }
+
+        BridgeWire.ClipmapMaterialQuery pollClipmapMaterialQuery() {
+            return materialQueries.poll();
+        }
+
+        BridgeWire.PerfCaptureResult pollPerfCaptureResult() {
+            return perfCaptureResults.poll();
         }
 
         boolean sendControl(ByteBuffer frame) {
@@ -456,6 +561,15 @@ final class LocalTransport {
             }
             selector.wakeup();
             return valid;
+        }
+
+        boolean sendPresentation(int command, int transition) {
+            if (!valid || !presentation.offer(BridgeWire.frame(BridgeWire.RUNTIME_PRESENTATION,
+                    BridgeWire.RUNTIME_PRESENTATION_BYTES).put((byte) command).putInt(transition).flip())) {
+                return false;
+            }
+            selector.wakeup();
+            return true;
         }
 
         boolean sendTerrain(ByteBuffer frame) {
@@ -476,15 +590,16 @@ final class LocalTransport {
             return valid;
         }
 
-        long sendSection(int scene, boolean urgent, long batch, ByteBuffer mesh, ByteBuffer lights, List<ByteBuffer> glass) {
+        long sendSection(int scene, boolean urgent, long batch, ByteBuffer mesh, ByteBuffer lights, List<ByteBuffer> glass, FrameStamp stamp) {
             if (!canQueueSection(urgent)) {
                 return 0;
             }
-            ByteBuffer descriptor = terrainShm.publish(scene, urgent, batch, mesh, lights);
+            ByteBuffer descriptor = terrainShm.publish(scene, urgent, batch, mesh, lights, stamp);
             if (descriptor == null) {
                 return 0;
             }
             long token = descriptor.getLong(9);
+            BridgeLatencyCapture.shmPublished(this, scene, token, stamp);
             if (glass.isEmpty()) {
                 return sendTerrain(descriptor) ? token : 0;
             }
@@ -542,9 +657,18 @@ final class LocalTransport {
 
         int appliedLookSerial() { return appliedLookSerial; }
 
+        long timingSession() { return nonce; }
+
         void recordAppliedLook(int capture, int serial) {
+            if (appliedLookSerial != serial || appliedLookCapture != capture) {
+                BridgeLatencyCapture.lookConsumed(this, capture, serial);
+            }
             appliedLookSerial = serial;
             appliedLookCapture = capture;
+        }
+
+        boolean hasFreeUiSlot() {
+            return availableUiSlots.get() != 0;
         }
 
         int reserveUiSlot() {
@@ -557,6 +681,65 @@ final class LocalTransport {
                 invalidate();
             }
             selector.wakeup();
+        }
+
+        synchronized VisualEffectsSharedMemory visualEffectsShm() {
+            return visualEffectsClosed ? null : visualEffectsShm;
+        }
+
+        ExternalLodStream externalLod() {
+            return externalLod;
+        }
+
+        boolean externalLodOpen() {
+            return valid;
+        }
+
+        synchronized ExternalLodStream startExternalLod() {
+            if (!valid || !ready || !controlShm.supports(ControlSharedMemory.CAP_EXTERNAL_LOD_SHM)
+                    || !controlShm.supports(ControlSharedMemory.CAP_CLIPMAP_MATERIAL_LOOKUP)) return null;
+            if (externalLod == null) {
+                externalLod = new ExternalLodStream(this, nonce);
+                externalLod.start();
+            }
+            return externalLod;
+        }
+
+        synchronized void stopExternalLod() {
+            if (externalLod == null) return;
+            externalLod.stop();
+            externalLod = null;
+        }
+
+        synchronized VisualEffectsSharedMemory ensureVisualEffectsShm() {
+            if (visualEffectsClosed || !valid || !ready
+                    || !controlShm.supports(ControlSharedMemory.CAP_VISUAL_EFFECTS_SHM)) {
+                return null;
+            }
+            if (visualEffectsShm != null) {
+                return visualEffectsShm;
+            }
+            VisualEffectsSharedMemory shm = new VisualEffectsSharedMemory(nonce);
+            UUID id = shm.id();
+            ByteBuffer frame = BridgeWire.frame(BridgeWire.VISUAL_EFFECTS_SHM, BridgeWire.VISUAL_EFFECTS_SHM_BYTES)
+                    .putLong(id.getMostSignificantBits())
+                    .putLong(id.getLeastSignificantBits())
+                    .putLong(VisualEffectsSharedMemory.TOTAL_BYTES)
+                    .flip();
+            if (!sendControl(frame)) {
+                shm.close();
+                return null;
+            }
+            visualEffectsShm = shm;
+            return shm;
+        }
+
+        synchronized void closeVisualEffectsShm() {
+            visualEffectsClosed = true;
+            if (visualEffectsShm != null) {
+                visualEffectsShm.close();
+                visualEffectsShm = null;
+            }
         }
     }
 }

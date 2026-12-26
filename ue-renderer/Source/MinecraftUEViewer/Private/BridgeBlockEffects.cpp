@@ -1,7 +1,6 @@
 #include "BridgeViewer.h"
 
 #include "Camera/CameraActor.h"
-#include "Components/LineBatchComponent.h"
 #include "Engine/Texture2D.h"
 #include "Engine/World.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -202,34 +201,152 @@ void ABridgeViewer::TickBlockEffects()
 void ABridgeViewer::DrawBlockSelectionOutline()
 {
     using namespace BridgeWire;
+    const auto HideOutline = [this]()
+    {
+        if (SelectionOutlineMesh && SelectionOutlineMesh->IsVisible())
+        {
+            SelectionOutlineMesh->SetVisibility(false);
+        }
+    };
     if (!bHasMcState || McState.WorldSerial != SceneSerial || Height == 0 || bUiOpaque ||
         (McState.Flags & BridgeShm::FlagHasBlockHit) == 0 ||
         (McState.Flags & BridgeShm::FlagGuiOpen) != 0)
     {
+        HideOutline();
         return;
     }
     const FIntVector Block(McState.HitBlockX, McState.HitBlockY, McState.HitBlockZ);
     if (!HasTerrainSection(BlockSection(Block)))
     {
+        HideOutline();
         return;
     }
-    UWorld* World = GetWorld();
-    ULineBatchComponent* LineBatcher = World ? World->GetLineBatcher(UWorld::ELineBatcherType::World) : nullptr;
-    if (!LineBatcher)
-    {
-        return;
-    }
-    constexpr double Expand = 0.0025;
-    const FLinearColor OutlineColor(0.0f, 0.0f, 0.0f, 0.45f);
     if (McState.SelectionRevision != 0)
     {
         ControlShm.PollSelectionOutline(SelectionOutline, SelectionOutlineSequence);
         if (!Camera || SelectionOutline.Revision != McState.SelectionRevision ||
-            SelectionOutline.EdgeCount > BridgeShm::MaxSelectionEdges)
+            SelectionOutline.EdgeCount > BridgeShm::MaxSelectionEdges || SelectionOutline.EdgeCount == 0)
         {
+            HideOutline();
             return;
         }
-        const FVector Eye = Camera->GetActorLocation();
+    }
+    if (!SelectionOutlineMaterial)
+    {
+        SelectionOutlineMaterial = LoadObject<UMaterialInterface>(
+            nullptr, TEXT("/Game/Bridge/M_McDynamicUnlitTranslucent.M_McDynamicUnlitTranslucent"));
+        if (!SelectionOutlineMaterial)
+        {
+            HideOutline();
+            return;
+        }
+    }
+    if (!SelectionOutlineMesh)
+    {
+        SelectionOutlineMesh = NewObject<UProceduralMeshComponent>(this);
+        SelectionOutlineMesh->SetupAttachment(RootComponent);
+        SelectionOutlineMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        SelectionOutlineMesh->SetCastShadow(false);
+        SelectionOutlineMesh->bCastDynamicShadow = false;
+        SelectionOutlineMesh->bAffectDynamicIndirectLighting = false;
+        SelectionOutlineMesh->bAffectDistanceFieldLighting = false;
+        SelectionOutlineMesh->bReceivesDecals = false;
+        SelectionOutlineMesh->bVisibleInRayTracing = false;
+        SelectionOutlineMesh->bVisibleInReflectionCaptures = false;
+        SelectionOutlineMesh->bVisibleInRealTimeSkyCaptures = false;
+        SelectionOutlineMesh->SetTranslucentSortPriority(10);
+        SelectionOutlineMesh->SetMaterial(0, SelectionOutlineMaterial);
+        SelectionOutlineMesh->SetVisibility(false);
+        SelectionOutlineMesh->RegisterComponent();
+    }
+
+    const FVector Eye = Camera ? Camera->GetActorLocation() : CameraBasePosUE;
+    const int32 EdgeCount = McState.SelectionRevision != 0 ? int32(SelectionOutline.EdgeCount) : 12;
+    if (SelectionOutlineMesh->IsVisible() &&
+        Block == LastSelectionOutlineBlock &&
+        McState.SelectionRevision == LastSelectionOutlineRevision &&
+        EdgeCount == LastSelectionOutlineEdgeCount &&
+        FVector::DistSquared(Eye, LastSelectionOutlineEye) < 0.25)
+    {
+        return;
+    }
+
+    constexpr double Expand = 0.0025;
+    const FLinearColor OutlineColor(0.0f, 0.0f, 0.0f, 0.45f);
+    const FVector BlockOriginUE = ToUnreal(Block) * BlockSize;
+    SelectionOutlineMesh->SetRelativeLocation(BlockOriginUE);
+
+    TArray<FVector> Vertices;
+    TArray<int32> Triangles;
+    TArray<FVector> Normals;
+    TArray<FVector2D> UVs;
+    TArray<FLinearColor> Colors;
+    Vertices.Reserve(EdgeCount * 4);
+    Triangles.Reserve(EdgeCount * 6);
+    Normals.Reserve(EdgeCount * 4);
+    UVs.Reserve(EdgeCount * 4);
+    Colors.Reserve(EdgeCount * 4);
+
+    const auto EmitEdge = [&](const FVector& A, const FVector& B)
+    {
+        const int32 Base = Vertices.Num();
+        const FVector Dir = B - A;
+        const double LenSq = Dir.SizeSquared();
+        const FVector Mid = (A + B) * 0.5;
+        const FVector ToEye = Eye - Mid;
+        const FVector Side = LenSq >= 1e-6 ? FVector::CrossProduct(Dir, ToEye).GetSafeNormal() : FVector::ZeroVector;
+        if (LenSq < 1e-6 || Side.IsNearlyZero())
+        {
+            const FVector LocalA = A - BlockOriginUE;
+            Vertices.Add(LocalA);
+            Vertices.Add(LocalA);
+            Vertices.Add(LocalA);
+            Vertices.Add(LocalA);
+            Normals.Add(FVector::UpVector);
+            Normals.Add(FVector::UpVector);
+            Normals.Add(FVector::UpVector);
+            Normals.Add(FVector::UpVector);
+            UVs.Emplace(0.0, 0.0);
+            UVs.Emplace(1.0, 0.0);
+            UVs.Emplace(1.0, 1.0);
+            UVs.Emplace(0.0, 1.0);
+            Colors.Add(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f));
+            Colors.Add(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f));
+            Colors.Add(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f));
+            Colors.Add(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f));
+            Triangles.Append({Base, Base + 1, Base + 2, Base, Base + 2, Base + 3});
+            return;
+        }
+        const double Len = FMath::Sqrt(LenSq);
+        const FVector DirUnit = Dir / Len;
+        const double Dist = ToEye.Size();
+        const double HalfWidth = FMath::Clamp(Dist * 0.00085, 0.08, 1.5);
+        // Extend endpoints along the edge so ribbon corners meet cleanly without notches.
+        const FVector ExtA = A - DirUnit * HalfWidth;
+        const FVector ExtB = B + DirUnit * HalfWidth;
+        const FVector SideOffset = Side * HalfWidth;
+        const FVector Normal = ToEye.GetSafeNormal();
+        Vertices.Add((ExtA - SideOffset) - BlockOriginUE);
+        Vertices.Add((ExtB - SideOffset) - BlockOriginUE);
+        Vertices.Add((ExtB + SideOffset) - BlockOriginUE);
+        Vertices.Add((ExtA + SideOffset) - BlockOriginUE);
+        Normals.Add(Normal);
+        Normals.Add(Normal);
+        Normals.Add(Normal);
+        Normals.Add(Normal);
+        UVs.Emplace(0.0, 0.0);
+        UVs.Emplace(1.0, 0.0);
+        UVs.Emplace(1.0, 1.0);
+        UVs.Emplace(0.0, 1.0);
+        Colors.Add(OutlineColor);
+        Colors.Add(OutlineColor);
+        Colors.Add(OutlineColor);
+        Colors.Add(OutlineColor);
+        Triangles.Append({Base, Base + 1, Base + 2, Base, Base + 2, Base + 3});
+    };
+
+    if (McState.SelectionRevision != 0)
+    {
         const auto ToPoint = [&Block, &Eye](const FVector3f& Offset)
         {
             const FVector Point = ToUnreal(Block.X + double(Offset.X), Block.Y + double(Offset.Y),
@@ -242,32 +359,56 @@ void ABridgeViewer::DrawBlockSelectionOutline()
             const BridgeShm::FSelectionEdge& Edge = SelectionOutline.Edges[Index];
             if (!Edge.Start.ContainsNaN() && !Edge.End.ContainsNaN())
             {
-                LineBatcher->DrawLine(ToPoint(Edge.Start), ToPoint(Edge.End), OutlineColor, SDPG_World, 1.5f, 0.0f);
+                EmitEdge(ToPoint(Edge.Start), ToPoint(Edge.End));
+            }
+            else
+            {
+                EmitEdge(BlockOriginUE, BlockOriginUE);
             }
         }
-        return;
     }
-    const double X0 = double(Block.X) - Expand;
-    const double X1 = double(Block.X) + 1.0 + Expand;
-    const double Y0 = double(Block.Y) - Expand;
-    const double Y1 = double(Block.Y) + 1.0 + Expand;
-    const double Z0 = double(Block.Z) - Expand;
-    const double Z1 = double(Block.Z) + 1.0 + Expand;
-    const FVector Corners[8] = {
-        ToUnreal(X0, Y0, Z0) * BlockSize, ToUnreal(X1, Y0, Z0) * BlockSize,
-        ToUnreal(X1, Y0, Z1) * BlockSize, ToUnreal(X0, Y0, Z1) * BlockSize,
-        ToUnreal(X0, Y1, Z0) * BlockSize, ToUnreal(X1, Y1, Z0) * BlockSize,
-        ToUnreal(X1, Y1, Z1) * BlockSize, ToUnreal(X0, Y1, Z1) * BlockSize
-    };
-    static constexpr int32 Edges[12][2] = {
-        {0, 1}, {1, 2}, {2, 3}, {3, 0},
-        {4, 5}, {5, 6}, {6, 7}, {7, 4},
-        {0, 4}, {1, 5}, {2, 6}, {3, 7}
-    };
-    for (const auto& Edge : Edges)
+    else
     {
-        LineBatcher->DrawLine(Corners[Edge[0]], Corners[Edge[1]], OutlineColor, SDPG_World, 1.5f, 0.0f);
+        const double X0 = double(Block.X) - Expand;
+        const double X1 = double(Block.X) + 1.0 + Expand;
+        const double Y0 = double(Block.Y) - Expand;
+        const double Y1 = double(Block.Y) + 1.0 + Expand;
+        const double Z0 = double(Block.Z) - Expand;
+        const double Z1 = double(Block.Z) + 1.0 + Expand;
+        const FVector Corners[8] = {
+            ToUnreal(X0, Y0, Z0) * BlockSize, ToUnreal(X1, Y0, Z0) * BlockSize,
+            ToUnreal(X1, Y0, Z1) * BlockSize, ToUnreal(X0, Y0, Z1) * BlockSize,
+            ToUnreal(X0, Y1, Z0) * BlockSize, ToUnreal(X1, Y1, Z0) * BlockSize,
+            ToUnreal(X1, Y1, Z1) * BlockSize, ToUnreal(X0, Y1, Z1) * BlockSize
+        };
+        static constexpr int32 Edges[12][2] = {
+            {0, 1}, {1, 2}, {2, 3}, {3, 0},
+            {4, 5}, {5, 6}, {6, 7}, {7, 4},
+            {0, 4}, {1, 5}, {2, 6}, {3, 7}
+        };
+        for (const auto& Edge : Edges)
+        {
+            EmitEdge(Corners[Edge[0]], Corners[Edge[1]]);
+        }
     }
+
+    if (SelectionOutlineMesh->GetNumSections() > 0 &&
+        EdgeCount == LastSelectionOutlineEdgeCount && LastSelectionOutlineEdgeCount > 0)
+    {
+        SelectionOutlineMesh->UpdateMeshSection_LinearColor(0, Vertices, Normals, UVs, Colors, {});
+    }
+    else
+    {
+        SelectionOutlineMesh->CreateMeshSection_LinearColor(0, Vertices, Triangles, Normals, UVs, Colors, {}, false);
+    }
+    if (!SelectionOutlineMesh->IsVisible())
+    {
+        SelectionOutlineMesh->SetVisibility(true);
+    }
+    LastSelectionOutlineBlock = Block;
+    LastSelectionOutlineRevision = McState.SelectionRevision;
+    LastSelectionOutlineEdgeCount = EdgeCount;
+    LastSelectionOutlineEye = Eye;
 }
 
 void ABridgeViewer::RemoveCrack(const FIntVector& Block)
@@ -298,6 +439,16 @@ void ABridgeViewer::ResetBlockEffects()
 {
     SelectionOutline.Revision = 0;
     SelectionOutlineSequence = 0;
+    LastSelectionOutlineBlock = FIntVector(INT32_MIN, INT32_MIN, INT32_MIN);
+    LastSelectionOutlineRevision = MAX_uint32;
+    LastSelectionOutlineEdgeCount = -1;
+    LastSelectionOutlineEye = FVector(DBL_MAX, DBL_MAX, DBL_MAX);
+    if (SelectionOutlineMesh)
+    {
+        SelectionOutlineMesh->DestroyComponent();
+        SelectionOutlineMesh = nullptr;
+    }
+    SelectionOutlineMaterial = nullptr;
     for (const auto& Pair : CrackMeshes)
     {
         Pair.Value->DestroyComponent();

@@ -189,6 +189,9 @@ $missingReferences = @($selectedPlugins | Where-Object { $_.name -notin $pluginR
 if ($missingReferences.Count) {
     throw "Missing project plugin references: $($missingReferences.name -join ', ')"
 }
+if ($selectedPlugins) {
+    & (Join-Path $projectDirectory 'Scripts\Prepare-FrameGenerationPlugins.ps1') -SelectedPlugins $selectedPlugins.name
+}
 $changedDescriptor = $false
 foreach ($reference in $pluginReferences) {
     $enabled = $reference.Name -in $selectedPlugins.name
@@ -201,8 +204,11 @@ try {
         $selectedDescriptor = ($projectSettings | ConvertTo-Json -Depth 32) + [Environment]::NewLine
         [IO.File]::WriteAllText($project, $selectedDescriptor, [Text.UTF8Encoding]::new($false))
     }
-    Initialize-VoxGlintEngine $EngineRoot $project
-    & (Join-Path $PSScriptRoot 'Prepare-RendererAssets.ps1') -EngineRoot $EngineRoot -SkipEditorBuild
+    $sourceEngine = !(Test-VoxGlintInstalledEngine $EngineRoot)
+    if ($sourceEngine) {
+        Initialize-VoxGlintEngine $EngineRoot $project -Packaging
+    }
+    & (Join-Path $PSScriptRoot 'Prepare-RendererAssets.ps1') -EngineRoot $EngineRoot -SkipEditorBuild:$sourceEngine
     & $uat @uatArguments
     if ($LASTEXITCODE -ne 0) {
         throw "Unreal BuildCookRun failed with exit code $LASTEXITCODE. Staging: $staging"

@@ -1,0 +1,129 @@
+#ifndef MC_TERRAIN_WEATHER
+#define MC_TERRAIN_WEATHER
+
+FDFVector3 McTerrainWeatherPosition(float3 Translated)
+{
+    return DFSubtract(DFPromote(Translated), ResolvedView.PreViewTranslation);
+}
+
+float3 McTerrainWeatherPeriod(FDFVector3 World, float PeriodCm)
+{
+    return frac((fmod(World.High, PeriodCm) + World.Low) / PeriodCm) * PeriodCm;
+}
+
+float McTerrainWeatherTopCm(float EncodedTop)
+{
+    return round(EncodedTop * 0.01) * 100.0;
+}
+
+float McTerrainRainColumn(Texture2D Precip, float3 GridOrigin, float2 RelativeCm, FDFVector3 World)
+{
+    const float2 Block = floor(float2(-RelativeCm.y, RelativeCm.x) * 0.01);
+    if (any(Block < 0.0) || any(Block >= GridOrigin.z))
+    {
+        return 0.0;
+    }
+    const float4 Column = Precip.Load(int3(int2(Block), 0));
+    const float Depth = (McTerrainWeatherTopCm(Column.r) - World.High.z) - World.Low.z;
+    return Column.b > 0.5 && Column.g > 0.25 && Column.g < 0.75
+        ? 1.0 - smoothstep(14.0, 26.0, Depth) : 0.0;
+}
+
+float McTerrainRainExposure(FDFVector3 World, float3 Normal, Texture2D Precip, float3 GridOrigin, bool Glass)
+{
+    const float2 OriginUE = float2(GridOrigin.y, -GridOrigin.x);
+    const float2 Relative = DFSubtractDemote(MakeDFVector2(World.High.xy, World.Low.xy),
+        DFTwoProduct(OriginUE, float2(100.0, 100.0)));
+    const float2 Direction = normalize(Normal.xy);
+    if (!Glass)
+    {
+        return McTerrainRainColumn(Precip, GridOrigin, Relative + Direction * 2.0, World);
+    }
+    // A thin pane can lie at the centre of its block. Probe up to the neighbouring column on
+    // each side, and never count a side whose current roof is above the glass sample.
+    const float2 Offset = Direction * 52.0;
+    return max(McTerrainRainColumn(Precip, GridOrigin, Relative + Offset, World),
+        McTerrainRainColumn(Precip, GridOrigin, Relative - Offset, World));
+}
+
+float2 McTerrainWeatherHash(float2 Cell)
+{
+    return frac(sin(float2(dot(Cell, float2(127.1, 311.7)),
+        dot(Cell, float2(269.5, 183.3)))) * 43758.5453);
+}
+
+float3 McTerrainRainTrails(float2 Position, float Clock, float WindDrift, bool Glass)
+{
+    // Positive time in vertical UV advances each feature down in world space.
+    const float Lateral = Position.x - Position.y * WindDrift;
+    const float2 Grid = float2(Lateral, Position.y) / float2(16.0, 64.0);
+    const float Column = floor(Grid.x);
+    const float2 Seed = McTerrainWeatherHash(float2(Column - floor(Column / 512.0) * 512.0, 41.0));
+    const float Phase = frac(Grid.y + Clock * lerp(0.55, 1.1, Seed.y) + Seed.x);
+    const float Row = frac(Grid.x) - lerp(0.25, 0.75, Seed.x);
+    const float Body = Phase - 0.35;
+    const float Width = lerp(0.045, 0.088, Seed.y);
+    const float CrossSlope = Row / Width;
+    const float Line = exp2(-4.0 * CrossSlope * CrossSlope);
+    const float Head = exp2(-145.0 * Body * Body);
+    const float Tail = smoothstep(0.01, 0.04, Body) * (1.0 - smoothstep(0.14, 0.49, Body));
+    const float Shape = Line * (Head + Tail * (Glass ? 0.22 : 0.51));
+    return float3(saturate(Shape), -CrossSlope * Shape * 0.87, -Body * Line * Head * 5.0);
+}
+
+float3 McTerrainGlassRain(float3 Position, float3 Normal, Texture2D Precip, float3 GridOrigin,
+    float GridValid, float Rain, float4 Wind, float Clock, Texture2D Drops, float OptionalDrops)
+{
+#if PIXELSHADER && !RAYHITGROUPSHADER
+    const float Footprint = max(length(ddx(Position)), length(ddy(Position)));
+    [branch] if (GridValid > 0.5 && Rain > 0.004 && abs(Normal.z) < 0.35 && Footprint < 4.0)
+    {
+        const FDFVector3 World = McTerrainWeatherPosition(Position);
+        const float Exposed = McTerrainRainExposure(World, Normal, Precip, GridOrigin, true);
+        [branch] if (Exposed > 0.0)
+        {
+            const float2 Axis = abs(Normal.x) > abs(Normal.y) ? float2(0, 1) : float2(1, 0);
+            const float3 Periodic = McTerrainWeatherPeriod(World, 8192.0);
+            const float2 Face = float2(dot(Periodic.xy, Axis), World.High.z + World.Low.z);
+            // World-oriented droplets make the two sides of the same pane share their footprint.
+            const float3 Trail = McTerrainRainTrails(Face, Clock, -0.035 * dot(Wind.xy, Axis) * Wind.z, true);
+            const float2 DotUV = Face / 4.0;
+            const float2 DotOffset = frac(DotUV) - 0.5;
+            const float2 Seed = McTerrainWeatherHash(floor(DotUV));
+            const float Bead = (1.0 - smoothstep(0.055, 0.23, length(DotOffset))) * step(0.71, Seed.x);
+            float3 Detail = Trail + float3(Bead, -DotOffset * Bead * 2.6);
+            [branch] if (OptionalDrops > 0.5)
+            {
+                const float4 TextureDrop = Drops.SampleLevel(GlobalBilinearWrappedSampler, Face * (1.0 / 128.0), 0);
+                Detail += float3(TextureDrop.a, (TextureDrop.rg * 2.0 - 1.0) * TextureDrop.a) * 0.35;
+            }
+            return Detail * saturate(Rain) * Exposed * (1.0 - smoothstep(0.8, 4.0, Footprint));
+        }
+    }
+#endif
+    return 0.0;
+}
+
+float3 McTerrainFoliageWind(FMaterialVertexParameters Parameters, float4 Wind, float3 Travel, float Enabled, float Anchor, bool Grass)
+{
+    if (Enabled < 0.5 || Anchor <= 0.0)
+    {
+        return 0.0;
+    }
+    // Streamed region primitives have a fixed world transform. Reconstruct their absolute position
+    // from local coordinates even during the previous-frame velocity pass.
+    const FDFVector3 World = DFMultiply(GetPositionPrimitiveSpace(Parameters), GetLocalToWorldDF(Parameters));
+    const float3 Phase = McTerrainWeatherPeriod(World, 32768.0) * (6.28318530718 / 32768.0);
+    // Integral spatial harmonics keep the phase continuous across both world and travel wraps.
+    const float3 Gust = Phase - float3(Travel.xy * (6.28318530718 / 32768.0), 0.0);
+    const float Front = sin(dot(Gust, float3(12, 7, 1)));
+    const float Wave = sin(dot(Gust, float3(35, 28, 5))) * 0.49 + sin(dot(Gust, float3(61, -49, 13))) * 0.20;
+    const float Flutter = sin(dot(Phase, float3(511, 387, 171)) - Travel.z) * (Grass ? 0.09 : 0.065);
+    const float Gain = lerp(0.21, 0.82, saturate(Wind.z)) * lerp(0.76, 1.12, saturate(Wind.w));
+    const float2 Across = float2(-Wind.y, Wind.x);
+    const float Sway = 0.27 + 0.28 * Front + Wave * (0.85 + 0.15 * Front) + Flutter;
+    const float Limit = Grass ? 6.0 : 5.5;
+    return float3(Wind.xy * Sway + Across * Flutter, abs(Sway) * (Grass ? -0.10 : 0.14)) * (Limit * Gain * Anchor);
+}
+
+#endif

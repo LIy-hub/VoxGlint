@@ -491,15 +491,17 @@ void FBridgeEndSky::Update(UCameraComponent& Camera, float ClockSeconds, float A
     if (Supernova.bActive && Supernova.MasterIntensity > UE_SMALL_NUMBER)
     {
         const float LightScale = FMath::Clamp(Supernova.MasterIntensity, 0.0f, 2.5f);
-        const FLinearColor AfterglowTint(1.18f, 0.64f, 1.12f);
-        const FLinearColor PeakTint(0.58f, 1.18f, 1.68f);
-        const FLinearColor ArrivalTint(0.78f, 0.36f, 1.62f);
-        KeyColor = FMath::Lerp(KeyColor, AfterglowTint, FMath::Clamp(Supernova.Afterglow * 0.70f * LightScale, 0.0f, 0.85f));
+        // Peak channel feeds EndKeyLight intensity alongside PulseStrength; keep peak around ~1.45 so
+        // foreground End Stone gets vivid cold cyan/violet directional illumination without washing out block grain.
+        const FLinearColor AfterglowTint(0.92f, 0.72f, 1.24f);
+        const FLinearColor PeakTint(0.42f, 1.04f, 1.48f);
+        const FLinearColor ArrivalTint(0.56f, 0.28f, 1.42f);
+        KeyColor = FMath::Lerp(KeyColor, AfterglowTint, FMath::Clamp(Supernova.Afterglow * 0.68f * LightScale, 0.0f, 0.80f));
         KeyColor = FMath::Lerp(KeyColor, PeakTint,
-            FMath::Clamp((0.55f * Supernova.Ignition + 1.05f * Supernova.PeakFlash) * LightScale, 0.0f, 0.95f));
-        KeyColor = FMath::Lerp(KeyColor, ArrivalTint, FMath::Clamp(Supernova.ShellArrivalPulse * 0.88f * LightScale, 0.0f, 0.92f));
-        PulseStrength = 1.0f + LightScale * (0.42f * Supernova.Ignition + 1.85f * Supernova.PeakFlash +
-            1.10f * Supernova.ShellArrivalPulse + 0.32f * Supernova.Afterglow);
+            FMath::Clamp((0.50f * Supernova.Ignition + 1.05f * Supernova.PeakFlash) * LightScale, 0.0f, 0.95f));
+        KeyColor = FMath::Lerp(KeyColor, ArrivalTint, FMath::Clamp(Supernova.ShellArrivalPulse * 0.90f * LightScale, 0.0f, 0.92f));
+        PulseStrength = 1.0f + LightScale * (0.28f * Supernova.Ignition + 1.10f * Supernova.PeakFlash +
+            0.72f * Supernova.ShellArrivalPulse + 0.20f * Supernova.Afterglow);
     }
     Optics.DiskKeyColor = KeyColor;
     Optics.PulseStrength = PulseStrength;

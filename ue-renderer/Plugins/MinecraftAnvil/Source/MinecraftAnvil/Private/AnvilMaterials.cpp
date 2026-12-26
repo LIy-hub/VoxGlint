@@ -7,6 +7,30 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWave1AnvilGlassTest, "MinecraftUEViewer.Wave1.AnvilGlass",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeWave1AnvilGlassTest::RunTest(const FString&)
+{
+    MinecraftAnvil::FMaterialTable Materials;
+    const auto CheckGlass = [this, &Materials](FAnsiStringView Block, const TCHAR* Label, uint8 Alpha)
+    {
+        const auto Material = Materials.ResolveBlock(Block, {});
+        TestEqual(FString(Label) + TEXT(" emissive"), Material.Emissive, 0.0f);
+        TestTrue(FString(Label) + TEXT(" translucent alpha"), Material.LinearRGBA.A < 0.9f);
+        TestEqual(FString(Label) + TEXT(" alpha byte"), FMath::RoundToInt(Material.LinearRGBA.A * 255.0f), int32(Alpha));
+    };
+    CheckGlass("minecraft:tinted_glass", TEXT("Tinted glass"), 170);
+    CheckGlass("minecraft:red_stained_glass", TEXT("Red stained glass"), 155);
+    CheckGlass("minecraft:blue_stained_glass_pane", TEXT("Blue stained glass pane"), 155);
+    CheckGlass("minecraft:glass", TEXT("Plain glass"), 115);
+    return true;
+}
+#endif
+
 namespace MinecraftAnvil
 {
 namespace
@@ -73,8 +97,9 @@ FBlockMaterial VanillaMaterial(FAnsiStringView Name, bool bLit)
         {"tall_grass", Material(0xffffff, 0.9f, false, ETint::Grass)},
         {"fern", Material(0xffffff, 0.9f, false, ETint::Grass)},
         {"large_fern", Material(0xffffff, 0.9f, false, ETint::Grass)},
-        {"birch_leaves", Material(0x80a755, 0.85f, false)},
-        {"spruce_leaves", Material(0x619961, 0.85f, false)},
+        {"birch_leaves", Material(0xffffff, 0.85f, false, ETint::Birch)},
+        {"spruce_leaves", Material(0xffffff, 0.85f, false, ETint::Spruce)},
+        {"lily_pad", Material(0xffffff, 0.85f, false, ETint::LilyPad)},
         {"cherry_leaves", Material(0xeac2d5, 0.85f, false)},
         {"pale_oak_leaves", Material(0x7b8175, 0.85f, false)},
         {"dirt", Material(0x866043)}, {"coarse_dirt", Material(0x775439)},
@@ -111,7 +136,7 @@ FBlockMaterial VanillaMaterial(FAnsiStringView Name, bool bLit)
         {"mangrove_planks", Material(0x75403c)}, {"cherry_planks", Material(0xe2b3ac)},
         {"quartz_block", Material(0xe8e4db)}, {"smooth_quartz", Material(0xe8e4db)},
         {"quartz_bricks", Material(0xe4dfd5)}, {"quartz_pillar", Material(0xe9e4da)},
-        {"tinted_glass", Material(0x5e5261, 0.2f, false, ETint::None, 170)},
+        {"tinted_glass", Material(0x5e5261, 0.2f, false, ETint::None, 0, 170)},
         {"torch", Material(0xf3c16a, 0.82f, false, ETint::None, 0.93f)},
         {"wall_torch", Material(0xf3c16a, 0.82f, false, ETint::None, 0.93f)},
         {"lantern", Material(0xf3a547, 0.55f, false, ETint::None, 1)},
@@ -147,7 +172,7 @@ FBlockMaterial VanillaMaterial(FAnsiStringView Name, bool bLit)
         {
             if (Suffix == "_stained_glass" || Suffix == "_stained_glass_pane")
             {
-                FBlockMaterial Glass = Material(Entry->Concrete, 0.2f, false, ETint::None, 155);
+                FBlockMaterial Glass = Material(Entry->Concrete, 0.2f, false, ETint::None, 0, 155);
                 Glass.LinearRGBA = FMath::Lerp(Glass.LinearRGBA, SrgbColor(0x9eb4c5, 155), 0.32f);
                 return Glass;
             }
@@ -338,6 +363,7 @@ bool FMaterialTable::LoadOverrides(const FString& Path, FString& OutError)
 
 FBlockMaterial FMaterialTable::ResolveBlock(FAnsiStringView Name, TArrayView<FStateProperty> Properties)
 {
+    const FBlockMaterial* Exact = nullptr;
     if (!Blocks.IsEmpty() && !Properties.IsEmpty())
     {
         Properties.Sort([](const FStateProperty& A, const FStateProperty& B) { return A.Name.Compare(B.Name) < 0; });
@@ -349,29 +375,86 @@ FBlockMaterial FMaterialTable::ResolveBlock(FAnsiStringView Name, TArrayView<FSt
             StateKey << Properties[Index].Name << '=' << Properties[Index].Value;
         }
         StateKey << ']';
-        if (const FBlockMaterial* Exact = Blocks.Find(StateKey.ToView()))
-        {
-            return *Exact;
-        }
+        Exact = Blocks.Find(StateKey.ToView());
     }
 
     bool bLit = false;
     bool bWaterlogged = false;
     bool bDoubleSlab = false;
+    bool bSnowy = false;
+    FAnsiStringView AxisValue;
     for (const FStateProperty& Property : Properties)
     {
         bLit |= Property.Name == "lit" && Property.Value == "true";
         bWaterlogged |= Property.Name == "waterlogged" && Property.Value == "true";
         bDoubleSlab |= Property.Name == "type" && Property.Value == "double";
+        bSnowy |= Property.Name == "snowy" && Property.Value == "true";
+        if (Property.Name == "axis") AxisValue = Property.Value;
     }
+    const auto ApplyWaterlogging = [bWaterlogged](FBlockMaterial& Material)
+    {
+        if (!bWaterlogged) return;
+        Material.bIsWater = true;
+        Material.bIsOpaque = false;
+        Material.VisualIndex = FColumnVisualInfo::InvalidIndex;
+    };
+    if (Exact)
+    {
+        FBlockMaterial Result = *Exact;
+        ApplyWaterlogging(Result);
+        return Result;
+    }
+    const auto ResolveVisual = [&]() -> uint16
+    {
+        if (!Name.StartsWith("minecraft:")) return FColumnVisualInfo::InvalidIndex;
+        int32 Idx = INDEX_NONE;
+        if (bSnowy)
+        {
+            StateKey.Reset();
+            StateKey << Name << "[snowy=true]";
+            Idx = FindCanonicalBlockVisualIndex(StateKey.ToView());
+        }
+        if (Idx == INDEX_NONE && (AxisValue == "x" || AxisValue == "z"))
+        {
+            StateKey.Reset();
+            StateKey << Name << "[axis=" << AxisValue << ']';
+            Idx = FindCanonicalBlockVisualIndex(StateKey.ToView());
+        }
+        if (Idx == INDEX_NONE && bLit)
+        {
+            StateKey.Reset();
+            StateKey << Name << "[lit=true]";
+            Idx = FindCanonicalBlockVisualIndex(StateKey.ToView());
+        }
+        if (Idx == INDEX_NONE) Idx = FindCanonicalBlockVisualIndex(Name);
+        return Idx != INDEX_NONE ? uint16(Idx) : FColumnVisualInfo::InvalidIndex;
+    };
     if (const FBlockMaterial* Override = Blocks.Find(Name))
     {
         FBlockMaterial Result = *Override;
-        Result.bIsWater |= bWaterlogged;
+        ApplyWaterlogging(Result);
+        if (!Result.bIsWater && !Result.bIsAir) Result.VisualIndex = ResolveVisual();
         return Result;
     }
-    FBlockMaterial Result = Name.StartsWith("minecraft:") ? VanillaMaterial(Name.RightChop(10), bLit) : Material(0x87837c);
+    const bool bVanillaNamespace = Name.StartsWith("minecraft:");
+    FBlockMaterial Result = bVanillaNamespace ? VanillaMaterial(Name.RightChop(10), bLit) : Material(0x87837c);
+    if (Dynamic && (!bVanillaNamespace || Result.LinearRGBA == SrgbColor(0x87837c)))
+    {
+        bUsedDynamic = true;
+        FBlockMaterial Resolved;
+        if (Dynamic->FindBlock(FDynamicMaterialRegistry::NormalizeBlockKey(Name, bLit, bSnowy, bWaterlogged), Column, Resolved))
+        {
+            ApplyWaterlogging(Resolved);
+            return Resolved;
+        }
+    }
+    if (bSnowy && (Name == "minecraft:grass_block" || Name == "minecraft:podzol" || Name == "minecraft:mycelium"))
+    {
+        Result.LinearRGBA = SrgbColor(0xeef4f6);
+        Result.Tint = ETint::None;
+    }
     Result.bIsOpaque |= bDoubleSlab && Name.EndsWith("_slab");
+    ApplyWaterlogging(Result);
     if (Name.StartsWith("minecraft:") && !Result.bIsOpaque && !Result.bIsWater && !Result.bIsAir)
     {
         const FAnsiStringView Block = Name.RightChop(10);
@@ -379,6 +462,10 @@ FBlockMaterial FMaterialTable::ResolveBlock(FAnsiStringView Name, TArrayView<FSt
             || Block == "fern" || Block == "large_fern" || Block == "vine" || Block == "glow_lichen"
             || Block.EndsWith("_flower") || Block.EndsWith("_sapling") || Block.EndsWith("_torch")
             || Block == "torch" || Block == "poppy" || Block == "dandelion" || Block == "dead_bush";
+    }
+    if (!Result.bIsWater && !Result.bIsAir && !Result.bIsFineDetail)
+    {
+        Result.VisualIndex = ResolveVisual();
     }
     return Result;
 }
@@ -419,14 +506,197 @@ FBiomeColors FMaterialTable::ResolveBiome(FAnsiStringView Name) const
         {"minecraft:deep_frozen_ocean", Biome(0x80b497, 0x60a17b, 0x3938c9)},
         {"minecraft:frozen_river", Biome(0x80b497, 0x60a17b, 0x3938c9)}
     };
-    if (const FBiomeColors* Match = Exact.Find(Name))
+    const FBiomeColors* Match = Exact.Find(Name);
+    const FBiomeColors Fallback = Match ? *Match :
+        (Name.StartsWith("minecraft:snowy_") ? Biome(0x80b497, 0x60a17b) : DefaultBiome());
+    if (Dynamic)
     {
-        return *Match;
+        FBiomeColors Colors;
+        bool bNeedsVerification = false;
+        const bool bFound = Dynamic->FindBiome(FString(Name.Len(), Name.GetData()), Column, Colors, &bNeedsVerification);
+        bUsedDynamic |= !Name.StartsWith("minecraft:") || bNeedsVerification || (bFound && Colors != Fallback);
+        if (bFound) return Colors;
     }
-    if (Name.StartsWith("minecraft:snowy_"))
+    return Fallback;
+}
+
+namespace
+{
+struct FCanonicalVisualTable
+{
+    TArray<FString> Storage;
+    TArray<FAnsiString> AnsiKeys;
+    TArray<FCanonicalBlockVisualProps> Props;
+    TMap<FAnsiStringView, int32> Lookup;
+
+    void AddKey(const ANSICHAR* Key)
     {
-        return Biome(0x80b497, 0x60a17b);
+        if (AnsiKeys.Num() >= MaxCanonicalBlockVisuals) return;
+        const FAnsiStringView View(Key);
+        if (Lookup.Contains(View)) return;
+        const int32 Index = AnsiKeys.Add(FAnsiString(Key));
+        FAnsiStringView Base = View;
+        bool bLit = false, bSnowy = false;
+        int32 Bracket = INDEX_NONE;
+        if (View.FindChar('[', Bracket))
+        {
+            const FAnsiStringView State = View.RightChop(Bracket);
+            bLit = State.Contains("lit=true");
+            bSnowy = State.Contains("snowy=true");
+            Base = View.Left(Bracket);
+        }
+        FBlockMaterial Mat = Base.StartsWith("minecraft:") ? VanillaMaterial(Base.RightChop(10), bLit) : Material(0x87837c);
+        if (bSnowy && (Base == "minecraft:grass_block" || Base == "minecraft:podzol" || Base == "minecraft:mycelium"))
+        {
+            Mat.LinearRGBA = SrgbColor(0xeef4f6);
+            Mat.Tint = ETint::None;
+        }
+        const FColor Packed = Mat.LinearRGBA.ToFColor(false);
+        FCanonicalBlockVisualProps P;
+        P.LinearAlbedoRGB8 = uint32(Packed.R) | (uint32(Packed.G) << 8) | (uint32(Packed.B) << 16);
+        P.Roughness = uint8(FMath::RoundToInt(FMath::Clamp(Mat.Roughness, 0.0f, 1.0f) * 255.0f));
+        P.bVegetation = Mat.Tint == ETint::Grass || Mat.Tint == ETint::Foliage
+            || Mat.Tint == ETint::Spruce || Mat.Tint == ETint::Birch || Mat.Tint == ETint::LilyPad;
+        P.bEmissive = Mat.Emissive > 0.0f;
+        Props.Add(P);
+        // Lookup populated after array stabilizes so views never dangle.
     }
-    return DefaultBiome();
+
+    FCanonicalVisualTable()
+    {
+        AnsiKeys.Reserve(MaxCanonicalBlockVisuals);
+        Props.Reserve(MaxCanonicalBlockVisuals);
+        static constexpr const ANSICHAR* CoreKeys[] = {
+            "minecraft:grass_block", "minecraft:grass_block[snowy=true]", "minecraft:dirt", "minecraft:coarse_dirt",
+            "minecraft:rooted_dirt", "minecraft:dirt_path", "minecraft:podzol", "minecraft:podzol[snowy=true]",
+            "minecraft:mycelium", "minecraft:mycelium[snowy=true]", "minecraft:mud", "minecraft:packed_mud",
+            "minecraft:mud_bricks", "minecraft:clay", "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
+            "minecraft:suspicious_sand", "minecraft:suspicious_gravel", "minecraft:moss_block", "minecraft:pale_moss_block",
+            "minecraft:snow_block", "minecraft:snow", "minecraft:powder_snow", "minecraft:ice", "minecraft:packed_ice",
+            "minecraft:blue_ice", "minecraft:sandstone", "minecraft:chiseled_sandstone", "minecraft:cut_sandstone",
+            "minecraft:smooth_sandstone", "minecraft:red_sandstone", "minecraft:chiseled_red_sandstone",
+            "minecraft:cut_red_sandstone", "minecraft:smooth_red_sandstone", "minecraft:farmland",
+            "minecraft:hay_block", "minecraft:hay_block[axis=x]", "minecraft:hay_block[axis=z]",
+            "minecraft:stone", "minecraft:cobblestone", "minecraft:mossy_cobblestone", "minecraft:smooth_stone",
+            "minecraft:granite", "minecraft:polished_granite", "minecraft:diorite", "minecraft:polished_diorite",
+            "minecraft:andesite", "minecraft:polished_andesite", "minecraft:calcite", "minecraft:tuff",
+            "minecraft:polished_tuff", "minecraft:tuff_bricks", "minecraft:chiseled_tuff", "minecraft:dripstone_block",
+            "minecraft:deepslate", "minecraft:cobbled_deepslate", "minecraft:polished_deepslate",
+            "minecraft:deepslate_bricks", "minecraft:cracked_deepslate_bricks", "minecraft:deepslate_tiles",
+            "minecraft:cracked_deepslate_tiles", "minecraft:chiseled_deepslate", "minecraft:bedrock",
+            "minecraft:stone_bricks", "minecraft:mossy_stone_bricks", "minecraft:cracked_stone_bricks",
+            "minecraft:chiseled_stone_bricks", "minecraft:bricks",
+            "minecraft:coal_ore", "minecraft:deepslate_coal_ore", "minecraft:iron_ore", "minecraft:deepslate_iron_ore",
+            "minecraft:copper_ore", "minecraft:deepslate_copper_ore", "minecraft:gold_ore", "minecraft:deepslate_gold_ore",
+            "minecraft:redstone_ore", "minecraft:deepslate_redstone_ore", "minecraft:lapis_ore", "minecraft:deepslate_lapis_ore",
+            "minecraft:diamond_ore", "minecraft:deepslate_diamond_ore", "minecraft:emerald_ore", "minecraft:deepslate_emerald_ore",
+            "minecraft:raw_iron_block", "minecraft:raw_copper_block", "minecraft:raw_gold_block",
+            "minecraft:amethyst_block", "minecraft:budding_amethyst", "minecraft:prismarine",
+            "minecraft:prismarine_bricks", "minecraft:dark_prismarine", "minecraft:sea_lantern",
+            "minecraft:sponge", "minecraft:wet_sponge", "minecraft:pumpkin", "minecraft:carved_pumpkin",
+            "minecraft:jack_o_lantern", "minecraft:melon", "minecraft:cactus",
+            "minecraft:brown_mushroom_block", "minecraft:red_mushroom_block", "minecraft:mushroom_stem",
+            "minecraft:bone_block", "minecraft:bone_block[axis=x]", "minecraft:bone_block[axis=z]",
+            "minecraft:azalea_leaves", "minecraft:flowering_azalea_leaves",
+            "minecraft:mangrove_roots", "minecraft:muddy_mangrove_roots",
+            "minecraft:bamboo_block", "minecraft:bamboo_planks", "minecraft:bamboo_mosaic",
+            "minecraft:crimson_stem", "minecraft:warped_stem", "minecraft:crimson_planks", "minecraft:warped_planks",
+            "minecraft:nether_wart_block", "minecraft:warped_wart_block", "minecraft:shroomlight",
+            "minecraft:quartz_block", "minecraft:smooth_quartz", "minecraft:quartz_bricks",
+            "minecraft:quartz_pillar", "minecraft:quartz_pillar[axis=x]", "minecraft:quartz_pillar[axis=z]",
+            "minecraft:chiseled_quartz_block", "minecraft:glass", "minecraft:tinted_glass",
+            "minecraft:bookshelf", "minecraft:crafting_table",
+            "minecraft:furnace", "minecraft:furnace[lit=true]", "minecraft:blast_furnace", "minecraft:blast_furnace[lit=true]",
+            "minecraft:smoker", "minecraft:smoker[lit=true]", "minecraft:redstone_lamp", "minecraft:redstone_lamp[lit=true]",
+            "minecraft:glowstone", "minecraft:lantern", "minecraft:soul_lantern",
+            "minecraft:iron_block", "minecraft:gold_block", "minecraft:diamond_block", "minecraft:emerald_block",
+            "minecraft:lapis_block", "minecraft:redstone_block", "minecraft:coal_block",
+            "minecraft:copper_block", "minecraft:exposed_copper", "minecraft:weathered_copper", "minecraft:oxidized_copper",
+            "minecraft:cut_copper", "minecraft:exposed_cut_copper", "minecraft:weathered_cut_copper", "minecraft:oxidized_cut_copper",
+            "minecraft:netherite_block", "minecraft:ancient_debris", "minecraft:obsidian", "minecraft:crying_obsidian",
+            "minecraft:netherrack", "minecraft:nether_bricks", "minecraft:red_nether_bricks", "minecraft:cracked_nether_bricks",
+            "minecraft:basalt", "minecraft:polished_basalt", "minecraft:smooth_basalt",
+            "minecraft:blackstone", "minecraft:polished_blackstone", "minecraft:polished_blackstone_bricks", "minecraft:gilded_blackstone",
+            "minecraft:soul_sand", "minecraft:soul_soil", "minecraft:magma_block",
+            "minecraft:nether_quartz_ore", "minecraft:nether_gold_ore",
+            "minecraft:end_stone", "minecraft:end_stone_bricks", "minecraft:purpur_block", "minecraft:purpur_pillar",
+            "minecraft:slime_block", "minecraft:honey_block", "minecraft:honeycomb_block",
+            "minecraft:bee_nest", "minecraft:beehive",
+            "minecraft:ochre_froglight", "minecraft:verdant_froglight", "minecraft:pearlescent_froglight",
+            "minecraft:sculk", "minecraft:sculk_catalyst", "minecraft:terracotta"
+        };
+        for (const ANSICHAR* Key : CoreKeys) AddKey(Key);
+
+        static constexpr const ANSICHAR* Woods[] = {
+            "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak"
+        };
+        TAnsiStringBuilder<64> Buf;
+        for (const ANSICHAR* Wood : Woods)
+        {
+            const auto Add = [&](const ANSICHAR* Prefix, const ANSICHAR* Suffix)
+            {
+                Buf.Reset();
+                Buf << "minecraft:" << Prefix << Wood << Suffix;
+                AddKey(Buf.ToString());
+            };
+            Add("", "_log");
+            Add("", "_log[axis=x]");
+            Add("", "_log[axis=z]");
+            Add("stripped_", "_log");
+            Add("", "_wood");
+            Add("", "_planks");
+            Add("", "_leaves");
+        }
+        static constexpr const ANSICHAR* ColorSuffixes[] = {
+            "_wool", "_concrete", "_concrete_powder", "_terracotta", "_stained_glass"
+        };
+        for (const FDyeColor& Dye : DyeColors)
+        {
+            for (const ANSICHAR* Suffix : ColorSuffixes)
+            {
+                Buf.Reset();
+                Buf << "minecraft:" << Dye.Name << Suffix;
+                AddKey(Buf.ToString());
+            }
+        }
+        Lookup.Reserve(AnsiKeys.Num());
+        for (int32 I = 0; I < AnsiKeys.Num(); ++I) Lookup.Add(FAnsiStringView(AnsiKeys[I]), I);
+    }
+};
+
+const FCanonicalVisualTable& CanonicalVisualTable()
+{
+    static const FCanonicalVisualTable Table;
+    return Table;
+}
+}
+
+int32 FindCanonicalBlockVisualIndex(FAnsiStringView Key)
+{
+    const int32* Found = CanonicalVisualTable().Lookup.Find(Key);
+    return Found ? *Found : INDEX_NONE;
+}
+
+int32 GetCanonicalBlockVisualCount()
+{
+    return CanonicalVisualTable().AnsiKeys.Num();
+}
+
+FAnsiStringView GetCanonicalBlockVisualKey(int32 VisualIndex)
+{
+    const auto& Keys = CanonicalVisualTable().AnsiKeys;
+    return Keys.IsValidIndex(VisualIndex) ? FAnsiStringView(Keys[VisualIndex]) : FAnsiStringView();
+}
+
+FCanonicalBlockVisualProps GetCanonicalBlockVisualProps(int32 VisualIndex)
+{
+    return VisualIndex >= GetCanonicalBlockVisualCount() && VisualIndex < MaxCanonicalBlockVisuals
+        ? FDynamicMaterialRegistry::GetActiveVisualProps(VisualIndex) : GetStaticCanonicalBlockVisualProps(VisualIndex);
+}
+
+FCanonicalBlockVisualProps GetStaticCanonicalBlockVisualProps(int32 VisualIndex)
+{
+    const auto& Props = CanonicalVisualTable().Props;
+    return Props.IsValidIndex(VisualIndex) ? Props[VisualIndex] : FCanonicalBlockVisualProps{};
 }
 }

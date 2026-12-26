@@ -15,6 +15,7 @@ import static dev.minecraftue.bridge.BridgeGraphicsSettings.Setting;
 
 /** Verifies VoxGlint settings serialization, domain separation, Sodium detection, and C++ CVar parity. */
 public final class SettingsContract {
+    private static final Path ROOT = Path.of(System.getProperty("voxglint.contract.root", "."));
     private static final Pattern CPP_SPEC = Pattern.compile(
             "\\{TEXT\\(\"([^\"]+)\"\\),\\s*[A-Za-z0-9_]+,\\s*(-?\\d+),\\s*(-?\\d+)\\}");
 
@@ -25,6 +26,7 @@ public final class SettingsContract {
         verifyDomainSeparationAndPersistence(tempDir);
         verifyFrameGenerationAndCloudPresetOverrides(tempDir);
         verifyRenderingPathAndShadowOverrides(tempDir);
+        verifySoftwareTracingMethod(tempDir);
         verifyRenderResolutionAndWindowResize(tempDir);
         verifyCinematicAndPresetMapping(tempDir);
         verifyLegacyConfigFiles(tempDir);
@@ -46,7 +48,8 @@ public final class SettingsContract {
         Files.deleteIfExists(file);
 
         BridgeGraphicsSettings settings = BridgeGraphicsSettings.read(file);
-        assertEquals(0, settings.getOrDefault(Setting.GLASS_LIGHTING, 0), "glassLighting defaults off");
+        assertEquals(0, settings.getOrDefault(Setting.GLASS_LIGHTING, BridgeGraphicsSettings.DEFAULT_GLASS_LIGHTING),
+                "glassLighting defaults off");
         assertEquals(0, settings.getOrDefault(Setting.PUDDLE_DEPRESSIONS, 0), "puddleDepressions defaults off for old settings");
         assertEquals(0, settings.getOrDefault(Setting.SHOW_UE_FPS, 0), "showUeFps defaults off for old settings");
         settings.changeAll(Map.of(
@@ -63,6 +66,7 @@ public final class SettingsContract {
         ));
         settings.change(Setting.PUDDLE_DEPRESSIONS, 1);
         settings.change(Setting.SHOW_UE_FPS, 1);
+        settings.change(Setting.COLORED_LIGHT_STRENGTH, 175);
         var preferenceOverrides = Map.of(Setting.END_SHELL, 0, Setting.END_AUTO_SHELL_RADIUS, 0,
                 Setting.END_RIM_DARKENING, 0, Setting.END_LENS, 1,
                 Setting.LIGHTING_LOD, 0, Setting.END_SKY_FLASH, 0, Setting.CLOUD_BACKEND, 1, Setting.WEATHER_BACKEND, 1);
@@ -76,6 +80,7 @@ public final class SettingsContract {
         assertEquals(24, reloaded.get(Setting.EXPOSURE_BIAS), "exposureBias roundtrip");
         assertEquals(150, reloaded.get(Setting.CAVE_BRIGHTNESS), "caveBrightness roundtrip");
         assertEquals(1, reloaded.get(Setting.PUDDLE_DEPRESSIONS), "puddleDepressions on roundtrip");
+        assertEquals(175, reloaded.get(Setting.COLORED_LIGHT_STRENGTH), "coloredLightStrength roundtrip");
         preferenceOverrides.forEach((setting, value) -> assertEquals(value, reloaded.get(setting), setting + " roundtrip"));
         assertEquals(1, reloaded.get(Setting.PHOTO_TRIGGER), "photoTrigger roundtrip");
         assertTrue(reloaded.hasQualityOrExpertOverrides(), "hasQualityOrExpertOverrides before clear");
@@ -85,19 +90,29 @@ public final class SettingsContract {
         BridgeGraphicsSettings afterPresetSwitch = BridgeGraphicsSettings.read(file);
         assertEquals(FOLLOW, afterPresetSwitch.get(Setting.RENDER_SCALE), "renderScale cleared");
         assertEquals(FOLLOW, afterPresetSwitch.get(Setting.SHADOW_QUALITY), "shadowQuality cleared");
-        assertEquals(FOLLOW, afterPresetSwitch.get(Setting.GLASS_LIGHTING), "glassLighting cleared");
+        assertEquals(1, afterPresetSwitch.get(Setting.GLASS_LIGHTING), "glassLighting stays on across presets");
         assertEquals(FOLLOW, afterPresetSwitch.get(Setting.REGION_EDGE), "regionEdge cleared");
         assertEquals(24, afterPresetSwitch.get(Setting.EXPOSURE_BIAS), "exposureBias kept");
         assertEquals(150, afterPresetSwitch.get(Setting.CAVE_BRIGHTNESS), "caveBrightness kept");
         assertEquals(50, afterPresetSwitch.get(Setting.WATER_ABSORPTION), "waterAbsorption kept");
         assertEquals(1, afterPresetSwitch.get(Setting.PUDDLE_DEPRESSIONS), "puddleDepressions kept across presets");
         assertEquals(1, afterPresetSwitch.get(Setting.SHOW_UE_FPS), "showUeFps kept across presets");
+        assertEquals(175, afterPresetSwitch.get(Setting.COLORED_LIGHT_STRENGTH), "coloredLightStrength kept across presets");
         preferenceOverrides.forEach((setting, value) -> assertEquals(value, afterPresetSwitch.get(setting), setting + " kept across presets"));
         assertEquals(60, afterPresetSwitch.get(Setting.BLOOM_INTENSITY), "bloomIntensity kept");
         assertEquals(118, afterPresetSwitch.get(Setting.SATURATION), "saturation kept");
         assertEquals(3840, afterPresetSwitch.get(Setting.PHOTO_LONG_EDGE), "photoLongEdge kept");
         assertEquals(1, afterPresetSwitch.get(Setting.PHOTO_TRIGGER), "photoTrigger kept");
         assertTrue(!afterPresetSwitch.hasQualityOrExpertOverrides(), "no quality overrides after clear");
+
+        afterPresetSwitch.change(Setting.GLASS_LIGHTING, 0);
+        afterPresetSwitch.clearQualityOverrides();
+        assertEquals(0, BridgeGraphicsSettings.read(file).get(Setting.GLASS_LIGHTING),
+                "explicit glassLighting off stays set across presets");
+        afterPresetSwitch.change(Setting.GLASS_LIGHTING, FOLLOW);
+        afterPresetSwitch.clearQualityOverrides();
+        assertEquals(FOLLOW, BridgeGraphicsSettings.read(file).get(Setting.GLASS_LIGHTING),
+                "reset glassLighting stays unset across presets");
 
         afterPresetSwitch.change(Setting.PUDDLE_DEPRESSIONS, 0);
         assertEquals(0, BridgeGraphicsSettings.read(file).get(Setting.PUDDLE_DEPRESSIONS), "puddleDepressions off roundtrip");
@@ -109,6 +124,7 @@ public final class SettingsContract {
         assertEquals(FOLLOW, afterResetAll.get(Setting.CAVE_BRIGHTNESS), "caveBrightness reset");
         assertEquals(FOLLOW, afterResetAll.get(Setting.PUDDLE_DEPRESSIONS), "puddleDepressions reset to default");
         assertEquals(FOLLOW, afterResetAll.get(Setting.SHOW_UE_FPS), "showUeFps reset to default");
+        assertEquals(FOLLOW, afterResetAll.get(Setting.COLORED_LIGHT_STRENGTH), "coloredLightStrength reset to default");
         preferenceOverrides.keySet().forEach(setting -> assertEquals(FOLLOW, afterResetAll.get(setting), setting + " reset to default"));
         assertEquals(1, afterResetAll.get(Setting.PHOTO_TRIGGER), "photoTrigger preserved on resetAll");
     }
@@ -144,7 +160,12 @@ public final class SettingsContract {
                 Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG, 1
         ));
         BridgeGraphicsSettings reloaded = BridgeGraphicsSettings.read(file);
-        assertEquals(2, reloaded.get(Setting.HARDWARE_LIGHTING), "software Lumen render path roundtrip");
+        assertEquals(2, reloaded.get(Setting.HARDWARE_LIGHTING), "software render path roundtrip");
+        settings.changeAll(Map.of(Setting.VOXEL_GI, 0));
+        assertEquals(0, BridgeGraphicsSettings.read(file).get(Setting.VOXEL_GI), "software Lumen override");
+        settings.changeAll(Map.of(Setting.VOXEL_GI, 1));
+        reloaded = BridgeGraphicsSettings.read(file);
+        assertEquals(1, reloaded.get(Setting.VOXEL_GI), "native voxel DDA override");
         assertEquals(0, reloaded.get(Setting.REFLECTION_HARDWARE_TRACING), "reflection tracing mode roundtrip");
         assertEquals(2, reloaded.get(Setting.HIGH_VISUAL_GI), "highVisualGi Hit Lighting roundtrip");
         assertEquals(1, reloaded.get(Setting.HIGH_VISUAL_SHADOWS), "highVisualShadows Tuned VSM roundtrip");
@@ -154,13 +175,40 @@ public final class SettingsContract {
         assertEquals(16, reloaded.get(Setting.HIGH_VISUAL_PROBE_DOWNSAMPLE), "highVisualProbeDownsample roundtrip");
         assertEquals(128, reloaded.get(Setting.HIGH_VISUAL_RADIANCE_BUDGET), "highVisualRadianceBudget roundtrip");
         assertEquals(1, reloaded.get(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG), "highVisualOneFrameThreadLag roundtrip");
+        reloaded.changeAll(Map.of(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG, 2));
+        assertEquals(2, BridgeGraphicsSettings.read(file).get(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG),
+                "RHI overlap must remain distinct from a one-frame buffer");
+        reloaded.changeAll(Map.of(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG, 0));
+        assertEquals(0, BridgeGraphicsSettings.read(file).get(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG),
+                "explicit full sync must survive a reload");
         assertTrue(reloaded.hasQualityOrExpertOverrides(), "render path & shadow overrides mark preset custom");
 
         reloaded.clearQualityOverrides();
         BridgeGraphicsSettings cleared = BridgeGraphicsSettings.read(file);
         assertEquals(FOLLOW, cleared.get(Setting.HARDWARE_LIGHTING), "hardwareLighting cleared on preset switch");
+        assertEquals(FOLLOW, cleared.get(Setting.VOXEL_GI), "voxelGi cleared on preset switch");
         assertEquals(FOLLOW, cleared.get(Setting.HIGH_VISUAL_SHADOWS), "highVisualShadows cleared on preset switch");
         assertEquals(FOLLOW, cleared.get(Setting.HIGH_VISUAL_ONE_FRAME_THREAD_LAG), "expert lag cleared on preset switch");
+    }
+
+    private static void verifySoftwareTracingMethod(Path tempDir) throws IOException {
+        Path file = tempDir.resolve("software-tracing.txt");
+        Files.deleteIfExists(file);
+        var settings = BridgeGraphicsSettings.read(file);
+        assertReleaseGraphicsDefaults(settings, "fresh profile");
+        assertTrue(!Files.exists(file), "reading defaults must not create a graphics profile");
+        for (int path : new int[]{FOLLOW, 0, 1, 2}) {
+            settings.change(Setting.HARDWARE_LIGHTING, path);
+            for (int method : new int[]{1, 0, 1, FOLLOW}) {
+                settings.change(Setting.VOXEL_GI, method);
+                settings = BridgeGraphicsSettings.read(file);
+                assertEquals(path, settings.get(Setting.HARDWARE_LIGHTING), "method preserves rendering path");
+                assertEquals(method, settings.get(Setting.VOXEL_GI), "explicit method and reset round-trip");
+                assertEquals(method == 1 ? 1 : 0,
+                        settings.getOrDefault(Setting.VOXEL_GI, BridgeGraphicsSettings.DEFAULT_VOXEL_GI),
+                        "only an explicit voxelGi=1 selects DDA");
+            }
+        }
     }
 
     private static void verifyRenderResolutionAndWindowResize(Path tempDir) throws Exception {
@@ -206,9 +254,34 @@ public final class SettingsContract {
         assertEquals(2, VoxGlintOptionCatalog.presetIndex(BridgeQuality.High), "High index");
         assertEquals(3, VoxGlintOptionCatalog.presetIndex(BridgeQuality.Ultra), "Ultra index");
         assertEquals(4, VoxGlintOptionCatalog.presetIndex(BridgeQuality.Cinematic), "Cinematic index");
-        assertEquals(5, VoxGlintOptionCatalog.presetIndex(BridgeQuality.Startup), "Auto index");
+        assertEquals(5, VoxGlintOptionCatalog.presetIndex(BridgeQuality.RasterHigh), "RasterHigh index");
+        assertEquals(6, VoxGlintOptionCatalog.presetIndex(BridgeQuality.Startup), "Auto index");
         assertEquals(BridgeQuality.Cinematic, VoxGlintOptionCatalog.presetFromIndex(4), "index 4 -> Cinematic");
-        assertEquals(BridgeQuality.Startup, VoxGlintOptionCatalog.presetFromIndex(5), "index 5 -> Auto");
+        assertEquals(BridgeQuality.RasterHigh, VoxGlintOptionCatalog.presetFromIndex(5), "index 5 -> RasterHigh");
+        assertEquals(BridgeQuality.Startup, VoxGlintOptionCatalog.presetFromIndex(6), "index 6 -> Auto");
+        assertTrue(VoxGlintOptionCatalog.macPerformance(BridgeQuality.Performance, true, Map.of()),
+                "Mac Performance has Cinematic visuals before renderer readback");
+        var raster = Map.of("QualityPreset", "Performance", "VisualTier", "4", "HWRT", "0");
+        assertTrue(VoxGlintOptionCatalog.macPerformance(BridgeQuality.Performance, true, raster),
+                "Mac Performance retains its ID with Cinematic visuals");
+        assertTrue(!VoxGlintOptionCatalog.macPerformance(BridgeQuality.Performance, false, Map.of()),
+                "Performance on other platforms keeps its original visuals");
+        var lightweight = Map.of("QualityPreset", "Performance", "VisualTier", "0");
+        assertTrue(!VoxGlintOptionCatalog.macPerformance(BridgeQuality.Startup, true, lightweight),
+                "Auto low-VRAM fallback keeps lightweight Performance");
+        assertTrue(!VoxGlintOptionCatalog.macPerformance(BridgeQuality.Performance, true, lightweight),
+                "Renderer readback takes priority over local fallback");
+        assertTrue(VoxGlintOptionCatalog.macPerformance(BridgeQuality.Performance, true,
+                Map.of("RequestedQuality", "High", "VisualTier", "2")),
+                "Previous High report must not suppress newly selected Mac Performance");
+        assertTrue(VoxGlintOptionCatalog.macPerformance(BridgeQuality.Performance, true,
+                Map.of("RequestedQuality", "Auto", "QualityPreset", "Performance", "VisualTier", "0")),
+                "Switching from Auto fallback to explicit Performance changes visuals");
+        assertTrue(!VoxGlintOptionCatalog.macPerformance(BridgeQuality.Performance, true,
+                Map.of("QualityPreset", "Performance", "HWRT", "0")),
+                "Legacy renderer without VisualTier uses its original Performance defaults");
+        assertTrue(!VoxGlintOptionCatalog.macPerformance(BridgeQuality.Cinematic, true, Map.of()),
+                "Cinematic retains its own lighting preferences");
 
         Path file = tempDir.resolve("cinematic-overrides.txt");
         Files.deleteIfExists(file);
@@ -236,20 +309,25 @@ public final class SettingsContract {
 
     private static void verifyLegacyConfigFiles(Path tempDir) throws Exception {
         Path quality = tempDir.resolve("legacy-quality.txt");
-        for (var entry : Map.of(
-                "0", BridgeQuality.Performance,
-                "1", BridgeQuality.Balanced,
-                "2", BridgeQuality.High,
-                "3", BridgeQuality.Ultra,
-                "4", BridgeQuality.High,
-                "Baseline", BridgeQuality.High,
-                "2K_HighVisual_40Plus", BridgeQuality.High,
-                "Cinematic", BridgeQuality.Cinematic).entrySet()) {
+        for (var entry : Map.ofEntries(
+                Map.entry("0", BridgeQuality.Performance),
+                Map.entry("1", BridgeQuality.Balanced),
+                Map.entry("2", BridgeQuality.High),
+                Map.entry("3", BridgeQuality.Ultra),
+                Map.entry("4", BridgeQuality.High),
+                Map.entry("Baseline", BridgeQuality.High),
+                Map.entry("2K_HighVisual_40Plus", BridgeQuality.High),
+                Map.entry("5", BridgeQuality.RasterHigh),
+                Map.entry("RasterHigh", BridgeQuality.RasterHigh),
+                Map.entry("raster-high", BridgeQuality.RasterHigh),
+                Map.entry("Cinematic", BridgeQuality.Cinematic)).entrySet()) {
             Files.writeString(quality, "\uFEFF  " + entry.getKey() + "\r\n");
             assertEquals(entry.getValue(), BridgeQuality.read(quality), "legacy preset " + entry.getKey());
         }
         Files.writeString(quality, " 4\r\n", StandardCharsets.UTF_16);
         assertEquals(BridgeQuality.High, BridgeQuality.read(quality), "legacy UTF-16 preset");
+        BridgeQuality.RasterHigh.save(quality);
+        assertEquals("RasterHigh", Files.readString(quality).strip(), "RasterHigh persists by name");
         BridgeQuality.Cinematic.save(quality);
         assertEquals("Cinematic", Files.readString(quality).strip(), "Cinematic persists by name");
         BridgeQuality.Startup.save(quality);
@@ -302,7 +380,7 @@ public final class SettingsContract {
         assertEquals(96, partialClipmap.radius(), "preserve configured radius");
         assertEquals(FarTerrainSettings.Quality.BALANCED, partialClipmap.quality(), "missing quality uses Balanced");
 
-        Path engineDefaults = Path.of("..", "ue-renderer", "Config", "DefaultEngine.ini");
+        Path engineDefaults = ROOT.resolve(Path.of("..", "ue-renderer", "Config", "DefaultEngine.ini"));
         if (Files.isRegularFile(engineDefaults)) {
             Properties defaults = new Properties();
             try (var input = Files.newBufferedReader(engineDefaults)) {
@@ -322,6 +400,9 @@ public final class SettingsContract {
     }
 
     private static void assertReleaseGraphicsDefaults(BridgeGraphicsSettings settings, String origin) {
+        assertEquals(0, settings.getOrDefault(Setting.VOXEL_GI, BridgeGraphicsSettings.DEFAULT_VOXEL_GI),
+                origin + " software tracing defaults to Lumen");
+        assertTrue(!settings.isOverridden(Setting.VOXEL_GI), origin + " leaves software tracing at its default");
         assertEquals(1, settings.getOrDefault(Setting.LIGHTING_LOD, BridgeGraphicsSettings.DEFAULT_LIGHTING_LOD),
                 origin + " Lighting LOD defaults on");
         assertEquals(1, settings.getOrDefault(Setting.END_SKY_FLASH, BridgeGraphicsSettings.DEFAULT_END_SKY_FLASH),
@@ -346,9 +427,9 @@ public final class SettingsContract {
         Properties props = new Properties();
         props.setProperty("disableRayTracing", "invalid");
         props.setProperty("connectedGlass", "invalid");
-        props.setProperty("hudMaxFps", "999");
+        props.setProperty("terrainAnisotropy", "999");
         BridgeSettings previous = BridgeSettings.DEFAULT.withDisableRayTracing(true)
-                .withConnectedGlass(false).withHudMaxFps(90);
+                .withConnectedGlass(false).withTerrainAnisotropy(4);
         assertEquals(previous, BridgeSettings.decode(props, previous), "bad profile values preserve bridge settings");
     }
 
@@ -363,6 +444,7 @@ public final class SettingsContract {
                 renderResolution=200
                 upscalerQuality=5
                 hardwareLighting=3
+                voxelGi=2
                 highVisualShadows=3
                 highVisualProbeTraceResolution=6
                 highVisualRadianceProbeResolution=24
@@ -380,6 +462,7 @@ public final class SettingsContract {
         assertEquals(FOLLOW, loaded.get(Setting.RENDER_RESOLUTION), "reject renderResolution in 1..359");
         assertEquals(FOLLOW, loaded.get(Setting.UPSCALER_QUALITY), "reject upscalerQuality=5");
         assertEquals(FOLLOW, loaded.get(Setting.HARDWARE_LIGHTING), "reject hardwareLighting=3");
+        assertEquals(FOLLOW, loaded.get(Setting.VOXEL_GI), "reject voxelGi=2");
         assertEquals(FOLLOW, loaded.get(Setting.HIGH_VISUAL_SHADOWS), "reject highVisualShadows=3");
         assertEquals(FOLLOW, loaded.get(Setting.HIGH_VISUAL_PROBE_TRACE_RESOLUTION), "reject probe trace res=6");
         assertEquals(FOLLOW, loaded.get(Setting.HIGH_VISUAL_RADIANCE_PROBE_RESOLUTION), "reject radiance probe res=24");
@@ -415,7 +498,6 @@ public final class SettingsContract {
                 reliefStrengthPercent=120
                 """);
         BridgeSettings readLegacy = BridgeSettings.read(legacy);
-        assertEquals(144, readLegacy.hudMaxFps(), "legacy hudMaxFps");
         assertEquals(BridgeSettings.Toggle.OFF, readLegacy.debugPanel(), "legacy debugPanel");
         assertEquals(BridgeSettings.Toggle.ON, readLegacy.gradientNormals(), "legacy gradientNormals");
         assertEquals(120, readLegacy.relief().strengthPercent(), "legacy relief strength");
@@ -426,10 +508,11 @@ public final class SettingsContract {
                 "legacy defaults terrainFiltering to ANISOTROPIC");
         assertEquals(8, readLegacy.terrainAnisotropy(), "legacy defaults terrainAnisotropy to 8");
 
-        BridgeSettings updated = new BridgeSettings(readLegacy.hudMaxFps(), readLegacy.debugPanel(),
+        BridgeSettings updated = new BridgeSettings(readLegacy.debugPanel(),
                 readLegacy.gradientNormals(), readLegacy.relief(), false, true, true,
                 BridgeSettings.TerrainFiltering.RGSS, 4);
         updated.save(legacy);
+        assertTrue(!Files.readString(legacy).contains("hudMaxFps="), "retired HUD cap is omitted when saving");
         BridgeSettings reloaded = BridgeSettings.read(legacy);
         assertTrue(!reloaded.connectedGlass(), "connectedGlass false persists");
         assertTrue(reloaded.cullInnerLeaves(), "cullInnerLeaves true persists");
@@ -467,6 +550,18 @@ public final class SettingsContract {
         var defaults = FarTerrainSettings.read(file);
         assertTrue(defaults.enabled() && defaults.autoLoad(), "distant terrain and automatic load default on");
         assertEquals(128, defaults.radius(), "default distant radius");
+        assertTrue(!defaults.generateUnexplored() && !defaults.cacheMultiplayer(), "new installs are read-only");
+        Files.writeString(file, "{\"enabled\":true,\"autoLoad\":true}");
+        assertEquals(defaults, FarTerrainSettings.read(file), "legacy auto-load is not permission to generate or record");
+        Files.writeString(file, "{\"generateUnexplored\":\"true\",\"cacheMultiplayer\":1}");
+        assertEquals(defaults, FarTerrainSettings.read(file), "wrong types never grant storage permission");
+        var storage = defaults.withGeneration(true).withMultiplayerCache(true);
+        assertEquals(defaults.encode(), storage.encode(), "local permissions are excluded from renderer settings");
+        storage.withRadius(224).withQuality(FarTerrainSettings.Quality.HIGH).withSource(FarTerrainSettings.Source.DH)
+                .withEnabled(false).withAutoLoad(false).save(file);
+        var restored = FarTerrainSettings.read(file);
+        assertTrue(restored.generateUnexplored() && restored.cacheMultiplayer(), "persist explicit settings across edits");
+        assertTrue(!restored.allowsGeneration() && !restored.allowsCache(true), "disabled terrain stops writes");
 
         int[] density = {75, 100, 150, 200};
         int[] voxel = {16, 16, 8, 4};
@@ -504,10 +599,32 @@ public final class SettingsContract {
         assertEquals(FarTerrainSettings.Quality.BALANCED, sanitized.quality(), "unknown distant terrain quality fallback");
         assertEquals(50, sanitized.customDensityPercent(), "distant terrain density limit");
         assertEquals(16, sanitized.customMaxVoxelSize(), "distant terrain voxel size fallback");
+
+        Files.writeString(file, """
+                {"radius":96,"quality":"ultra","requestedNearRd":24,"executionPolicy":"GameMode"}
+                """);
+        var capture = FarTerrainSettings.read(file).withLoadBudget(FarTerrainSettings.LoadBudget.FAST);
+        capture.save(file);
+        assertEquals(capture, FarTerrainSettings.read(file), "capture request survives a distant terrain UI edit");
+        assertEquals(24, capture.contractRequest(16, 0, null).nearRd(), "JSON intent wins over Minecraft option");
+        assertEquals(0, capture.contractRequest(16, 0, null).strictMaxVoxel(), "GameMode does not select a strict external read detail");
+        var request = capture.contractRequest(16, 32, FarTerrainSettings.ExecutionPolicy.STRICT_CAPTURE_MODE);
+        assertEquals(4, request.strictMaxVoxel(), "Client CLI strict policy forwards the same requested max voxel to external providers");
+        var contract = request.encode(19);
+        assertEquals(13, contract.getInt(), "LOD contract frame length");
+        assertEquals(46, Byte.toUnsignedInt(contract.get()), "LOD request wire type");
+        assertEquals(19, contract.getInt(), "LOD world epoch");
+        assertEquals(1, Byte.toUnsignedInt(contract.get()), "strict policy");
+        assertEquals(32, Byte.toUnsignedInt(contract.get()), "CLI near intent wins over JSON");
+        assertEquals(96, Short.toUnsignedInt(contract.getShort()), "requested radius");
+        assertEquals(200, Short.toUnsignedInt(contract.getShort()), "Ultra requested density");
+        assertEquals(4, Byte.toUnsignedInt(contract.get()), "Ultra requested max voxel");
+        assertEquals(10, Byte.toUnsignedInt(contract.get()), "both request sources indicate client CLI");
+        assertTrue(!contract.hasRemaining(), "LOD request exact payload size");
     }
 
     private static void verifyCppParity() throws Exception {
-        Path cpp = Path.of("..", "ue-renderer", "Source", "MinecraftUEViewer", "Private", "BridgeQuality.cpp")
+        Path cpp = ROOT.resolve(Path.of("..", "ue-renderer", "Source", "MinecraftUEViewer", "Private", "BridgeQuality.cpp"))
                 .toAbsolutePath().normalize();
         if (!Files.isRegularFile(cpp)) {
             return;
@@ -536,7 +653,7 @@ public final class SettingsContract {
     }
 
     private static void verifyUiCatalogCoverage() throws Exception {
-        Path catalog = Path.of("src", "main", "java", "dev", "minecraftue", "bridge", "VoxGlintOptionCatalog.java")
+        Path catalog = ROOT.resolve("src/main/java/dev/minecraftue/bridge/VoxGlintOptionCatalog.java")
                 .toAbsolutePath().normalize();
         if (!Files.isRegularFile(catalog)) {
             return;

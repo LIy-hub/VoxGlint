@@ -1,0 +1,37 @@
+#include "/Engine/Private/Common.ush"
+#include "/MinecraftUEViewer/Private/McVoxelTrace.ush"
+#include "/MinecraftUEViewer/Private/McVoxelSampling.ush"
+
+// Read the production tracer's interval, face and transmittance back to the CPU.
+StructuredBuffer<float4> Samples;
+RWStructuredBuffer<float4> Results;
+uint SampleCount;
+
+[numthreads(32,1,1)]
+void TraceTestCS(uint3 Id : SV_DispatchThreadID)
+{
+    if (Id.x >= SampleCount) return;
+    uint I = 2u * Id.x;
+    float4 Origin = Samples[I];
+    if (Samples[I + 1u].w >= 3.0)
+    {
+        uint2 Q = uint2(Origin.xy);
+        uint Seed = McScramble(Q.y * 65537u + Q.x);
+        uint Frame = uint(Origin.z);
+        float2 Xi = McDiffuseSample(Q, Seed, Frame, uint(Origin.w), uint(Samples[I + 1u].w - 3.0));
+        float3 D = McHemisphere(float3(0,1,0), Xi);
+        Results[I] = float4(D, dot(D,D));
+        Results[I + 1u] = float4(Xi, McGlossyXi(Q, Seed ^ 0x91a6bc31u, Frame));
+        return;
+    }
+    if (Samples[I + 1u].w == 2.0)
+    {
+        uint Light = McReceiverLight(int3(floor(Origin.xyz)));
+        Results[I] = 0;
+        Results[I + 1u] = float4(1,1,1,McSkyGate(Light, .25));
+        return;
+    }
+    FMcHit Hit = McTrace(Origin.xyz, normalize(Samples[I + 1u].xyz), Origin.w);
+    Results[I] = float4(Hit.Normal, Hit.Distance);
+    Results[I + 1u] = float4(Hit.Transmission, Samples[I + 1u].w > 0 ? float(Hit.Light) : float(Hit.Material != 0u));
+}

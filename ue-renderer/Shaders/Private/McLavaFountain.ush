@@ -1,0 +1,129 @@
+#pragma once
+
+// One closed mesh per parcel. No view vectors participate in deformation.
+// UVs encode a unit direction, shape (spray, ligament, vent), and launch seeds.
+float3 McJetPosition(float2 Radial, float2 Profile, float2 Seed, float2 Timing,
+                     float4 Vent, float4 Impulse)
+{
+    float3 N = float3(Radial, Profile.x);
+    float3 Rest = N * 800;
+    float T = Vent.x;
+    float Scale = Vent.y;
+    float2 Axis = Impulse.xy;
+    float2 Side = float2(-Axis.y, Axis.x);
+    float Phase = Vent.w;
+    float Duration = Impulse.z;
+    float Fade = Vent.z;
+    float Root = sqrt(max(Scale, .001));
+    if (Profile.y > 1.5)
+    {
+        // Raised, asymmetric cap blends into the existing pool. The perimeter
+        // starts below the fluid to hide its edge at grazing angles.
+        float Open = smoothstep(.15, .85, T) * (1 - smoothstep(Duration + .36, Duration + 1.8, T));
+        float2 P = Radial * (.88 + .23 * Scale);
+        P += .12 * Radial * sin(9 * Radial.y + 4 * Radial.x + Phase + T * 4);
+        float R = length(P);
+        float Ridge = sin(dot(P, float2(7, -4)) + Phase - 5*T)
+                    + .53 * sin(dot(P, float2(14, 8)) - 10*T);
+        float Wave = sin(15*R - 10*T + Ridge) * smoothstep(.22, .72, R);
+        float Height = N.z * N.z * N.z * (.46 + .16 * Ridge) + N.z * (.075 + .115 * Wave);
+        Height *= Open * Scale * Fade;
+        float3 Cap = float3(P + Axis * Height * 1.4, Height - .047 - .045 * R);
+        return Cap * 100 - Rest;
+    }
+
+    bool Large = Profile.y > .5;
+    float Launch = Timing.x;
+    float Age = T - (.52 + Duration * Launch);
+    if (Age < 0 || Age > 2.72) return -Rest;
+
+    // Two pressure surges share one vent. Evaluate at birth, never current time:
+    // a particle in flight cannot turn because the source moved after launch.
+    float Main = smoothstep(0, .24, Launch) * (1 - smoothstep(.37, .70, Launch));
+    float Tail = smoothstep(.42, .68, Launch) * (1 - smoothstep(.72, 1, Launch));
+    float Pressure = (.89 + .11 * sin(Launch * 21 + Phase)) * Main
+                   + (.48 + .45 * Impulse.w) * Tail;
+    float2 Heading = Axis * (1 - .58 * Tail) + Side * (.49 * sin(9 * Launch + Phase)
+                   + (Impulse.w - .5) * 3.2 * Tail);
+    float Angle = 6.2831853 * Seed.x + Phase * 1.7;
+    float2 Spoke = float2(cos(Angle), sin(Angle));
+    float Rand = frac(Seed.x * 7.13 + Seed.y * 5.37 + Phase * .43);
+    float V = Root * (2.45 + 8.7 * Pressure) * (Large ? .50 + .39 * Seed.y : .32 + .71 * Seed.y);
+    float Spread = Large ? .24 + .76 * Rand : .32 + 2.30 * Rand * Rand;
+    float2 Vel = Heading * V + Spoke * Spread * Root;
+    // Limit maximum travel inside the primitive bounds and reduce lateral reach
+    // of the fast plume, leaving a wider fan of low, dense spatter.
+    float Flight = V * (2.0 / 9.81);
+    Vel *= min(1., 6.8 * rsqrt(max(.001, dot(Vel,Vel) * Flight * Flight)));
+    float Land = max(0., Age - Flight);
+    float Bounce = .115 * V * Timing.y;
+    if (Land > .205 * Bounce + .045) return -Rest;
+    float Z = Age * (V - 4.905 * Age);
+    if (Land > 0.) Z = Land * (Bounce - 4.905 * Land);
+    float2 Foot = Spoke * (.09 + .20 * Timing.y) * Scale;
+    float2 XY = Foot + Vel * (Age - .71 * Land);
+
+    // Stretch along the instantaneous trajectory, with lateral shear inherited
+    // from the vent. Recoil and contraction break the rope into detached lobes.
+    float3 D = float3(Vel, V - 9.81 * Age);
+    float3 Along = D * rsqrt(max(.001, dot(D,D)));
+    float3 Right = float3(-Vel.y, Vel.x, 0.) * rsqrt(max(1.e-8, dot(Vel,Vel)));
+    float3 Across = cross(Along, Right);
+    float Stretch = saturate(.13 * length(D));
+    float R = (.012 + .037 * Timing.y * Timing.y) * (1 - .48 * Seed.y);
+    float3 Local = N;
+    if (Large)
+    {
+        float Tear = smoothstep(.12, .67 + .31 * Rand, Age);
+        R = (.088 + .125 * Timing.y) * (1 - .83 * Tear);
+        float Twist = dot(N, float3(3.6,2.3,-3.4)) + Phase + Seed.x * 29 + Age * 3;
+        Local *= 1 + .23 * sin(Twist) + .13 * sin(6.3 * N.z + 4.4 * N.x - Twist);
+        Local.xy += float2(.31 * sin(3 * N.z + Twist), .26 * cos(Twist)) * N.z;
+        Local.z *= 1.22 + .98 * Stretch;
+    }
+    else Local.z *= 1 + 1.34 * Stretch;
+    R *= Root * Fade * smoothstep(0., .073, Age) * (1 - smoothstep(Flight - .05, Flight + .05, Age) * .63);
+    R *= 1 - smoothstep(.205 * Bounce, .205 * Bounce + .045, Land);
+    float3 Offset = (Right * Local.x + Across * Local.y + Along * Local.z) * R;
+    return (float3(XY, Z) + Offset) * 100 - Rest;
+}
+
+// Evaluate thickness on the advected object. Every fragment is depth-tested
+// against the other parcels. Hot cuts expose the interior under dark edges.
+float3 McJetColor(float2 Radial, float2 Profile, float2 Seed, float2 Timing,
+                  float4 Vent, float4 Impulse, float Gain, Texture2D Field, SamplerState S,
+                  float3 ViewDelta)
+{
+    float3 P = float3(Radial, Profile.x);
+    float Age = max(0., Vent.x - (.52 + Impulse.z * Timing.x));
+    float3 V = -ViewDelta * rsqrt(max(.00001, dot(ViewDelta, ViewDelta)));
+    float3 N = float3(0,0,1);
+    float Facing = .72;
+#if PIXELSHADER
+    float3 F = cross(ddx(ViewDelta), ddy(ViewDelta));
+    N = F * rsqrt(max(1.e-20, dot(F,F)));
+    if (dot(N,V) < 0.) N = -N;
+    Facing = saturate(dot(N,V));
+#endif
+    float Heat = .84 + .13 * Timing.y - .18 * Seed.x - .34 * Age + .07 * Facing;
+    if (Profile.y > .5)
+    {
+        bool Cap = Profile.y > 1.5;
+        float2 UV = Cap ? Radial * .37 + Vent.w * .2 : Seed + float2(P.x + .47*P.z, P.y - .81*P.z) * .084;
+        float4 Rock = Texture2DSampleLevel(Field, S, UV, 1);
+        float Cool = .26 * Rock.r + .19 * Rock.b - .14 * Rock.g;
+        float Side = dot(N, float3(-.44,.34,-.82));
+        Heat = .965 + .135 * Facing + .14 * Side - Cool - .36 * Age + .055 * (Seed.y - .5);
+        if (Cap)
+        {
+            float R = length(Radial);
+            float Pulse = smoothstep(.15, .85, Vent.x) * (1 - smoothstep(Impulse.z + .32, Impulse.z + 1.8, Vent.x));
+            Heat = .81 + .25 * Pulse - Cool - R * R * .24 + Side * .10;
+        }
+    }
+    Heat = saturate(Heat);
+    float H2 = Heat * Heat;
+    float3 Color = float3(1, .007 + .45 * H2 * H2, .002 + .085 * H2 * H2 * H2 * H2);
+    float Power = .012 + 54 * H2 * H2;
+    return Color * Power * Gain * clamp(ResolvedView.OneOverPreExposure * .11, .34, 12.);
+}

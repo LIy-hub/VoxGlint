@@ -222,9 +222,13 @@ bool FBridgePhotoCapture::Start(ABridgeViewer& Viewer, ULocalPlayer& Player, FVi
     const FMinimalViewInfo& CameraView = Camera->GetCameraCacheView();
     Capture->FOVAngle = CameraView.FOV;
     Capture->PostProcessSettings = CameraView.PostProcessSettings;
+    Viewer.StripPhotoWeather(Capture->PostProcessSettings);
     Capture->PostProcessBlendWeight = CameraView.PostProcessBlendWeight;
     Capture->SetWorldLocationAndRotation(Projection.ViewOrigin, CameraView.Rotation);
     Capture->ShowFlags.SetPathTracing(true);
+    // The viewport holds the viewer tick (including the weather clock) while accumulating samples.
+    // Niagara keeps ticking independently. Omit those translucent sprites from the path-traced view.
+    Capture->ShowFlags.SetParticles(false);
     Capture->ShowFlags.SetMotionBlur(false);
     Capture->ShowFlags.SetScreenPercentage(false);
     Capture->ShowFlags.SetAntiAliasing(false);

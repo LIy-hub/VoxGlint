@@ -1,13 +1,24 @@
 #include "/Engine/Private/Common.ush"
 #include "/MinecraftUEViewer/Private/McWaterSun.ush"
 
-StructuredBuffer<float3> CasterPositions;
+// Positions come from a tightly packed FVector3f stream. Use scalar members
+// so a backend cannot round the stride up to the alignment of a float3.
+struct FMcWaterCasterXYZ
+{
+    float X;
+    float Y;
+    float Z;
+};
+StructuredBuffer<FMcWaterCasterXYZ> CasterPositions;
+#if USE_CASTER_SELECTION
+StructuredBuffer<uint> CasterSelection;
+#endif
 float3 ShadowAxis;
 float3 ShadowCenterM;
 float ShadowRadiusM;
-uint StartQuad;
+#if WATER_SHADOW
 Texture2D WaterGrid;
-uint WaterOnly;
+#endif
 
 struct FWaterShadowVertex
 {
@@ -19,19 +30,23 @@ FWaterShadowVertex MainVS(uint ID : SV_VertexID)
 {
     static const uint Corners[] = {0, 1, 2, 0, 2, 3};
     FWaterShadowVertex Out;
-    Out.PositionM = CasterPositions[(ID / 6u + StartQuad) * 4u + Corners[ID % 6u]];
+    uint Quad = ID / 6u;
+#if USE_CASTER_SELECTION
+    Quad = CasterSelection[Quad];
+#endif
+    FMcWaterCasterXYZ P = CasterPositions[Quad * 4u + Corners[ID % 6u]];
+    Out.PositionM = float3(P.X, P.Y, P.Z);
     Out.Clip = float4(McWaterShadowPosition(Out.PositionM, ShadowAxis, ShadowCenterM, ShadowRadiusM), 1.0);
     return Out;
 }
 
 float MainPS(FWaterShadowVertex Vertex) : SV_Target0
 {
-    if (WaterOnly != 0u)
-    {
-        float Top;
-        float3 P = Vertex.PositionM + float3(0, 0, 0.035);
-        if (!McWaterSunLayer(McWaterSunColumn(WaterGrid, P.xy), P.z, Top))
-            discard;
-    }
+#if WATER_SHADOW
+    float Top;
+    float3 P = Vertex.PositionM + float3(0, 0, 0.035);
+    if (!McWaterSunLayer(McWaterSunColumn(WaterGrid, P.xy), P.z, Top))
+        discard;
+#endif
     return Vertex.Clip.z;
 }

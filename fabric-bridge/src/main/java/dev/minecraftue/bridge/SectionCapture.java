@@ -19,7 +19,6 @@ import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.AmethystClusterBlock;
 import net.minecraft.world.level.block.BambooSaplingBlock;
 import net.minecraft.world.level.block.BaseRailBlock;
-import net.minecraft.world.level.block.BaseTorchBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CandleBlock;
@@ -38,13 +37,11 @@ import net.minecraft.world.level.block.SeaPickleBlock;
 import net.minecraft.world.level.block.SporeBlossomBlock;
 import net.minecraft.world.level.block.SugarCaneBlock;
 import net.minecraft.world.level.block.TorchBlock;
-import net.minecraft.world.level.block.TransparentBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.VegetationBlock;
 import net.minecraft.world.level.block.VineBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
-import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.shapes.BooleanOp;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -72,6 +69,8 @@ public final class SectionCapture {
     private static final int FACE_SOURCE = 1 << 6;
     private static final int FACE_MASK = FACE_SOURCE - 1;
     private static final int COVERED_FACE = 1 << 7;
+    // Standard single-face light record. BridgeEnvironment uses this palette entry for the soft point proxy.
+    private static final int SCULK_LIGHT_RGB = 0x16C8D8;
     private static final Direction[] FACES = Direction.values();
     // Neighbor volume spanned by the renderer's 0.20-block IES light offset, in wire face order.
     private static final VoxelShape[] LIGHT_COVER_VOLUMES = {
@@ -79,10 +78,13 @@ public final class SectionCapture {
             Shapes.box(0, 0, 0.80, 1, 1, 1), Shapes.box(0, 0, 0, 1, 1, 0.20),
             Shapes.box(0.80, 0, 0, 1, 1, 1), Shapes.box(0, 0, 0, 0.20, 1, 1)
     };
-    private final IntArrayList[] runs = new IntArrayList[ChunkSectionLayer.values().length];
+    private final IntArrayList[] runs = new IntArrayList[McLayers.COUNT];
     private final IntArrayList lights = new IntArrayList();
     private final Map<Identifier, TerrainEmission.Color> emissionColors;
     private final Map<Integer, List<SurfaceEmission.Patch>> surfaceLights = new HashMap<>();
+    private SculkCluster[] sculkClusters;
+    private BlockPos.MutableBlockPos sculkNeighbor;
+    private boolean sculkClusterEmitter;
     private boolean materialLights;
     private boolean textureEmission;
     private boolean mineralGlow;
@@ -92,14 +94,19 @@ public final class SectionCapture {
     private Boolean modelHasEmitter;
     private record LavaRun(int firstQuad, int source) {}
     @SuppressWarnings("unchecked")
-    private final List<LavaRun>[] lavaRuns = new List[ChunkSectionLayer.values().length];
-    private static final Identifier LAVA_STILL = Identifier.withDefaultNamespace("block/lava_still");
-    private static final Identifier LAVA_FLOW = Identifier.withDefaultNamespace("block/lava_flow");
+    private final List<LavaRun>[] lavaRuns = new List[McLayers.COUNT];
+    private static final Identifier LAVA_STILL = McResources.vanilla("block/lava_still");
+    private static final Identifier LAVA_FLOW = McResources.vanilla("block/lava_flow");
     private boolean materialEmitterFace;
     private boolean smallEmitter;
     private boolean litCandleCake;
     private List<SurfaceEmission.Patch> cakeSurfacePatches;
     private Boolean fixtureBody;
+    boolean lavaFaces;
+    boolean exportLavaFlow;
+    private LavaFlow lavaFlow;
+
+    private final java.util.BitSet lavaLights = new java.util.BitSet();
     private boolean fixtureFaces;
     private boolean cullInnerLeaves;
     private boolean innerFoliageFaces;
@@ -120,14 +127,14 @@ public final class SectionCapture {
     private FluidState fluid;
     private final WaterCapture water = new WaterCapture();
     @SuppressWarnings("unchecked")
-    private final ArrayList<WaterCapture.Run>[] waterRuns = new ArrayList[ChunkSectionLayer.values().length];
+    private final ArrayList<WaterCapture.Run>[] waterRuns = new ArrayList[McLayers.COUNT];
 
     WaterCapture water() {
         return water;
     }
 
     List<WaterCapture.Run> waterRuns(ChunkSectionLayer layer) {
-        var layerRuns = waterRuns[layer.ordinal()];
+        var layerRuns = waterRuns[McLayers.index(layer)];
         return layerRuns == null ? List.of() : layerRuns;
     }
     private TerrainModelFaces modelFaces;
@@ -198,6 +205,21 @@ public final class SectionCapture {
         innerFoliageFace = inner;
     }
 
+    // Legacy renderers expose baked quads during emission instead of passing the chosen parts.
+    private ArrayList<BlockStateModelPart> currentParts;
+    private net.minecraft.util.RandomSource modelRandom;
+
+    List<BlockStateModelPart> modelParts() {
+        if (currentParts == null) {
+            currentParts = new ArrayList<>(1);
+            modelRandom = net.minecraft.util.RandomSource.create();
+        }
+        if (currentParts.isEmpty()) McQuads.collect(bakedModels, state, modelRandom, state.getSeed(pos), currentParts);
+        return currentParts;
+    }
+
+    BlockState blockState() { return state; }
+
     public void putModelQuad(List<BlockStateModelPart> parts, BlockQuadOutput output,
                              float x, float y, float z, BakedQuad quad, QuadInstance instance) {
         innerFoliageFace = false;
@@ -217,7 +239,7 @@ public final class SectionCapture {
             fixtureBody = parts.stream().anyMatch(this::hasPackEmitter);
         }
         sampleLightColor(parts, quad, instance, x, y, z);
-        if ((foliage || quad.materialInfo().layer() == ChunkSectionLayer.CUTOUT) && modelFaces != null) {
+        if ((foliage || McLayers.cutout(McQuads.layer(quad, state))) && modelFaces != null) {
             modelFaces.put(parts, output, x, y, z, quad, instance, region, pos, state, foliage, cullInnerLeaves, this);
         } else {
             output.put(x, y, z, quad, instance);
@@ -230,6 +252,7 @@ public final class SectionCapture {
         water.useRegion(region);
         this.pos = pos;
         this.state = state;
+        if (currentParts != null) currentParts.clear();
         materialEmitterFace = false;
         innerFoliageFace = false;
         emissionMode = TextureEmission.PACKED;
@@ -242,9 +265,11 @@ public final class SectionCapture {
         glass = BridgeSettings.connectedGlassEnabled() && ConnectedGlass.appliesTo(state);
         int emission = state.getLightEmission();
         Block block = state.getBlock();
+        sculkClusterEmitter = emission == 0 && (block == Blocks.SCULK || block == Blocks.SCULK_VEIN);
+        if (textureEmission && sculkClusterEmitter) collectSculkFaces(region, pos);
         litCandleCake = materialLights && block instanceof CandleCakeBlock && state.getValue(CandleCakeBlock.LIT);
         cakeSurfacePatches = null;
-        smallEmitter = materialLights && (litCandleCake || block instanceof BaseTorchBlock || block instanceof LanternBlock
+        smallEmitter = materialLights && (litCandleCake || McBlocks.torch(block) || block instanceof LanternBlock
                 || block instanceof CandleBlock || block instanceof EndRodBlock || block instanceof SeaPickleBlock
                 || block instanceof AmethystClusterBlock);
         fixtureBody = !smallEmitter ? Boolean.FALSE : emission > 0 ? Boolean.TRUE : null;
@@ -261,26 +286,84 @@ public final class SectionCapture {
     }
 
     private void addLight(int level, int flags) {
-        int local = (pos.getX() & 15) | ((pos.getY() & 15) << 4) | ((pos.getZ() & 15) << 8);
+        if (lavaFaces && isLava(state)) lavaLights.set(lights.size() / 2);
+        addLight(localBlock(pos), level, flags, lightColor(state));
+    }
+
+    private static int localBlock(BlockPos pos) {
+        return (pos.getX() & 15) | ((pos.getY() & 15) << 4) | ((pos.getZ() & 15) << 8);
+    }
+
+    private void addLight(int local, int level, int flags, int color) {
         lights.add((local << 12) | (flags << 4) | level);
-        lights.add(lightColor(state));
+        lights.add(color);
+    }
+
+    private void collectSculkFaces(BlockGetter region, BlockPos pos) {
+        if (sculkNeighbor == null) sculkNeighbor = new BlockPos.MutableBlockPos();
+        int local = localBlock(pos);
+        // The high bit of each local coordinate selects an 8x8x8 cell.
+        int cell = (local >> 3 & 1) | (local >> 6 & 2) | (local >> 9 & 4);
+        for (Direction face : FACES) {
+            BlockState neighbor = region.getBlockState(sculkNeighbor.setWithOffset(pos, face));
+            if (!neighbor.isAir() && !transparentBlock(neighbor)) continue;
+            if (sculkClusters == null) sculkClusters = new SculkCluster[8];
+            var cluster = sculkClusters[cell];
+            if (cluster == null) sculkClusters[cell] = cluster = new SculkCluster();
+            cluster.add(local, face);
+        }
+    }
+
+    private static final class SculkCluster {
+        private final IntArrayList faces = new IntArrayList();
+        private int sumX, sumY, sumZ;
+
+        void add(int local, Direction face) {
+            faces.add(local << 3 | face.get3DDataValue());
+            // Work in half-block units so the face centers and their sum are exact.
+            sumX += 2 * (local & 15) + 1 + face.getStepX();
+            sumY += 2 * (local >> 4 & 15) + 1 + face.getStepY();
+            sumZ += 2 * (local >> 8) + 1 + face.getStepZ();
+        }
+
+        void appendLight(SectionCapture capture) {
+            int area = faces.size();
+            long bestDistance = Long.MAX_VALUE;
+            int anchor = Integer.MAX_VALUE;
+            for (int i = 0; i < area; i++) {
+                int candidate = faces.getInt(i);
+                int local = candidate >> 3;
+                Direction face = FACES[candidate & 7];
+                // Compare distances to the centroid without dividing or rounding.
+                long dx = (2 * (local & 15) + 1 + face.getStepX()) * area - sumX;
+                long dy = (2 * (local >> 4 & 15) + 1 + face.getStepY()) * area - sumY;
+                long dz = (2 * (local >> 8) + 1 + face.getStepZ()) * area - sumZ;
+                long distance = dx * dx + dy * dy + dz * dz;
+                if (distance < bestDistance || distance == bestDistance && candidate < anchor) {
+                    bestDistance = distance;
+                    anchor = candidate;
+                }
+            }
+            int level = area >= 48 ? 6 : area >= 24 ? 5 : area >= 8 ? 4 : 3;
+            capture.addLight(anchor >> 3, level, FACE_SOURCE | (1 << (anchor & 7)), SCULK_LIGHT_RGB);
+        }
     }
 
     private static boolean isCakeCandleFace(BakedQuad quad) {
-        String sprite = quad.materialInfo().sprite().contents().name().getPath();
+        String sprite = McQuads.material(quad).sprite().contents().name().getPath();
         if (sprite.equals("block/candle_lit") || sprite.endsWith("_candle_lit")) return true;
         if (sprite.startsWith("block/cake_")) return false;
         // For renamed sprites only infer the candle inside its vanilla 2x2-pixel footprint.
         // At the shared plane the upward face is frosting and the downward face is wax.
         boolean above = false;
-        for (int i = 0; i < BakedQuad.VERTEX_COUNT; i++) {
-            var point = quad.position(i);
+        for (int i = 0; i < McQuads.CORNERS; i++) {
+            var point = McQuads.position(quad, i);
             if (Math.abs(point.x() - 0.5f) > 1f / 16 || Math.abs(point.z() - 0.5f) > 1f / 16) return false;
             float y = point.y();
             if (y < 0.5f) return false;
             above |= y > 0.5f;
         }
-        return above || quad.direction() == Direction.DOWN;
+        return above || McQuads.direction(quad) == Direction.DOWN;
     }
 
     private boolean hasPackEmitter(BlockStateModelPart part) {
@@ -291,7 +374,7 @@ public final class SectionCapture {
 
     private boolean packEmits(List<BakedQuad> quads) {
         for (var quad : quads) {
-            var material = quad.materialInfo();
+            var material = McQuads.material(quad);
             var color = emissionColors.get(material.sprite().contents().name());
             if (color != null && (color.authored() || textureEmission && material.lightEmission() > 0)
                     && color.tile() != null && !color.tile().patches(quad).isEmpty()) return true;
@@ -307,7 +390,7 @@ public final class SectionCapture {
 
     private boolean preferred(List<BakedQuad> quads) {
         for (var quad : quads) {
-            var m = quad.materialInfo();
+            var m = McQuads.material(quad);
             var c = emissionColors.get(m.sprite().contents().name());
             if (m.lightEmission() > 0 || c != null && !c.generic()) return true;
         }
@@ -319,12 +402,17 @@ public final class SectionCapture {
         materialEmitterFace = false;
         emissionMode = TextureEmission.PACKED;
         surfaceLevel = 0;
-        if (lightColorIndex < 0 && (!materialLights || state == null || state.getLightEmission() != 0)) {
+        if (state == null || !sculkClusterEmitter && lightColorIndex < 0 && (!materialLights || state.getLightEmission() != 0)) {
             return;
         }
-        var material = quad.materialInfo();
+        var material = McQuads.material(quad);
         var color = emissionColors.get(material.sprite().contents().name());
         if (color == null) {
+            return;
+        }
+        if (sculkClusterEmitter) {
+            // Authored LabPBR also stays on the clustered local-light path.
+            if (textureEmission && !color.generic()) emissionMode = color.mode();
             return;
         }
         boolean elementLight = textureEmission && material.lightEmission() > 0;
@@ -336,6 +424,7 @@ public final class SectionCapture {
         }
         if (!color.authored() && state.getLightEmission() == 0 && !elementLight) {
             if (mineralGlow && color.ore()) emissionMode = TextureEmission.ORE_DIM;
+            else if (textureEmission && color.sculkGlow()) emissionMode = color.mode();
             else if (textureEmission && !color.generic()) emissionMode = TextureEmission.DARK;
             return;
         }
@@ -360,15 +449,15 @@ public final class SectionCapture {
             // Resource-pack-only emission is visual; the authoritative MC light engine stays untouched.
             if (color.tile() == null || color.tile().patches(quad).isEmpty()) return;
             int flags = lightFaces(region, pos, state);
-            if (flags != 0 && (flags & (1 << quad.direction().get3DDataValue())) == 0) return;
+            if (flags != 0 && (flags & (1 << McQuads.direction(quad).get3DDataValue())) == 0) return;
             addLight(elementLight ? material.lightEmission() : 15, flags);
             lightColorIndex = lights.size() - 1;
         }
         // Half the cross product of the diagonals gives the area of the baked face.
-        var a = quad.position0();
-        var b = quad.position1();
-        var c = quad.position2();
-        var d = quad.position3();
+        var a = McQuads.position(quad, 0);
+        var b = McQuads.position(quad, 1);
+        var c = McQuads.position(quad, 2);
+        var d = McQuads.position(quad, 3);
         double ax = c.x() - a.x(), ay = c.y() - a.y(), az = c.z() - a.z();
         double bx = d.x() - b.x(), by = d.y() - b.y(), bz = d.z() - b.z();
         double x = ay * bz - az * by, y = az * bx - ax * bz, z = ax * by - ay * bx;
@@ -376,15 +465,15 @@ public final class SectionCapture {
         double red = 1.0, green = 1.0, blue = 1.0;
         if (material.isTinted()) {
             red = green = blue = 0.0;
-            for (int i = 0; i < BakedQuad.VERTEX_COUNT; i++) {
-                int tint = instance.getColor(i);
+            for (int i = 0; i < McQuads.CORNERS; i++) {
+                int tint = McBlockShading.color(instance, i);
                 red += TerrainEmission.linear((tint >>> 16) & 255);
                 green += TerrainEmission.linear((tint >>> 8) & 255);
                 blue += TerrainEmission.linear(tint & 255);
             }
-            red /= BakedQuad.VERTEX_COUNT;
-            green /= BakedQuad.VERTEX_COUNT;
-            blue /= BakedQuad.VERTEX_COUNT;
+            red /= McQuads.CORNERS;
+            green /= McQuads.CORNERS;
+            blue /= McQuads.CORNERS;
         }
         if (materialLights && color.tile() != null) {
             materialEmitterFace = true;
@@ -397,7 +486,7 @@ public final class SectionCapture {
                 patches = surfaceLights.computeIfAbsent(lightColorIndex - 1, unused -> new ArrayList<>());
             }
             int flags = (info >>> 4) & 255;
-            if (flags == 0 || (flags & (1 << quad.direction().get3DDataValue())) != 0) {
+            if (flags == 0 || (flags & (1 << McQuads.direction(quad).get3DDataValue())) != 0) {
                 double dx = modelX - (pos.getX() & 15);
                 double dy = modelY - (pos.getY() & 15);
                 double dz = modelZ - (pos.getZ() & 15);
@@ -462,12 +551,12 @@ public final class SectionCapture {
 
     private static boolean transparentBlock(BlockState state) {
         Block block = state.getBlock();
-        return block instanceof TransparentBlock || block instanceof HalfTransparentBlock || state.is(Blocks.BEACON);
+        return McBlocks.transparent(block) || block instanceof HalfTransparentBlock || state.is(Blocks.BEACON);
     }
 
     private static boolean closesFace(BlockGetter level, BlockPos pos, BlockState state, Direction face) {
         return state.getRenderShape() == RenderShape.MODEL && !transparentBlock(state)
-                && (state.isSolidRender() || Block.isShapeFullBlock(state.getFaceOcclusionShape(face))
+                && (McTerrain.solid(state, level, pos) || Block.isShapeFullBlock(McTerrain.face(state, level, pos, face))
                     || state.isCollisionShapeFullBlock(level, pos));
     }
 
@@ -475,7 +564,7 @@ public final class SectionCapture {
         boolean lava = isLava(state);
         if (!lava && state.getRenderShape() != RenderShape.MODEL) return 0;
         boolean surface = lava || (!transparentBlock(state)
-                && (state.isSolidRender() || state.isCollisionShapeFullBlock(level, pos)));
+                && (McTerrain.solid(state, level, pos) || state.isCollisionShapeFullBlock(level, pos)));
         Direction front = state.getBlock() instanceof AbstractFurnaceBlock
                 ? state.getValue(AbstractFurnaceBlock.FACING) : null;
         int flags = FACE_SOURCE;
@@ -489,7 +578,7 @@ public final class SectionCapture {
             if (!surface) {
                 // A point fixture needs just one opening. Collision alone cannot seal
                 // a face because a grille or a transparent block may still pass light.
-                if (!neighbor.isSolidRender() || transparentBlock(neighbor)) return 0;
+                if (!McTerrain.solid(neighbor, level, adjacent) || transparentBlock(neighbor)) return 0;
                 continue;
             }
             if (!(lava && isLava(neighbor))
@@ -513,7 +602,7 @@ public final class SectionCapture {
 
     private static boolean isLava(BlockState state) {
         FluidState fluid = state.getFluidState();
-        return fluid.getType().isSame(Fluids.LAVA) || fluid.is(FluidTags.LAVA);
+        return McBlockShading.lava(fluid) || fluid.is(FluidTags.LAVA);
     }
 
     public void setFluid(FluidState fluid) {
@@ -522,7 +611,7 @@ public final class SectionCapture {
         materialEmitterFace = false;
         innerFoliageFace = false;
         surfaceLevel = 0;
-        if (textureEmission && fluid != null && fluid.getType().isSame(Fluids.LAVA)) {
+        if (textureEmission && fluid != null && McBlockShading.lava(fluid)) {
             var lava = emissionColors.get(LAVA_STILL);
             if (lava != null) {
                 emissionMode = lava.mode();
@@ -533,12 +622,13 @@ public final class SectionCapture {
 
     public void selectLayer(ChunkSectionLayer layer, int firstVertex) {
         if (textureEmission) {
-            boolean lava = fluid != null && fluid.getType().isSame(Fluids.LAVA);
+            boolean lava = fluid != null && McBlockShading.lava(fluid);
             int owner = lava && lightColorIndex >= 0 ? lightColorIndex - 1 : -1;
-            var spans = lavaRuns[layer.ordinal()];
-            if (spans == null && owner >= 0) lavaRuns[layer.ordinal()] = spans = new ArrayList<>();
-            if (spans != null && (spans.isEmpty() || spans.getLast().source != owner)) {
-                if (!spans.isEmpty() && spans.getLast().firstQuad == firstVertex / 4) spans.removeLast();
+            var spans = lavaRuns[McLayers.index(layer)];
+            if (spans == null && owner >= 0) lavaRuns[McLayers.index(layer)] = spans = new ArrayList<>();
+            LavaRun previous = spans == null || spans.isEmpty() ? null : spans.get(spans.size() - 1);
+            if (spans != null && (previous == null || previous.source != owner)) {
+                if (previous != null && previous.firstQuad == firstVertex / 4) spans.remove(spans.size() - 1);
                 spans.add(new LavaRun(firstVertex/4, owner));
             }
         }
@@ -546,10 +636,10 @@ public final class SectionCapture {
         if (fluid != null) {
             if (fluid.is(FluidTags.WATER)) {
                 bucket = BridgeWire.WATER;
-                var layerRuns = waterRuns[layer.ordinal()];
+                var layerRuns = waterRuns[McLayers.index(layer)];
                 if (layerRuns == null) {
                     layerRuns = new ArrayList<>();
-                    waterRuns[layer.ordinal()] = layerRuns;
+                    waterRuns[McLayers.index(layer)] = layerRuns;
                 }
                 var run = new WaterCapture.Run(firstVertex / 4, water.cell(pos));
                 int lastRun = layerRuns.size() - 1;
@@ -568,9 +658,9 @@ public final class SectionCapture {
                 }
                 // A thin model stays in its semantic bucket even if its sprite has fractional alpha.
                 if (modelBucket == BridgeWire.CUTOUT_NO_SHADOW ||
-                        (modelBucket == BridgeWire.CUTOUT && layer != ChunkSectionLayer.TRANSLUCENT)) {
+                        (modelBucket == BridgeWire.CUTOUT && !McLayers.translucent(layer))) {
                     bucket = modelBucket;
-                } else if (layer == ChunkSectionLayer.CUTOUT) {
+                } else if (McLayers.cutout(layer)) {
                     if (modelCutout == UNCLASSIFIED) {
                         modelCutout = state.getCollisionShape(region, pos).isEmpty()
                                 ? BridgeWire.CUTOUT_NO_SHADOW : BridgeWire.CUTOUT;
@@ -584,17 +674,19 @@ public final class SectionCapture {
         boolean fixture = fluid == null && Boolean.TRUE.equals(fixtureBody);
         if (fixture) bucket = fixtureFaces ? BridgeWire.CUTOUT : BridgeWire.CUTOUT_NO_SHADOW;
         boolean innerFoliage = fluid == null && !fixture && innerFoliageFaces && innerFoliageFace && bucket == BridgeWire.FOLIAGE;
-        int entry = (fixture && fixtureFaces
+        boolean lavaSurface = lavaFaces && fluid != null && fluid.is(FluidTags.LAVA);
+        if (lavaSurface) bucket = BridgeWire.SOLID;
+        int entry = (lavaSurface || fixture && fixtureFaces
                 || vegetationShading && vegetation && bucket == BridgeWire.CUTOUT_NO_SHADOW
                 || innerFoliage)
                 ? (bucket | VEGETATION_BIT) : bucket;
         if (fluid == null && materialEmitterFace) entry |= MATERIAL_LIGHT_BIT;
         entry |= emissionMode << 3 | surfaceLevel << 8;
-        IntArrayList changes = runs[layer.ordinal()];
+        IntArrayList changes = runs[McLayers.index(layer)];
         if (changes == null) {
             changes = new IntArrayList();
             changes.add(nativeBucket(layer));
-            runs[layer.ordinal()] = changes;
+            runs[McLayers.index(layer)] = changes;
         }
         int lastIndex = changes.size() - 1;
         int last = changes.getInt(lastIndex);
@@ -608,8 +700,13 @@ public final class SectionCapture {
         }
     }
 
+    int lavaCorner(BlockPos base, float x, float y, float z) {
+        if (lavaFlow == null) lavaFlow = new LavaFlow(region);
+        return lavaFlow.corner(base, x, y, z);
+    }
+
     int lavaOwner(ChunkSectionLayer layer, int quad) {
-        var runs = lavaRuns[layer.ordinal()];
+        var runs = lavaRuns[McLayers.index(layer)];
         if (runs == null) return -1;
         int lo = 0, hi = runs.size();
         while (lo < hi) {
@@ -651,7 +748,7 @@ public final class SectionCapture {
 
     byte[] bucketsFor(ChunkSectionLayer layer, int vertices, int[] counts, byte[] levels) {
         byte[] buckets = new byte[vertices / 4];
-        IntArrayList changes = runs[layer.ordinal()];
+        IntArrayList changes = runs[McLayers.index(layer)];
         if (changes == null) {
             int bucket = nativeBucket(layer);
             Arrays.fill(buckets, (byte) bucket);
@@ -675,12 +772,28 @@ public final class SectionCapture {
         return buckets;
     }
 
+    // The worker already resolved resource-pack emission and per-fixture colors while
+    // baking the mesh. Reuse them before encodeLights adds synthetic cluster proxies.
+    void writeVoxelEmission(int[] cells) {
+        finishLightColor();
+        for (int i = 0; i < lights.size(); i += 2) {
+            int info = lights.getInt(i);
+            int local = info >>> 12;
+            int xyz = (local & 15) | ((local >>> 4) & 240) | ((local & 240) << 4);
+            cells[xyz] = ((info & 15) << 24) | (lights.getInt(i + 1) & 0xffffff);
+        }
+    }
+
     ByteBuffer encodeLights(int scene, SectionPos section, boolean supportsCoveredFaces) {
         return encodeLights(scene, section, supportsCoveredFaces, BridgeWire.MAX_MATERIAL_LIGHTS_BYTES);
     }
 
     ByteBuffer encodeLights(int scene, SectionPos section, boolean supportsCoveredFaces, int maxBytes) {
         finishLightColor();
+        if (sculkClusters != null) {
+            for (var cluster : sculkClusters) if (cluster != null) cluster.appendLight(this);
+            sculkClusters = null;
+        }
         int count = lights.size() / 2;
         int bytes = BridgeWire.SECTION_LIGHTS_HEADER_BYTES + count * BridgeWire.SECTION_LIGHT_BYTES;
         // Keep the v28 mapping size even when an exceptionally large mesh uses the reserved large lane.
@@ -691,7 +804,7 @@ public final class SectionCapture {
             if (patches == null) continue;
             if (patches.size() > SurfaceEmission.MAX_PATCHES) {
                 // A composite cake puts its single wick first. Rank the remaining surface patches for the wire limit.
-                int firstSurface = patches.getFirst().width() == 0 ? 1 : 0;
+                int firstSurface = patches.get(0).width() == 0 ? 1 : 0;
                 patches.subList(firstSurface, patches.size()).sort(Comparator.comparingDouble(SurfaceEmission.Patch::power).reversed());
             }
             int extra = 1 + Math.min(patches.size(), SurfaceEmission.MAX_PATCHES) * SurfaceEmission.PATCH_BYTES;
@@ -719,7 +832,7 @@ public final class SectionCapture {
             frame.put((byte) (color >>> 16)).put((byte) (color >>> 8)).put((byte) color);
             boolean spatial = included.get(i / 2);
             int bits = sampled.getOrDefault(i,0);
-            frame.put((byte) ((locationAndLevel & 15) | (spatial ? 0x80 : 0) | (bits != 0 ? 0x40 : 0)));
+            frame.put((byte) ((locationAndLevel & 15) | (lavaLights.get(i / 2) ? 0x20 : 0) | (spatial ? 0x80 : 0) | (bits != 0 ? 0x40 : 0)));
             int flags = (locationAndLevel >>> 4) & 0xff;
             frame.put((byte) (supportsCoveredFaces ? flags : flags & ~COVERED_FACE));
             if (spatial) {
@@ -744,7 +857,7 @@ public final class SectionCapture {
     }
 
     private static int classifyModel(BlockGetter region, BlockPos pos, BlockState state) {
-        if (state.isSolidRender()) {
+        if (McTerrain.solid(state, region, pos)) {
             return NATIVE;
         }
         var block = state.getBlock();
@@ -762,14 +875,11 @@ public final class SectionCapture {
     }
 
     private static int nativeBucket(ChunkSectionLayer layer) {
-        return switch (layer) {
-            case SOLID -> BridgeWire.SOLID;
-            case CUTOUT -> BridgeWire.CUTOUT;
-            case TRANSLUCENT -> BridgeWire.TRANSLUCENT;
-        };
+        if (McLayers.translucent(layer)) return BridgeWire.TRANSLUCENT;
+        return McLayers.cutout(layer) ? BridgeWire.CUTOUT : BridgeWire.SOLID;
     }
 
-    private static int lightColor(BlockState state) {
+    static int lightColor(BlockState state) {
         var id = BuiltInRegistries.BLOCK.getKey(state.getBlock());
         if (!id.getNamespace().equals("minecraft")) {
             return 0xFFF0DC;
@@ -777,8 +887,10 @@ public final class SectionCapture {
         return switch (id.getPath()) {
             case "soul_torch", "soul_wall_torch", "soul_lantern", "soul_campfire", "soul_fire" -> 0x63DFFF;
             case "end_portal", "end_gateway" -> 0x4EC5E8;
-            case "sea_lantern", "end_rod", "beacon", "pearlescent_froglight" -> 0xD9F4FF;
+            case "sea_lantern", "end_rod", "beacon", "pearlescent_froglight", "ice_crystal" -> 0xD9F4FF;
             case "crying_obsidian", "respawn_anchor" -> 0x9315FF;
+            case "nether_portal" -> 0xB424FF;
+            case "shroomlight" -> 0xFF9A28;
             case "amethyst_cluster", "large_amethyst_bud", "medium_amethyst_bud", "small_amethyst_bud" -> 0xB58CFF;
             case "redstone_torch", "redstone_wall_torch", "redstone_ore", "deepslate_redstone_ore" -> 0xFF4433;
             case "lava", "magma_block", "fire", "campfire", "furnace", "blast_furnace", "smoker" -> 0xFF692D;

@@ -74,6 +74,9 @@ public:
     explicit FBridgeWaterSim(UWorld* World);
     void Bind(UMaterialInstanceDynamic& Material) const;
     UTexture* GetCausticTexture() const { return Caustics.Get(); }
+    UTexture* GetDerivativesTexture() const { return Derivatives.Get(); }
+    UTexture* GetSlopeMomentsTexture() const { return SlopeMoments.Get(); }
+    bool IsReady() const { return bStarted && Derivatives.IsValid() && SlopeMoments.IsValid(); }
     void Update(UMaterialInstanceDynamic& Material, float EnvClock, float DeltaSeconds,
         const FVector2f& WindVector, float WindStrength,
         float Rain, const FVector3f& SunDirection, float SunPower);

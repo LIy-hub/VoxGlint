@@ -1,0 +1,106 @@
+#pragma once
+
+uint2 ClipmapVoxyFaceOrigin(uint Slot, uint Face, uint Mip)
+{
+    const uint2 Model = uint2(Slot & 127u, Slot >> 7u) * uint2(3u, 2u);
+    return (Model + uint2(Face >> 1u, Face & 1u)) * (16u >> Mip);
+}
+
+float4 ClipmapLoadVoxyTexel(Texture2D Atlas, uint Slot, uint Face, uint Mip, float2 TileUV)
+{
+    const uint Edge = 16u >> Mip;
+    const uint2 Local = min(uint2(TileUV * Edge), Edge - 1u);
+    const uint2 Texel = ClipmapVoxyFaceOrigin(Slot, Face, Mip) + Local;
+    return Atlas.Load(int3(Texel, Mip));
+}
+
+// Apply conditional biome tint before filtering. A mip-0 colour test would
+// switch the tint on and off underneath a single minified pixel.
+float4 ClipmapVoxyTap(float4 Source, uint TintState, float3 Tint, bool Cutout, bool UseAlpha)
+{
+    const bool Tinted = TintState == 2u || (TintState == 1u &&
+        abs(Source.r - Source.g) < 0.02 && abs(Source.g - Source.b) < 0.02);
+    const float Alpha = UseAlpha ? Source.a : Cutout ? (Source.a > 0.1 ? 1.0 : 0.0) : 1.0;
+    return float4(Source.rgb * (Tinted ? Tint : 1.0) * Alpha, Alpha);
+}
+
+float4 ClipmapVoxyLevel(Texture2D Atlas, uint Slot, uint Face, uint Mip, float2 UV,
+    uint TintState, float3 Tint, bool Cutout, bool Translucent)
+{
+    // The six faces have no gutters. Clamp each level independently, including
+    // the 2x2 tail, so interpolation never reads another face or model.
+    const uint Edge = 16u >> Mip;
+    const uint2 Origin = ClipmapVoxyFaceOrigin(Slot, Face, Mip);
+    const float2 P = clamp(UV * Edge - 0.5, 0.0, float(Edge - 1u));
+    [branch] if (!Cutout && !Translucent && TintState != 1u)
+    {
+        uint Width, Height;
+        Atlas.GetDimensions(Width, Height);
+        const float2 AtlasUV = (Origin + P + 0.5) * (1u << Mip) / float2(Width, Height);
+        float3 Color = Atlas.SampleLevel(GlobalBilinearClampedSampler, AtlasUV, Mip).rgb;
+        return float4(Color * (TintState == 2u ? Tint : 1.0), 1.0);
+    }
+
+    const uint2 A = Origin + uint2(P);
+    const uint2 B = min(A + 1u, Origin + Edge - 1u);
+    const float2 W = frac(P);
+    // Preserve fractional coverage from native mips. The binary cutout
+    // threshold only describes the original, full-resolution sprite.
+    const bool UseAlpha = Translucent || (Cutout && Mip > 0u);
+    const float4 TL = ClipmapVoxyTap(Atlas.Load(int3(A, Mip)), TintState, Tint, Cutout, UseAlpha);
+    const float4 TR = ClipmapVoxyTap(Atlas.Load(int3(B.x, A.y, Mip)), TintState, Tint, Cutout, UseAlpha);
+    const float4 BL = ClipmapVoxyTap(Atlas.Load(int3(A.x, B.y, Mip)), TintState, Tint, Cutout, UseAlpha);
+    const float4 BR = ClipmapVoxyTap(Atlas.Load(int3(B, Mip)), TintState, Tint, Cutout, UseAlpha);
+    return lerp(lerp(TL, TR, W.x), lerp(BL, BR, W.x), W.y);
+}
+
+float4 ClipmapFilterVoxyFace(Texture2D Atlas, uint Slot, uint Face, float2 UV, float Span,
+    uint TintState, float3 Tint, bool Cutout, bool Translucent)
+{
+    // Retain block pixels up close. Above one texel per pixel use continuous
+    // mip and coverage filtering, including a virtual 1x1 at one face per pixel.
+    [branch] if (Span <= 0.5)
+    {
+        float4 Point = ClipmapLoadVoxyTexel(Atlas, Slot, Face, 0u, UV);
+        float4 Tap = ClipmapVoxyTap(Point, TintState, Tint, Cutout, Translucent);
+        return float4(Tap.rgb / max(Tap.a, 1.e-5), Tap.a);
+    }
+    float Level = max(0.0, log2(Span));
+    uint Lo = min(uint(Level), 3u);
+    float2 SampleUV = lerp((floor(UV * 16.0) + 0.5) / 16.0, UV, smoothstep(0.5, 1.0, Span));
+    SampleUV = lerp(SampleUV, 0.5, saturate(Level - 3.0));
+    float4 Filtered = ClipmapVoxyLevel(Atlas, Slot, Face, Lo, SampleUV, TintState, Tint, Cutout, Translucent);
+    [branch] if (Lo < 3u && frac(Level) > 0.0)
+    {
+        float4 High = ClipmapVoxyLevel(Atlas, Slot, Face, Lo + 1u, SampleUV, TintState, Tint, Cutout, Translucent);
+        Filtered = lerp(Filtered, High, frac(Level));
+    }
+    return float4(Filtered.rgb / max(Filtered.a, 1.e-5), Filtered.a);
+}
+
+float3 ClipmapVoxySrgbToLinear(float3 Color)
+{
+    return lerp(Color / 12.92, pow((Color + 0.055) / 1.055, 2.4), step(0.04045, Color));
+}
+
+float4 ClipmapSampleVoxyProjection(Texture2D Atlas, float2 ModelUV, float2 ModelSlot, float2 FaceFlags,
+    float FaceIndex, float3 Tint, float FaceSign, bool bTranslucent)
+{
+    const uint Slot = uint(round(ModelSlot.x)) | (uint(round(ModelSlot.y)) << 8u);
+    const uint Face = uint(round(FaceIndex));
+    const uint Flags = uint(round(FaceFlags.y));
+    const uint TintState = uint(round(FaceFlags.x));
+    const bool bCutout = (Flags & 1u) != 0u;
+    const bool bDoubleSided = (Flags & 4u) != 0u;
+    const bool bFaceVisible = FaceSign > 0.0 || bDoubleSided;
+    float Span = 0.0;
+#if PIXELSHADER
+    // Take derivatives before wrapping UVs on merged quads.
+    const float2 X = ddx(ModelUV) * 16.0;
+    const float2 Y = ddy(ModelUV) * 16.0;
+    Span = sqrt(max(dot(X, X), dot(Y, Y)));
+#endif
+    const float4 Filtered = ClipmapFilterVoxyFace(Atlas, Slot, Face, frac(ModelUV), Span,
+        TintState, Tint, bCutout, bTranslucent);
+    return float4(ClipmapVoxySrgbToLinear(Filtered.rgb), bFaceVisible ? Filtered.a : 0.0);
+}

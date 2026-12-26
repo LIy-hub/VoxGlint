@@ -82,6 +82,7 @@ float McWaterRippleFocus(Texture2DArray Pattern, SamplerState PatternSampler, fl
 float McWaterCausticFactor(Texture2D Grid, Texture2D AirShadow, Texture2D WaterShadow, Texture2DArray Pattern,
     SamplerState PatternSampler, float3 P, float3 Center, float3 SunAir, float3 SunWater, float Radius, float Strength, float2 PhaseM)
 {
+#if PIXELSHADER && defined(HAIR_STRANDS_SUPPORTED)
     if (Strength <= 0.0 || dot(P - Center, P - Center) > Radius * Radius)
         return 1.0;
     float Path;
@@ -99,6 +100,9 @@ float McWaterCausticFactor(Texture2D Grid, Texture2D AirShadow, Texture2D WaterS
     float Focus = McWaterRippleFocus(Pattern, PatternSampler, Entry + float3(PhaseM, 0), Path, Footprint);
     float Depth = exp2(-0.20 * Path) * smoothstep(0.0, 0.20, Path);
     return 1.0 - Strength * AirLit * WaterLit * Depth * (1.0 - saturate(Focus * 2.2));
+#else
+    return 1.0;
+#endif
 }
 
 #endif

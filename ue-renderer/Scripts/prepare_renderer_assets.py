@@ -31,8 +31,12 @@ def main():
                                     (STOCK_MASTER, STOCK_INSTANCE, build_stock_cloud_volume)):
         if not all(assets.does_asset_exist(path) for path in (master, instance)):
             build()
+            if not all(assets.does_asset_exist(path) for path in (master, instance)):
+                raise RuntimeError(f"Cloud generation did not produce {master} and {instance}")
             updated_masters.add(master)
     if updated_masters:
+        # Only edit locally generated masters. Leave the authored cloud study and
+        # space material instances unchanged when preparing a public checkout.
         build_night_cloud_ambient(material_paths=updated_masters)
         build_space_cloud_materials(material_paths=updated_masters, update_instances=False)
 

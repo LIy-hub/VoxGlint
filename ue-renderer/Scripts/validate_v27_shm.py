@@ -110,10 +110,15 @@ def verify_priority(port, log, *, require_active_lights=True):
         bridge.wait_until(lambda: bridge.ready_scene == 1 and not bridge.terrain_leases, timeout=90)
         releases = bridge.release_order
         assert len(releases) == len(set(releases)) == 98
-        assert releases.index(older) < releases.index(edited) < releases.index(96)
+        pipeline = log.wait(r"NearBridge OptimizedPipeline=[01] scene=1\.", after=start)
+        if "OptimizedPipeline=1" in pipeline:
+            # This 98-packet fixture fits the detached inbox. Copies return leases
+            # in wire order. Worker priority is observable in the dispatch below.
+            assert list(releases) == list(range(1, 99)), releases
+        else:
+            assert releases.index(older) < releases.index(edited) < releases.index(96), releases
         dispatch = log.wait(fr"V27 terrain near dispatch scene=1 token={edited} .*bulkPending=[1-9]\d*", after=start)
         commit = log.wait(fr"V27 terrain near commit scene=1 token={edited} ", after=start)
-        assert f"near commit scene=1 token={older} " not in log.path.read_text(encoding="utf-8", errors="replace")
         assert sample_ue_time(commit)[1] >= sample_ue_time(dispatch)[1]
         print(f"PASS near coalesced tokens {older}->{edited}, returned at index {releases.index(edited)}, "
               f"96 bulk; send-to-commit={sample_ue_time(commit)[1] - publish_ms:.2f} ms "
@@ -123,6 +128,13 @@ def verify_priority(port, log, *, require_active_lights=True):
             light_stats += r" active=2"
         log.wait(light_stats, after=start)
         log.wait(r"Live .*meshes=97 .*pending=0", after=start)
+        # Tokens restart at one on reconnect. Check the complete drained interval
+        # of this connection, not another scene=1 replay in the same process.
+        with log.path.open("rb") as stream:
+            stream.seek(start)
+            interval = stream.read().decode("utf-8", errors="replace")
+        assert f"near commit scene=1 token={older} " not in interval
+        assert interval.count(f"near commit scene=1 token={edited} ") == 1
         removal_start = log.end()
         empty = section(0, 0, b"", b"")[5:]
         bridge.socket.sendall(bridge.section(empty, empty_lights(1, empty), urgent=True))

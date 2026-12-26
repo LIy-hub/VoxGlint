@@ -18,18 +18,28 @@ namespace BridgeQuality
     };
 
     void SetSceneStatus(const FSceneStatus& Status);
+    void SetTerrainAtlasStatus(const TCHAR* Filter, int32 Anisotropy, int32 Mips, int32 BoundSprites);
     int32 StartupFrameGenerationBackend();
     void Tick();
+    void SyncEndFrame();
+    void UpdateTravelLighting(const FVector& Position, uint32 Scene);
     bool IsTraceRequested();
     void TraceFrame(bool bSceneReady, uint32 Scene, const FTransform& Camera, int32 ActiveLights);
     uint32 Revision();
-    int32 HudFpsLimit();
     float CloudSamples();
     int32 CloudLayers();
     bool CloudShadowsEnabled(int32 Tier);
     int32 PresetTier();
+    int32 ActivePresetIndex();
+    bool IsRasterHighPreset();
     bool HardwareLighting();
     bool SoftwareLumen();
+    bool SoftwareTracing();
+    void SetVoxelDataReady(bool bReady);
+    bool VoxelGiEnabled();
+    int32 VoxelGiTier();
+    float VoxelReflectionRoughness();
+    bool TravelLimited();
     bool HardwareRayTracingAvailable();
     bool LumenGiEnabled();
     bool HardwareGiEnabled();
@@ -56,7 +66,13 @@ namespace BridgeQuality
     int32 LocalExposureStrength();
     float CaveBrightnessScale();
     float BlockLightScale();
+    float ColoredLightStrength();
     float FogDensityScale();
+    int32 WeatherLensFx();
+    bool FoliageWindEnabled();
+    bool DynamicSnowEnabled();
+    bool CloudLightRaysEnabled();
+    bool FrameGenerationActive();
     int32 RainWetnessMode();
     bool PuddleDepressionsEnabled();
     float PrecipDensityScale();
@@ -75,5 +91,6 @@ namespace BridgeQuality
     int32 PhotoTriggerCounter();
     int32 WindowResizeRequestValue();
     FIntPoint WindowPresetSize(int32 Preset);
+    bool IsPureRasterMode();
     bool MegaLights();
 }

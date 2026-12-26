@@ -1,0 +1,710 @@
+#include "/Engine/Public/Platform.ush"
+
+struct FSectionUploadHeader
+{
+    int OriginX;
+    int OriginY;
+    int OriginZ;
+    uint PackedFlags; // bit 0: ResetFloodfill, bit 1: EmptyClear, bits 8..31: DataIndex
+};
+
+// Shared window parameters
+int3 NewWindowMinBlocks;
+int3 OldWindowMinBlocks;
+int3 WindowMinBlocks;
+int VolumeSize;
+uint FullClear;
+uint SectionCount;
+float FalloffMul;
+float FalloffSub;
+uint bHasBlockAtlas;
+uint bHasBounce;
+
+// ClearVolumeCS resources
+RWTexture3D<uint> OutOcclusion;
+RWTexture3D<float4> OutTransmission;
+RWTexture3D<float4> OutEmission;
+RWTexture3D<float4> OutFloodfillA;
+RWTexture3D<float4> OutFloodfillB;
+RWTexture3D<float4> OutAlbedo;
+RWTexture3D<float4> OutBounceA;
+RWTexture3D<float4> OutBounceB;
+
+// UploadSectionsCS resources
+Texture2D<float4> BlockAtlas;
+SamplerState BlockAtlasSampler;
+StructuredBuffer<FSectionUploadHeader> SectionHeaders;
+StructuredBuffer<uint> UploadOcclusion;
+StructuredBuffer<uint2> UploadTransmission;
+StructuredBuffer<uint2> UploadEmission;
+StructuredBuffer<uint> UploadSurfaceColor;
+StructuredBuffer<uint> UploadSurfaceUV;
+RWTexture3D<float4> OutFloodfill;
+RWTexture3D<float4> OutBounce;
+
+// FloodfillStepCS & Bounce resources
+Texture3D<uint> InOcclusion;
+Texture3D<float4> InTransmission;
+Texture3D<float4> InEmission;
+Texture3D<float4> InFloodfill;
+Texture3D<float4> InAlbedo;
+Texture3D<float4> InBounceDirect;
+Texture3D<float4> InBounce;
+RWTexture3D<float4> OutBounceDirect;
+
+// InjectSurfaceBounceCS uniforms
+uint Dimension;
+float KeyVisibility;
+float3 KeyLightDirMC;
+float KeyLightStrength;
+float3 KeyLightColor;
+float ColorStrength;
+float BlockLightScale;
+float FloodfillGain;
+
+static const float3 BounceLumaWeights = float3(0.2126, 0.7152, 0.0722);
+
+uint3 WorldBlockToRing(int3 WorldBlock, int Size)
+{
+    const uint Mask = uint(Size - 1);
+    return asuint(WorldBlock) & uint3(Mask, Mask, Mask);
+}
+
+float4 UnpackHalf4(uint2 Packed)
+{
+    return float4(
+        f16tof32(Packed.x & 0xFFFFu),
+        f16tof32(Packed.x >> 16u),
+        f16tof32(Packed.y & 0xFFFFu),
+        f16tof32(Packed.y >> 16u));
+}
+
+float3 SanitizeNonNegative(float3 Value)
+{
+    float3 Safe;
+    Safe.x = isfinite(Value.x) ? max(Value.x, 0.0) : 0.0;
+    Safe.y = isfinite(Value.y) ? max(Value.y, 0.0) : 0.0;
+    Safe.z = isfinite(Value.z) ? max(Value.z, 0.0) : 0.0;
+    return Safe;
+}
+
+[numthreads(8, 8, 8)]
+void ClearVolumeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    const int3 Local = int3(DispatchThreadId);
+    const int3 Extent = int3(VolumeSize, VolumeSize, VolumeSize);
+    if (any(Local >= Extent))
+    {
+        return;
+    }
+
+    const int3 WorldBlock = NewWindowMinBlocks + Local;
+    bool bShouldClear = (FullClear != 0u);
+    if (!bShouldClear)
+    {
+        const bool bInsideOld = all(WorldBlock >= OldWindowMinBlocks) &&
+                                all(WorldBlock < (OldWindowMinBlocks + Extent));
+        bShouldClear = !bInsideOld;
+    }
+
+    if (bShouldClear)
+    {
+        const uint3 Ring = WorldBlockToRing(WorldBlock, VolumeSize);
+        OutOcclusion[Ring] = 0u;
+        OutTransmission[Ring] = float4(1.0, 1.0, 1.0, 0.0);
+        OutEmission[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+        OutFloodfillA[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+        OutFloodfillB[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+        if (bHasBounce != 0u)
+        {
+            OutAlbedo[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+            OutBounceA[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+            OutBounceB[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+}
+
+[numthreads(8, 8, 8)]
+void UploadSectionsCS(uint3 GroupId : SV_GroupID, uint3 GroupThreadId : SV_GroupThreadID)
+{
+    const uint SectionIdx = GroupId.x >> 1u;
+    if (SectionIdx >= SectionCount)
+    {
+        return;
+    }
+
+    const FSectionUploadHeader Header = SectionHeaders[SectionIdx];
+    const uint3 Local = uint3(
+        (GroupId.x & 1u) * 8u + GroupThreadId.x,
+        GroupId.y * 8u + GroupThreadId.y,
+        GroupId.z * 8u + GroupThreadId.z);
+
+    const int3 WorldBlock = int3(Header.OriginX, Header.OriginY, Header.OriginZ) + int3(Local);
+    const int3 Extent = int3(VolumeSize, VolumeSize, VolumeSize);
+    if (any(WorldBlock < WindowMinBlocks) || any(WorldBlock >= (WindowMinBlocks + Extent)))
+    {
+        return;
+    }
+
+    const uint Flags = Header.PackedFlags;
+    const bool bResetFlood = (Flags & 1u) != 0u;
+    const bool bEmptyClear = (Flags & 2u) != 0u;
+
+    uint Occ = 0u;
+    float4 Trans = float4(1.0, 1.0, 1.0, 0.0);
+    float4 Emit = float4(0.0, 0.0, 0.0, 0.0);
+    float4 Albedo = float4(0.0, 0.0, 0.0, 0.0);
+
+    if (!bEmptyClear)
+    {
+        const uint DataIndex = Flags >> 8u;
+        // Matches McTerrain::FSectionVoxelOpacity::Index(X, Y, Z) = X | (Z << 4) | (Y << 8).
+        const uint LocalIdx = Local.x | (Local.z << 4u) | (Local.y << 8u);
+        const uint OccWord = UploadOcclusion[DataIndex * 1024u + (LocalIdx >> 2u)];
+        Occ = (OccWord >> ((LocalIdx & 3u) * 8u)) & 0xFFu;
+
+        const uint VoxelIdx = DataIndex * 4096u + LocalIdx;
+        Trans = UnpackHalf4(UploadTransmission[VoxelIdx]);
+        Emit = UnpackHalf4(UploadEmission[VoxelIdx]);
+        Emit.rgb = SanitizeNonNegative(Emit.rgb);
+        Trans.rgb = saturate(Trans.rgb);
+
+        if (bHasBounce != 0u)
+        {
+            const uint PackedColor = UploadSurfaceColor[VoxelIdx];
+            if ((PackedColor & 0x80000000u) != 0u)
+            {
+                const float3 VertexTint = float3(
+                    float(PackedColor & 0xFFu),
+                    float((PackedColor >> 8u) & 0xFFu),
+                    float((PackedColor >> 16u) & 0xFFu)) * (1.0 / 255.0);
+                const uint SkyNibble = (PackedColor >> 24u) & 0x0Fu;
+                float3 TexColor = float3(1.0, 1.0, 1.0);
+                if (bHasBlockAtlas != 0u)
+                {
+                    const uint PackedUV = UploadSurfaceUV[VoxelIdx];
+                    const float2 UV = float2(
+                        float(PackedUV & 0xFFFFu),
+                        float((PackedUV >> 16u) & 0xFFFFu)) * (1.0 / 65535.0);
+                    TexColor = saturate(BlockAtlas.SampleLevel(BlockAtlasSampler, UV, 2.0).rgb);
+                }
+                Albedo = float4(saturate(TexColor * VertexTint), max(1.0 / 255.0, float(SkyNibble + 1u) / 16.0));
+            }
+        }
+    }
+
+    const uint3 Ring = WorldBlockToRing(WorldBlock, VolumeSize);
+    OutOcclusion[Ring] = Occ;
+    OutTransmission[Ring] = Trans;
+    OutEmission[Ring] = Emit;
+    if (bHasBounce != 0u)
+    {
+        OutAlbedo[Ring] = Albedo;
+        if (bResetFlood || bEmptyClear)
+        {
+            OutBounce[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    // Write-only UAV update avoids requiring typed UAV loads on RGBA16F.
+    // FloodfillStepCS restores max(Propagated, Emit) on the same frame when bResetFlood is false.
+    if (Emit.a > 0.5)
+    {
+        const float Env = saturate(max(Emit.r, max(Emit.g, Emit.b)));
+        OutFloodfill[Ring] = float4(Emit.rgb, Env);
+    }
+    else if (bResetFlood)
+    {
+        OutFloodfill[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+}
+
+[numthreads(8, 8, 8)]
+void FloodfillStepCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    const int3 Local = int3(DispatchThreadId);
+    const int3 Extent = int3(VolumeSize, VolumeSize, VolumeSize);
+    if (any(Local >= Extent))
+    {
+        return;
+    }
+
+    const int3 WorldBlock = WindowMinBlocks + Local;
+    const uint3 Ring = WorldBlockToRing(WorldBlock, VolumeSize);
+    const int3 RingCoord = int3(Ring);
+
+    const uint CurOcc = InOcclusion.Load(int4(RingCoord, 0));
+    const float4 CurEmit = InEmission.Load(int4(RingCoord, 0));
+    const bool bIsEmitter = CurEmit.a > 0.5;
+    const bool bIsSolid = (CurOcc & 0x40u) != 0u;
+
+    // Solid opaque blocks never let external light from above/behind pass through their interior.
+    // Solid opaque emitters (Sea Lantern, Glowstone, Redstone Lamp) hold strictly their own emission.
+    if (bIsSolid)
+    {
+        if (bIsEmitter)
+        {
+            const float3 SelfEmit = SanitizeNonNegative(CurEmit.rgb);
+            OutFloodfill[Ring] = float4(SelfEmit, saturate(max(SelfEmit.r, max(SelfEmit.g, SelfEmit.b))));
+        }
+        else
+        {
+            OutFloodfill[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+        return;
+    }
+
+    // Transmission is stored in linear RGB [0..1]. Propagation runs in sqrt space so squaring
+    // FloodfillRDG.rgb at sample time yields exact Beer-Lambert filtering (L_out = L_in * T).
+    const float4 CurTrans = InTransmission.Load(int4(RingCoord, 0));
+    const float3 CurTransProp = sqrt(saturate(CurTrans.rgb));
+    const bool bCanTransmit = (CurTransProp.r + CurTransProp.g + CurTransProp.b) > 0.0;
+
+    float3 Propagated = float3(0.0, 0.0, 0.0);
+    if (bCanTransmit)
+    {
+        static const int3 Offsets[6] = {
+            int3( 1,  0,  0), // +X (bit 0)
+            int3(-1,  0,  0), // -X (bit 1)
+            int3( 0,  1,  0), // +Y (bit 2)
+            int3( 0, -1,  0), // -Y (bit 3)
+            int3( 0,  0,  1), // +Z (bit 4)
+            int3( 0,  0, -1)  // -Z (bit 5)
+        };
+        static const uint ExitBits[6]  = { 0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x20u };
+        static const uint EntryBits[6] = { 0x02u, 0x01u, 0x08u, 0x04u, 0x20u, 0x10u };
+
+        [unroll]
+        for (int Dir = 0; Dir < 6; ++Dir)
+        {
+            if ((CurOcc & ExitBits[Dir]) != 0u)
+            {
+                continue;
+            }
+
+            // Strictly truncate at the physical sliding window edges so opposite ends never wrap-leak.
+            const int3 NbrLocal = Local + Offsets[Dir];
+            if (any(NbrLocal < int3(0, 0, 0)) || any(NbrLocal >= Extent))
+            {
+                continue;
+            }
+
+            const int3 NbrRing = int3(WorldBlockToRing(WorldBlock + Offsets[Dir], VolumeSize));
+            const uint NbrOcc = InOcclusion.Load(int4(NbrRing, 0));
+            float3 NbrLight = float3(0.0, 0.0, 0.0);
+            if ((NbrOcc & EntryBits[Dir]) != 0u || (NbrOcc & 0x40u) != 0u)
+            {
+                // Solid or face-occluded neighbor blocks all external light from behind it, while still
+                // radiating strictly its own direct emission when the facing side is marked emitting.
+                const float4 NbrEmit = InEmission.Load(int4(NbrRing, 0));
+                const uint NbrEmitMask = uint(round(max(NbrEmit.a, 0.0)));
+                if ((NbrEmitMask & EntryBits[Dir]) == 0u)
+                {
+                    continue;
+                }
+                NbrLight = SanitizeNonNegative(NbrEmit.rgb);
+            }
+            else
+            {
+                NbrLight = SanitizeNonNegative(InFloodfill.Load(int4(NbrRing, 0)).rgb);
+            }
+            const float Peak = max(NbrLight.r, max(NbrLight.g, NbrLight.b));
+            if (Peak > 1e-4)
+            {
+                // Hue-preserving scalar falloff avoids shifting warm/colored lights toward primary channels.
+                const float NewPeak = max(0.0, Peak * FalloffMul - FalloffSub);
+                const float3 Attenuated = NbrLight * (NewPeak / Peak);
+                Propagated = max(Propagated, Attenuated);
+            }
+        }
+
+        Propagated *= CurTransProp;
+    }
+
+    const float3 Result = SanitizeNonNegative(bIsEmitter ? max(Propagated, SanitizeNonNegative(CurEmit.rgb)) : Propagated);
+    const float Envelope = saturate(max(Result.r, max(Result.g, Result.b)));
+    OutFloodfill[Ring] = float4(Result, Envelope);
+}
+
+float3 ShapeBounceGlassTransmission(float3 RawTrans, float Strength)
+{
+    const float S = clamp(Strength, 0.0, 2.5);
+    const float3 SafeT = saturate(RawTrans);
+    if (S <= 0.001)
+    {
+        return float3(1.0, 1.0, 1.0);
+    }
+    if (S <= 1.0)
+    {
+        return lerp(float3(1.0, 1.0, 1.0), SafeT, S);
+    }
+    const float Peak = max(SafeT.r, max(SafeT.g, SafeT.b));
+    if (Peak <= 1.0e-4)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    const float SatPow = 1.0 + 0.85 * (S - 1.0);
+    const float3 Chroma = saturate(SafeT / Peak);
+    return pow(max(Chroma, float3(1.0e-4, 1.0e-4, 1.0e-4)), SatPow) * Peak;
+}
+
+// Exact 3D Amanatides-Woo DDA from a sunlit surface skin cell toward the sun/moon.
+float3 TraceBounceSunDDA(float3 StartLocal, float3 RayDirMC, float Strength)
+{
+    int3 Cell = int3(floor(StartLocal));
+    const int3 Extent = int3(VolumeSize, VolumeSize, VolumeSize);
+    if (any(Cell < int3(0, 0, 0)) || any(Cell >= Extent))
+    {
+        return float3(1.0, 1.0, 1.0);
+    }
+
+    const int3 Step = int3(
+        RayDirMC.x >= 0.0 ? 1 : -1,
+        RayDirMC.y >= 0.0 ? 1 : -1,
+        RayDirMC.z >= 0.0 ? 1 : -1);
+    const float3 AbsDir = abs(RayDirMC);
+    const float3 TDelta = float3(
+        AbsDir.x > 1.0e-5 ? (1.0 / AbsDir.x) : 1.0e30,
+        AbsDir.y > 1.0e-5 ? (1.0 / AbsDir.y) : 1.0e30,
+        AbsDir.z > 1.0e-5 ? (1.0 / AbsDir.z) : 1.0e30);
+    const float3 NextBoundary = float3(
+        RayDirMC.x >= 0.0 ? (float(Cell.x) + 1.0 - StartLocal.x) : (StartLocal.x - float(Cell.x)),
+        RayDirMC.y >= 0.0 ? (float(Cell.y) + 1.0 - StartLocal.y) : (StartLocal.y - float(Cell.y)),
+        RayDirMC.z >= 0.0 ? (float(Cell.z) + 1.0 - StartLocal.z) : (StartLocal.z - float(Cell.z)));
+    float3 TMax = float3(
+        AbsDir.x > 1.0e-5 ? (NextBoundary.x * TDelta.x) : 1.0e30,
+        AbsDir.y > 1.0e-5 ? (NextBoundary.y * TDelta.y) : 1.0e30,
+        AbsDir.z > 1.0e-5 ? (NextBoundary.z * TDelta.z) : 1.0e30);
+
+    const uint ExitBitX = (Step.x > 0) ? 0x01u : 0x02u;
+    const uint ExitBitY = (Step.y > 0) ? 0x04u : 0x08u;
+    const uint ExitBitZ = (Step.z > 0) ? 0x10u : 0x20u;
+    const uint EntryBitX = (Step.x > 0) ? 0x02u : 0x01u;
+    const uint EntryBitY = (Step.y > 0) ? 0x08u : 0x04u;
+    const uint EntryBitZ = (Step.z > 0) ? 0x20u : 0x10u;
+
+    float3 Vis = float3(1.0, 1.0, 1.0);
+    bool bHitGlass = false;
+    uint PendingEntryBit = 0u;
+    static const int MaxBounceSunSteps = 28;
+
+    [loop]
+    for (int I = 0; I < MaxBounceSunSteps; ++I)
+    {
+        if (any(Cell < int3(0, 0, 0)) || any(Cell >= Extent))
+        {
+            break;
+        }
+        const int3 Ring = int3(WorldBlockToRing(WindowMinBlocks + Cell, VolumeSize));
+        const uint Occ = InOcclusion.Load(int4(Ring, 0));
+        const bool bIsGlass = (Occ & 0x80u) != 0u;
+
+        if (bIsGlass)
+        {
+            Vis *= saturate(InTransmission.Load(int4(Ring, 0)).rgb);
+            bHitGlass = true;
+            if (dot(Vis, BounceLumaWeights) < 0.005)
+            {
+                return float3(0.0, 0.0, 0.0);
+            }
+        }
+        else if ((Occ & 0x40u) != 0u || (Occ & 0x3Fu) == 0x3Fu || (PendingEntryBit != 0u && (Occ & PendingEntryBit) != 0u))
+        {
+            return float3(0.0, 0.0, 0.0);
+        }
+
+        uint ExitBit = 0u;
+        if (TMax.x <= TMax.y && TMax.x <= TMax.z)
+        {
+            ExitBit = ExitBitX;
+            PendingEntryBit = EntryBitX;
+            Cell.x += Step.x;
+            TMax.x += TDelta.x;
+        }
+        else if (TMax.y <= TMax.z)
+        {
+            ExitBit = ExitBitY;
+            PendingEntryBit = EntryBitY;
+            Cell.y += Step.y;
+            TMax.y += TDelta.y;
+        }
+        else
+        {
+            ExitBit = ExitBitZ;
+            PendingEntryBit = EntryBitZ;
+            Cell.z += Step.z;
+            TMax.z += TDelta.z;
+        }
+
+        if (!bIsGlass && (Occ & ExitBit) != 0u)
+        {
+            return float3(0.0, 0.0, 0.0);
+        }
+    }
+
+    return bHitGlass ? ShapeBounceGlassTransmission(Vis, Strength) : Vis;
+}
+
+// Computes direct 1-bounce colored radiance injected into air cells adjacent to sunlit surfaces,
+// stained-glass sunlit patches, and block-light illuminated colored walls/floors.
+[numthreads(8, 8, 8)]
+void InjectSurfaceBounceCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    const int3 Local = int3(DispatchThreadId);
+    const int3 Extent = int3(VolumeSize, VolumeSize, VolumeSize);
+    if (any(Local >= Extent))
+    {
+        return;
+    }
+
+    const int3 WorldBlock = WindowMinBlocks + Local;
+    const uint3 Ring = WorldBlockToRing(WorldBlock, VolumeSize);
+    const int3 RingCoord = int3(Ring);
+    const uint CurOcc = InOcclusion.Load(int4(RingCoord, 0));
+
+    // Solid opaque blocks do not store air bounce; stained glass and open air do.
+    if ((CurOcc & 0x40u) != 0u && (CurOcc & 0x80u) == 0u)
+    {
+        OutBounceDirect[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float3 DirectBounce = float3(0.0, 0.0, 0.0);
+
+    // 1. Overworld sunlit colored surface bounce + stained-glass sunlit patch bounce.
+    // Only at most 3 cardinal neighbor directions can have faces pointing toward KeyLightDirMC.
+    const bool bWantSunBounce = (Dimension == 0u) && (KeyVisibility > 0.0) && (KeyLightStrength > 0.01);
+    if (bWantSunBounce)
+    {
+        // TerrainSun is ~6000 lux at noon (PreExposure ~1/3000), so physical 1-bounce hemispherical
+        // irradiance off a sunlit diffuse wall is ~0.90 * KeyLightStrength before 1/pi composite.
+        const float SunBounceLux = clamp(KeyLightStrength, 0.0, 100000.0) * 0.90 * KeyVisibility;
+        const float3 KeySunRad = max(KeyLightColor, 0.0) * SunBounceLux;
+
+        const int3 SunNbrOffsets[3] = {
+            int3(KeyLightDirMC.x >= 0.0 ? -1 : 1, 0, 0),
+            int3(0, KeyLightDirMC.y >= 0.0 ? -1 : 1, 0),
+            int3(0, 0, KeyLightDirMC.z >= 0.0 ? -1 : 1)
+        };
+        const float SunNoL[3] = {
+            abs(KeyLightDirMC.x),
+            abs(KeyLightDirMC.y),
+            abs(KeyLightDirMC.z)
+        };
+        const uint SunExitBits[3] = {
+            KeyLightDirMC.x >= 0.0 ? 0x02u : 0x01u,
+            KeyLightDirMC.y >= 0.0 ? 0x08u : 0x04u,
+            KeyLightDirMC.z >= 0.0 ? 0x20u : 0x10u
+        };
+
+        [unroll]
+        for (int Axis = 0; Axis < 3; ++Axis)
+        {
+            // Avoid a second step when a grazing face starts tracing.
+            const float FaceWeight = SunNoL[Axis] * smoothstep(0.03, 0.06, SunNoL[Axis]);
+            if (FaceWeight <= 0.0 || (CurOcc & SunExitBits[Axis]) != 0u)
+            {
+                continue;
+            }
+            const int3 NbrLocal = Local + SunNbrOffsets[Axis];
+            if (any(NbrLocal < int3(0, 0, 0)) || any(NbrLocal >= Extent))
+            {
+                continue;
+            }
+            const int3 NbrRing = int3(WorldBlockToRing(WorldBlock + SunNbrOffsets[Axis], VolumeSize));
+            const float4 NbrAlbedo = InAlbedo.Load(int4(NbrRing, 0));
+            if (NbrAlbedo.a <= 0.001)
+            {
+                continue;
+            }
+
+            // 6-Rook Latin-Hypercube sub-voxel footprint across the neighbor face's two tangent axes:
+            // yields 7 continuous coverage levels along both X and Y/Z so sunlight gliding across
+            // adjacent Red -> Yellow -> Purple blocks transitions smoothly instead of snapping 0% <-> 100%.
+            static const float2 BounceSubRooks[6] = {
+                float2(0.0833, 0.4167),
+                float2(0.2500, 0.9167),
+                float2(0.4167, 0.0833),
+                float2(0.5833, 0.5833),
+                float2(0.7500, 0.2500),
+                float2(0.9167, 0.7500)
+            };
+            const float3 TangentU = (Axis == 0) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+            const float3 TangentV = (Axis == 2) ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);
+            const float3 FaceCenter = float3(Local) + 0.5 + float3(SunNbrOffsets[Axis]) * 0.45;
+
+            float3 SunVisSum = float3(0.0, 0.0, 0.0);
+            [unroll]
+            for (int Tap = 0; Tap < 6; ++Tap)
+            {
+                const float2 Off = BounceSubRooks[Tap] - 0.5;
+                const float3 StartLocal = FaceCenter + TangentU * Off.x + TangentV * Off.y;
+                SunVisSum += TraceBounceSunDDA(StartLocal, KeyLightDirMC, ColorStrength);
+            }
+            const float3 SunVis = SunVisSum * (1.0 / 6.0);
+            if (dot(SunVis, BounceLumaWeights) > 0.002)
+            {
+                const float3 EffectiveColor = SunVis * NbrAlbedo.rgb;
+                const float CMax = max(EffectiveColor.r, max(EffectiveColor.g, EffectiveColor.b));
+                const float CMin = min(EffectiveColor.r, min(EffectiveColor.g, EffectiveColor.b));
+                const float Chroma = (CMax > 1.0e-4) ? saturate((CMax - CMin) / CMax) : 0.0;
+                const float EffLuma = max(dot(EffectiveColor, BounceLumaWeights), 1.0e-4);
+                // Keep neutral grey/white stone restrained and gently balance low-luma saturated hues (blue/purple)
+                // so Red -> Yellow -> Purple transitions stay evenly luminous and vivid.
+                const float HueBalance = lerp(1.0, clamp((CMax * 0.42) / EffLuma, 1.0, 1.65), Chroma * 0.65);
+                const float ChromaEmphasis = lerp(0.32, 1.45, Chroma) * HueBalance;
+                DirectBounce += KeySunRad * EffectiveColor * (FaceWeight * ChromaEmphasis);
+            }
+        }
+    }
+
+    // 2. Block-light illuminated colored wall/floor bounce (all dimensions, night & caves).
+    const float3 LocalFloodProp = SanitizeNonNegative(InFloodfill.Load(int4(RingCoord, 0)).rgb);
+    const float LocalFloodPeak = max(LocalFloodProp.r, max(LocalFloodProp.g, LocalFloodProp.b));
+    if (LocalFloodPeak > 0.04 && BlockLightScale > 0.001 && FloodfillGain > 0.001)
+    {
+        static const int3 AllOffsets[6] = {
+            int3( 1,  0,  0), int3(-1,  0,  0),
+            int3( 0,  1,  0), int3( 0, -1,  0),
+            int3( 0,  0,  1), int3( 0,  0, -1)
+        };
+        static const uint AllExitBits[6] = { 0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x20u };
+
+        float3 AlbedoSum = float3(0.0, 0.0, 0.0);
+        float AlbedoCount = 0.0;
+        [unroll]
+        for (int Dir = 0; Dir < 6; ++Dir)
+        {
+            if ((CurOcc & AllExitBits[Dir]) != 0u)
+            {
+                continue;
+            }
+            const int3 NbrLocal = Local + AllOffsets[Dir];
+            if (any(NbrLocal < int3(0, 0, 0)) || any(NbrLocal >= Extent))
+            {
+                continue;
+            }
+            const int3 NbrRing = int3(WorldBlockToRing(WorldBlock + AllOffsets[Dir], VolumeSize));
+            const float4 NbrAlb = InAlbedo.Load(int4(NbrRing, 0));
+            if (NbrAlb.a > 0.001)
+            {
+                AlbedoSum += NbrAlb.rgb;
+                AlbedoCount += 1.0;
+            }
+        }
+
+        if (AlbedoCount > 0.0)
+        {
+            const float3 FloodLin = LocalFloodProp * LocalFloodProp;
+            const float FloodPeakLin = max(FloodLin.r, max(FloodLin.g, FloodLin.b));
+            const float3 FloodTint = (FloodPeakLin > 1.0e-4) ? (FloodLin / FloodPeakLin) : float3(1.0, 1.0, 1.0);
+            const float FloodTintLuma = max(0.26, dot(FloodTint, BounceLumaWeights));
+            const float3 AvgAlbedo = AlbedoSum / AlbedoCount;
+            const float AlbMax = max(AvgAlbedo.r, max(AvgAlbedo.g, AvgAlbedo.b));
+            const float AlbMin = min(AvgAlbedo.r, min(AvgAlbedo.g, AvgAlbedo.b));
+            const float AlbChroma = (AlbMax > 1.0e-4) ? saturate((AlbMax - AlbMin) / AlbMax) : 0.0;
+            // Restrain neutral grey/white block bounce so colored walls dominate interior chromatic fill.
+            const float ChromaWeight = lerp(0.14, 2.35, AlbChroma * AlbChroma);
+            DirectBounce += FloodLin * AvgAlbedo * ((22.5 / FloodTintLuma) * BlockLightScale * FloodfillGain * ChromaWeight);
+        }
+    }
+
+    DirectBounce = min(SanitizeNonNegative(DirectBounce), float3(32000.0, 32000.0, 32000.0));
+    OutBounceDirect[Ring] = float4(DirectBounce, (dot(DirectBounce, BounceLumaWeights) > 1.0e-4) ? 1.0 : 0.0);
+}
+
+// Energy-conserving linear Jacobi diffusion for true additive multi-color 3D diffuse bounce.
+[numthreads(8, 8, 8)]
+void BounceStepCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    const int3 Local = int3(DispatchThreadId);
+    const int3 Extent = int3(VolumeSize, VolumeSize, VolumeSize);
+    if (any(Local >= Extent))
+    {
+        return;
+    }
+
+    const int3 WorldBlock = WindowMinBlocks + Local;
+    const uint3 Ring = WorldBlockToRing(WorldBlock, VolumeSize);
+    const int3 RingCoord = int3(Ring);
+    const uint CurOcc = InOcclusion.Load(int4(RingCoord, 0));
+
+    if ((CurOcc & 0x40u) != 0u && (CurOcc & 0x80u) == 0u)
+    {
+        OutBounce[Ring] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    // Attenuate passive outdoor bounce crossing stained glass so sunlit outdoor grass does not
+    // flood closed rooms green; direct sunlight through stained glass injects its own interior floor bounce.
+    const float3 CurTransLin = ((CurOcc & 0x80u) != 0u)
+        ? (saturate(InTransmission.Load(int4(RingCoord, 0)).rgb) * 0.55)
+        : float3(1.0, 1.0, 1.0);
+
+    static const int3 Offsets[6] = {
+        int3( 1,  0,  0), int3(-1,  0,  0),
+        int3( 0,  1,  0), int3( 0, -1,  0),
+        int3( 0,  0,  1), int3( 0,  0, -1)
+    };
+    static const uint ExitBits[6]  = { 0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x20u };
+    static const uint EntryBits[6] = { 0x02u, 0x01u, 0x08u, 0x04u, 0x20u, 0x10u };
+
+    // Peak-normalized linear multi-color propagation:
+    // - Avoids 1/6 dark-neighbor dilution so colored bounce reaches 10-14 blocks cleanly across rooms & courtyards
+    // - Mixes arbitrary overlapping colors proportionally (Red + Blue -> smooth Violet/Purple)
+    // - Strictly contractive (output <= 0.87 * MaxPeak) so it never explodes and drains cleanly as the sun moves.
+    float3 ColorSum = float3(0.0, 0.0, 0.0);
+    float PeakSum = 0.0;
+    float MaxPeak = 0.0;
+
+    [unroll]
+    for (int Dir = 0; Dir < 6; ++Dir)
+    {
+        if ((CurOcc & ExitBits[Dir]) != 0u)
+        {
+            continue;
+        }
+        const int3 NbrLocal = Local + Offsets[Dir];
+        if (any(NbrLocal < int3(0, 0, 0)) || any(NbrLocal >= Extent))
+        {
+            continue;
+        }
+        const int3 NbrRing = int3(WorldBlockToRing(WorldBlock + Offsets[Dir], VolumeSize));
+        const uint NbrOcc = InOcclusion.Load(int4(NbrRing, 0));
+        if ((NbrOcc & EntryBits[Dir]) != 0u || ((NbrOcc & 0x40u) != 0u && (NbrOcc & 0x80u) == 0u))
+        {
+            continue;
+        }
+        const float3 Nbr = SanitizeNonNegative(InBounce.Load(int4(NbrRing, 0)).rgb);
+        const float NbrPeak = max(Nbr.r, max(Nbr.g, Nbr.b));
+        if (NbrPeak > 1.0e-4)
+        {
+            ColorSum += Nbr;
+            PeakSum += NbrPeak;
+            MaxPeak = max(MaxPeak, NbrPeak);
+        }
+    }
+
+    float3 Diffused = float3(0.0, 0.0, 0.0);
+    if (PeakSum > 1.0e-4)
+    {
+        const float3 Mixed = ColorSum * (MaxPeak / PeakSum);
+        const float MixedPeak = max(Mixed.r, max(Mixed.g, Mixed.b));
+        // Gentle conservation lift when two orthogonal colors meet (Red+Blue -> vivid purple without halving energy).
+        const float MixBoost = (MixedPeak > 1.0e-4) ? lerp(1.0, min(MaxPeak / MixedPeak, 1.45), 0.40) : 1.0;
+        Diffused = Mixed * (0.855 * MixBoost);
+    }
+
+    // Damped Jacobi eliminates even/odd checkerboard oscillation when sunlight moves while staying strictly contractive.
+    const float3 PrevSelf = SanitizeNonNegative(InBounce.Load(int4(RingCoord, 0)).rgb);
+    const float3 SmoothDiffused = lerp(PrevSelf * 0.78, Diffused, 0.74);
+
+    const float3 DirectLin = SanitizeNonNegative(InBounceDirect.Load(int4(RingCoord, 0)).rgb);
+    const float DirectPeak = max(DirectLin.r, max(DirectLin.g, DirectLin.b));
+    // Preserve direct colored surface emitters while blending softly with adjacent colors (Red -> Yellow -> Purple).
+    const float3 Combined = (DirectPeak > 1.0e-3)
+        ? lerp(SmoothDiffused, DirectLin, 0.72)
+        : SmoothDiffused;
+    const float3 Result = min(SanitizeNonNegative(Combined * CurTransLin), float3(32000.0, 32000.0, 32000.0));
+    OutBounce[Ring] = float4(Result, 1.0);
+}

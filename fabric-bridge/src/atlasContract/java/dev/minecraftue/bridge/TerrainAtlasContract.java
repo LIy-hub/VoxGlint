@@ -1,25 +1,25 @@
 package dev.minecraftue.bridge;
 
 import com.mojang.blaze3d.platform.NativeImage;
-import net.minecraft.network.chat.Component;
+import net.minecraft.client.renderer.texture.SpriteContents;
+import net.minecraft.client.resources.metadata.animation.FrameSize;
 import net.minecraft.resources.Identifier;
-import net.minecraft.server.packs.PackLocationInfo;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.PathPackResources;
-import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.nio.file.StandardOpenOption;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Optional;
 
 final class TerrainAtlasContract {
     private static final int ALBEDO = 0x91234065;
@@ -36,6 +36,7 @@ final class TerrainAtlasContract {
         check((LabPbr.decodeNormal(0x00ff_ff00) & 255) == 128, "out-of-disk XY normalizes with Z=0");
         check(LabPbr.decodePorosity(0x0000_0040) == 255 && LabPbr.decodePorosity(0x0000_0020) == 128
                 && LabPbr.decodePorosity(0x0000_0041) == 0, "LabPBR porosity decode and SSS exclusion");
+        testSidecarBoxFilter(Path.of(args[0]).resolve("sidecar-box"));
         testResourcePack(Path.of(args[0]));
         testWaterNormals(Path.of(args[0]).resolve("water-normals"));
         testPatternedEmission(Path.of(args[0]).resolve("patterned-emission"));
@@ -44,7 +45,120 @@ final class TerrainAtlasContract {
         testReliefSettings(Path.of(args[0]).resolve("relief-settings.properties"));
         testGeneratedNormals(Path.of(args[0]).resolve("generated-normals"));
         testAtlasPatch();
+        testAtlasSpriteBounds();
+        testNetherMaterials();
+        testExtendedAndOversizedAtlases(Path.of(args[0]).resolve("extended-oversized"));
+        testQuirkyResourcePacks(Path.of(args[0]).resolve("quirky-packs"));
+        testSidecarMipAlignment();
+        testDynamicScaleAndWidePatches();
         System.out.println("Terrain atlas contract passed");
+    }
+
+    private static void testSidecarBoxFilter(Path folder) throws Exception {
+        writeStripeSidecar(folder, "stone_s", 0xff00_e640, 0xfeff_2841);
+        writeStripeSidecar(folder, "stone_n", 0xffff_8020, 0xff80_80e0);
+        writeRect(folder, "andesite_s", 4097, 3, 0xfeff_e640);
+        try (var image = new NativeImage(8, 8, false);
+             var resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack(folder)))) {
+            TestTextures.fill(image, 0, 0, 8, 8, 0xff80_8080);
+            var stone = reliefSprite("stone", new NativeImage[]{image}, 0);
+            var andesite = reliefSprite("andesite", new NativeImage[]{image}, 0);
+            for (int shift : new int[]{0, 1}) {
+                try (var materials = new TerrainMaterialAtlas(List.of(stone, andesite), resources, 1,
+                        TerrainReliefSettings.DISABLED, shift)) {
+                    int pbr = materials.tile(BridgeWire.PBR_ATLAS_ROWS, 0).sample(0, 0);
+                    int normal = materials.tile(BridgeWire.NORMAL_ATLAS_ROWS, 0).sample(0, 0);
+                    check((pbr & 255) == 128, "emission sentinel 255 plus full emission 254 averages to half power");
+                    check(((pbr >>> 8) & 255) == 128, "coded metal plus dielectric F0 averages to half metallic");
+                    check((normal >>> 24) == 128, "porosity 64 plus SSS 65 averages to half porosity");
+                    check(((pbr >>> 16) & 255) == 128, "smooth and rough pixels average in linear roughness");
+                    double nx = ((normal >>> 16) & 255) * (2.0 / 255) - 1.0;
+                    double ny = ((normal >>> 8) & 255) * (2.0 / 255) - 1.0;
+                    double nz = (normal & 255) * (2.0 / 255) - 1.0;
+                    check(nx > 0.69 && nz > 0.69 && Math.abs(nx - nz) < 0.02
+                                    && Math.abs(nx * nx + ny * ny + nz * nz - 1.0) < 0.02 && (pbr >>> 24) == 128,
+                            "normal filtering reconstructs Z per texel, renormalizes the hemisphere sum and averages AO");
+                    int oversized = materials.tile(BridgeWire.PBR_ATLAS_ROWS, 1).sample(0, 0);
+                    check((oversized & 0xffffff) == 0x00ffff, "oversize odd-width sidecar keeps bounded decimation");
+                }
+            }
+        }
+        var odd = LabPbr.sampleBox((x, y) -> x == 1 ? 0xfeff_0000 : 0xffff_0000, 3, 1, 2, 1, 0, 0, false);
+        check((odd.packed() & 255) == 85, "odd downscale weights a texel split across two destination pixels");
+    }
+
+    private static void writeStripeSidecar(Path pack, String id, int even, int odd) throws Exception {
+        var image = new BufferedImage(16, 16, BufferedImage.TYPE_4BYTE_ABGR);
+        for (int y = 0; y < image.getHeight(); y++) {
+            for (int x = 0; x < image.getWidth(); x++) {
+                image.setRGB(x, y, x % 2 == 0 ? even : odd);
+            }
+        }
+        Path path = pack.resolve("assets/minecraft/textures/block/" + id + ".png");
+        Files.createDirectories(path.getParent());
+        check(ImageIO.write(image, "PNG", path.toFile()), "PNG writer available");
+    }
+
+    private static void testNetherMaterials() {
+        check(TerrainMaterialAtlas.MATERIAL_REVISION == 15, "LabPBR box filter invalidates old atlas cache keys");
+        var materials = TerrainMaterials.load();
+        checkMaterial(materials, "block/sculk_vein", 0.74, 0.0, 0.0, 0.25);
+        checkMaterial(materials, "block/short_grass", 0.98, 0.0, 0.0, 0.65);
+        checkMaterial(materials, "block/poppy", 0.98, 0.0, 0.0, 0.65);
+        checkMaterial(materials, "block/shroomlight", 0.38, 0.0, 1.0, 0.0);
+        checkMaterial(materials, "block/nether_portal", 0.38, 0.0, 1.0, 0.0);
+        checkMaterial(materials, "block/respawn_anchor_top", 0.14, 0.0, 0.90, 0.0);
+        checkMaterial(materials, "block/respawn_anchor_side1", 0.14, 0.0, 0.90, 0.0);
+        checkMaterial(materials, "block/respawn_anchor_side4", 0.14, 0.0, 0.90, 0.0);
+        checkMaterial(materials, "block/crying_obsidian", 0.14, 0.0, 0.32, 0.0);
+        checkMaterial(materials, "block/obsidian", 0.08, 0.0, 0.0, 0.0);
+        checkMaterial(materials, "block/respawn_anchor_bottom", 0.12, 0.0, 0.0, 0.0);
+        checkMaterial(materials, "block/respawn_anchor_side0", 0.12, 0.0, 0.0, 0.0);
+        checkMaterial(materials, "block/respawn_anchor_top_off", 0.12, 0.0, 0.0, 0.0);
+        checkMaterial(materials, "block/ancient_debris_side", 0.38, 0.45, 0.0, 0.10);
+        checkMaterial(materials, "block/ancient_debris_top", 0.38, 0.45, 0.0, 0.10);
+        checkMaterial(materials, "block/gilded_blackstone", 0.40, 0.25, 0.0, 0.15);
+        checkMaterial(materials, "block/polished_blackstone", 0.32, 0.0, 0.0, 0.12);
+        checkMaterial(materials, "block/polished_blackstone_bricks", 0.32, 0.0, 0.0, 0.12);
+        checkMaterial(materials, "block/chiseled_polished_blackstone", 0.32, 0.0, 0.0, 0.12);
+        checkMaterial(materials, "block/polished_basalt_side", 0.32, 0.0, 0.0, 0.12);
+        checkMaterial(materials, "block/smooth_basalt", 0.32, 0.0, 0.0, 0.12);
+        checkMaterial(materials, "block/blackstone", 0.48, 0.0, 0.0, 0.22);
+        checkMaterial(materials, "block/basalt_side", 0.48, 0.0, 0.0, 0.22);
+        checkMaterial(materials, "block/nether_bricks", 0.48, 0.0, 0.0, 0.22);
+        checkMaterial(materials, "block/red_nether_bricks", 0.48, 0.0, 0.0, 0.22);
+        checkMaterial(materials, "block/chiseled_nether_bricks", 0.48, 0.0, 0.0, 0.22);
+        checkMaterial(materials, "block/cracked_nether_bricks", 0.48, 0.0, 0.0, 0.22);
+        checkMaterial(materials, "block/cracked_polished_blackstone_bricks", 0.48, 0.0, 0.0, 0.22);
+        checkMaterial(materials, "block/nether_wart_block", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/warped_wart_block", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/crimson_nylium", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/warped_nylium_side", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/crimson_stem", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/crimson_stem_top", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/warped_stem", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/stripped_crimson_stem", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/stripped_warped_stem_top", 0.56, 0.0, 0.0, 0.42);
+        checkMaterial(materials, "block/netherrack", 0.92, 0.0, 0.0, 0.85);
+        checkMaterial(materials, "block/soul_sand", 0.92, 0.0, 0.0, 0.85);
+        checkMaterial(materials, "block/soul_soil", 0.92, 0.0, 0.0, 0.85);
+        checkMaterial(materials, "block/bone_block_side", 0.92, 0.0, 0.0, 0.85);
+        // Ensure overworld wildcard rules remain intact.
+        checkMaterial(materials, "block/stone_bricks", 0.83, 0.0, 0.0, 0.65);
+        checkMaterial(materials, "block/polished_andesite", 0.40, 0.0, 0.0, 0.25);
+    }
+
+    private static void checkMaterial(TerrainMaterials materials, String path,
+                                      double roughness, double metallic, double emissive, double porosity) {
+        var id = McResources.vanilla(path);
+        int expectedPbr = LabPbr.packed((int) Math.round(roughness * 255.0), (int) Math.round(metallic * 255.0),
+                (int) Math.round(emissive * 255.0), 255);
+        int expectedPorosity = (int) Math.round(porosity * 255.0);
+        int actualPbr = materials.forSprite(id);
+        int actualPorosity = materials.porosityForSprite(id);
+        check(actualPbr == expectedPbr && actualPorosity == expectedPorosity,
+                path + " expected pbr=0x" + Integer.toHexString(expectedPbr) + " porosity=" + expectedPorosity
+                        + " actual pbr=0x" + Integer.toHexString(actualPbr) + " porosity=" + actualPorosity);
     }
 
     private static void testPatternedEmission(Path folder) throws Exception {
@@ -52,9 +166,9 @@ final class TerrainAtlasContract {
              var obsidian = vanillaAlbedo("crying_obsidian");
              var custom = new NativeImage(4, 4, false);
              var empty = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of())) {
-            var magmaSprite = new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/magma"),
+            var magmaSprite = new TerrainAtlas.Sprite(McResources.vanilla("block/magma"),
                     new NativeImage[] {magma}, 0, 0, 16, 16, 0, 0, 0, new int[] {0, 1, 2});
-            var obsidianSprite = new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/crying_obsidian"),
+            var obsidianSprite = new TerrainAtlas.Sprite(McResources.vanilla("block/crying_obsidian"),
                     new NativeImage[] {obsidian}, 16, 0, 16, 16, 0, 0, 0);
             var sprites = List.of(magmaSprite, obsidianSprite);
             var layout = new TerrainAtlasCache.Layout(64, 32, 1);
@@ -66,7 +180,7 @@ final class TerrainAtlasContract {
             }
 
             byte[] key = TerrainAtlasCache.fingerprint(layout, sprites, empty, RELIEF);
-            magma.setPixel(0, 16, magma.getPixel(0, 16) ^ 0x00000001);
+            TestTextures.pixel(magma, 0, 16, McAtlas.pixel(magma, 0, 16) ^ 0x00000001);
             check(!Arrays.equals(key, TerrainAtlasCache.fingerprint(layout, sprites, empty, RELIEF)),
                     "magma changes outside the initial frame invalidate the static mask cache");
 
@@ -88,9 +202,9 @@ final class TerrainAtlasContract {
             Path overrides = folder.resolve("overrides");
             write(overrides, "crying_obsidian_s", 16, 0xff00_0000, 0xff00_0000);
             write(overrides, "example", "lamp_s", 4, 0xff00_0000, 0xfe00_0000);
-            custom.fillRect(0, 0, 4, 4, 0xffff_1100);
-            custom.fillRect(2, 2, 2, 2, 0xff00_66ff);
-            var customSprite = new TerrainAtlas.Sprite(Identifier.fromNamespaceAndPath("example", "block/lamp"),
+            TestTextures.fill(custom, 0, 0, 4, 4, 0xffff_1100);
+            TestTextures.fill(custom, 2, 2, 2, 2, 0xff00_66ff);
+            var customSprite = new TerrainAtlas.Sprite(McResources.id("example", "block/lamp"),
                     new NativeImage[] {custom}, 32, 0, 4, 4, 0, 0, 0);
             try (var packs = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack(overrides)));
                  var prepared = TerrainAtlasCache.prepare(cache, layout, List.of(obsidianSprite, customSprite), packs, RELIEF)) {
@@ -108,8 +222,8 @@ final class TerrainAtlasContract {
         write(folder,"example","diamond_ore_s",16,0xff00_0000,0xff00_0000);
         try (var sea=vanillaAlbedo("sea_lantern"); var ore=vanillaAlbedo("diamond_ore");
              var packs=new MultiPackResourceManager(PackType.CLIENT_RESOURCES,List.of(pack(folder)))) {
-            var seaId=Identifier.withDefaultNamespace("block/sea_lantern");
-            var oreId=Identifier.fromNamespaceAndPath("example","block/diamond_ore");
+            var seaId=McResources.vanilla("block/sea_lantern");
+            var oreId=McResources.id("example","block/diamond_ore");
             var sprites=List.of(new TerrainAtlas.Sprite(seaId,new NativeImage[]{sea},0,0,16,16,0,0,0,new int[]{0,1,2,3,4}),
                     new TerrainAtlas.Sprite(oreId,new NativeImage[]{ore},16,0,16,16,0,0,0));
             try (var atlas=TerrainAtlasCache.prepare(null,new TerrainAtlasCache.Layout(32,16,1),sprites,packs,RELIEF)) {
@@ -131,12 +245,11 @@ final class TerrainAtlasContract {
 
     private static void testLampHardware(Path folder) throws Exception {
         Files.createDirectories(folder);
-        for (String name : List.of("magma", "lantern", "soul_lantern", "copper_lantern", "oxidized_copper_lantern",
-                "torch", "soul_torch", "copper_torch", "redstone_torch")) {
+        for (String name : TestTextures.lamps()) {
             try (var image = vanillaAlbedo(name);
                  var packs = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of())) {
                 int[] frames = java.util.stream.IntStream.range(0, image.getHeight() / 16).toArray();
-                var sprite = new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/" + name),
+                var sprite = new TerrainAtlas.Sprite(McResources.vanilla("block/" + name),
                         new NativeImage[]{image}, 0, 0, 16, 16, 0, 0, 0, frames);
                 try (var maps = new TerrainMaterialAtlas(List.of(sprite), packs, 1, RELIEF)) {
                     var tile = maps.tile(BridgeWire.PBR_ATLAS_ROWS, 0);
@@ -174,10 +287,10 @@ final class TerrainAtlasContract {
     private static void testReliefSettings(Path path) throws Exception {
         Files.writeString(path, "hudMaxFps=90\ndebugPanel=on\ngradientNormals=on\n");
         var legacy = BridgeSettings.read(path);
-        check(legacy.hudMaxFps() == 90 && legacy.debugPanel() == BridgeSettings.Toggle.ON
+        check(legacy.debugPanel() == BridgeSettings.Toggle.ON
                         && legacy.effectiveRelief().equals(TerrainReliefSettings.DEFAULT),
                 "legacy settings keep their controls and use the current relief defaults");
-        var customized = new BridgeSettings(legacy.hudMaxFps(), legacy.debugPanel(), BridgeSettings.Toggle.OFF,
+        var customized = new BridgeSettings(legacy.debugPanel(), BridgeSettings.Toggle.OFF,
                 new TerrainReliefSettings(160, 8, 18));
         customized.save(path);
         var saved = BridgeSettings.read(path);
@@ -195,14 +308,14 @@ final class TerrainAtlasContract {
         try (var resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack(folder)));
              var sheet = new NativeImage(32, 8, false);
              var mip = new NativeImage(16, 4, true)) {
-            sheet.fillRect(0, 0, 32, 8, 0xff30_3030);
-            sheet.fillRect(4, 0, 4, 8, 0xff60_6060);
-            sheet.fillRect(12, 0, 4, 8, 0xff34_3434);
-            sheet.fillRect(28, 0, 4, 8, 0xff60_6060);
-            sheet.setPixel(24, 0, 0);
+            TestTextures.fill(sheet, 0, 0, 32, 8, 0xff30_3030);
+            TestTextures.fill(sheet, 4, 0, 4, 8, 0xff60_6060);
+            TestTextures.fill(sheet, 12, 0, 4, 8, 0xff34_3434);
+            TestTextures.fill(sheet, 28, 0, 4, 8, 0xff60_6060);
+            TestTextures.pixel(sheet, 24, 0, 0);
             for (int y = 0; y < 8; y++) {
                 for (int x = 0; x < 8; x++) {
-                    sheet.setPixel(16 + x, y, x + y >= 7 ? 0xffff_ffff : 0xff00_0000);
+                    TestTextures.pixel(sheet, 16 + x, y, x + y >= 7 ? 0xffff_ffff : 0xff00_0000);
                 }
             }
             var images = new NativeImage[] {sheet, mip};
@@ -277,7 +390,7 @@ final class TerrainAtlasContract {
                     "relief sliders leave a resource pack's normal map intact");
         }
 
-        var cobble = List.of(sprites.getFirst());
+        var cobble = List.of(sprites.get(0));
         byte[] initial = TerrainAtlasCache.fingerprint(layout, cobble, resources, defaults);
         for (var changed : List.of(defaults.withStrength(50), defaults.withThreshold(0), defaults.withMaxTilt(12))) {
             check(!Arrays.equals(initial, TerrainAtlasCache.fingerprint(layout, cobble, resources, changed)),
@@ -294,7 +407,7 @@ final class TerrainAtlasContract {
     }
 
     private static TerrainAtlas.Sprite reliefSprite(String texture, NativeImage[] images, int frame) {
-        return new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/" + texture),
+        return new TerrainAtlas.Sprite(McResources.vanilla("block/" + texture),
                 images, 0, 0, 8, 8, 0, frame * 8, 0);
     }
 
@@ -303,7 +416,8 @@ final class TerrainAtlasContract {
                 new AtlasPatchStream.Region(1, 4, 3, 1, 1));
         int bytes = 3 * Integer.BYTES;
         var rgba = ByteBuffer.allocate(bytes).putInt(0x11223344).putInt(0x66778899).putInt(0xaabbccdd).flip();
-        var frame = AtlasPatchStream.encode(67, BridgeWire.DYNAMIC_BLOCK_ATLAS, regions, bytes, rgba);
+        var frame = AtlasPatchStream.encode(67, BridgeWire.DYNAMIC_BLOCK_ATLAS, regions, bytes, rgba,
+                AtlasPatchStream.plan(regions, bytes));
         check(frame.getInt() == frame.remaining() && Byte.toUnsignedInt(frame.get()) == 32, "atlas patch framing");
         check(frame.getInt() == 67 && frame.getInt() == 1 && frame.getShort() == 2, "atlas patch header");
         check(frame.getShort() == 0 && frame.getShort() == 8 && frame.getShort() == 6
@@ -313,6 +427,45 @@ final class TerrainAtlasContract {
                 && frame.getShort() == 1 && frame.getShort() == 1, "atlas patch mip 1 region");
         check(frame.getInt() == 0xccbbaadd && !frame.hasRemaining(), "atlas patch mip 1 pixels and size");
 
+        // Two interleaved mips, a gap and a shifted/downsized source. The merged
+        // rectangle starts above and to the left of the first requested pixel.
+        var patches = List.of(new AtlasPatchStream.Region(0, 3, 1, 1, 2, 1, 0),
+                new AtlasPatchStream.Region(0, 7, 3, 1, 1),
+                new AtlasPatchStream.Region(1, 0, 0, 1, 1, 1, 1));
+        var sources = patches.stream().map(r -> r.source(16, 16)).toList();
+        var merged = AtlasPatchStream.plan(sources, 28);
+        check(merged.copies().equals(List.of(new AtlasPatchStream.Region(1, 0, 0, 4, 3),
+                new AtlasPatchStream.Region(0, 7, 3, 1, 1))) && merged.bytes() == 52, "coalesce by source mip");
+        var pixels = ByteBuffer.allocate(merged.bytes() + 4).putInt(0);
+        for (int i = 0; i < 13; ++i) pixels.putInt(i << 24 | 0x002233ff);
+        pixels.flip().position(4);
+        var result = AtlasPatchStream.encode(67, 1, patches, 16, pixels, merged);
+        result.position(5 + BridgeWire.ATLAS_PATCH_HEADER_BYTES + BridgeWire.ATLAS_PATCH_REGION_BYTES);
+        check(result.getInt() == 0x332207ff && result.getInt() == 0x33220bff, "merged row pitch and origin");
+        result.position(result.position() + BridgeWire.ATLAS_PATCH_REGION_BYTES);
+        check(result.getInt() == 0x33220cff, "next mip starts after complete copy");
+        result.position(result.position() + BridgeWire.ATLAS_PATCH_REGION_BYTES);
+        check(result.getInt() == 0x332203ff && !result.hasRemaining(), "downsampling skips gaps, no extra texels sent");
+        var sprites = new ArrayList<AtlasPatchStream.Region>();
+        for (int x = 0; x < 10; x++) {
+            for (int mip = 0; mip < 5; mip++) {
+                int edge = 16 >> mip;
+                sprites.add(new AtlasPatchStream.Region(mip, x * edge, 0, edge, edge));
+            }
+        }
+        int spriteBytes = sprites.stream().mapToInt(AtlasPatchStream.Region::pixelBytes).sum();
+        var compact = AtlasPatchStream.plan(sprites, spriteBytes);
+        check(compact.copies().size() == 5 && compact.bytes() == spriteBytes,
+                "50 contiguous sprite regions require one read per mip without padding");
+        var tiny = List.of(new AtlasPatchStream.Region(0, 0, 0, 1, 1),
+                new AtlasPatchStream.Region(0, 100, 0, 1, 1));
+        check(AtlasPatchStream.plan(tiny, 8).copies().size() == 2, "small updates constrain relative padding");
+        var sparse = List.of(new AtlasPatchStream.Region(0, 0, 0, 1, 1),
+                new AtlasPatchStream.Region(0, 16000, 16000, 1, 1));
+        check(AtlasPatchStream.plan(sparse, 8).copies().size() == 2, "distant sparse reads remain separate");
+        var full = List.of(new AtlasPatchStream.Region(0, 0, 0, 512, 1024),
+                new AtlasPatchStream.Region(0, 513, 0, 512, 1024));
+        check(AtlasPatchStream.plan(full, 4 << 20).copies().size() == 2, "respect global staging limit");
         List<AtlasPatchStream.Region> bands = new ArrayList<>();
         AtlasPatchStream.splitRegion(bands, 0, 246, 130, 1024, 513);
         int endRow = 130;
@@ -332,11 +485,11 @@ final class TerrainAtlasContract {
         try (var resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack(folder)));
              var sixteen = new NativeImage(16, 16, false);
              var thirtyTwo = new NativeImage(32, 32, false)) {
-            var vanillaSize = new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/water_still"),
+            var vanillaSize = new TerrainAtlas.Sprite(McResources.vanilla("block/water_still"),
                     new NativeImage[] {sixteen}, 0, 0, 16, 16, 0, 0, 0);
-            var lowResNormal = new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/water_still"),
+            var lowResNormal = new TerrainAtlas.Sprite(McResources.vanilla("block/water_still"),
                     new NativeImage[] {thirtyTwo}, 0, 0, 32, 32, 0, 0, 0);
-            var highResNormal = new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/water_flow"),
+            var highResNormal = new TerrainAtlas.Sprite(McResources.vanilla("block/water_flow"),
                     new NativeImage[] {thirtyTwo}, 0, 0, 32, 32, 0, 0, 0);
             try (var materials = new TerrainMaterialAtlas(List.of(vanillaSize, lowResNormal, highResNormal), resources, 1, RELIEF)) {
                 int normal = BridgeWire.NORMAL_ATLAS_ROWS;
@@ -358,13 +511,13 @@ final class TerrainAtlasContract {
         try (var resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack(low), pack(high)));
              var image = new NativeImage(4, 4, false);
              var mip = new NativeImage(2, 2, false)) {
-            image.fillRect(0, 0, 4, 4, 0x11224444);
-            image.fillRect(2, 2, 2, 2, ALBEDO);
-            mip.fillRect(0, 0, 2, 2, 0x66336688);
-            mip.setPixel(1, 1, ALBEDO);
-            var stone = new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/stone"),
+            TestTextures.fill(image, 0, 0, 4, 4, 0x11224444);
+            TestTextures.fill(image, 2, 2, 2, 2, ALBEDO);
+            TestTextures.fill(mip, 0, 0, 2, 2, 0x66336688);
+            TestTextures.pixel(mip, 1, 1, ALBEDO);
+            var stone = new TerrainAtlas.Sprite(McResources.vanilla("block/stone"),
                     new NativeImage[] {image, mip}, 0, 0, 2, 2, 2, 2, 2);
-            var iron = new TerrainAtlas.Sprite(Identifier.withDefaultNamespace("block/iron_block"),
+            var iron = new TerrainAtlas.Sprite(McResources.vanilla("block/iron_block"),
                     new NativeImage[] {image, mip}, 8, 0, 2, 2, 2, 2, 2);
             var sprites = List.of(stone, iron);
             try (var materials = new TerrainMaterialAtlas(sprites, resources, 2, RELIEF)) {
@@ -389,6 +542,357 @@ final class TerrainAtlasContract {
             }
             testDiskCache(working, high, resources, sprites);
         }
+    }
+
+    private static void testAtlasSpriteBounds() {
+        check(BridgeWire.VERSION == 30 && BridgeWire.ATLAS_SPRITE_BOUNDS == 58
+                        && ControlSharedMemory.CAP_ATLAS_SPRITE_BOUNDS == (1L << 33),
+                "bounds are an optional v30 extension");
+        var layout = new TerrainAtlasCache.Layout(8, 4, 2, 32, 16, 4, 2);
+        var rects = List.of(
+                new TerrainAtlas.SpriteBounds(5, 3, 16, 8),
+                new TerrainAtlas.SpriteBounds(4, 0, 16, 8), // identical after downsampling
+                new TerrainAtlas.SpriteBounds(17, 0, 19, 8), // vanishes at export resolution
+                new TerrainAtlas.SpriteBounds(16, 8, 33, 17));
+        var frame = TerrainAtlasTransfer.spriteBounds(0x81234567, layout, rects);
+        check(frame.order() == ByteOrder.BIG_ENDIAN && frame.remaining() == 37 && frame.getInt() == 33
+                        && frame.get() == 58 && frame.getInt() == 0x81234567 && frame.getShort() == 8
+                        && frame.getShort() == 4 && frame.getShort() == 2 && frame.getShort() == 0 && frame.getInt() == 2,
+                "sprite bounds use the final export dimensions and mip count");
+        check(frame.getLong() == 0x0001_0000_0004_0002L && frame.getLong() == 0x0004_0002_0008_0004L
+                        && !frame.hasRemaining(),
+                "project exclusive edges, clip, skip empty rectangles and deduplicate at export resolution");
+        check(TerrainAtlasTransfer.spriteBounds(1, layout, List.of(rects.get(2))) == null,
+                "omit an empty table");
+
+        var large = new TerrainAtlasCache.Layout(16384, 16, 1);
+        var cells = new ArrayList<TerrainAtlas.SpriteBounds>();
+        for (int i = 0; i < 131069; i++) {
+            int x = i % 16384, y = i / 16384;
+            cells.add(new TerrainAtlas.SpriteBounds(x, y, x + 1, y + 1));
+        }
+        cells.add(cells.get(0));
+        var limit = TerrainAtlasTransfer.spriteBounds(2, large, cells);
+        check(limit.getInt(17) == 131069 && limit.remaining() == 5 + 16 + 8 * 131069
+                        && limit.getShort(21 + 16383 * 8 + 4) == 16384,
+                "a full table fits a 1 MiB frame, including the exclusive 16K edge");
+        cells.add(new TerrainAtlas.SpriteBounds(16383, 15, 16384, 16));
+        check(TerrainAtlasTransfer.spriteBounds(2, large, cells) == null, "never send a truncated table");
+    }
+
+    private static void testAtlasTransfer(TerrainAtlasCache.Entry entry) throws Exception {
+        long capability = ControlSharedMemory.CAP_ATLAS_SPRITE_BOUNDS;
+        int scene = 9;
+        var packets = new ArrayList<ByteBuffer>();
+        try (var tx = new TerrainAtlasTransfer(entry, true)) {
+            check(!tx.flush(scene, capability, 0, () -> false, packets::add) && packets.isEmpty(),
+                    "queue pressure defers both bounds and pixels");
+            check(!tx.flush(scene, capability, 0, () -> true, frame -> {
+                packets.add(frame);
+                return false;
+            }) && packets.size() == 1 && packets.get(0).get(4) == BridgeWire.ATLAS_SPRITE_BOUNDS,
+                    "failed bounds enqueue does not advance the transfer");
+            check(!tx.flush(scene, capability, 0, () -> true, packets::add) && packets.size() == 3
+                            && packets.get(1).equals(packets.get(0)) && packets.get(2).get(4) == BridgeWire.ATLAS_REFERENCE,
+                    "retry the complete bounds before the cache offer");
+            check(tx.flush(scene, capability, ((long) scene << 8) | BridgeWire.ATLAS_CACHE_READY, () -> true, packets::add)
+                            && packets.size() == 4 && packets.get(3).get(4) == BridgeWire.ATLAS_USE,
+                    "cache hit consumes the original bounds");
+        }
+        packets.clear();
+        try (var tx = new TerrainAtlasTransfer(entry, true)) {
+            check(!tx.flush(scene, ControlSharedMemory.CAP_WATER_BODIES, 0, () -> true, packets::add)
+                            && packets.size() == 1 && packets.get(0).get(4) == BridgeWire.ATLAS_REFERENCE,
+                    "older peers receive the original cache offer without bounds");
+        }
+        long experimental = capability | ControlSharedMemory.CAP_LAVA | ControlSharedMemory.CAP_VOXEL_LIGHTING;
+        packets.clear();
+        try (var tx = new TerrainAtlasTransfer(entry, true)) {
+            check(!tx.flush(scene, experimental, 0, () -> true, packets::add)
+                            && packets.size() == 1 && packets.get(0).get(4) == BridgeWire.ATLAS_REFERENCE,
+                    "legacy lava flow bit must not solicit atlas bounds");
+        }
+        packets.clear();
+        try (var tx = new TerrainAtlasTransfer(entry, true)) {
+            check(!tx.flush(scene, experimental | ControlSharedMemory.CAP_LAVA_FLOW, 0, () -> true, packets::add)
+                            && packets.size() == 2 && packets.get(0).get(4) == BridgeWire.ATLAS_SPRITE_BOUNDS
+                            && packets.get(1).get(4) == BridgeWire.ATLAS_REFERENCE,
+                    "negotiated lava flow and atlas bounds can be active together");
+        }
+    }
+
+    private static void testAtlasRows(TerrainAtlasCache.Entry entry) throws Exception {
+        var packets = new ArrayList<ByteBuffer>();
+        try (var tx = new TerrainAtlasTransfer(entry, true)) {
+            long deadline = System.nanoTime() + 5_000_000_000L;
+            long reply = 0;
+            while (!tx.flush(11, ControlSharedMemory.CAP_ATLAS_SPRITE_BOUNDS, reply, () -> true, packets::add)) {
+                check(System.nanoTime() < deadline, "timed out waiting for atlas rows");
+                reply = (11L << 8) | BridgeWire.ATLAS_CACHE_REJECTED;
+                Thread.sleep(1);
+            }
+        }
+        int firstRow = entry.shared ? 2 : 1;
+        check(packets.get(0).get(4) == BridgeWire.ATLAS_SPRITE_BOUNDS && packets.get(0).getInt(5) == 11
+                        && (!entry.shared || packets.get(1).get(4) == BridgeWire.ATLAS_REFERENCE)
+                        && packets.get(firstRow).get(4) == BridgeWire.ATLAS_ROWS
+                        && packets.stream().filter(f -> f.get(4) == BridgeWire.ATLAS_SPRITE_BOUNDS).count() == 1,
+                "one bounds table before row transfer for shared=" + entry.shared);
+    }
+
+    private static void testExtendedAndOversizedAtlases(Path working) throws Exception {
+        check(BridgeWire.MAX_ATLAS_EDGE == 16384 && BridgeWire.MAX_ATLAS_MIPS == 15,
+                "extended atlas edge 16384 and 15 mips");
+        check(BridgeWire.MAX_DYNAMIC_TEXTURES == 2048
+                        && BridgeWire.MAX_DYNAMIC_TEXTURE_PIXELS == 64L * 1024 * 1024
+                        && BridgeWire.MAX_DYNAMIC_SCENE_PIXELS == 256L * 1024 * 1024,
+                "extended dynamic texture limits");
+        check(ControlSharedMemory.CAP_EXTENDED_ATLAS == (1L << 22), "CAP_EXTENDED_ATLAS bit 22");
+
+        var layout16k = TerrainAtlasCache.Layout.forSource(16384, 16384, 5, 16384, 15);
+        check(layout16k.width() == 16384 && layout16k.height() == 16384
+                        && layout16k.mips() == 5 && layout16k.scaleShift() == 0,
+                "16384x16384 fits without downscaling under extended limits");
+        check(layout16k.pixelBytes() > Integer.MAX_VALUE,
+                "16384x16384 3-atlas byte size requires 64-bit offsets (" + layout16k.pixelBytes() + ")");
+
+        var layout32x16 = TerrainAtlasCache.Layout.forSource(32768, 16384, 5, 16384, 15);
+        check(layout32x16.width() == 16384 && layout32x16.height() == 8192
+                        && layout32x16.mips() == 4 && layout32x16.scaleShift() == 1,
+                "32768x16384 downscales with scaleShift=1");
+
+        var layoutLegacy = TerrainAtlasCache.Layout.forSource(16384, 16384, 5,
+                BridgeWire.LEGACY_MAX_ATLAS_EDGE, BridgeWire.LEGACY_MAX_ATLAS_MIPS);
+        check(layoutLegacy.width() == 8192 && layoutLegacy.height() == 8192
+                        && layoutLegacy.mips() == 4 && layoutLegacy.scaleShift() == 1,
+                "16384x16384 downscales to 8192x8192 for legacy UE");
+
+        var layoutSingleMip = TerrainAtlasCache.Layout.forSource(32768, 32768, 1, 16384, 15);
+        check(layoutSingleMip.width() == 16384 && layoutSingleMip.height() == 16384
+                        && layoutSingleMip.mips() == 1 && layoutSingleMip.scaleShift() == 1,
+                "32768x32768 single-mip preserves mips=1 after downscaling");
+
+        Path packDir = working.resolve("pack");
+        writeRect(packDir, "stone_n", 16, 16, 0x0080_ee40);
+        writeRect(packDir, "stone_s", 16, 16, 0xfec0_e600);
+        try (var resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack(packDir)));
+             var img16 = new NativeImage(4, 4, false);
+             var img8 = new NativeImage(2, 2, false);
+             var img4 = new NativeImage(1, 1, false)) {
+            TestTextures.fill(img16, 0, 0, 4, 4, ALBEDO);
+            TestTextures.fill(img8, 0, 0, 2, 2, ALBEDO);
+            TestTextures.fill(img4, 0, 0, 1, 1, ALBEDO);
+            var sprites = List.of(
+                    new TerrainAtlas.Sprite(McResources.vanilla("block/stone"),
+                            new NativeImage[] {img16, img8, img4}, 0, 0, 4, 4, 2, 0, 0),
+                    new TerrainAtlas.Sprite(McResources.vanilla("block/iron_block"),
+                            new NativeImage[] {img16, img8, img4}, 8, 0, 4, 4, 2, 0, 0)
+            );
+            Path cacheDir = Files.createDirectories(working.resolve("cache"));
+            for (int sourceMips : new int[] {3, 1}) {
+                var layout = TerrainAtlasCache.Layout.forSource(16, 16, sourceMips, 8, 15);
+                check(layout.width() == 8 && layout.height() == 8 && layout.scaleShift() == 1,
+                        "downscaled test layout 16->8 for sourceMips=" + sourceMips);
+                try (var entry = TerrainAtlasCache.prepare(cacheDir, layout, sprites, resources, RELIEF);
+                     var materials = new TerrainMaterialAtlas(sprites, resources, layout.mips(), RELIEF, layout.scaleShift())) {
+                    var bounds = TerrainAtlasTransfer.spriteBounds(3, layout, entry.spriteBounds);
+                    check(bounds.getShort(13) == layout.mips() && bounds.getInt(17) == 2
+                                    && bounds.getLong(21) == 0x0000_0000_0004_0004L
+                                    && bounds.getLong(29) == 0x0004_0000_0008_0004L,
+                            "two-sided sprite gutters survive export downscaling");
+                    long offset = TerrainAtlasCache.HEADER_BYTES;
+                    for (int type : TerrainAtlas.TEXTURES) {
+                        for (int mip = 0; mip < layout.mips(); mip++) {
+                            int w = layout.width() >> mip;
+                            int h = layout.height() >> mip;
+                            var expected = TerrainAtlas.encodeRows(type, mip, layout.mips(), w, h, 0, h,
+                                    sprites, materials, layout.scaleShift()).position(5 + BridgeWire.ATLAS_HEADER_BYTES);
+                            var file = ByteBuffer.allocate(expected.remaining());
+                            TerrainAtlasCache.read(entry.channel, file, offset);
+                            offset += file.position();
+                            check(file.flip().equals(expected),
+                                    "downscaled cache vs encodeRows match type=" + type + " mip=" + mip + " srcMips=" + sourceMips);
+                        }
+                    }
+                    long pbrOffset = TerrainAtlasCache.HEADER_BYTES + 2 * layout.textureBytes();
+                    long pbrBytes = (long) layout.width() * layout.height() * Integer.BYTES;
+                    try (var arena = new AtlasMappings()) {
+                        var pbrSeg = arena.map(entry.channel, FileChannel.MapMode.READ_ONLY, pbrOffset, pbrBytes);
+                        var emission = TerrainEmission.readColors(sprites, pbrSeg, layout.width(), resources, layout.scaleShift());
+                        check(emission.keySet().equals(entry.emissionColors.keySet()),
+                                "downscaled emission colors match cache for srcMips=" + sourceMips);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void testQuirkyResourcePacks(Path working) throws Exception {
+        Path packDir = working.resolve("quirky");
+        writeRect(packDir, "stone_n", 32, 33, 0xff80_ee40);
+        writeRect(packDir, "stone_s", 32, 33, 0xfec0_e600);
+        writeRect(packDir, "magma_n", 16, 48, 0xff70_b080);
+
+        Identifier stoneId = McResources.vanilla("block/stone");
+        Identifier stoneNId = McResources.vanilla("block/stone_n");
+        Identifier stoneSId = McResources.vanilla("block/stone_s");
+        Identifier magmaId = McResources.vanilla("block/magma");
+        Identifier oddId = McResources.vanilla("block/odd_3x3");
+        Identifier orphanNId = McResources.vanilla("block/orphan_n");
+
+        try (var resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack(packDir)));
+             var stoneImg = new NativeImage(32, 32, false);
+             var magmaImg = new NativeImage(16, 32, false);
+             var oddImg = new NativeImage(3, 3, false)) {
+            TestTextures.fill(stoneImg, 0, 0, 32, 32, ALBEDO);
+            TestTextures.fill(magmaImg, 0, 0, 16, 32, 0xffff_8800);
+            TestTextures.fill(oddImg, 0, 0, 3, 3, 0xff44_88cc);
+
+            var stone = new TerrainAtlas.Sprite(stoneId, new NativeImage[] {stoneImg}, 0, 0, 32, 32, 0, 0, 0);
+            var stoneN = new TerrainAtlas.Sprite(stoneNId, new NativeImage[] {stoneImg}, 0, 0, 32, 32, 0, 0, 0);
+            var stoneS = new TerrainAtlas.Sprite(stoneSId, new NativeImage[] {stoneImg}, 0, 0, 32, 32, 0, 0, 0);
+            var magma = new TerrainAtlas.Sprite(magmaId, new NativeImage[] {magmaImg}, 32, 0, 16, 16, 0, 0, 0, new int[] {0, 1});
+            var odd = new TerrainAtlas.Sprite(oddId, new NativeImage[] {oddImg}, 48, 0, 3, 3, 0, 0, 0);
+            var orphanN = new TerrainAtlas.Sprite(orphanNId, new NativeImage[] {oddImg}, 52, 0, 3, 3, 0, 0, 0);
+
+            var sprites = List.of(stone, stoneN, stoneS, magma, odd, orphanN);
+            var byName = new HashMap<Identifier, TerrainAtlas.Sprite>();
+            for (var s : sprites) byName.put(s.name(), s);
+
+            check(TerrainMaterialAtlas.isSidecarSprite(stoneNId, byName), "dummy _n sprite detected");
+            check(TerrainMaterialAtlas.isSidecarSprite(stoneSId, byName), "dummy _s sprite detected");
+            check(!TerrainMaterialAtlas.isSidecarSprite(stoneId, byName), "base stone sprite not sidecar");
+            check(!TerrainMaterialAtlas.isSidecarSprite(orphanNId, byName), "orphan _n sprite without base is kept");
+
+            var layout = new TerrainAtlasCache.Layout(64, 64, 4);
+            try (var materials = new TerrainMaterialAtlas(sprites, resources, layout.mips(), RELIEF);
+                 var entry = TerrainAtlasCache.prepare(Files.createDirectories(working.resolve("cache")),
+                         layout, sprites, resources, RELIEF)) {
+                int expectedStoneNormal = LabPbr.decodeNormal(0xff80_ee40) & 0xffffff;
+                check((materials.tile(BridgeWire.NORMAL_ATLAS_ROWS, 0).sample(0, 0) & 0xffffff) == expectedStoneNormal,
+                        "32x33 mismatched normal sidecar sampled cleanly");
+                int expectedMagmaNormal = LabPbr.decodeNormal(0xff70_b080) & 0xffffff;
+                check((materials.tile(BridgeWire.NORMAL_ATLAS_ROWS, 3).sample(0, 0) & 0xffffff) == expectedMagmaNormal,
+                        "3-frame vertical animated sidecar sampled on 2-frame albedo");
+                check((materials.tile(BridgeWire.PBR_ATLAS_ROWS, 0).sample(0, 0) & 0xffffff)
+                                == (LabPbr.decodeSpecular(0xfec0_e600, 0x40) & 0xffffff),
+                        "32x33 mismatched specular sidecar preserved");
+
+                for (int type : TerrainAtlas.TEXTURES) {
+                    for (int mip = 0; mip < layout.mips(); mip++) {
+                        int w = layout.width() >> mip;
+                        int h = layout.height() >> mip;
+                        var frame = TerrainAtlas.encodeRows(type, mip, layout.mips(), w, h, 0, h, sprites, materials);
+                        check(frame.remaining() == 5 + BridgeWire.ATLAS_HEADER_BYTES + w * h * Integer.BYTES,
+                                "odd 3x3 & quirky sprites encoded cleanly at mip " + mip);
+                    }
+                }
+                check(entry.shared && Files.isRegularFile(entry.path), "quirky pack prepared cache cleanly");
+            }
+        }
+    }
+
+    private static TestSidecar sprite(String path, int width, int height) {
+        var image = new NativeImage(width, height, false);
+        TestTextures.fill(image, 0, 0, width, height, 0xff80_80ff);
+        return new TestSidecar(McResources.vanilla("block/" + path), new FrameSize(width, height), image);
+    }
+
+    private static void testSidecarMipAlignment() {
+        var base = sprite("stone", 16, 16);
+        var normal = sprite("stone_n", 33, 33);
+        var specular = sprite("stone_s", 32, 33);
+        var second = sprite("sand", 16, 16);
+        var aligned = sprite("sand_n", 32, 48);
+        List<SpriteContents> originals = List.of(normal, base, specular, second, aligned);
+        check(TerrainMipAlignment.align(originals, 0) == originals, "respect disabled mipmaps");
+        List<SpriteContents> compatible = List.of(base, second, aligned);
+        check(TerrainMipAlignment.align(compatible, 4) == compatible, "compatible atlas needs no changes");
+        var stitched = TerrainMipAlignment.align(originals, 4);
+        try {
+            check(stitched.size() == originals.size(), "keep every sprite");
+            check(normal.closes == 1 && specular.closes == 1 && base.closes == 0 && aligned.closes == 0,
+                    "only replaced vanilla sprite images were released");
+            for (int i = 0; i < stitched.size(); i++) {
+                var sprite = stitched.get(i);
+                check(sprite.name().equals(originals.get(i).name()), "keep sprite order and identifiers");
+                if (i == 0 || i == 2) {
+                    check(sprite.width() == 32 && sprite.height() == 32, "33x33 and 32x33 align to 32x32");
+                } else {
+                    check(sprite == originals.get(i), "keep albedo and mip-compatible sidecars untouched");
+                }
+                sprite.increaseMipLevel(4);
+            }
+        } finally {
+            stitched.forEach(SpriteContents::close);
+        }
+        try (var orphan = sprite("orphan_n", 33, 33);
+             var ordinary = sprite("odd", 33, 33);
+             var other = sprite("test", 16, 16);
+             var paired = sprite("test_n", 33, 33);
+             var sheet = new TestSidecar(McResources.vanilla("block/test_s"),
+                     new FrameSize(33, 33), new NativeImage(33, 66, true))) {
+            for (var limit : List.of(orphan, ordinary, sheet)) {
+                List<SpriteContents> preserve = List.of(paired, other, limit);
+                check(TerrainMipAlignment.align(preserve, 4) == preserve, "skip ineffective alignment for " + limit.name());
+            }
+        }
+        var limited = sprite("stone", 8, 8);
+        var near = sprite("stone_s", 24, 24);
+        var odd = sprite("stone_n", 25, 25);
+        var reduced = TerrainMipAlignment.align(List.of(near, odd, limited), 4);
+        try {
+            check(reduced.get(0) == near && reduced.get(1).width() == 24 && reduced.get(1).height() == 24
+                    && reduced.get(2) == limited, "only resize to the mip level achievable by the actual albedo");
+        } finally {
+            reduced.forEach(SpriteContents::close);
+        }
+    }
+
+    private static void testDynamicScaleAndWidePatches() {
+        check(DynamicTextureStream.computeScaleShift(8192, 8192,
+                        BridgeWire.MAX_ATLAS_EDGE, BridgeWire.MAX_DYNAMIC_TEXTURE_PIXELS) == 0,
+                "8192x8192 fits 64Mi pixel extended cap without downscale");
+        check(DynamicTextureStream.computeScaleShift(8192, 8192,
+                        BridgeWire.LEGACY_MAX_ATLAS_EDGE, BridgeWire.LEGACY_MAX_DYNAMIC_TEXTURE_PIXELS) == 2,
+                "8192x8192 downscales by 4x (2048x2048) to fit 4Mi legacy pixel cap");
+        check(DynamicTextureStream.computeScaleShift(16384, 16384,
+                        BridgeWire.MAX_ATLAS_EDGE, BridgeWire.MAX_DYNAMIC_TEXTURE_PIXELS) == 1,
+                "16384x16384 downscales to 8192x8192 (64Mi px) under extended pixel cap");
+        check(DynamicTextureStream.computeScaleShift(32768, 1024,
+                        BridgeWire.MAX_ATLAS_EDGE, BridgeWire.MAX_DYNAMIC_TEXTURE_PIXELS) == 1,
+                "32768x1024 downscales edge to 16384 under extended edge cap");
+        check(DynamicTextureStream.scaledEdge(33, 1) == 17 && DynamicTextureStream.scaledEdge(32, 1) == 16,
+                "scaledEdge rounds up odd dimensions and stays >= 1");
+
+        for (int ds : new int[] {0, 1, 2}) {
+            int width = 16384;
+            int height = ds == 2 ? 16 : 32;
+            List<AtlasPatchStream.Region> bands = new ArrayList<>();
+            AtlasPatchStream.splitRegion(bands, 0, 0, 0, width, height, ds, ds);
+            check(bands.size() > 1, "16384-wide patch splits cleanly across packets for ds=" + ds);
+            long area = 0;
+            for (var band : bands) {
+                check(band.pixelBytes() + BridgeWire.ATLAS_PATCH_HEADER_BYTES + BridgeWire.ATLAS_PATCH_REGION_BYTES
+                        <= BridgeWire.ATLAS_PACKET_BYTES, "16384-wide patch region within TCP packet budget");
+                check(band.source(width << ds, height << ds).pixelBytes() <= 4 * 1024 * 1024,
+                        "downsampled patch readback within 4 MiB staging budget for ds=" + ds);
+                area += (long) band.width() * band.height();
+            }
+            check(area == (long) width * height, "split patch regions cover exact sprite area for ds=" + ds);
+        }
+    }
+
+    private static void writeRect(Path pack, String id, int width, int height, int argb) throws Exception {
+        var image = new BufferedImage(width, height, BufferedImage.TYPE_4BYTE_ABGR);
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                image.setRGB(x, y, argb);
+            }
+        }
+        Path path = pack.resolve("assets/minecraft/textures/block/" + id + ".png");
+        Files.createDirectories(path.getParent());
+        check(ImageIO.write(image, "PNG", path.toFile()), "PNG writer available");
     }
 
     private static void testDiskCache(Path working, Path high, MultiPackResourceManager resources,
@@ -422,6 +926,10 @@ final class TerrainAtlasContract {
         try (var warm = TerrainAtlasCache.prepare(cache, layout, sprites, resources, RELIEF)) {
             check(warm.path.equals(initialFile) && Arrays.equals(warm.checksum, initialChecksum)
                     && Files.getLastModifiedTime(warm.path).equals(oldWriteTime), "warm cache reused in place");
+            check(warm.spriteBounds.equals(sprites.stream().map(TerrainAtlas.Sprite::bounds).toList()),
+                    "warm cache reconstructs bounds from the active sprite layout");
+            testAtlasTransfer(warm);
+            testAtlasRows(warm);
         }
         try (var damaged = Files.newByteChannel(initialFile, StandardOpenOption.WRITE)) {
             damaged.position(TerrainAtlasCache.HEADER_BYTES);
@@ -441,6 +949,7 @@ final class TerrainAtlasContract {
             try (var scratch = TerrainAtlasCache.prepare(null, layout, sprites, resources, RELIEF)) {
                 check(!scratch.shared && Arrays.equals(scratch.key, changed.key)
                         && Arrays.equals(scratch.checksum, changed.checksum), "private fallback contains identical pixels");
+                testAtlasRows(scratch);
                 initialFile = scratch.path;
             }
             check(!Files.exists(initialFile), "private fallback cleaned up");
@@ -450,7 +959,7 @@ final class TerrainAtlasContract {
 
     private static PathPackResources pack(Path path) {
         String name = path.getFileName().toString();
-        return new PathPackResources(new PackLocationInfo(name, Component.literal(name), PackSource.DEFAULT, Optional.empty()), path);
+        return TestPacks.open(name, path);
     }
 
     private static void write(Path pack, String id, int size, int fallback, int firstFrame) throws Exception {

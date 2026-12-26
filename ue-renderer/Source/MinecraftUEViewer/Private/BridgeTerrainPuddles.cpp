@@ -1,7 +1,9 @@
 #include "BridgeViewer.h"
 #include "BridgeQuality.h"
+#include "BridgeUdwWeather.h"
 
 #include "Engine/Texture2D.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Math/Float16Color.h"
 #include "PixelFormat.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -98,11 +100,14 @@ void ABridgeViewer::UpdateTerrainWetHistory(float DeltaSeconds, float SunAltitud
     {
         Projected = FIntRect(PrecipGridOriginChunk, PrecipGridOriginChunk + FIntPoint(ChunksWide, ChunksWide));
     }
-    const float DryingScale = FMath::Lerp(0.55f, 1.15f, FMath::Clamp(SunAltitude, 0.0f, 1.0f) *
-        (1.0f - 0.65f * WeatherSim.Overcast));
-    bTerrainWetHistoryDirty |= TerrainWetness.Advance(DeltaSeconds, SurfaceRainRate, DryingScale, Projected);
+    const float SolarHeating = FMath::Clamp(SunAltitude, 0.0f, 1.0f) * (1.0f - 0.65f * WeatherSim.Overcast);
+    const float SnowMeltScale = FMath::Lerp(0.16f, 1.18f, SolarHeating);
+    const float DryingScale = AtmosphereBus.DryingScale * FMath::Lerp(0.55f, 1.15f, SolarHeating);
+    bTerrainWetHistoryDirty |= TerrainWetness.Advance(
+        DeltaSeconds, SurfaceRainRate, DryingScale, SnowMeltScale, Projected);
+    const bool bWantsHistory = BridgeQuality::RainWetnessMode() > 0 || BridgeQuality::DynamicSnowEnabled();
     if (!bPrecipGridReady || !TerrainWetHistoryTexture || (!bTerrainWetHistoryDirty && bTerrainWetHistoryReady) ||
-        BridgeQuality::RainWetnessMode() == 0)
+        !bWantsHistory)
     {
         return;
     }
@@ -125,7 +130,8 @@ void ABridgeViewer::UpdateTerrainWetHistory(float DeltaSeconds, float SunAltitud
                 for (int32 X = 0; X < 16; ++X)
                 {
                     const auto& Moisture = ChunkValues[Z * 16 + X];
-                    Pixels[(TexelZ + Z) * Size + TexelX + X] = FFloat16Color(FLinearColor(Moisture.Wetness, Moisture.Puddles, 0.0f, 0.0f));
+                    Pixels[(TexelZ + Z) * Size + TexelX + X] = FFloat16Color(
+                        FLinearColor(Moisture.Wetness, Moisture.Puddles, Moisture.SnowCover, Moisture.SnowMelt));
                 }
             }
         }
@@ -136,6 +142,32 @@ void ABridgeViewer::UpdateTerrainWetHistory(float DeltaSeconds, float SunAltitud
     TerrainWetHistoryUploads += bTerrainWetHistoryReady;
 #endif
     bTerrainWetHistoryDirty = !bTerrainWetHistoryReady;
+}
+
+void ABridgeViewer::UpdateTerrainFabWeatherTextures()
+{
+    const bool bUseFab = FBridgeUdwWeather::IsRequested() && UdwWeather && UdwWeather->IsFab();
+    TerrainWeatherBinding.Reconcile(bUseFab, [this](bool bFab)
+    {
+        check(TerrainMaterials.Num() == McTerrain::LayerCount);
+        const auto Update = [bFab](UMaterialInstanceDynamic& Material, const TCHAR* Parameter,
+            const TCHAR* Enabled, const TCHAR* Path)
+        {
+            UTexture2D* Texture = bFab ? LoadObject<UTexture2D>(nullptr, Path, nullptr, LOAD_NoWarn) : nullptr;
+            UE_CLOG(bFab && !Texture, LogTemp, Warning,
+                TEXT("VoxGlint weather texture unavailable, using procedural detail: %s"), Path);
+            // Always replace the old texture, even on a failed backend change.
+            Material.SetTextureParameterValue(Parameter, Texture ? Texture :
+                LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/Gray.Gray")));
+            Material.SetScalarParameterValue(Enabled, Texture ? 1.0f : 0.0f);
+            return Texture != nullptr;
+        };
+        return BridgeScene::FWeatherTextures{
+            Update(*TerrainMaterials[McTerrain::Solid], TEXT("TerrainFabSnowNormal"), TEXT("TerrainFabSnowNormalValid"),
+                TEXT("/Game/UltraDynamicSky/Textures/Weather/Snow_Normal.Snow_Normal")),
+            Update(*TerrainMaterials[McTerrain::Translucent], TEXT("TerrainFabGlassDroplets"), TEXT("TerrainFabGlassDropletsValid"),
+                TEXT("/Game/UltraDynamicSky/Textures/Weather/WaterDroplets_Small.WaterDroplets_Small"))};
+    });
 }
 
 void ABridgeViewer::InvalidateTerrainWetHistory()
@@ -166,7 +198,7 @@ FBridgeSurfaceWetness::FMoisture ABridgeViewer::SampleTerrainMoisture(const FVec
     const FIntPoint Block = ColumnOf(PositionMC);
     int32 TopY = 0;
     uint8 Type = 0;
-    if (!SamplePrecipColumn(Block.X, Block.Y, TopY, Type) || Type != 1 ||
+    if (!SamplePrecipColumn(Block.X, Block.Y, TopY, Type) || (Type != 1 && Type != 2) ||
         !IsInsideTopLayer(DepthBelowColumnTop(TopY, PositionMC.Y)))
     {
         return {};

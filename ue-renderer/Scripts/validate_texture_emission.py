@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from bridge_contracts import contract_root
 from bridge_v27_replay import BridgeReplay, frame
 from validate_material_lights import surface
 from validate_v23_renderer import section
@@ -182,6 +183,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
     parser.add_argument("--port",required=True,type=int)
-    parser.add_argument("--fixtures",type=Path,default=Path(__file__).resolve().parents[2] /
-                        "fabric-bridge/build/tmp/verifySectionLighting/texture-emission")
+    parser.add_argument("--fixtures",type=Path,default=contract_root() / "verifySectionLighting/texture-emission")
     run(parser.parse_args())

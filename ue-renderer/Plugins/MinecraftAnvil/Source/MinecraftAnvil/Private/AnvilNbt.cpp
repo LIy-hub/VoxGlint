@@ -58,6 +58,21 @@ bool Unpack(FBytes Data, int32 PaletteSize, int32 MinBits, int32 Count, FSetInde
     }
     return true;
 }
+
+// 26.4 saves resolved biomes per block. Older saves and the network cache store one
+// value per 4x4x4 cell. Packed lengths are disjoint, even when DataVersion follows sections.
+bool UnpackBiomes(FBytes Data, int32 PaletteSize, uint16 (&Samples)[64])
+{
+    const bool bPerBlock = Data.Num() >= SectionVoxels / 8;
+    if (!bPerBlock && PaletteSize > 64) { return false; }
+    int32 Count = 0;
+    return Unpack(Data, PaletteSize, 1, bPerBlock ? SectionVoxels : 64,
+        [&Samples, &Count, bPerBlock](int32 Index, int32 Value)
+        {
+            // The low two bits of each Y, Z, X nibble select the same centers as McPalettes.
+            if (!bPerBlock || (Index & 0x333) == 0x222) { Samples[Count++] = uint16(Value); }
+        }) && Count == 64;
+}
 }
 
 // Views point into one decompressed chunk. Unused tags are skipped without allocating a tag tree.
@@ -110,7 +125,7 @@ public:
     }
 
     template <typename FReadEntry>
-    bool ReadPaletted(ETag EntryType, int32 MaxEntries, FBytes& PackedData, FReadEntry ReadEntry)
+    bool ReadPaletted(int32 MaxEntries, FBytes& PackedData, FReadEntry ReadEntry)
     {
         bool bHasPalette = false;
         bool bHasData = false;
@@ -124,14 +139,14 @@ public:
                 ETag Element;
                 int32 Count;
                 if (Tag != ETag::List || bHasPalette || !ReadList(Element, Count) ||
-                    Element != EntryType || Count < 1 || Count > MaxEntries)
+                    Count < 1 || Count > MaxEntries)
                 {
                     return false;
                 }
                 bHasPalette = true;
                 for (int32 Index = 0; Index < Count; ++Index)
                 {
-                    if (!ReadEntry()) { return false; }
+                    if (!ReadEntry(Element)) { return false; }
                 }
             }
             else if (Name == "data")
@@ -227,12 +242,13 @@ bool FChunkDecoder::ReadBlock(FReader& Reader)
             BlockPalette.Add(Materials.ResolveBlock(BlockName, Properties));
             return true;
         }
-        if (Name == "Name")
+        // Heterogeneous NBT lists wrap a bare string in a compound under the empty key.
+        if (Name == "Name" || Name == "id" || Name.IsEmpty())
         {
             if (Tag != ETag::String || !BlockName.IsEmpty() || !Reader.ReadString(BlockName) ||
                 BlockName.IsEmpty() || BlockName.Len() > 512) { return false; }
         }
-        else if (Name == "Properties")
+        else if (Name == "Properties" || Name == "properties")
         {
             if (Tag != ETag::Compound || bHasProperties) { return false; }
             bHasProperties = true;
@@ -263,6 +279,7 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
     FBytes BlockData;
     FBytes BiomeData;
     FBytes SkyLight;
+    FBytes BlockLight;
     int32 SectionY = MIN_int32;
     ETag Tag;
     FAnsiStringView Name;
@@ -286,19 +303,28 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
             }
             else if (!Reader.Skip(Tag)) { return false; }
         }
-        else if (Name == "SkyLight")
+        else if (Name == "SkyLight" || Name == "BlockLight")
         {
             if (Tag == ETag::ByteArray)
             {
-                if (!Reader.ReadArray(1, SkyLight)) { return false; }
-                if (SkyLight.Num() != SectionVoxels / 2) { SkyLight = {}; }
+                FBytes& Light = Name == "SkyLight" ? SkyLight : BlockLight;
+                if (!Reader.ReadArray(1, Light)) { return false; }
+                if (Light.Num() != SectionVoxels / 2) { Light = {}; }
             }
             else if (!Reader.Skip(Tag)) { return false; }
         }
         else if (Name == "block_states")
         {
             if (Tag != ETag::Compound || !BlockPalette.IsEmpty() ||
-                !Reader.ReadPaletted(ETag::Compound, SectionVoxels, BlockData, [this, &Reader] { return ReadBlock(Reader); }))
+                !Reader.ReadPaletted(SectionVoxels, BlockData, [this, &Reader](ETag Element)
+                {
+                    if (Element == ETag::Compound) { return ReadBlock(Reader); }
+                    // 26.4 can store the entire palette as a homogeneous list of block IDs.
+                    FAnsiStringView Id;
+                    if (Element != ETag::String || !Reader.ReadString(Id) || Id.IsEmpty() || Id.Len() > 512) { return false; }
+                    BlockPalette.Add(Materials.ResolveBlock(Id, {}));
+                    return true;
+                }))
             {
                 return false;
             }
@@ -321,10 +347,10 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
         else if (Name == "biomes")
         {
             if (Tag != ETag::Compound || !BiomePalette.IsEmpty() ||
-                !Reader.ReadPaletted(ETag::String, 64, BiomeData, [this, &Reader]
+                !Reader.ReadPaletted(SectionVoxels, BiomeData, [this, &Reader](ETag Element)
                 {
                     FAnsiStringView BiomeName;
-                    if (!Reader.ReadString(BiomeName) || BiomeName.IsEmpty() || BiomeName.Len() > 512) { return false; }
+                    if (Element != ETag::String || !Reader.ReadString(BiomeName) || BiomeName.IsEmpty() || BiomeName.Len() > 512) { return false; }
                     BiomePalette.Add(Materials.ResolveBiome(BiomeName));
                     return true;
                 }))
@@ -338,8 +364,8 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
     if (SectionY < -128 || SectionY > 127) { return true; }
     if (Seen[SectionY + 128]) { return false; }
     Seen[SectionY + 128] = true;
-    const int32 SectionIndex = SectionY - MinY / ChunkWidth;
-    if (SectionIndex < 0 || SectionIndex >= SectionsPerChunk) { return true; }
+    const int32 SectionIndex = SectionY - Chunk.MinSectionY;
+    if (!Chunk.Sections.IsValidIndex(SectionIndex)) { return true; }
 
     FDecodedSection& Section = Chunk.Sections[SectionIndex];
     Section.bHasSkyLight = !SkyLight.IsEmpty();
@@ -347,18 +373,23 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
     {
         FMemory::Memcpy(Section.Light, SkyLight.GetData(), SkyLight.Num());
     }
+    static constexpr uint8 DarkSection[SectionVoxels / 2]{};
+    if (!BlockLight.IsEmpty() && FMemory::Memcmp(BlockLight.GetData(), DarkSection, sizeof(DarkSection)) != 0)
+    {
+        Section.BlockLightNibbles.Append(BlockLight.GetData(), BlockLight.Num());
+    }
     if (!BiomePalette.IsEmpty())
     {
-        if (!Unpack(BiomeData, BiomePalette.Num(), 1, 64, [&Section](int32 Index, int32 Value)
+        uint16 Samples[64];
+        if (UnpackBiomes(BiomeData, BiomePalette.Num(), Samples))
+        {
+            // Keep byte-sized indices even when a modded per-block palette exceeds 256 entries.
+            if (BiomePalette.Num() <= 256) { Section.BiomePalette = BiomePalette; }
+            for (int32 Index = 0; Index < 64; ++Index)
             {
-                Section.BiomeIndices[Index] = uint8(Value);
-            }))
-        {
-            Section.BiomePalette.Reset();
-        }
-        else
-        {
-            Section.BiomePalette = BiomePalette;
+                Section.BiomeIndices[Index] = BiomePalette.Num() <= 256
+                    ? uint8(Samples[Index]) : uint8(Section.BiomePalette.Add(BiomePalette[Samples[Index]]));
+            }
         }
     }
     // Old worlds provide useful boundary light sections outside the 0..255 block range.
@@ -367,12 +398,13 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
     if (BlockPalette.IsEmpty() || (bLegacyBlockHeight && (SectionY < 0 || SectionY >= 16))) { return true; }
 
     if (BlockPalette.Num() == 1 && BlockPalette[0].bIsAir && BlockData.IsEmpty()) { return true; }
-    uint16* SectionBlocks = Chunk.Blocks + SectionIndex * SectionVoxels;
+    uint16* SectionBlocks = Chunk.Blocks.GetData() + SectionIndex * SectionVoxels;
     if (!Unpack(BlockData, BlockPalette.Num(), 4, SectionVoxels, [this, &Section, SectionBlocks](int32 Index, int32 Value)
         {
             const FBlockMaterial& Material = BlockPalette[Value];
             const bool bOccludes = Material.bIsOpaque && !Material.bIsWater;
-            SectionBlocks[Index] = Material.bIsAir ? 0 : uint16(Value | BlockPresent | (bOccludes ? BlockOccludes : 0));
+            SectionBlocks[Index] = Material.bIsAir ? 0 : uint16(Value | BlockPresent
+                | (bOccludes ? BlockOccludes : 0) | (Material.bIsWater ? BlockWater : 0));
             Section.bHasBlocks |= !Material.bIsAir;
         })) { return false; }
     Section.BlockPalette = BlockPalette;
@@ -381,17 +413,19 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
 
 bool FChunkDecoder::Decode(FBytes Nbt, FIntPoint ExpectedChunk, FDecodedChunk& Chunk)
 {
+    Materials.BeginColumn(ExpectedChunk);
     FReader Reader(Nbt);
     ETag Tag;
     FAnsiStringView Name;
     if (!Reader.Next(Tag, Name) || Tag != ETag::Compound) { return false; }
 
-    FMemory::Memzero(Chunk.Blocks, sizeof(Chunk.Blocks));
+    FMemory::Memzero(Chunk.Blocks.GetData(), Chunk.Blocks.Num() * sizeof(uint16));
     Chunk.DataVersion = 0;
     for (FDecodedSection& Section : Chunk.Sections)
     {
         Section.bHasBlocks = false;
         Section.bHasSkyLight = false;
+        Section.BlockLightNibbles.Reset();
         Section.BiomePalette.Reset();
     }
 
@@ -482,7 +516,9 @@ void FChunkDecoder::ApplyLegacyBiomes(FBytes Data, FDecodedChunk& Chunk)
     };
     for (int32 SectionY = 0; SectionY < 16; ++SectionY)
     {
-        FDecodedSection& Section = Chunk.Sections[SectionY - MinY / ChunkWidth];
+        const int32 SectionIndex = SectionY - Chunk.MinSectionY;
+        if (!Chunk.Sections.IsValidIndex(SectionIndex)) { continue; }
+        FDecodedSection& Section = Chunk.Sections[SectionIndex];
         if (!Section.bHasBlocks || !Section.BiomePalette.IsEmpty()) { continue; }
         TArray<int32, TInlineAllocator<4>> Ids;
         for (int32 Index = 0; Index < 64; ++Index)
@@ -499,3 +535,39 @@ void FChunkDecoder::ApplyLegacyBiomes(FBytes Data, FDecodedChunk& Chunk)
     }
 }
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMcBlockBiomeLayoutTest, "MinecraftUEViewer.Anvil.BlockBiomes",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMcBlockBiomeLayoutTest::RunTest(const FString&)
+{
+    using namespace MinecraftAnvil;
+    // Two biomes alternating along X. Only the centers of odd-numbered cells are set.
+    const uint8 Compact[8] = {0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa};
+    uint8 PerBlock[SectionVoxels / 8]{};
+    for (int32 Y = 2; Y < 16; Y += 4)
+    {
+        for (int32 Z = 2; Z < 16; Z += 4)
+        {
+            for (int32 X = 6; X < 16; X += 8)
+            {
+                const int32 Bit = Y * 256 + Z * 16 + X;
+                PerBlock[(Bit / 64) * 8 + 7 - (Bit % 64) / 8] |= uint8(1 << (Bit % 8));
+            }
+        }
+    }
+    uint16 Old[64]{}, Current[64]{};
+    TestTrue(TEXT("4x4x4 compact palette"), UnpackBiomes(Compact, 2, Old));
+    TestTrue(TEXT("16x16x16 resolved palette"), UnpackBiomes(PerBlock, 2, Current));
+    TestFalse(TEXT("Truncated per-block data"), UnpackBiomes(FBytes(PerBlock, sizeof(PerBlock) - 8), 2, Current));
+    for (int32 Index = 0; Index < 64; ++Index)
+    {
+        TestEqual(TEXT("Compact biome index"), int32(Old[Index]), Index & 1);
+        TestEqual(TEXT("Resolved biome at cell center"), int32(Current[Index]), Index & 1);
+    }
+    return !HasAnyErrors();
+}
+#endif

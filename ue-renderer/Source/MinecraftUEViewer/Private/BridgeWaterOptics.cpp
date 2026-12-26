@@ -5,8 +5,10 @@
 #include "BridgeWaterSun.h"
 #include "SystemTextures.h"
 #include "McTerrainRegionComponent.h"
+#include "Engine/Texture2D.h"
 #include "GlobalShader.h"
 #include "RHIGPUReadback.h"
+#include "TextureResource.h"
 #include "HAL/IConsoleManager.h"
 #include "PostProcess/PostProcessInputs.h"
 #include "PostProcess/PostProcessMaterialInputs.h"
@@ -70,10 +72,33 @@ namespace
         float FogRangeBlocks = 128.0f;
         bool bPowderSnow = false;
         bool bUnderwater = false;
+        bool bCustomFluidFog = false;
+        FVector3f CustomFluidColor = FVector3f::ZeroVector;
+
+        float VignetteDarkness = 0.0f;
+        float WorldBorderWarning = 0.0f;
+        float PortalIntensity = 0.0f;
+        float NauseaIntensity = 0.0f;
+        float ScreenEffectScale = 1.0f;
+        float SpinningPhaseRad = 0.0f;
+        float MenuBlurRadius = 0.0f;
+        float HurtFlash = 0.0f;
+        float FireOpacity = 0.0f;
+        FVector4f FireUV = FVector4f(0.0f);
+        FVector4f SuffocateUV = FVector4f(0.0f);
+        uint32 PostFilterId = 0;
+        float EffectClock = 0.0f;
+        FTextureRHIRef BlockAtlasRHI;
 
         bool HasPostTonemapEffects() const
         {
-            return bPowderSnow || Strengths.Y > 0.0f || Strengths.Z > 0.0f || Strengths.W > 0.0f;
+            return bPowderSnow || bCustomFluidFog ||
+                Strengths.Y > 0.0f || Strengths.Z > 0.0f || Strengths.W > 0.0f ||
+                VignetteDarkness > 1e-4f || WorldBorderWarning > 1e-4f ||
+                PortalIntensity > 1e-4f || NauseaIntensity > 1e-4f ||
+                MenuBlurRadius > 0.01f || HurtFlash > 1e-4f ||
+                FireOpacity > 1e-4f || (SuffocateUV.Z > SuffocateUV.X && SuffocateUV.W > SuffocateUV.Y) ||
+                (PostFilterId >= 1u && PostFilterId <= 3u);
         }
 
         bool IsActive() const
@@ -91,12 +116,21 @@ namespace
         BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
             SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
             SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
+            SHADER_PARAMETER_SAMPLER(SamplerState, SceneColorSampler)
             SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneDepth)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D, BlockAtlas)
+            SHADER_PARAMETER_SAMPLER(SamplerState, BlockAtlasSampler)
             SHADER_PARAMETER(FIntPoint, SceneColorMin)
             SHADER_PARAMETER(FIntPoint, SceneColorSize)
             SHADER_PARAMETER(FVector4f, Effects)
-            SHADER_PARAMETER(float, FogRangeBlocks)
-            SHADER_PARAMETER(uint32, PowderSnow)
+            SHADER_PARAMETER(FVector4f, DistortionParams)
+            SHADER_PARAMETER(FVector4f, ScreenOverlayParams)
+            SHADER_PARAMETER(FVector4f, FireParams)
+            SHADER_PARAMETER(FVector4f, FireUV)
+            SHADER_PARAMETER(FVector4f, SuffocateUV)
+            SHADER_PARAMETER(FVector4f, FluidAndFogParams)
+            SHADER_PARAMETER(uint32, FlagsMask)
+            SHADER_PARAMETER(uint32, PostFilterId)
             RENDER_TARGET_BINDING_SLOTS()
         END_SHADER_PARAMETER_STRUCT()
 
@@ -265,6 +299,7 @@ public:
 
     void SetFrame(FOpticsFrame&& Next) { GameFrame = MoveTemp(Next); }
     void SetGameplayEffects(const FGameplayViewEffects& Effects) { GameEffects = Effects; }
+    void RequestCameraCut() { bPendingCameraCut = true; }
     void SetLighting(FBridgeWaterSunFrame&& Sun, TConstArrayView<FBridgeWaterLocalLight> Lights)
     {
         GameFrame.Sun = MoveTemp(Sun);
@@ -274,8 +309,17 @@ public:
 
     virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override
     {
-        return (GameFrame.bActive || GameFrame.Sun.IsActive() || GameEffects.IsActive()) &&
+        return (bPendingCameraCut || GameFrame.bActive || GameFrame.Sun.IsActive() || GameEffects.IsActive()) &&
             FWorldSceneViewExtension::IsActiveThisFrame_Internal(Context);
+    }
+
+    virtual void SetupView(FSceneViewFamily& InViewFamily, FSceneView& InView) override
+    {
+        if (bPendingCameraCut && InView.bIsGameView && !InView.bIsSceneCapture)
+        {
+            InView.bCameraCut = true;
+            bPendingCameraCut = false;
+        }
     }
 
     virtual void BeginRenderViewFamily(FSceneViewFamily& Family) override
@@ -400,12 +444,37 @@ private:
         auto* Parameters = Graph.AllocParameters<FGameplayVisionPS::FParameters>();
         Parameters->View = View.ViewUniformBuffer;
         Parameters->SceneColor = Scene.Texture;
+        Parameters->SceneColorSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
         Parameters->SceneDepth = Depths.FindChecked(&View).Merged;
+        FRDGTextureRef AtlasTexture = GSystemTextures.GetBlackDummy(Graph);
+        bool bHasBlockAtlas = false;
+        if (RenderEffects.BlockAtlasRHI.IsValid())
+        {
+            AtlasTexture = RegisterExternalTexture(Graph, RenderEffects.BlockAtlasRHI, TEXT("Minecraft.BlockAtlas"));
+            bHasBlockAtlas = true;
+        }
+        Parameters->BlockAtlas = AtlasTexture;
+        Parameters->BlockAtlasSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
         Parameters->SceneColorMin = Scene.ViewRect.Min;
         Parameters->SceneColorSize = Scene.ViewRect.Size();
         Parameters->Effects = RenderEffects.Strengths;
-        Parameters->FogRangeBlocks = RenderEffects.FogRangeBlocks;
-        Parameters->PowderSnow = RenderEffects.bPowderSnow;
+        Parameters->DistortionParams = FVector4f(RenderEffects.PortalIntensity, RenderEffects.NauseaIntensity,
+            RenderEffects.ScreenEffectScale, RenderEffects.SpinningPhaseRad);
+        Parameters->ScreenOverlayParams = FVector4f(RenderEffects.VignetteDarkness, RenderEffects.WorldBorderWarning,
+            RenderEffects.MenuBlurRadius, RenderEffects.HurtFlash);
+        Parameters->FireParams = FVector4f(RenderEffects.FireOpacity, RenderEffects.EffectClock, 0.0f, 0.0f);
+        Parameters->FireUV = RenderEffects.FireUV;
+        Parameters->SuffocateUV = RenderEffects.SuffocateUV;
+        Parameters->FluidAndFogParams = FVector4f(RenderEffects.FogRangeBlocks,
+            RenderEffects.CustomFluidColor.X, RenderEffects.CustomFluidColor.Y, RenderEffects.CustomFluidColor.Z);
+        uint32 FlagsMask = 0u;
+        if (RenderEffects.bPowderSnow) FlagsMask |= 1u;
+        if (bHasBlockAtlas) FlagsMask |= 2u;
+        if (RenderEffects.FireUV.Z > RenderEffects.FireUV.X && RenderEffects.FireUV.W > RenderEffects.FireUV.Y) FlagsMask |= 4u;
+        if (RenderEffects.SuffocateUV.Z > RenderEffects.SuffocateUV.X && RenderEffects.SuffocateUV.W > RenderEffects.SuffocateUV.Y) FlagsMask |= 8u;
+        if (RenderEffects.bCustomFluidFog) FlagsMask |= 16u;
+        Parameters->FlagsMask = FlagsMask;
+        Parameters->PostFilterId = RenderEffects.PostFilterId;
         Parameters->RenderTargets[0] = Output.GetRenderTargetBinding();
         AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.GameplayVision"), View, FScreenPassTextureViewport(Output),
             FScreenPassTextureViewport(Scene), TShaderMapRef<FGameplayVisionPS>(GetGlobalShaderMap(View.GetShaderPlatform())), Parameters);
@@ -594,6 +663,7 @@ private:
     TMap<const FSceneView*, FViewDepths> Depths;
     FBridgeWaterSunRenderState SunState;
     FBridgeWaterSunTextures SunTextures;
+    bool bPendingCameraCut = false;
 };
 
 FBridgeWaterOptics::FBridgeWaterOptics(UWorld* World)
@@ -604,9 +674,54 @@ FBridgeWaterOptics::~FBridgeWaterOptics() = default;
 void FBridgeWaterOptics::SetGameplayViewEffects(FVector4f Strengths, bool bPowderSnow, bool bUnderwater,
     float FogRangeBlocks, float DeltaSeconds)
 {
-    NightVisionBlend = Strengths.X > 0.0f ? FMath::FInterpTo(NightVisionBlend, Strengths.X, DeltaSeconds, 9.0f) : 0.0f;
-    Strengths.X = NightVisionBlend;
-    Extension->SetGameplayEffects({Strengths, FogRangeBlocks, bPowderSnow, bUnderwater});
+    FBridgeScreenEffects Effects;
+    Effects.Strengths = Strengths;
+    Effects.bPowderSnow = bPowderSnow;
+    Effects.bUnderwater = bUnderwater;
+    Effects.FogRangeBlocks = FogRangeBlocks;
+    SetScreenEffects(Effects, DeltaSeconds);
+}
+
+void FBridgeWaterOptics::SetScreenEffects(const FBridgeScreenEffects& InEffects, float DeltaSeconds)
+{
+    FGameplayViewEffects Next;
+    NightVisionBlend = InEffects.Strengths.X > 0.0f
+        ? FMath::FInterpTo(NightVisionBlend, InEffects.Strengths.X, DeltaSeconds, 9.0f) : 0.0f;
+    Next.Strengths = FVector4f(NightVisionBlend, InEffects.Strengths.Y, InEffects.Strengths.Z, InEffects.Strengths.W);
+    Next.FogRangeBlocks = InEffects.FogRangeBlocks;
+    Next.bPowderSnow = InEffects.bPowderSnow;
+    Next.bUnderwater = InEffects.bUnderwater;
+    Next.bCustomFluidFog = InEffects.bCustomFluidFog;
+    Next.CustomFluidColor = InEffects.CustomFluidColor;
+    Next.VignetteDarkness = InEffects.VignetteDarkness;
+    Next.WorldBorderWarning = InEffects.WorldBorderWarning;
+    Next.PortalIntensity = InEffects.PortalIntensity;
+    Next.NauseaIntensity = InEffects.NauseaIntensity;
+    Next.ScreenEffectScale = InEffects.ScreenEffectScale;
+    Next.SpinningPhaseRad = InEffects.SpinningPhaseRad;
+    Next.MenuBlurRadius = InEffects.MenuBlurRadius;
+    Next.HurtFlash = InEffects.HurtFlash;
+    Next.FireOpacity = InEffects.FireOpacity;
+    Next.FireUV = InEffects.FireUV;
+    Next.SuffocateUV = InEffects.SuffocateUV;
+    Next.PostFilterId = InEffects.PostFilterId;
+    Next.EffectClock = InEffects.EffectClock;
+    if (InEffects.BlockAtlasTexture)
+    {
+        if (FTextureResource* Resource = InEffects.BlockAtlasTexture->GetResource(); Resource && Resource->TextureRHI)
+        {
+            Next.BlockAtlasRHI = Resource->TextureRHI;
+        }
+    }
+    Extension->SetGameplayEffects(Next);
+}
+
+void FBridgeWaterOptics::RequestCameraCut()
+{
+    if (Extension)
+    {
+        Extension->RequestCameraCut();
+    }
 }
 
 bool FBridgeWaterOptics::IsEnabled()
@@ -639,11 +754,13 @@ void FBridgeWaterOptics::CommitSection(const FIntVector& Section, int32 RegionWi
     if (Water.WetFaces.IsEmpty())
     {
         Sections.Remove(Section);
+        BoundaryTint.RemoveSection(Section);
         return;
     }
     auto& Quads = Sections.FindOrAdd(Section);
     Quads.Reset(Water.WetFaces.Num());
     TSet<FVector3f> SideCenters;
+    TArray<FBridgeWaterTintEdge> BoundaryEdges;
     for (const McTerrain::FIndexedFaceData& Face : Water.WetFaces)
     {
         const int32 First = Face.Quad * 4;
@@ -673,18 +790,26 @@ void FBridgeWaterOptics::CommitSection(const FIntVector& Section, int32 RegionWi
             Quad.Vertices[Index] = Vertices[Index] - Offset;
             Quad.Bounds += Quad.Vertices[Index];
         }
+        if (Role == 0)
+        {
+            FBridgeWaterBoundaryTint::Append(BoundaryEdges, Section, Quad.Bounds,
+                Quad.Vertices, Water.Colors.GetData() + First);
+        }
     }
+    BoundaryTint.CommitSection(Section, MoveTemp(BoundaryEdges));
 }
 
 void FBridgeWaterOptics::RemoveSection(const FIntVector& Section)
 {
     Sections.Remove(Section);
+    BoundaryTint.RemoveSection(Section);
     Sun->RemoveSection(Section);
 }
 
 void FBridgeWaterOptics::Reset()
 {
     Sections.Reset();
+    BoundaryTint.Reset();
     Sun->Reset();
     bSceneCaustics = false;
     Tint = FVector3f(0.0497f, 0.183f, 0.955f);

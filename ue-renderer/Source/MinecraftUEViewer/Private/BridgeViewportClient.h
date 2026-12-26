@@ -9,6 +9,7 @@ class ABridgeViewer;
 class FBridgePerformanceHud;
 class FBridgePhotoCapture;
 class FBridgeWindowsInput;
+class UTextureRenderTarget2D;
 
 UCLASS()
 class UBridgeViewportClient : public UGameViewportClient
@@ -17,7 +18,7 @@ class UBridgeViewportClient : public UGameViewportClient
 
 public:
     void SetViewer(ABridgeViewer* InViewer);
-    void ReleaseControl(const TCHAR* Reason);
+    void ReleaseControl(const TCHAR* Reason, bool bRearmAutoCapture = false);
     void RequestControlRelease(const TCHAR* Reason);
     bool ForwardKeyboard(const BridgeWire::FInputEvent& Event);
     bool CaptureFromKeyboard();
@@ -37,6 +38,8 @@ public:
     FIntPoint GetBridgeViewportSize() const;
     uint64 PollMinecraftPresentation();
     void ResetMinecraftPresentation();
+    void HoldMinecraftWorld(bool bHeld);
+    void ReleaseMinecraftPresentation();
 
     virtual void Init(FWorldContext& WorldContext, UGameInstance* OwningGameInstance, bool bCreateNewAudioDevice = true) override;
     virtual bool InputKey(const FInputKeyEventArgs& EventArgs) override;
@@ -51,6 +54,7 @@ public:
     virtual void CapturedMouseMove(FViewport* InViewport, int32 X, int32 Y) override;
     virtual void LostFocus(FViewport* InViewport) override;
     virtual void Tick(float DeltaTime) override;
+    virtual void Draw(FViewport* InViewport, FCanvas* SceneCanvas) override;
     virtual bool WindowCloseRequested() override;
     virtual void BeginDestroy() override;
     bool IsControlCaptured() const { return bCaptured; }
@@ -65,6 +69,7 @@ private:
     bool HasUiRect(FViewport* InViewport) const;
     void SendPointer(FIntPoint Cursor);
     FIntPoint PointerPosition(FViewport* InViewport) const;
+    void DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolated);
     uint16 DrawDebugPanel(UCanvas* Canvas, const ABridgeViewer& Target) const;
     struct FActiveTouch
     {
@@ -80,6 +85,8 @@ private:
 #endif
     TSharedPtr<FBridgeWindowsInput> WindowsInput;
     TSharedPtr<SWidget> FileDropLayer;
+    UPROPERTY(Transient)
+    TObjectPtr<UTextureRenderTarget2D> FrameGenerationHudTarget;
     FString PendingRelease;
     FIntRect UiRect{0, 0, 0, 0};
     FIntPoint UiViewportSize = FIntPoint::ZeroValue;
@@ -89,6 +96,7 @@ private:
     FRenderCommandFence HandoffFence;
     bool bDrewMinecraftUi = false;
     bool bHandoffFenceStarted = false;
+    bool bHandoffFenceReported = false;
     bool bAutoCaptureOnFocus = true;
     bool bInitialWindowHandled = false;
     bool bCaptured = false;

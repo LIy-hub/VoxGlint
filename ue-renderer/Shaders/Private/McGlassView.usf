@@ -1,0 +1,16 @@
+#include "/Engine/Private/LightData.ush"
+#include "/Engine/Private/ColoredTransmission.ush"
+
+Texture2D<float> OpaqueDepth;
+
+// Multiply linear scene RGB before translucent surface highlights and the HUD.
+// Reversed-Z clear pixels have no finite receiver. Reconstruct a direction
+// through the near plane and let the glass BVH bound those rays.
+float4 MainPS(float4 SvPosition : SV_Position) : SV_Target0
+{
+    float Depth = OpaqueDepth.Load(int3(int2(SvPosition.xy), 0));
+    bool Sky = Depth <= 0.0;
+    float3 Eye = View.TranslatedWorldCameraOrigin;
+    float3 World = SvPositionToTranslatedWorld(float4(SvPosition.xy, Sky ? 1.0 : Depth, 1.0));
+    return float4(CTTrace(Eye, World - Eye, Sky), 1.0);
+}

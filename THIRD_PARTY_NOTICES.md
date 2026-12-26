@@ -4,7 +4,7 @@
 
 ## Gradle Wrapper 和 Fabric
 
-- `fabric-bridge/gradlew`、`gradlew.bat` 和 `gradle/wrapper/gradle-wrapper.jar` 来自 Gradle，适用 Apache License 2.0。脚本保留上游版权声明，JAR 内含 `META-INF/LICENSE`。Wrapper JAR 的 SHA-256 与 Gradle 9.3.0 和 9.3.1 公布值一致，构建使用 `gradle-wrapper.properties` 指定并校验的 Gradle 9.6.0。[Gradle 上游校验值](https://gradle.org/release-checksums/)
+- `fabric-bridge/gradlew`、`gradlew.bat` 和 `gradle/wrapper/gradle-wrapper.jar` 来自 Gradle，适用 Apache License 2.0。脚本保留上游版权声明，JAR 内含 `META-INF/LICENSE`。Wrapper JAR 的 SHA-256 与 Gradle 9.3.0 和 9.3.1 公布值一致，构建使用 `gradle-wrapper.properties` 指定并校验的 Gradle 9.8.0。[Gradle 上游校验值](https://gradle.org/release-checksums/)
 - Fabric Loom 和 Fabric Loader 从上游 Maven 仓库解析，适用各自的 Apache License 2.0。Fabric Loader 由玩家单独安装。Sodium 是可选的运行时兼容对象，由玩家另行安装。[Fabric Loom](https://github.com/FabricMC/fabric-loom) · [Fabric Loader](https://github.com/FabricMC/fabric-loader) · [Sodium](https://github.com/CaffeineMC/sodium)
 
 ## Minecraft

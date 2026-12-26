@@ -5,12 +5,8 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import net.minecraft.util.Util;
-import org.lwjgl.system.MemoryStack;
-import org.lwjgl.util.tinyfd.TinyFileDialogs;
 import org.slf4j.Logger;
 
 import java.io.IOException;
@@ -18,10 +14,10 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-public final class RendererSetupScreen extends Screen {
+public final class RendererSetupScreen extends McScreen {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final SystemToast.SystemToastId MISSING_TOAST = new SystemToast.SystemToastId();
-    private static final SystemToast.SystemToastId RESTORED_TOAST = new SystemToast.SystemToastId();
+    private static final McToast MISSING_TOAST = new McToast();
+    private static final McToast RESTORED_TOAST = new McToast();
     private static final String TEXT = "voxglint.renderer.";
     private static final String VC_RUNTIME_URL =
             "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/";
@@ -55,11 +51,11 @@ public final class RendererSetupScreen extends Screen {
     }
 
     public static boolean showTitleEntry() {
-        return available() && (!RendererProcess.INSTANCE.enabled() || RendererProcess.INSTANCE.startupFailure() != null);
+        return available() && (!RendererProcess.installed() || RenderModeController.INSTANCE.lastFailure() != null);
     }
 
     public static void showMissingNotice(Minecraft minecraft) {
-        if (missingNoticeShown || RendererProcess.INSTANCE.enabled()) {
+        if (missingNoticeShown || RendererProcess.installed()) {
             return;
         }
         missingNoticeShown = true;
@@ -72,7 +68,7 @@ public final class RendererSetupScreen extends Screen {
         } catch (IOException e) {
             LOGGER.debug("Could not record the VoxGlint renderer notice", e);
         }
-        SystemToast.addOrUpdate(minecraft.gui.toastManager(), MISSING_TOAST, text("notice_title"), text("notice"));
+        MISSING_TOAST.update(minecraft, text("notice_title"), text("notice"));
     }
 
     static Component protocolMismatch(String rendererProtocol) {
@@ -80,20 +76,19 @@ public final class RendererSetupScreen extends Screen {
     }
 
     static void showRestoredNotice(Minecraft minecraft) {
-        SystemToast.addOrUpdate(minecraft.gui.toastManager(), RESTORED_TOAST, text("restored_title"), text("restored"));
+        RESTORED_TOAST.update(minecraft, text("restored_title"), text("restored"));
     }
 
     @Override
     protected void init() {
         RendererInstaller.Release release = RendererInstaller.RELEASE;
         Path gameDir = FabricLoader.getInstance().getGameDir();
-        RendererProcess renderer = RendererProcess.INSTANCE;
-        RendererProcess.StartupFailure startupFailure = renderer.startupFailure();
-        String incompatibleProtocol = renderer.incompatibleProtocol();
+        var startupFailure = RenderModeController.INSTANCE.lastFailure();
+        String incompatibleProtocol = RenderModeController.INSTANCE.lastIncompatibleProtocol();
+        boolean enabled = RendererProcess.installed();
         boolean needsRuntimeHelp = startupFailure == RendererProcess.StartupFailure.MISSING_DLL;
         boolean managedInstalled = RendererInstaller.installedExecutable(gameDir, release) != null;
-        boolean installedForRestart = !renderer.enabled() && managedInstalled;
-        canInstall = !managedInstalled && (!renderer.enabled() || (startupFailure != null && !needsRuntimeHelp));
+        canInstall = !managedInstalled && (!enabled || (startupFailure != null && !needsRuntimeHelp));
         if (canInstall && currentJob != null && currentJob.finished && currentJob.installed) {
             currentJob = null;
         }
@@ -107,10 +102,8 @@ public final class RendererSetupScreen extends Screen {
             initialStatus = text("restored");
         } else if (startupFailure != null) {
             initialStatus = text("startup_failed");
-        } else if (renderer.enabled()) {
+        } else if (enabled) {
             initialStatus = text("installed");
-        } else if (installedForRestart) {
-            initialStatus = text("restart");
         } else {
             initialStatus = text(incomplete ? "incomplete" : "missing", release.version());
         }
@@ -131,10 +124,10 @@ public final class RendererSetupScreen extends Screen {
                 button -> startInstall(true)).bounds(buttonX, top + (download == null ? 72 : 96), buttonWidth, 20).build());
         if (needsRuntimeHelp) {
             addRenderableWidget(Button.builder(text("runtime_link"),
-                    button -> Util.getPlatform().openUri(VC_RUNTIME_URL))
+                    button -> McWindow.open(VC_RUNTIME_URL))
                     .bounds(buttonX, top + 96, buttonWidth, 20).build());
         }
-        String closeLabel = renderer.enabled() && startupFailure == null ? "back" : "continue";
+        String closeLabel = enabled && startupFailure == null ? "back" : "continue";
         addRenderableWidget(Button.builder(text(closeLabel),
                 button -> onClose()).bounds(buttonX, top + 120, buttonWidth, 20).build());
         updateButtons();
@@ -150,10 +143,10 @@ public final class RendererSetupScreen extends Screen {
         boolean busy = job != null && !job.finished;
         boolean installed = job != null && job.finished && job.installed;
         boolean showInstall = canInstall && !installed;
-        importZip.visible = showInstall;
+        McWidgets.show(importZip, showInstall);
         importZip.active = showInstall && !busy;
         if (download != null) {
-            download.visible = importZip.visible;
+            McWidgets.show(download, showInstall);
             download.active = importZip.active;
         }
     }
@@ -173,7 +166,7 @@ public final class RendererSetupScreen extends Screen {
 
     @Override
     public void onClose() {
-        minecraft.gui.setScreen(parent);
+        McClient.setScreen(minecraft, parent);
     }
 
     private void startInstall(boolean offline) {
@@ -186,15 +179,15 @@ public final class RendererSetupScreen extends Screen {
         job.message = text(offline ? "select_zip" : "connecting");
         currentJob = job;
         updateButtons();
-        Thread.ofPlatform().daemon().name("VoxGlint renderer install").start(() -> {
+        BridgeThreads.startDaemon("VoxGlint renderer install", () -> {
             try {
-                Path archive = offline ? selectZip(dialogTitle) : null;
+                Path archive = offline ? McWindow.selectZip(dialogTitle) : null;
                 if (!offline || archive != null) {
                     RendererInstaller.install(gameDir, RendererInstaller.RELEASE, archive,
                             progress -> job.progress = progress);
                     LOGGER.info("Installed VoxGlint renderer {} for {}", RendererInstaller.RELEASE.version(), gameDir);
                     job.installed = true;
-                    job.message = text("restart");
+                    job.message = text("installed");
                 } else {
                     job.message = null;
                 }
@@ -212,14 +205,6 @@ public final class RendererSetupScreen extends Screen {
                 job.finished = true;
             }
         });
-    }
-
-    private static Path selectZip(String title) {
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            String selected = TinyFileDialogs.tinyfd_openFileDialog(title, "",
-                    stack.pointers(stack.UTF8("*.zip")), "VoxGlint renderer ZIP", false);
-            return selected == null ? null : Path.of(selected);
-        }
     }
 
     private static final class InstallJob {

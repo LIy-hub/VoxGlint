@@ -10,7 +10,6 @@ from PIL import Image, ImageChops, ImageStat
 
 
 GUI = "assets/minecraft_ue_bridge/textures/gui/"
-BACKGROUNDS = ((14, 20, 32), (0, 0, 0))
 MINIMUM_SCORE = 0.55
 
 
@@ -42,9 +41,12 @@ def scaled_box(region, x_scale, y_scale):
 def screenshot_background(frame):
     width, height = frame.size
     corners = ((8, 8), (width - 9, 8), (8, height - 9), (width - 9, height - 9))
-    for candidate in BACKGROUNDS:
-        if sum(max(abs(value - base) for value, base in zip(frame.getpixel(point), candidate)) <= 5
-               for point in corners) >= 3:
+    # Desktop colour conversion can change the game's dark blue substantially.
+    # Sample the flat background instead of assuming the pre-composition RGB.
+    colors = [frame.getpixel(point) for point in corners]
+    for candidate in colors:
+        if max(candidate) <= 96 and sum(max(abs(value - base) for value, base in zip(color, candidate)) <= 5
+                                        for color in colors) >= 3:
             return candidate
     return None
 
@@ -91,8 +93,13 @@ class LoadingScreenMatcher:
             union = ImageStat.Stat(ImageChops.lighter(feature, observed)).sum[0]
             score = intersection / union if union else 0
             credits = frame.crop(credits_box).convert("L")
-            ink = credits.point(lambda value: 255 if value > 90 else 0).getbbox()
-            if score >= MINIMUM_SCORE and ink and ink[2] - ink[0] >= 75 * scale:
+            mask = credits.point(lambda value: 255 if value > 100 else 0)
+            ink = mask.getbbox()
+            # At a wrong GUI scale the progress bar can occupy this strip.
+            # A line of text has multiple separated glyphs, unlike a solid bar.
+            columns, _ = mask.getprojection()
+            runs = sum(right and not left for left, right in zip(columns, columns[1:]))
+            if score >= MINIMUM_SCORE and ink and ink[2] - ink[0] >= 75 * scale and runs >= 6:
                 return {"guiScale": scale, "wordmarkScore": round(score, 3), "creditTextBounds": list(credits_box)}
         return None
 

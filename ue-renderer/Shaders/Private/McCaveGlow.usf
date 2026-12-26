@@ -43,6 +43,7 @@ int2 ColorSize;
 int2 MaskMin;
 int2 MaskSize;
 float GlowStrength;
+float3 GlowTint;
 
 float4 CompositePS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
     float4 SvPosition : SV_POSITION) : SV_Target0
@@ -72,7 +73,10 @@ float4 CompositePS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPS
     // BaseColor already includes the terrain compiler's vertex tint and AO.
     const float3 Rec709 = float3(0.2126, 0.7152, 0.0722);
     float PigmentLuma = dot(Surface.BaseColor, Rec709);
-    float3 Floor = lerp(PigmentLuma.xxx, Surface.BaseColor, 0.25) * (0.075 * Weight * GlowStrength * View.PreExposure);
+    float3 BasePigment = lerp(PigmentLuma.xxx, Surface.BaseColor, 0.25);
+    float TintLuma = max(dot(GlowTint, Rec709), 0.15);
+    float3 NormalizedTint = GlowTint / TintLuma;
+    float3 Floor = BasePigment * NormalizedTint * (0.075 * Weight * GlowStrength * View.PreExposure);
     float FloorLuma = dot(Floor, Rec709);
     float Deficit = max(FloorLuma - dot(Scene.rgb, Rec709), 0.0);
     Scene.rgb += Floor * (Deficit / max(FloorLuma, 1.0e-8));

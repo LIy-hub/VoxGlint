@@ -8,8 +8,9 @@ import struct
 from zipfile import ZipFile
 
 from bench_sky_lake import encode_section
+from bridge_contracts import contract_root
 from bridge_v27_replay import frame
-from validate_glass_lighting import DEFAULT_CONTRACTS, NIGHT, SCENE_READY, launch, publish_pose
+from validate_glass_lighting import NIGHT, SCENE_READY, launch, publish_pose
 from validate_material_lights import BOX_CORNERS, FACE_NAMES
 from validate_small_emitters import box, quad
 
@@ -56,12 +57,13 @@ def main():
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--jar", type=Path, required=True)
     parser.add_argument("--path", choices=("hardware","software"), default="hardware")
-    parser.add_argument("--records", type=Path, default=Path(__file__).resolve().parents[2] /
-                        "fabric-bridge/build/tmp/verifySectionLighting/candle-cakes")
+    parser.add_argument("--records", type=Path)
     args = parser.parse_args()
+    base = contract_root(args.jar)
+    args.records = args.records or base / "verifySectionLighting/candle-cakes"
     args.output = args.output.resolve()
     args.quality, args.size, args.render_percent, args.lights = "High", (1024,576), 100, 48
-    args.port, args.startup_timeout, args.contracts = 0, 300, DEFAULT_CONTRACTS
+    args.port, args.startup_timeout, args.contracts = 0, 300, base / "verifySectionGlass"
     args.renderer_arg = ['-LogCmds="LogMinecraftBridgeEnvironment VeryVerbose"']
     with ZipFile(args.jar) as jar:
         elements = json.loads(jar.read("assets/minecraft/models/block/template_cake_with_candle.json"))["elements"]

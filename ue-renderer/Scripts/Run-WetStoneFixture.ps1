@@ -1,8 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateRange(1024,65534)][int]$Port = 40716,
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
-    [string]$MinecraftJar = $env:MCUE_MINECRAFT_JAR,
+    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles "Epic Games\UE_5.8" }),
+    [string]$MinecraftJar = (Join-Path $env:APPDATA ".minecraft\versions\26.2\26.2.jar"),
     [ValidateRange(800,3840)][int]$ResX = 1536,
     [ValidateRange(450,2160)][int]$ResY = 864,
     [string]$Eye = '0.5,65.85,-6.6',
@@ -17,13 +17,14 @@ param(
     [switch]$FlatToggle,
     [switch]$MotionOff,
     [ValidateRange(0,8)][int]$PerfBatches = 0,
-    [switch]$ClearCoatNormal
+    [switch]$ClearCoatNormal,
+    [switch]$TerrainWeather,
+    [switch]$VsmFoliage
 )
 
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\MinecraftUEViewer.uproject')).Path
 $editor = Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor.exe'
-if (!$MinecraftJar) { throw 'Pass -MinecraftJar or set MCUE_MINECRAFT_JAR.' }
 $jar = (Resolve-Path -LiteralPath $MinecraftJar).Path
 $python = Get-Command python -CommandType Application | Select-Object -First 1
 if (Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
@@ -35,15 +36,25 @@ $profile = (New-Item -ItemType Directory -Path (Join-Path $output 'renderer-user
 $quality = Join-Path $output 'quality.txt'
 $log = Join-Path $output 'renderer.log'
 Set-Content -LiteralPath $quality -Value 'High' -Encoding ascii
-Set-Content -LiteralPath (Join-Path $output 'minecraftue-graphics.txt') -Encoding ascii -Value @(
+$graphics = @(
     'exposureMode=0', "exposureBias=$ExposureBias", 'localExposure=0', 'rainWetness=2'
 )
-$options = '"{0}" -game -RenderOffscreen -unattended -windowed -ResX={1} -ResY={2} -ForceRes -d3d12 -sm6 -NoSound -NoSplash -NoLiveCoding -NoCrashDialog -NoScreenMessages -NoPauseWhenUnfocused -BridgeTrace -BridgeQualityTrace -BridgeHideDebugPanel -BridgeQuality=High -BridgePort={3} -BridgeWaterP2CaptureDir="{4}" -BridgeQualityFile="{5}" -AbsLog="{6}" -UserDir="{7}" -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient' -f $project, $ResX, $ResY, $Port, $output, $quality, $log, $profile
+if ($VsmFoliage) {
+    $graphics += @('highVisualShadows=1', 'weatherLensFx=0')
+}
+Set-Content -LiteralPath (Join-Path $output 'minecraftue-graphics.txt') -Encoding ascii -Value $graphics
+$options = '"{0}" -game -RenderOffscreen -unattended -Multiprocess -windowed -ResX={1} -ResY={2} -ForceRes -d3d12 -sm6 -NoSound -NoSplash -NoLiveCoding -NoCrashDialog -NoScreenMessages -NoPauseWhenUnfocused -BridgeTrace -BridgeQualityTrace -BridgeHideDebugPanel -BridgeQuality=High -BridgePort={3} -BridgeWaterP2CaptureDir="{4}" -BridgeQualityFile="{5}" -AbsLog="{6}" -UserDir="{7}" -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient' -f $project, $ResX, $ResY, $Port, $output, $quality, $log, $profile
 if ($ClearCoatNormal) {
     $options += ' -ini:Engine:[/Script/Engine.RendererSettings]:r.ClearCoatNormal=True'
 }
 if ($FlatToggle) {
     $options += ' -BridgeQualityTraceCsv="{0}"' -f (Join-Path $output 'frame-timings.csv')
+}
+if ($TerrainWeather -or $VsmFoliage) {
+    $options += ' -BridgeWeatherProbeDir="{0}"' -f $output
+}
+if ($TerrainWeather) {
+    $options += ' -BridgeWeatherProbeGpu'
 }
 if ($MotionOff) {
     $options += ' -ExecCmds="mcue.TerrainPuddles.Motion 0"'
@@ -64,6 +75,8 @@ try {
     if ($EdgeView) { $argsList += '--edge-view' }
     if ($FlatToggle) { $argsList += '--flat-toggle' }
     if ($MotionOff) { $argsList += '--motion-off' }
+    if ($TerrainWeather) { $argsList += '--terrain-weather' }
+    if ($VsmFoliage) { $argsList += '--vsm-foliage' }
     if ($PerfBatches -gt 0) { $argsList += @('--perf-batches', $PerfBatches) }
     & $python.Source @argsList | Tee-Object -FilePath (Join-Path $output 'results.txt')
     if ($LASTEXITCODE -ne 0) { throw "Wet stone sample capture failed. See $log" }

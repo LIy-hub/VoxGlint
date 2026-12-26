@@ -9,7 +9,6 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.nio.ByteBuffer;
@@ -115,7 +114,7 @@ final class WaterGridStream {
                 for (int dz = -ring; dz <= ring; ++dz) {
                     for (int dx = -ring; dx <= ring; ++dx) {
                         if (Math.max(Math.abs(dx), Math.abs(dz)) == ring) {
-                            tiles.computeIfAbsent(new ChunkPos(center.x() + dx, center.z() + dz), unused -> new Tile());
+                            tiles.computeIfAbsent(new ChunkPos(McWorld.x(center) + dx, McWorld.z(center) + dz), unused -> new Tile());
                         }
                     }
                 }
@@ -126,14 +125,14 @@ final class WaterGridStream {
         var bubbleRemoved = invalidBubbles.iterator();
         while (sendBubbles && bubbleRemoved.hasNext() && connection.canQueueTerrain() && System.nanoTime() < stop) {
             ChunkPos pos = bubbleRemoved.next();
-            if (!WaterBubbleCapture.send(connection, scene, pos.x(), pos.z(), new byte[0])) return;
+            if (!WaterBubbleCapture.send(connection, scene, McWorld.x(pos), McWorld.z(pos), new byte[0])) return;
             bubbleRemoved.remove();
         }
         var removed = invalid.iterator();
         while (removed.hasNext() && connection.canQueueTerrain() && System.nanoTime() < stop) {
             ChunkPos pos = removed.next();
             ByteBuffer frame = BridgeWire.frame(BridgeWire.CHUNK_WATER_GRID, BridgeWire.CHUNK_WATER_GRID_BYTES)
-                    .putInt(scene).putInt(pos.x()).putInt(pos.z());
+                    .putInt(scene).putInt(McWorld.x(pos)).putInt(McWorld.z(pos));
             frame.position(frame.capacity());
             if (!connection.sendTerrain(frame.flip())) return;
             removed.remove();
@@ -145,11 +144,11 @@ final class WaterGridStream {
             ChunkPos pos = entry.getKey();
             Tile tile = entry.getValue();
             if (tile.dirty.isEmpty() && !tile.changed && (!sendBubbles || !tile.bubblesDirty)) continue;
-            LevelChunk chunk = level.getChunkSource().getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false);
+            LevelChunk chunk = McChunks.loaded(level.getChunkSource(), pos);
             if (chunk == null) continue;
             if (sendBubbles && tile.dirty.isEmpty() && tile.bubblesDirty) {
                 byte[] runs = WaterBubbleCapture.sample(level, chunk);
-                if (!Arrays.equals(tile.bubbles, runs) && !WaterBubbleCapture.send(connection, scene, pos.x(), pos.z(), runs))
+                if (!Arrays.equals(tile.bubbles, runs) && !WaterBubbleCapture.send(connection, scene, McWorld.x(pos), McWorld.z(pos), runs))
                     return;
                 tile.bubbles = runs;
                 tile.bubblesDirty = false;
@@ -179,7 +178,7 @@ final class WaterGridStream {
             }
             if (tile.dirty.isEmpty() && tile.changed) {
                 ByteBuffer frame = BridgeWire.frame(BridgeWire.CHUNK_WATER_GRID, BridgeWire.CHUNK_WATER_GRID_BYTES)
-                        .putInt(scene).putInt(pos.x()).putInt(pos.z());
+                        .putInt(scene).putInt(McWorld.x(pos)).putInt(McWorld.z(pos));
                 for (int data : tile.cells) frame.putInt(data);
                 if (!connection.sendTerrain(frame.flip())) return;
                 tile.changed = false;
@@ -189,7 +188,7 @@ final class WaterGridStream {
     }
 
     private static int sample(ClientLevel level, LevelChunk chunk, boolean[] hasWater, int lx, int lz) {
-        int minY = level.getMinY();
+        int minY = McWorld.minY(level);
         int x = chunk.getPos().getMinBlockX() + lx, z = chunk.getPos().getMinBlockZ() + lz;
         int topY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, lx, lz);
         for (int section = Math.min(hasWater.length - 1, (topY - minY) >> 4); section >= 0; --section) {
@@ -251,4 +250,3 @@ final class WaterGridStream {
         return 0;
     }
 }
-

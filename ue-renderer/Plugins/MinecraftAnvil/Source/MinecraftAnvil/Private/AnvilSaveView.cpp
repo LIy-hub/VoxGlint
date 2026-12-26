@@ -117,6 +117,11 @@ FString ResolveRegionDirectory(const FString& SaveDirectory, const FString& Dime
     return {};
 }
 
+FString FindRegionDirectory(const FString& SaveDirectory, const FString& Dimension)
+{
+    return ResolveRegionDirectory(SaveDirectory, Dimension);
+}
+
 FSaveView FindSaveView(const FTileReaderRequest& Request, int32 RadiusChunks)
 {
     FSaveView Result;

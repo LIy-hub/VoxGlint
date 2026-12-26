@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Output,
     [ValidateSet('High','Ultra')][string]$Quality = 'High',
-    [ValidateSet('motion','storm')][string]$Scenario = 'motion',
+    [ValidateSet('motion','storm','entities','submerged-items')][string]$Scenario = 'motion',
     [ValidateSet(0,8,9,10)][int]$DebugView = 0,
     [ValidateRange(1024,65534)][int]$Port = 39844,
     [ValidateRange(50,100)][int]$RenderPercent = 75,
@@ -9,7 +9,7 @@ param(
     [int]$OffsetZ = 0,
     [ValidateRange(0,60)][int]$PerfSeconds = 0,
     [string]$ExtraCVars = '',
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
+    [string]$EngineRoot = 'D:\Program Files\Epic Games\UE_5.8',
     [switch]$RayTracing,
     [switch]$D3DDebug
 )

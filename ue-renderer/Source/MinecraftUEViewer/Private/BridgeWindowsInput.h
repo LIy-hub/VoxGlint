@@ -13,6 +13,10 @@ class ITextInputMethodChangeNotifier;
 class FBridgeWindowsInput final : public IWindowsMessageHandler
 {
 public:
+    static void PrepareStartup();
+    static void ShutdownStartup();
+    static TSharedRef<FBridgeWindowsInput> ForViewport(const TSharedRef<FWindowsApplication>& App, UBridgeViewportClient* Viewport);
+
     FBridgeWindowsInput(const TSharedRef<FWindowsApplication>& InApplication, UBridgeViewportClient* InOwner);
     ~FBridgeWindowsInput();
 
@@ -22,6 +26,7 @@ public:
     bool HasForeground() const;
     void PollPhotoShortcut();
     bool RevealWindow();
+    void RetireWindow();
     static uint8 Modifiers();
     void Reset();
 
@@ -41,6 +46,7 @@ private:
     HWND Window = nullptr;
     HWND CloakedWindow = nullptr;
     bool bWaitForMinecraft = false;
+    bool bAddedNoActivate = false;
     bool bReleaseShortcut = false;
     bool bConsoleShortcutHeld = false;
     bool bPhotoShortcutHeld = false;

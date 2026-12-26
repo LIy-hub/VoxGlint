@@ -1,4 +1,4 @@
-# Dot-sourced by the Windows launcher and packager. Keep stdout free for callers.
+# Shared by the Windows launcher, package, test and release entry points.
 $script:VoxGlintPatchDirectory = $PSScriptRoot
 
 function Resolve-VoxGlintEngine([string]$Root) {
@@ -11,19 +11,41 @@ function Resolve-VoxGlintEngine([string]$Root) {
             (Join-Path $HOME "Downloads\$folder")
             "D:\$folder"
             "C:\$folder"
+            if ($env:ProgramData) {
+                $manifest = Join-Path $env:ProgramData 'Epic\UnrealEngineLauncher\LauncherInstalled.dat'
+                if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+                    try {
+                        (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -ErrorAction Stop).InstallationList |
+                            Where-Object AppName -EQ 'UE_5.8' | ForEach-Object { $_.InstallLocation }
+                    } catch { Write-Warning "Cannot read UE install locations in $manifest" }
+                }
+            }
+            if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }
         )
     }
+    $installed = $null
     foreach ($path in $candidates) {
-        if (!(Test-Path -LiteralPath $path -PathType Container -ErrorAction SilentlyContinue)) { continue }
-        if ((Test-Path -LiteralPath (Join-Path $path 'Engine\Build\BatchFiles\Build.bat') -PathType Leaf) -and
-            !(Test-Path -LiteralPath (Join-Path $path 'Engine\Build\InstalledBuild.txt'))) {
-            return (Resolve-Path -LiteralPath $path).Path
+        if (!$path -or !(Test-Path -LiteralPath $path -PathType Container -ErrorAction SilentlyContinue)) { continue }
+        if (!(Test-Path -LiteralPath (Join-Path $path 'Engine\Build\BatchFiles\Build.bat') -PathType Leaf)) { continue }
+        $resolved = (Resolve-Path -LiteralPath $path).Path
+        if (!(Test-VoxGlintInstalledEngine $resolved)) {
+            Write-Host "VoxGlint: using source engine at $resolved"
+            return $resolved
         }
+        if (!$installed) { $installed = $resolved }
     }
-    throw 'UE 5.8.4 source required. Set UE_ROOT to the directory containing Engine or pass -EngineRoot.'
+    if ($installed) {
+        Write-Warning "VoxGlint: using installed engine at $installed. Skipping source patches (native colored transmission, distributed Rect Lights and Lumen optimizations). Voxel GI requires the private GI hook. Set UE_ROOT or -EngineRoot to UE 5.8.4 source for full support."
+        return $installed
+    }
+    throw "Cannot find a UE 5.8.4 source tree or UE 5.8 installed build. Set UE_ROOT to the directory containing Engine or pass -EngineRoot. Requested path: $Root"
 }
 
-function Initialize-VoxGlintEngine([string]$Root, [string]$Project) {
+function Test-VoxGlintInstalledEngine([string]$Root) {
+    Test-Path -LiteralPath (Join-Path $Root 'Engine\Build\InstalledBuild.txt') -PathType Leaf
+}
+
+function Get-VoxGlintGitBash {
     $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
     $gitDir = Split-Path $git
     $bash = Join-Path (Split-Path $gitDir) 'bin\bash.exe'
@@ -31,27 +53,34 @@ function Initialize-VoxGlintEngine([string]$Root, [string]$Project) {
         $bash = Join-Path (Split-Path (Split-Path $gitDir)) 'bin\bash.exe'
     }
     if (!(Test-Path -LiteralPath $bash)) { throw "Git for Windows with Bash required. Missing $bash" }
-    & $bash --noprofile --norc ($script:VoxGlintPatchDirectory.Replace('\','/') + '/Apply.sh') ($Root.Replace('\','/')) | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'Engine patch check failed.' }
+    return $bash
+}
 
-    # Fetch missing source dependencies without replacing Git hooks or registering an engine.
-    if (!(Test-Path -LiteralPath (Join-Path $Root 'Engine\Binaries\Win64\UnrealEditor.exe') -ErrorAction SilentlyContinue) -and
-        !(Test-Path -LiteralPath (Join-Path $Root '.uedependencies'))) {
-        Push-Location -LiteralPath $Root
-        try {
-            & '.\Engine\Binaries\DotNET\GitDependencies\win-x64\GitDependencies.exe' --prompt
-            if ($LASTEXITCODE -ne 0) { throw 'UE dependency setup failed.' }
-        } finally { Pop-Location }
-    }
+function Initialize-VoxGlintEngine([string]$Root, [string]$Project, [switch]$Packaging) {
     $builder = Join-Path $Root 'Engine\Build\BatchFiles\Build.bat'
-    $bin = Join-Path $Root 'Engine\Binaries\Win64'
-    foreach ($target in 'ShaderCompileWorker', 'UnrealEditor') {
-        if (!(Test-Path -LiteralPath (Join-Path $bin "$target.exe") -PathType Leaf)) {
-            & $builder $target Win64 Development -WaitMutex
+    if (!(Test-VoxGlintInstalledEngine $Root)) {
+        $bash = Get-VoxGlintGitBash
+        & $bash --noprofile --norc ($script:VoxGlintPatchDirectory.Replace('\','/') + '/Apply.sh') ($Root.Replace('\','/'))
+        if ($LASTEXITCODE -ne 0) { throw 'Engine patch check failed. No build was started.' }
+
+        # Fetch missing dependencies without installing Git hooks or registering an engine.
+        if (!(Test-Path -LiteralPath (Join-Path $Root 'Engine\Binaries\Win64\UnrealEditor.exe')) -and
+            !(Test-Path -LiteralPath (Join-Path $Root '.uedependencies'))) {
+            Push-Location -LiteralPath $Root
+            try {
+                & '.\Engine\Binaries\DotNET\GitDependencies\win-x64\GitDependencies.exe' --prompt
+                if ($LASTEXITCODE -ne 0) { throw 'UE dependency setup failed.' }
+            } finally { Pop-Location }
+        }
+
+        # Existing executables can predate the patch. Let UBT decide what is stale.
+        $targets = @('ShaderCompileWorker', 'UnrealEditor')
+        if ($Packaging) { $targets += 'UnrealPak' }
+        foreach ($target in $targets) {
+            & $builder $target Win64 Development -WaitMutex -NoHotReload -NoHotReloadFromIDE
             if ($LASTEXITCODE -ne 0) { throw "Failed to build $target." }
         }
     }
-    # UBT checks timestamps and dependencies, including after an interrupted first build.
-    & $builder MinecraftUEViewerEditor Win64 Development "-Project=$Project" -WaitMutex -NoHotReload -NoHotReloadFromIDE
+    & $builder MinecraftUEViewerEditor Win64 Development "-Project=$Project" -WaitMutex -NoHotReload -NoHotReloadFromIDE -NoLiveCoding
     if ($LASTEXITCODE -ne 0) { throw 'MinecraftUEViewerEditor build failed.' }
 }

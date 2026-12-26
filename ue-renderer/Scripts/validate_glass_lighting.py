@@ -402,6 +402,26 @@ def visual(trial, args):
     ):
         trial.update(variant, emitters, **options)
         trial.capture(name, view, args.settle)
+
+    # The offset white lamp misses the glass while the camera looks through its full depth.
+    # Update only SectionGlass so no translucent surface can tint the wall via alpha blending.
+    eye_view = ((8.5, 4.5, 12.5), WALL_PROBE, 52)
+    white_offset = (*RED[:3], *WHITE[3:])
+    light_center = (white_offset[0] + 0.5, *POINT_CENTRE[1:])
+    glass = trial.glass["green"]
+    assert ray_transmittance(glass, WALL_PROBE, light_center) == [1, 1, 1]
+    eye_expected = ray_transmittance(glass, eye_view[0], WALL_PROBE)
+    assert min(eye_expected) < 1
+    trial.update("clear", (white_offset,))
+    trial.capture("eye-clear", eye_view, args.settle)
+    # Move the same block to (8, 4, 6), behind the wall but still on the extended eye ray.
+    behind = bytearray(trial.data["green"])
+    struct.pack_into(">H", behind, len(behind) - BOX.size, 8 | (4 << 4) | (6 << 8))
+    for label, packet in (("eye-green", trial.data["green"]), ("eye-restored", trial.data["clear"]),
+                          ("eye-behind-wall", bytes(behind))):
+        trial.stream.sendall(packet)
+        trial.capture(label, eye_view, args.settle)
+
     trial.stream.sendall(SUN)
     for label, variant, options in (
         ("sun-clear", "clear", {}), ("sun-green", "green-sun", {}),
@@ -416,8 +436,10 @@ def visual(trial, args):
     ratios, failures = red_blue_checks(values, point_expected(trial.glass["blue"]))
 
     def check(name, baseline, expected, *, dark="dark", tolerance=0.075, channels=(0, 1, 2), comparison=None):
-        ref = delta(values[baseline], values[dark])
-        received = delta(values[name], values[dark])
+        # A filter on the camera ray attenuates ambient and direct light together.
+        background = values[dark] if dark is not None else (0, 0, 0)
+        ref = delta(values[baseline], background)
+        received = delta(values[name], background)
         label = comparison or name
         ratios[label] = {"measured": components_ratio(received, ref), "expected": expected}
         for channel in channels:
@@ -430,6 +452,9 @@ def visual(trial, args):
                            ("white-green-pane", "green-pane"), ("white-green-replaced", "green")):
         check(label, "white-clear", point_expected(trial.glass[variant]))
     check("white-green-removed", "white-clear", (1, 1, 1))
+    check("eye-green", "eye-clear", eye_expected, dark=None, tolerance=0.05)
+    check("eye-restored", "eye-clear", (1, 1, 1), dark=None, tolerance=0.05)
+    check("eye-behind-wall", "eye-clear", (1, 1, 1), dark=None, tolerance=0.05)
     check("red-offset-green", "red-offset-clear", (1, 1, 1), channels=(0,))
     check("white-opaque", "white-clear", (0, 0, 0), tolerance=0.16)
     check("white-green-opaque", "white-clear", (0, 0, 0), tolerance=0.16)
@@ -631,6 +656,9 @@ def launch(args, output, *, enabled, gi):
     flags = renderer_flags(args, output, port, enabled=enabled, gi=gi)
     if sys.platform == "darwin":
         flags = [f for f in flags if f not in ("-d3d12", "-sm6", "-RenderOffscreen")]
+        if args.project is not None and "-NoEnginePlugins" not in flags:
+            flags += ["-NoEnginePlugins",
+                      "-EnablePlugins=ProceduralMeshComponent,Niagara,EnhancedInput,MinecraftAnvil,MinecraftVoxelClipmap"]
     command = subprocess.list2cmdline(prefix) + " " + " ".join(flags)
     (output / "launch.txt").write_text(command + "\n", encoding="utf-8")
     if sys.platform == "darwin":

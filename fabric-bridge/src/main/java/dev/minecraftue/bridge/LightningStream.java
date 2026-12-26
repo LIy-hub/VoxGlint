@@ -53,7 +53,7 @@ final class LightningStream {
 
     static ByteBuffer encodeStrike(int scene, LightningBolt bolt, int life, int flashes) {
         long seed = bolt.seed;
-        float remainingSeconds = Math.clamp((Math.max(0, life) + 1 + Math.max(0, flashes) * 1.5f) * 0.05f, 0.12f, 0.65f);
+        float remainingSeconds = BridgeMath.clamp((Math.max(0, life) + 1 + Math.max(0, flashes) * 1.5f) * 0.05f, 0.12f, 0.65f);
         return BridgeWire.frame(BridgeWire.LIGHTNING_STRIKE, BridgeWire.LIGHTNING_STRIKE_BYTES)
                 .putInt(scene)
                 .putInt(bolt.getId())

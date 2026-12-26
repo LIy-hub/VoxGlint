@@ -145,6 +145,65 @@ FMinecraftPrecipitationGrid UMinecraftWeatherSubsystem::GetPrecipitationGrid() c
     return Grid;
 }
 
+bool UMinecraftWeatherSubsystem::SampleWeatherSurfaceColumn(FIntPoint Column, int32& TopY,
+    EMinecraftPrecipitation& Type, bool& bOpenWater) const
+{
+    const ABridgeViewer* Viewer = Bridge.Get();
+    uint8 RawType = 0;
+    if (!Viewer || !Viewer->SamplePrecipColumn(Column.X, Column.Y, TopY, RawType))
+    {
+        return false;
+    }
+
+    Type = static_cast<EMinecraftPrecipitation>(1u + RawType);
+    constexpr uint32 OpenSurface = 7u << 26;
+    const uint32 Water = Viewer->WaterColumn(Column);
+    const int32 WaterTopY = Viewer->MinY + int32(Water & 2047u) + (((Water >> 11) & 63u) != 0);
+    bOpenWater = (Water & OpenSurface) == OpenSurface && WaterTopY >= TopY;
+    return true;
+}
+
+uint8 UMinecraftWeatherSubsystem::GetNearbyPrecipitationMask(FIntPoint Center, int32 RadiusInBlocks) const
+{
+    const ABridgeViewer* Viewer = Bridge.Get();
+    if (!Viewer)
+    {
+        return 0;
+    }
+
+    const int32 Radius = FMath::Clamp(RadiusInBlocks, 0, 128);
+    const FIntPoint Min = Center - FIntPoint(Radius, Radius);
+    const FIntPoint Max = Center + FIntPoint(Radius, Radius);
+    uint8 Mask = 0;
+    for (int32 Z = Min.Y >> 4; Z <= Max.Y >> 4; ++Z)
+    {
+        const int32 FromZ = FMath::Max(Min.Y - Z * 16, 0);
+        const int32 ToZ = FMath::Min(Max.Y - Z * 16, 15);
+        for (int32 X = Min.X >> 4; X <= Max.X >> 4; ++X)
+        {
+            const auto* Cells = Viewer->ChunkPrecipData.Find(FIntPoint(X, Z));
+            if (!Cells)
+            {
+                continue;
+            }
+            const int32 FromX = FMath::Max(Min.X - X * 16, 0);
+            const int32 ToX = FMath::Min(Max.X - X * 16, 15);
+            for (int32 Lz = FromZ; Lz <= ToZ; ++Lz)
+            {
+                for (int32 Lx = FromX; Lx <= ToX; ++Lx)
+                {
+                    Mask |= BridgeWire::PrecipType((*Cells)[Lz * 16 + Lx]);
+                }
+                if (Mask == 3u)
+                {
+                    return Mask;
+                }
+            }
+        }
+    }
+    return Mask;
+}
+
 bool UMinecraftWeatherSubsystem::GetLastLightningEvent(FMinecraftLightningEvent& Event) const
 {
     Event = LastLightningEvent.Get(FMinecraftLightningEvent{});

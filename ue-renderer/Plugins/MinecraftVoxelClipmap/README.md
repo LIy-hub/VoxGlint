@@ -15,11 +15,13 @@ Clipmap->SetVoxelSource(OfflineSnapshot);
 
 主世界固体材质使用解包的线性顶点色。半球补光由 Sky Atmosphere 的散射亮度和太阳高度决定，体素 AO 环境权重下限为 0.30。LOD0 和 LOD1 保留按像素覆盖范围衰减的 32 cm 世界空间微噪点及宽高光。LOD2 及更远只计算低频环境光和太阳漫反射。
 
-主世界近水保留波纹、大气反射和 3.6 m 范围内的浅岸透底。按瓦片最近边界计算的保守三维距离达到约 48 区块时，水面采用写入深度的 Unlit Masked 材质。`mcue.Clipmap.FarWater3D 0` 可按水平距离检查材质切换。远水计算单层天空反射和 Fresnel，省去浅岸深度读取和半透明混合。
+内置远景启用方块图集时，最内环在边缘渐变到各面的线性平均色。外环默认只读对应面的 1×1 mip，使用相同的群系染色和草方块侧面叠层。开启全距离纹理后，各环按像素采样。没有可用切片的方块仍使用材质表颜色。
 
-固体与水体从已提交布局半径的 78% 开始淡出，在半径边缘完全消失。主世界还在与请求外缘连通的存档缺失区块周围生成 8 区块的距离场。实时覆盖区与渐隐边缘的固体使用 Masked，完全覆盖的内部瓦片使用 Opaque。水面反射随覆盖率降向地平线，渐隐的固体和远水使用时间抖动遮罩，近水使用覆盖率。建议用 TAA 或 TSR，并开启 `r.SupportSkyAtmosphereAffectsHeightFog`，以场景大气决定背景雾色。
+保存世界、Voxy 和 Distant Horizons 的水面使用 `M_ClipmapWater`。该 Single Layer Water 图与区块内 `M_McWater` 共用 P2 光学、世界空间 FFT、坡度方差、空气路径反射和水底透射。已知的邻接水体接触面在网格构建时剔除，外源水面按段合批并保留水底层。FFT 像素覆盖范围增大时，法线中无法解析的频段逐渐进入粗糙度。
 
-自定义材质需启用 Static Mesh 用法并使用固定顶点位置。固体使用 Opaque，外缘使用 Masked，近水使用 Unlit Translucent，远水使用 Unlit Masked。替换固体或近水时可指定配套的外缘材质或远水材质。UV0 提供归一化 AO 和 SkyLight，UV1 提供粗糙度和水标记，UV2 提供发光和裙边标记。瓦片停用光追、距离场和 Lumen 间接照明贡献。`bCastLod0DynamicShadows` 可为 LOD0 固体开启动态投影，默认关闭。
+固体与水体从已提交布局的边缘带开始淡出。主世界还在与请求外缘连通的存档缺失区块周围生成距离场。实时覆盖区与渐隐边缘的固体使用 Masked，完全覆盖的内置瓦片可以使用 Opaque。外源水体与地形都按近景已提交的区段掩码裁剪。边缘遮罩使用时域抖动。场景大气决定背景雾色。
+
+自定义材质需启用 Static Mesh 用法并使用固定顶点位置。固体使用 Opaque，外缘使用 Masked，水材质使用 Single Layer Water。UV0 提供归一化 AO 和 SkyLight，UV1 提供粗糙度和水标记，UV2 提供发光和裙边标记。瓦片停用光追、距离场和 Lumen 间接照明贡献。`bCastLod0DynamicShadows` 可为内置 LOD0 固体开启动态投影，默认关闭。
 
 控制台运行 `mcue.Clipmap.Stats` 查看当前世界的活跃瓦片数、总三角形数、几何缓冲显存以及分帧上传峰值。几何显存包括已提交、待切换、待退役的顶点和索引缓冲字节，驱动分配对齐、临时上传堆、材质与公用渲染目标由各自的 RHI 统计记录。
 
@@ -27,7 +29,7 @@ Clipmap->SetVoxelSource(OfflineSnapshot);
 
 ## 真存档与实时桥接
 
-Minecraft 单人游戏打开世界后，Fabric 通过回环桥接发送真实存档目录与维度。主世界默认启用自动加载，UE 围绕玩家相机读取该存档的已探索区块。在没有桥接路径的会话中，可在 UE 命令行传入 `-ClipmapSave="<世界目录>"`。参数也可填默认 `.minecraft/saves` 内的存档目录名。显式使用 `-ClipmapAutoSave` 时，会选择目标维度有效区域文件最多的本地存档。可用 `MCUE_MINECRAFT_HOME` 指定其他启动器的实例目录。外部服务器的远景应使用同一世界的存档副本。
+Minecraft 单人游戏打开世界后，Fabric 通过回环桥接发送真实存档目录与维度。主世界默认启用自动加载，UE 围绕玩家相机读取该存档的已探索区块。在没有桥接路径的会话中，可在 UE 命令行传入 `-ClipmapSave="D:/path/to/world"`。参数也可填默认 `.minecraft/saves` 内的存档目录名。显式使用 `-ClipmapAutoSave` 时，会选择目标维度有效区域文件最多的本地存档。可用 `MCUE_MINECRAFT_HOME` 指定其他启动器的实例目录。外部服务器的远景应使用同一世界的存档副本。
 
 近景以 UE 已提交的实时网格判断区块是否绘制。固体深度、固体表面和半透明水体读取同一张区块掩码。预算分帧卸载时，掩码保留到该列最后一个网格移除。坐标直接使用 Minecraft 方块坐标，换算为 UE 的南、西、上轴以及 100 cm 方块。世界或维度代次变更会取消旧工作、卸载瓦片和清空掩码。
 
@@ -38,6 +40,10 @@ UE 使用 `mcue.Clipmap.Enabled`、`mcue.Clipmap.AutoLoad`、`mcue.Clipmap.Radiu
 实时布局都受候选瓦片上限与实测缓冲预算约束。旧布局、准备中的几何和待退役缓冲均计入上传前的容量判断。大半径高精度同时降低解析与上传上限。超过内存预算时逐步降低有效细节，仍超限时缩小有效半径。实际采用的配置记录在 `Clipmap memory limit` 日志。
 
 ## 网格构建
+
+实时存档流送优先消费已有数据的页面，最多连续处理 24 批，随后继续构建待加载区域。邻接块缓存同时限制在 256 项和 12 MiB 内，避免挤占下一批读取的临时空间。整区构建中发生保存时，读取器比较两份 MCA 快照的分配位置和扇区内容，局部重建受影响的 2×2 区块及其上层。只在源文件仍匹配时发布，连续变化最多追赶两次，之后按已有机制退避重读。
+
+验收时分开看 `FirstCommitSeconds`、`ReadyFinalPages / FinalPages` 和 `MissingSourceColumns`。页面就绪包含已确认的空页。内置远景的 `CoverageT95Seconds` 按有数据的列加权，仅计入所有目标页面已就绪且显示版本匹配的区域。计时为 0 表示尚未记录该事件。请用同机位截图核对可见地形。
 
 启用 `MinecraftVoxelClipmap` 插件后，在 GameThread 调用 `IMinecraftVoxelClipmapModule::Get().BuildAsync(CenterChunk, Source)`。`CenterChunk` 使用 Minecraft 的区块 X/Z 坐标。轮询返回值的 `IsReady()` 后用 `Consume()` 移走结果。模块在一个低优先级后台工作线程上完成取数、排布、降采样和网格构建。
 
@@ -66,9 +72,9 @@ UE 使用 `mcue.Clipmap.Enabled`、`mcue.Clipmap.AutoLoad`、`mcue.Clipmap.Radiu
 
 `Scripts/Run-ClipmapQuality.ps1 -OutputDirectory <新目录>` 在原生 2560×1440、DX12、关闭 Lumen 的独立进程采集白天、黄昏和高空俯瞰。`-OfflineBudget` 停用这套离线材质用不到的 SSAO 和半透明灯光体积。每个固定镜头先预热，再按显示、隐藏、隐藏、显示的顺序记录相同镜头下的 GPU 时间。输出无覆盖层截图、`stat gpu` 截图、单帧 `ProfileGPU` 明细、带帧分组的 GPU CSV 和 Unreal Insights GPU trace。用相同镜头下显示与隐藏的 GPU 时间差估算离线地形开销。截图和覆盖层采集位于统计窗口之外。
 
-离线验收可传 `-RealSave -SaveDirectory <世界目录> -Radius 128`。未指定路径时，脚本选择默认存档目录中区域文件最多的世界，并从有区块记录的密集地带自动选点。默认输出到 `Saved/ClipmapQuality/RealSave`。实时版开发构建传 `-ClipmapIntegratedEvidence=<目录>` 和 `-ExecCmds="mcue.Clipmap.Enabled 1"`，设置每个相机姿态后依次写入 `clipmap-view.txt` 的 `day`、`sunset`、`aerial`，每个镜头完成后写出同名 `.done`。两种采样的 `gpu.csv` 均可用 `Scripts/summarize_clipmap_gpu.py` 汇总 P95 和峰值。
+离线验收可传 `-RealSave -SaveDirectory <世界目录> -Radius 128`。未指定路径时，脚本选择默认存档目录中区域文件最多的世界，并从有区块记录的密集地带自动选点。默认输出到 `Saved/ClipmapQuality/RealSave`。实时版开发构建传 `-ClipmapIntegratedEvidence=<目录>`，设置每个相机姿态后依次写入 `clipmap-view.txt` 的 `day`、`sunset`、`aerial`，每个镜头完成后写出同名 `.done`。两种采样的 `gpu.csv` 均可用 `Scripts/summarize_clipmap_gpu.py` 汇总 P95 和峰值。
 
-重建四份材质资产时，用完成编译的 Editor 目标执行 Python commandlet。参数 `-ClipmapEditMaterials` 用于将材质图加载延后至 Python 脚本运行时。
+用完成编译的 Editor 目标执行 Python commandlet 重建远景材质。`-ClipmapEditMaterials` 将材质图加载延后至脚本运行时。附加 `-ClipmapWaterAndEdge` 只重建水面和 Masked 外缘。
 
 ```powershell
 & $UnrealEditorCmd $ProjectPath -run=pythonscript "-script=$ClipmapMaterialScript" -ClipmapEditMaterials -NullRHI -unattended

@@ -1,0 +1,297 @@
+#include "/MinecraftUEViewer/Private/McVoxelView.ush"
+#include "/MinecraftUEViewer/Private/McVoxelTrace.ush"
+#include "/MinecraftUEViewer/Private/McVoxelSampling.ush"
+
+float3 SunLightRGB;
+float3 ToSunMC;
+float EmissionGain;
+int3 ProbeMin;
+uint Sequence;
+uint MaxDistance;
+uint ProbePeriod;
+uint ProbeRays;
+RWStructuredBuffer<uint4> ProbeOutput;
+StructuredBuffer<uint4> Probes;
+uint UseCache;
+
+float3 CameraInGrid;
+uint DiffuseRays;
+uint LastSequence;
+RWTexture2D<float4> OutDiffuse;
+RWTexture2D<float4> OutSpecular;
+RWTexture2D<float4> OutGeo;
+RWTexture2D<float4> OutReproject;
+
+uint McProbeAddress(int3 Global)
+{
+    uint3 L = uint3(Global) & uint3(63, 31, 63);
+    return ((L.y * 64u + L.z) * 64u + L.x) * 4u;
+}
+
+// Coefficients store the RGB mean and the first angular moment of incoming radiance.
+// The cosine-convolved first order basis is (1, 2*N). Each voxel has a full world tag.
+float4 McProbe(int3 Cell, float3 N)
+{
+    if (UseCache == 0u) return 0;
+    int3 World = GridMin + Cell;
+    if (!McInsideGrid(Cell) || any(uint3(World - ProbeMin) >= uint3(64,32,64))) return 0;
+    uint Index = McProbeAddress(World);
+    uint4 Key = Probes[Index];
+    uint Stamp = Key.w >> 6;
+    uint Count = Key.w & 63u;
+    uint2 Page = McPage(Cell);
+    if (Page.x == 0u || any(Key.xyz != uint3(World)) || Count == 0u || Stamp < Page.y || Sequence - Stamp > 64u) return 0;
+    float4 Basis = float4(1, 2 * N);
+    float3 E = float3(dot(asfloat(Probes[Index + 1u]), Basis), dot(asfloat(Probes[Index + 2u]), Basis),
+        dot(asfloat(Probes[Index + 3u]), Basis));
+    return float4(max(E, 0.0), saturate(float(Count) * (1.0 / 12.0)));
+}
+
+float4 McSurfaceIrradiance(float3 P, float3 N)
+{
+    int3 Cell = int3(floor(P));
+    float4 C = McProbe(Cell, N);
+    if (C.w <= 0.0) return 0;
+    // Interpolate along the face, never across it. A probe key is valid only in an
+    // empty cell. Block the diagonal through the corner of a wall or a pane.
+    float3 Axis = abs(N);
+    int3 U = Axis.x >= max(Axis.y, Axis.z) ? int3(0,1,0) : int3(1,0,0);
+    int3 V = Axis.z > max(Axis.x, Axis.y) ? int3(0,1,0) : int3(0,0,1);
+    float3 Local = frac(P) - .5;
+    float2 Delta = float2(dot(Local, float3(U)), dot(Local, float3(V)));
+    U *= Delta.x < 0 ? -1 : 1;
+    V *= Delta.y < 0 ? -1 : 1;
+    float2 T = abs(Delta);
+    float4 A = McProbe(Cell + U, N);
+    float4 B = McProbe(Cell + V, N);
+    float4 D = 0;
+    if (A.w > 0 && B.w > 0) D = McProbe(Cell + U + V, N);
+    float4 W = float4(1-T.x,T.x,1-T.x,T.x) * float4(1-T.y,1-T.y,T.y,T.y);
+    W *= float4(C.w,A.w,B.w,D.w);
+    float Sum = dot(W, 1.0);
+    return float4((C.rgb * W.x + A.rgb * W.y + B.rgb * W.z + D.rgb * W.w) / max(.0001, Sum), Sum);
+}
+
+float3 McBlockIrradiance(uint Light)
+{
+    float Block = float((Light >> 4) & 15u) * (1.0 / 15.0);
+    return float3(1, .57, .28) * (EmissionGain * .11 * Block * Block * Block);
+}
+
+float4 McRadiance(float3 O, float3 D, FMcHit Hit, bool Glossy, bool Secondary)
+{
+    float Sky = McSkyGate(Hit.Light, 1.0);
+    if (Hit.Material == 0u)
+    {
+        // A ray that ran out of distance in a closed cave must not see an infinite sky.
+        return float4(Hit.Transmission * Sky * SkyLightRGB * saturate(D.y * 2.3 + .65), 0);
+    }
+    float3 Color = McColor(Hit.Material);
+    uint Level = (Hit.Material >> 24) & 15u;
+    if (Level > 0u)
+    {
+        float Power = float(Level) * (1.0 / 15.0);
+        // UE still owns direct lights. Diffuse receives only the indirect share of their flux.
+        float Gain = (Hit.Material & MC_VOXEL_LAVA) ? .92 : 1.0;
+        return float4(Hit.Transmission * Color * Color * (Power * Power * Gain * EmissionGain * (Glossy ? 1.0 : .38)), 0);
+    }
+
+    if (Hit.Distance < .0001) return 0;
+    float3 Albedo = clamp(Color * Color, .025, .88);
+    float3 P = O + Hit.Distance * D + Hit.Normal * .008;
+    float3 Irradiance = McFarSky(Hit.Normal) * (Sky * .65);
+    float NoL = saturate(dot(Hit.Normal, ToSunMC));
+    if (NoL > 0.0 && Sky > 0.0 && any(SunLightRGB > 0.0))
+    {
+        FMcHit SunHit = McTrace(P, ToSunMC, min(24.0, float(MaxDistance)));
+        if (SunHit.Material == 0u)
+            Irradiance += SunLightRGB * NoL * SunHit.Transmission * McSkyGate(SunHit.Light, 1.0);
+    }
+    // Minecraft block light gives a low-frequency estimate for tiny off-axis sources.
+    Irradiance += McBlockIrradiance(Hit.Light);
+    float4 Bounce = 0;
+    if (Secondary)
+    {
+        // Only use cached irradiance at an actual secondary intersection. Mixing a
+        // probe into the visible receiver imprints its sparse samples on flat walls.
+        // Glossy rays see coherent hit points, so interpolate along the reflected face.
+        Bounce = Glossy ? McSurfaceIrradiance(P, Hit.Normal) : McProbe(int3(floor(P)), Hit.Normal);
+        Irradiance += Bounce.rgb * (.42 * Bounce.a);
+    }
+    return float4(Hit.Transmission * Albedo * Irradiance, Bounce.a);
+}
+
+[numthreads(64,1,1)]
+void IrradianceCS(uint3 Dispatch : SV_DispatchThreadID)
+{
+    // Exactly one writer per toroidal slot. This pass never reads another slot being updated.
+    uint Lane = Dispatch.x;
+    uint Id = Lane * ProbePeriod + ((Sequence + McScramble(Lane)) & (ProbePeriod - 1u));
+    int3 Slot = int3(Id & 63u, Id >> 12, (Id >> 6) & 63u);
+    int3 World = ProbeMin + ((Slot - ProbeMin) & int3(63,31,63));
+    int3 Cell = World - GridMin;
+    uint Address = Id * 4u;
+    if (!McInsideGrid(Cell)) return;
+    uint2 Page = McPage(Cell);
+    if (Page.x == 0u)
+    {
+        ProbeOutput[Address] = 0;
+        return;
+    }
+    if (McCell(Cell, Page.x - 1u) > 255u)
+    {
+        ProbeOutput[Address] = 0;
+        return;
+    }
+    uint4 Key = ProbeOutput[Address];
+    uint Stamp = Key.w >> 6;
+    bool Reuse = all(Key.xyz == uint3(World)) && Stamp >= Page.y && Sequence - Stamp <= 64u;
+    uint Count = Reuse ? min(Key.w & 63u, 24u) : 0u;
+    float3 O = float3(Cell) + .5;
+    float4 R = 0, G = 0, B = 0;
+    uint Seed = McScramble(Id + 1723u);
+    float2 Rotate = McSequence(Seed, Sequence / ProbePeriod);
+    [loop] for (uint Ray = 0; Ray < ProbeRays; ++Ray)
+    {
+        float3 D = McCircle(2 * ((float(Ray) + Rotate.x) / float(ProbeRays)) - 1,
+            Rotate.y + float(Ray) * .61803399);
+        FMcHit Hit = McTrace(O, D, float(MaxDistance));
+        float3 L = McRadiance(O, D, Hit, false, false).rgb;
+        float4 SH = float4(1.0, D);
+        R += SH * L.r;
+        G += SH * L.g;
+        B += SH * L.b;
+    }
+    if (Count > 0u)
+    {
+        R += float(Count) * asfloat(ProbeOutput[Address + 1u]);
+        G += float(Count) * asfloat(ProbeOutput[Address + 2u]);
+        B += float(Count) * asfloat(ProbeOutput[Address + 3u]);
+    }
+    float Scale = rcp(float(Count + ProbeRays));
+    ProbeOutput[Address] = uint4(uint3(World), (Sequence << 6) | (Count + ProbeRays));
+    ProbeOutput[Address + 1u] = asuint(R * Scale);
+    ProbeOutput[Address + 2u] = asuint(G * Scale);
+    ProbeOutput[Address + 3u] = asuint(B * Scale);
+}
+
+// Compare like-for-like bounce energy. This diagnostic permutation bypasses
+// probes without deleting their bounce. No secondary traversal in the normal
+// screen-space shader, even when the cache is disabled.
+float4 McViewRadiance(float3 O, float3 D, FMcHit Hit, bool Glossy, uint Seed, uint Index)
+{
+#if defined(MC_VOXEL_PER_HIT) && MC_VOXEL_PER_HIT
+    float4 L = McRadiance(O, D, Hit, Glossy, false);
+    if (Hit.Material == 0u || Hit.Distance < .0001 || ((Hit.Material >> 24) & 15u) != 0u) return L;
+    float3 P = O + Hit.Distance * D + Hit.Normal * .008;
+    uint Noise = McScramble(Seed ^ (Index * 0x9e3779b9u) ^ (Glossy ? 0x51ed270bu : 0x8da6b343u));
+    float2 Xi = (float2(Noise & 65535u, Noise >> 16) + .5) * (1.0 / 65536.0);
+    float3 Direction = McHemisphere(Hit.Normal, Xi);
+    FMcHit Second = McTrace(P, Direction, float(MaxDistance));
+    float3 Incoming = McRadiance(P, Direction, Second, false, false).rgb;
+    float3 Color = McColor(Hit.Material);
+    L.rgb += Hit.Transmission * clamp(Color * Color, .025, .88) * (.42 * Incoming);
+    return L;
+#else
+    return McRadiance(O, D, Hit, Glossy, true);
+#endif
+}
+
+[numthreads(8,8,1)]
+void TraceCS(uint3 Dispatch : SV_DispatchThreadID)
+{
+    int2 Q = int2(Dispatch.xy);
+    if (any(Q >= WorkSize)) return;
+    int2 Pixel = PixelMin + min(Q * PixelStep + PixelStep / 2, PixelSize - 1);
+    float DeviceZ = SceneTexturesStruct.SceneDepthTexture.Load(int3(Pixel, 0)).r;
+    FGBufferData Surface = GetGBufferDataUint(Pixel);
+    if (DeviceZ <= 0.0 || !McLit(Surface))
+    {
+        OutDiffuse[Q] = 0;
+        OutSpecular[Q] = 0;
+        OutGeo[Q] = 0;
+        OutReproject[Q] = 0;
+        return;
+    }
+    float3 EyeRay = McEyeRay(Pixel, DeviceZ);
+    float3 N = McAxes(Surface.WorldNormal);
+    float3 V = normalize(EyeRay);
+    float3 O = CameraInGrid + EyeRay + N * .014;
+    float Depth = Surface.Depth * .01;
+    float3 R = reflect(V, N);
+    int3 Cell = int3(floor(O));
+    float NearWeight = McInsideGrid(Cell) ? 1.0 - smoothstep(35.0, 54.0, length(EyeRay)) : 0.0;
+    float4 Diffuse = 0;
+    if (NearWeight < 1.0)
+    {
+        // Keep the receiver lit according to its own sky and block channels
+        // through the transition, even when the DDA ray budget reaches zero.
+        uint Light = McReceiverLight(Cell);
+        float Sky = McSkyGate(Light, 0.0);
+        [branch] if (Light > 255u) Sky = McReceiverSkyVisibility(Surface, Pixel);
+        Diffuse.rgb = McFarSky(N) * Sky + McBlockIrradiance(Light);
+    }
+    float4 Spec = 0;
+    float Roughness = Surface.Roughness;
+    uint Seed = McScramble(uint(Q.y) * 65537u + uint(Q.x));
+    if (NearWeight > 0.0)
+    {
+        float4 Accum = 0;
+        [loop] for (uint I = 0; I < DiffuseRays; ++I)
+        {
+            float3 D = McHemisphere(N, McDiffuseSample(uint2(Q), Seed, Sequence, DiffuseRays, I));
+            FMcHit Hit = McTrace(O, D, float(MaxDistance));
+            Accum += McViewRadiance(O, D, Hit, false, Seed, Sequence * DiffuseRays + I);
+        }
+        Diffuse = lerp(Diffuse, Accum / float(DiffuseRays), NearWeight);
+        if (Roughness < ReflectionLimit && dot(R, N) > 0)
+        {
+            // Independent, full-resolution reference for the glossy lobe.
+            // The shipping permutation always traces just one reflection ray.
+#if defined(MC_VOXEL_GLOSSY_REFERENCE) && MC_VOXEL_GLOSSY_REFERENCE
+            float2 Phase = McSequence(Seed ^ 0x652bf6a1u, Sequence);
+            [loop] for (uint K = 0; K < 16; ++K)
+            {
+                float2 Xi = frac(Phase + float2(float(K) / 16.0, float(K) * (7.0 / 16.0)));
+                float3 Gloss = McHemisphere(R, Xi);
+                float3 D = normalize(lerp(R, Gloss, Roughness * Roughness));
+                if (dot(D, N) <= 0.0) D = R;
+                FMcHit Hit = McTrace(O, D, float(MaxDistance));
+                Spec += float4(McViewRadiance(O, D, Hit, true, Seed, Sequence).rgb * NearWeight, Hit.Distance);
+            }
+            Spec *= 1.0 / 16.0;
+#else
+            float3 Gloss = McHemisphere(R, McGlossyXi(uint2(Q), Seed ^ 0x91a6bc31u, Sequence));
+            float3 D = normalize(lerp(R, Gloss, Roughness * Roughness));
+            if (dot(D, N) <= 0.0) D = R;
+            FMcHit Hit = McTrace(O, D, float(MaxDistance));
+            Spec = float4(McViewRadiance(O, D, Hit, true, Seed, Sequence).rgb * NearWeight, Hit.Distance);
+#endif
+        }
+    }
+    OutDiffuse[Q] = Diffuse;
+    OutSpecular[Q] = Spec;
+    OutGeo[Q] = float4(UnitVectorToOctahedron(N), min(Depth, 65000.0), Roughness);
+
+    float2 UV = (float2(Pixel - PixelMin) + .5) / float2(PixelSize);
+    float2 Clip = UV * float2(2,-2) + float2(-1,1);
+    float4 Prev = mul(float4(Clip, DeviceZ, 1.0), View.ClipToPrevClipWithAA);
+    float2 PrevClip = Prev.xy / max(Prev.w, .0001);
+    float2 CameraClip = PrevClip;
+    float4 Velocity = SceneTexturesStruct.GBufferVelocityTexture.Load(int3(Pixel, 0));
+    if (Velocity.x > 0.0)
+        PrevClip = Clip - DecodeVelocityFromTexture(Velocity).xy + View.TemporalAAJitter.zw - View.TemporalAAJitter.xy;
+    float2 PrevUV = PrevClip * float2(.5,-.5) + .5;
+    bool Valid = Prev.w > 0.0 && all(PrevUV >= 0) && all(PrevUV < 1);
+    if (McInsideGrid(Cell))
+    {
+        if (McPage(Cell).y > LastSequence) Valid = false;
+    }
+    float2 PrevWork = (PrevUV * PixelSize - (PixelStep / 2 + .5)) / float(PixelStep);
+    // Moving objects have their own velocity, so the planar reflection
+    // approximation below is valid only for a stationary reflector.
+    bool Stationary = all(abs(CameraClip - PrevClip) * PixelSize < .5);
+    // Store deltas in work pixels, not absolute half-precision UVs. Preserve subpixel motion at 4K.
+    OutReproject[Q] = float4(clamp(PrevWork - float2(Q), -65000.0, 65000.0),
+        clamp(Depth * Prev.w, 0.0, 65000.0), Valid ? (Stationary ? 1.0 : .5) : 0.0);
+}

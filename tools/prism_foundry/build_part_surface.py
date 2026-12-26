@@ -725,6 +725,7 @@ def build_zone5_cathedral(c: VoxelCanvas) -> None:
     c.place_sign(0, y0 + 2, 52, ["[Ctrl+Home 路径追踪]", "256 SPP 基准机位", "正对信标/传送门/穹顶", "可与实时Lumen对比"], facing="north", color="yellow")
 
     c.register_waypoint("5_cathedral", 0.5, y0 + 2.0, 50.5, 0.0, -6.0, "区5 · 水晶折光穹顶与路径追踪机位")
+    c.register_waypoint("5_glass", -13.5, y0 + 1.0, 51.5, 29.0, 8.0, "区5 · 西窗彩光（晴天下午）")
 
 
 def build_sky_overview_ring(c: VoxelCanvas) -> None:

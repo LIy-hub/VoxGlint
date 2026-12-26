@@ -103,18 +103,22 @@ public:
     static constexpr int32 RegionWidth = 32;
 
     void Open(const FString& Directory, FIntPoint Region);
+    void BufferFullFile();
+    bool CompareBufferedColumns(FRegionFile& Next, TBitArray<>& Changed) const;
     static FIntPoint RegionOf(FIntPoint Chunk);
     static FString ExternalPath(const FString& Directory, FIntPoint Chunk);
 
     EChunkStatus ReadChunk(const FString& Directory, FIntPoint Chunk, TArray<uint8>& Compressed,
-        FChunkInflater& Inflater, FBytes& Nbt, TArray<FExternalStamp>& External) const;
+        FChunkInflater& Inflater, FBytes& Nbt, TArray<FExternalStamp>& External, int32* Decompressions = nullptr) const;
     bool HasChunk(FIntPoint Chunk) const;
+    FColumnRegionHeader GetHeader() const;
 
     FRegionStamp Stamp;
 
 private:
     FSharedReadFile File;
     uint8 Header[8192];
+    TArray<uint8> BufferedFile;
 };
 
 FString ResolveRegionDirectory(const FString& SaveDirectory, const FString& Dimension);

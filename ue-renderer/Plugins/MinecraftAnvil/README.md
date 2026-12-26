@@ -5,8 +5,8 @@ UE5 Win64 运行时插件。读取 Minecraft Java 版 1.18 起的 `sections` 格
 ## 控制台验证
 
 ```text
-mcue.Anvil.Benchmark "<世界目录>" -16 16
-mcue.Anvil.Benchmark "<世界目录>" -16 16 "<缓存目录>" "<材质 JSON 路径>"
+mcue.Anvil.Benchmark "D:/Minecraft/saves/My World" -16 16
+mcue.Anvil.Benchmark "D:/Minecraft/saves/My World" -16 16 "D:/AnvilCache" "D:/AnvilMaterials.json"
 ```
 
 坐标单位为区块，扫描范围在两轴上均为 `[中心 - 16, 中心 + 15]`。指定新的缓存目录可测冷启动，使用同一目录重启 UE 再执行同一命令可测热缓存。`-` 可代替缓存目录参数以使用默认路径 `Saved/MinecraftAnvil`。

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
-from pathlib import Path
+import shutil
 import sys
 import time
 from typing import Any, Dict, List
@@ -31,6 +30,9 @@ from build_part_surface import (
 from refine_details import apply_refinements
 from voxel_canvas import MAIN_FLOOR_Y, VoxelCanvas
 
+TEMPLATE_SAVE = r"d:\Minecraft-UE-Renderer\fabric-bridge\run\saves\Hello UE World"
+OUTPUT_SAVE = r"d:\Minecraft-UE-Renderer\fabric-bridge\run\saves\PrismFoundry"
+MC_CLIENT_JAR = r"F:\Caches\Gradle\caches\fabric-loom\26.2\minecraft-client-only.jar"
 PREVIEW_DIR = os.path.join(SCRIPT_DIR, "qa_previews")
 
 MEGALIGHTS_80B_BUDGET = 850
@@ -85,19 +87,6 @@ def audit_bubble_elevators(c: VoxelCanvas) -> Dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--template-save", required=True, type=Path, help="A fresh Minecraft 26.2 vanilla save")
-    parser.add_argument("--minecraft-jar", required=True, type=Path, help="The Minecraft 26.2 client JAR")
-    parser.add_argument("--output", required=True, type=Path, help="New destination directory for the showcase")
-    args = parser.parse_args()
-    template_save = args.template_save.resolve()
-    minecraft_jar = args.minecraft_jar.resolve()
-    output_save = args.output.resolve()
-    for required in (template_save / "level.dat", minecraft_jar):
-        if not required.is_file():
-            parser.error(f"File not found: {required}")
-    if args.output.is_symlink() or output_save.exists() or output_save.is_relative_to(template_save):
-        parser.error("Choose a new output directory outside the template save")
     t0 = time.perf_counter()
     print("[1/7] Initializing 256x128x256 voxel canvas...")
     c = VoxelCanvas()
@@ -118,7 +107,7 @@ def main() -> int:
 
     print("[4/7] Auto-connecting fences/bars/walls & validating 100% blocks against MC 26.2 JAR...")
     connected = c.auto_connect_blocks()
-    missing_blocks, invalid_props = c.validate_against_jar(minecraft_jar)
+    missing_blocks, invalid_props = c.validate_against_jar(MC_CLIENT_JAR)
     if missing_blocks:
         print("  ERROR missing blocks:", missing_blocks)
     if invalid_props:
@@ -133,11 +122,12 @@ def main() -> int:
     elev_audit = audit_bubble_elevators(c)
     previews = c.render_previews(PREVIEW_DIR)
 
-    print(f"[6/7] Baking 3D lighting & exporting MC 26.2 Anvil save -> {output_save} ...")
-    output_save.mkdir(parents=True, exist_ok=False)
+    print(f"[6/7] Baking 3D lighting & exporting MC 26.2 Anvil save -> {OUTPUT_SAVE} ...")
+    if os.path.exists(OUTPUT_SAVE):
+        shutil.rmtree(OUTPUT_SAVE)
     stats = c.export_save(
-        save_dir=output_save,
-        template_save_dir=template_save,
+        save_dir=OUTPUT_SAVE,
+        template_save_dir=TEMPLATE_SAVE,
         level_name="Prism Foundry RTX Showcase",
         spawn_xyz=(0, MAIN_FLOOR_Y + 1, 12),
         spawn_yaw=180.0,
@@ -145,14 +135,14 @@ def main() -> int:
         initial_time_ticks=2400,
         pre_connected=connected,
     )
-    write_prism_datapack(output_save, c.waypoints)
+    write_prism_datapack(OUTPUT_SAVE, c.waypoints)
 
     # Copy a crisp 64x64 save icon from top_surface.png so the world looks great in the MC world list!
     try:
         from PIL import Image
 
         top_img = Image.open(os.path.join(PREVIEW_DIR, "top_surface.png")).resize((64, 64), Image.LANCZOS)
-        top_img.save(os.path.join(output_save, "icon.png"))
+        top_img.save(os.path.join(OUTPUT_SAVE, "icon.png"))
     except Exception as exc:
         print("  Warning: could not write icon.png:", exc)
 

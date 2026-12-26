@@ -25,6 +25,14 @@ void McWaterApplyOpticalScale(float2 Scale, inout float3 Absorption, inout float
     Scattering *= Scale.y;
 }
 
+void McWaterRainCoefficientsCm(float Storm, float Shallows, inout float3 Absorption, inout float3 Scattering)
+{
+    const float Silt = saturate(Shallows);
+    Absorption = lerp(Absorption, float3(0.0062, 0.0046, 0.0042), Storm * lerp(0.65, 0.80, Silt));
+    Scattering = lerp(Scattering, float3(0.000018, 0.000024, 0.000028) * (1.0 + 0.22 * Silt),
+        Storm * lerp(0.75, 0.85, Silt));
+}
+
 float3 McWaterTransmittance(float3 ExtinctionPerMetre, float PathMetres)
 {
     return exp(-ExtinctionPerMetre * max(PathMetres, 0));

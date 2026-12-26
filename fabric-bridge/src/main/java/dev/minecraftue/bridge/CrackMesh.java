@@ -2,7 +2,6 @@ package dev.minecraftue.bridge;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.QuadInstance;
-import com.mojang.blaze3d.vertex.SheetedDecalTextureGenerator;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
@@ -22,11 +21,10 @@ final class CrackMesh {
     private CrackMesh() {}
 
     static ByteBuffer build(int scene, BlockPos pos, int sourceId, int stage,
-                            BlockState state, BlockStateModelSet models) {
-        var random = RandomSource.createThreadLocalInstance();
-        random.setSeed(state.getSeed(pos));
+                            BlockState state, BlockStateModelSet models, net.minecraft.world.level.BlockGetter level) {
+        var random = RandomSource.create();
         List<BlockStateModelPart> parts = new ArrayList<>();
-        models.get(state).collectParts(random, parts);
+        McQuads.collect(models, state, random, state.getSeed(pos), parts);
 
         List<BakedQuad> quads = new ArrayList<>();
         for (BlockStateModelPart part : parts) {
@@ -43,22 +41,23 @@ final class CrackMesh {
             return null;
         }
 
-        int count = quads.size() * BakedQuad.VERTEX_COUNT;
+        int count = quads.size() * McQuads.CORNERS;
         ByteBuffer frame = header(scene, pos, sourceId, stage,
                 Integer.BYTES + count * BridgeWire.CRACK_VERTEX_BYTES).putInt(count);
         // Vanilla uses the seeded model parts and the same pose for the mesh and decal projection.
         var pose = new PoseStack();
-        pose.translate(state.getOffset(pos));
-        var decal = new SheetedDecalTextureGenerator(new Writer(frame), pose.last(), 1.0f);
+        var offset = McTerrain.offset(state, level, pos);
+        pose.translate(offset.x, offset.y, offset.z);
+        var decal = McTerrain.decalGenerator(new Writer(frame), pose.last());
         var quadInstance = new QuadInstance();
         for (BakedQuad quad : quads) {
-            decal.putBakedQuad(pose.last(), quad, quadInstance);
+            McTerrain.decal(decal, pose.last(), quad, quadInstance);
         }
         return frame.flip();
     }
 
     private static boolean addQuads(List<BakedQuad> quads, List<BakedQuad> face) {
-        if (face.size() > BridgeWire.MAX_CRACK_VERTICES / BakedQuad.VERTEX_COUNT - quads.size()) {
+        if (face.size() > BridgeWire.MAX_CRACK_VERTICES / McQuads.CORNERS - quads.size()) {
             return false;
         }
         quads.addAll(face);
@@ -75,7 +74,21 @@ final class CrackMesh {
                 .put((byte) stage);
     }
 
-    private record Writer(ByteBuffer frame) implements VertexConsumer {
+    private static final class Writer extends BridgeVertexConsumer {
+        private final ByteBuffer frame;
+
+        Writer(ByteBuffer frame) {
+            this.frame = frame;
+        }
+
+        // The older VertexConsumer closes each decal explicitly after emitting position and UV.
+        @Override
+        void flushVertex() {
+            if (frame.remaining() % BridgeWire.CRACK_VERTEX_BYTES != 0) {
+                throw new IllegalStateException("Incomplete crack vertex");
+            }
+        }
+
         @Override
         public VertexConsumer addVertex(float x, float y, float z) {
             frame.putFloat(x).putFloat(y).putFloat(z);

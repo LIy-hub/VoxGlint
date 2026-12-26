@@ -1,0 +1,8 @@
+{
+  "required": false,
+  "package": "dev.minecraftue.bridge.mixin.lod",
+  "plugin": "dev.minecraftue.bridge.mixin.lod.ExternalLodMixinPlugin",
+  "compatibilityLevel": "JAVA_${javaVersion}",
+  "client": ["VoxySectionMixin", "VoxyEngineMixin", "VoxyUpdaterMixin", "VoxyDrawMixin", "VoxyIngestMixin", "VoxyModelFactoryMixin", "VoxyModelBakeryMixin", "VoxyModelRenderMixin", "DhDrawMixin", "DhRenderTaskMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

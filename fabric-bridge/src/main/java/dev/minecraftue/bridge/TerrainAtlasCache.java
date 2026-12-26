@@ -3,13 +3,13 @@ package dev.minecraftue.bridge;
 import com.mojang.logging.LogUtils;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.renderer.texture.SpriteLoader;
+import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.ResourceManager;
 import org.slf4j.Logger;
 
 import java.io.EOFException;
 import java.io.IOException;
-import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +22,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -41,9 +42,9 @@ public final class TerrainAtlasCache {
     static final int HEADER_BYTES = 16 + KEY_BYTES + HASH_BYTES;
     private static final Pattern CACHE_NAME = Pattern.compile("[0-9a-f]{64}\\.mcat");
     private static final int KEEP_ENTRIES = 3;
-    private static final long MAX_SIDECARS = 2L * 1024 * 1024 * 1024;
+    private static final long MAX_SIDECARS = 32L * 1024 * 1024 * 1024;
     public static final Executor PREPARE = Executors.newSingleThreadExecutor(
-            task -> Thread.ofPlatform().daemon().name("Minecraft UE atlas preparation").unstarted(task));
+            task -> BridgeThreads.daemon("Minecraft UE atlas preparation", task));
 
     private TerrainAtlasCache() {}
 
@@ -55,18 +56,37 @@ public final class TerrainAtlasCache {
     public static void prepare(SpriteLoader.Preparations preparation, ResourceManager resources) {
         long start = System.nanoTime();
         try {
-            var size = new Layout(preparation.width(), preparation.height(), preparation.mipLevel() + 1);
+            var size = Layout.forSource(preparation.width(), preparation.height(), preparation.mipLevel() + 1,
+                    BridgeWire.MAX_ATLAS_EDGE, BridgeWire.MAX_ATLAS_MIPS);
             var sprites = preparation.regions().values().stream().map(TerrainAtlas.Sprite::from)
                     .sorted(Comparator.comparing(sprite -> sprite.name().toString())).toList();
             Path root = cacheRoot();
             var relief = BridgeSettings.read().effectiveRelief();
             var entry = prepare(root, size, sprites, resources, relief);
             ((Prepared) (Object) preparation).minecraftUe$setPreparedAtlas(entry);
+            if (size.scaleShift() > 0) {
+                LOGGER.info("Minecraft UE atlas downscaled {}x{} (mips={}) -> {}x{} (mips={}, shift={}) to fit DX12 limits",
+                        size.sourceWidth(), size.sourceHeight(), size.sourceMips(),
+                        size.width(), size.height(), size.mips(), size.scaleShift());
+            }
             LOGGER.info("Minecraft UE atlas preparation {}x{}, {} mips, {} emissive sprites, {} ms",
                     size.width(), size.height(), size.mips(), entry.emissionColors.size(), (System.nanoTime() - start) / 1_000_000L);
         } catch (IOException | RuntimeException failure) {
             LOGGER.warn("Minecraft UE terrain atlas was unavailable for this resource reload", failure);
         }
+    }
+
+    static Entry prepareOnDemand(TextureAtlas atlas, ResourceManager resources) throws IOException {
+        var texture = McAtlas.size(atlas);
+        var size = Layout.forSource(texture.width(), texture.height(), texture.mips(),
+                BridgeWire.MAX_ATLAS_EDGE, BridgeWire.MAX_ATLAS_MIPS);
+        var sprites = McAtlas.sprites(atlas).stream()
+                .map(TerrainAtlas.Sprite::from)
+                .sorted(Comparator.comparing(sprite -> sprite.name().toString())).toList();
+        var relief = BridgeSettings.read().effectiveRelief();
+        var entry = prepare(cacheRoot(), size, sprites, resources, relief);
+        ((Prepared) atlas).minecraftUe$setPreparedAtlas(entry);
+        return entry;
     }
 
     private static Path cacheRoot() {
@@ -198,8 +218,10 @@ public final class TerrainAtlasCache {
     static byte[] fingerprint(Layout layout, List<TerrainAtlas.Sprite> sprites, ResourceManager resources,
                               TerrainReliefSettings relief) throws IOException {
         var key = digest("SHA-256");
-        var scratch = ByteBuffer.allocate(32);
-        ints(key, scratch, FORMAT, BridgeWire.VERSION, TerrainMaterialAtlas.MATERIAL_REVISION, layout.width(), layout.height(), layout.mips(),
+        var scratch = ByteBuffer.allocate(48);
+        ints(key, scratch, FORMAT, BridgeWire.VERSION, TerrainMaterialAtlas.MATERIAL_REVISION,
+                layout.width(), layout.height(), layout.mips(),
+                layout.sourceWidth(), layout.sourceHeight(), layout.sourceMips(), layout.scaleShift(),
                 relief.strengthPercent(), sprites.size());
         if (relief.strengthPercent() > 0) {
             ints(key, scratch, relief.thresholdTenthsPercent(), relief.maxTiltDegrees());
@@ -207,8 +229,13 @@ public final class TerrainAtlasCache {
         try (var defaults = TerrainMaterials.class.getResourceAsStream(TerrainMaterials.DEFAULTS)) {
             key.update(defaults.readAllBytes());
         }
+        var byName = new HashMap<Identifier, TerrainAtlas.Sprite>(sprites.size() * 2);
+        for (var sprite : sprites) {
+            byName.put(sprite.name(), sprite);
+        }
         byte[] streamBuffer = new byte[64 * 1024];
         long sidecarBytes = 0;
+        int hashMips = Math.min(layout.sourceMips(), BridgeWire.MAX_ATLAS_MIPS);
         for (var sprite : sprites) {
             byte[] name = sprite.name().toString().getBytes(StandardCharsets.UTF_8);
             ints(key, scratch, name.length, sprite.x(), sprite.y(), sprite.width(), sprite.height(),
@@ -216,7 +243,10 @@ public final class TerrainAtlasCache {
             key.update(name);
             // A static sprite and an animation can have identical first-frame pixels and different relief.
             key.update((byte) (sprite.frames().length > 1 ? 1 : 0));
-            for (int mip = 0; mip < layout.mips(); ++mip) {
+            for (int mip = 0; mip < hashMips; ++mip) {
+                if (mip >= sprite.images().length || sprite.images()[mip] == null) {
+                    continue;
+                }
                 var image = sprite.images()[mip];
                 ints(key, scratch, image.getWidth(), image.getHeight());
                 hashFrame(key, sprite, mip, sprite.frameX(), sprite.frameY());
@@ -227,6 +257,11 @@ public final class TerrainAtlasCache {
                     ints(key, scratch, frame);
                     hashFrame(key, sprite, 0, sprite.frameX(frame), sprite.frameY(frame));
                 }
+            }
+            if (TerrainMaterialAtlas.isSidecarSprite(sprite.name(), byName)) {
+                key.update((byte) 0);
+                key.update((byte) 0);
+                continue;
             }
             for (String suffix : List.of("_n", "_s")) {
                 var resource = resources.getResource(TerrainMaterialAtlas.sidecarPath(sprite.name(), suffix));
@@ -253,12 +288,21 @@ public final class TerrainAtlasCache {
 
     private static void hashFrame(MessageDigest key, TerrainAtlas.Sprite sprite, int mip, int frameX, int frameY) {
         var image = sprite.images()[mip];
-        ByteBuffer pixels = image.getPixelBytes();
+        ByteBuffer pixels = McAtlas.pixels(image);
         int stride = image.getWidth() * Integer.BYTES;
-        int width = (sprite.width() >> mip) * Integer.BYTES;
+        int sh = sprite.height() >> mip;
+        int sw = sprite.width() >> mip;
+        if (sh <= 0 || sw <= 0) {
+            return;
+        }
         int x = (frameX >> mip) * Integer.BYTES;
         int y = frameY >> mip;
-        for (int row = 0; row < (sprite.height() >> mip); ++row) {
+        int width = Math.min(sw * Integer.BYTES, Math.max(0, stride - x));
+        int rows = Math.min(sh, Math.max(0, image.getHeight() - y));
+        if (width <= 0 || rows <= 0) {
+            return;
+        }
+        for (int row = 0; row < rows; ++row) {
             key.update(pixels.slice((y + row) * stride + x, width));
         }
     }
@@ -275,15 +319,16 @@ public final class TerrainAtlasCache {
                               TerrainReliefSettings relief) throws IOException {
         MessageDigest pixels = digest("SHA-1");
         try (var channel = FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
-             var materials = new TerrainMaterialAtlas(sprites, resources, size.mips(), relief)) {
+             var materials = new TerrainMaterialAtlas(sprites, resources, size.mips(), relief, size.scaleShift())) {
             channel.position(HEADER_BYTES);
             for (int type : TerrainAtlas.TEXTURES) {
                 for (int mip = 0; mip < size.mips(); ++mip) {
                     int width = size.width() >> mip;
                     int height = size.height() >> mip;
                     for (int row = 0; row < height;) {
-                        int rows = Math.min(height - row, BridgeWire.ATLAS_PACKET_BYTES / (width * 4));
-                        var frame = TerrainAtlas.encodeRows(type, mip, size.mips(), width, height, row, rows, sprites, materials);
+                        int rows = Math.min(height - row, Math.max(1, BridgeWire.ATLAS_PACKET_BYTES / (width * 4)));
+                        var frame = TerrainAtlas.encodeRows(type, mip, size.mips(), width, height, row, rows,
+                                sprites, materials, size.scaleShift());
                         frame.position(5 + BridgeWire.ATLAS_HEADER_BYTES);
                         pixels.update(frame.duplicate());
                         while (frame.hasRemaining()) {
@@ -312,8 +357,11 @@ public final class TerrainAtlasCache {
             read(channel, header, 0);
             header.flip();
             byte[] checksum = new byte[HASH_BYTES];
-            if (header.getInt() != MAGIC || header.getInt() != FORMAT || header.getShort() != size.width()
-                    || header.getShort() != size.height() || header.getShort() != size.mips() || header.getShort() != 0
+            if (header.getInt() != MAGIC || header.getInt() != FORMAT
+                    || Short.toUnsignedInt(header.getShort()) != size.width()
+                    || Short.toUnsignedInt(header.getShort()) != size.height()
+                    || Short.toUnsignedInt(header.getShort()) != size.mips()
+                    || Short.toUnsignedInt(header.getShort()) != 0
                     || channel.size() != HEADER_BYTES + size.pixelBytes()) {
                 throw new IOException("unexpected atlas cache header or length");
             }
@@ -333,7 +381,11 @@ public final class TerrainAtlasCache {
             if (!Arrays.equals(checksum, hash.digest())) {
                 throw new IOException("atlas cache checksum mismatch");
             }
-            return new Entry(size, key, checksum, path, channel, shared, emissionColors(channel, size, sprites, resources));
+            // Recover the layout from this resource generation on cache hits too. Keep no NativeImage references.
+            var bounds = sprites.stream().filter(s -> s.width() > 0 && s.height() > 0)
+                    .map(TerrainAtlas.Sprite::bounds).toList();
+            return new Entry(size, key, checksum, path, channel, shared, bounds,
+                    emissionColors(channel, size, sprites, resources));
         } catch (IOException | RuntimeException failure) {
             channel.close();
             throw failure;
@@ -343,11 +395,11 @@ public final class TerrainAtlasCache {
     private static Map<Identifier, TerrainEmission.Color> emissionColors(FileChannel channel, Layout size,
             List<TerrainAtlas.Sprite> sprites, ResourceManager resources) {
         // Both cold and warm loads read the already-decoded PBR.B channel. The wire/disk layout stays unchanged.
-        try (var arena = Arena.ofConfined()) {
+        try (var arena = new AtlasMappings()) {
             long offset = HEADER_BYTES + 2 * size.textureBytes();
             long bytes = (long) size.width() * size.height() * Integer.BYTES;
-            var pbr = channel.map(FileChannel.MapMode.READ_ONLY, offset, bytes, arena);
-            return TerrainEmission.readColors(sprites, pbr, size.width(), resources);
+            var pbr = arena.map(channel, FileChannel.MapMode.READ_ONLY, offset, bytes);
+            return TerrainEmission.readColors(sprites, pbr, size.width(), resources, size.scaleShift());
         } catch (IOException failure) {
             LOGGER.warn("Minecraft UE could not read terrain emission colors; using the block light palette", failure);
             return Map.of();
@@ -372,12 +424,39 @@ public final class TerrainAtlasCache {
         }
     }
 
-    record Layout(int width, int height, int mips) {
+    record Layout(int width, int height, int mips, int sourceWidth, int sourceHeight, int sourceMips, int scaleShift) {
         Layout {
             if (width <= 0 || height <= 0 || width > BridgeWire.MAX_ATLAS_EDGE || height > BridgeWire.MAX_ATLAS_EDGE
-                    || mips <= 0 || mips > BridgeWire.MAX_ATLAS_MIPS || (Math.min(width, height) >> (mips - 1)) == 0) {
+                    || mips <= 0 || mips > BridgeWire.MAX_ATLAS_MIPS || (Math.min(width, height) >> (mips - 1)) == 0
+                    || sourceWidth <= 0 || sourceHeight <= 0 || sourceMips <= 0 || scaleShift < 0) {
                 throw new IllegalArgumentException("Unsupported terrain atlas " + width + "x" + height + " mips=" + mips);
             }
+        }
+
+        Layout(int width, int height, int mips) {
+            this(width, height, mips, width, height, mips, 0);
+        }
+
+        static Layout forSource(int sourceWidth, int sourceHeight, int sourceMips, int maxEdge, int maxMips) {
+            if (sourceWidth <= 0 || sourceHeight <= 0 || sourceMips <= 0) {
+                throw new IllegalArgumentException(
+                        "Unsupported terrain atlas " + sourceWidth + "x" + sourceHeight + " mips=" + sourceMips);
+            }
+            int shift = 0;
+            while (scaledEdge(sourceWidth, shift) > maxEdge || scaledEdge(sourceHeight, shift) > maxEdge) {
+                shift++;
+            }
+            int exportW = scaledEdge(sourceWidth, shift);
+            int exportH = scaledEdge(sourceHeight, shift);
+            int exportMips = BridgeMath.clamp(sourceMips - shift, 1, maxMips);
+            while (exportMips > 1 && (Math.min(exportW, exportH) >> (exportMips - 1)) == 0) {
+                exportMips--;
+            }
+            return new Layout(exportW, exportH, exportMips, sourceWidth, sourceHeight, sourceMips, shift);
+        }
+
+        private static int scaledEdge(int edge, int shift) {
+            return Math.max(1, BridgeMath.ceilDiv(edge, 1 << shift));
         }
 
         long pixelBytes() {
@@ -385,8 +464,12 @@ public final class TerrainAtlasCache {
         }
 
         long textureBytes() {
+            return textureBytes(mips);
+        }
+
+        long textureBytes(int mipLimit) {
             long bytes = 0;
-            for (int mip = 0; mip < mips; ++mip) {
+            for (int mip = 0; mip < mipLimit; ++mip) {
                 bytes += (long) (width >> mip) * (height >> mip) * 4;
             }
             return bytes;
@@ -400,17 +483,19 @@ public final class TerrainAtlasCache {
         final Path path;
         final FileChannel channel;
         final boolean shared;
+        final List<TerrainAtlas.SpriteBounds> spriteBounds;
         final Map<Identifier, TerrainEmission.Color> emissionColors;
         private int references = 1;
 
         Entry(Layout size, byte[] key, byte[] checksum, Path path, FileChannel channel, boolean shared,
-              Map<Identifier, TerrainEmission.Color> emissionColors) {
+              List<TerrainAtlas.SpriteBounds> spriteBounds, Map<Identifier, TerrainEmission.Color> emissionColors) {
             this.size = size;
             this.key = key;
             this.checksum = checksum;
             this.path = path;
             this.channel = channel;
             this.shared = shared;
+            this.spriteBounds = spriteBounds;
             this.emissionColors = emissionColors;
         }
 

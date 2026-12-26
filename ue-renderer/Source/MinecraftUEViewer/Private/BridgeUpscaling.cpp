@@ -1,4 +1,5 @@
 #include "BridgeUpscaling.h"
+#include "BridgeMetalFX.h"
 
 #include "DynamicRHI.h"
 #include "HAL/IConsoleManager.h"
@@ -40,6 +41,12 @@ namespace BridgeUpscaling
 
             int32 GetPriority() const override { return MIN_int32; }
 
+#if PLATFORM_MAC
+            void BeginRenderViewFamily(FSceneViewFamily& Family) override
+            {
+                BridgeMetalFX::Attach(Family);
+            }
+#endif
             void PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneViewFamily& Family) override
             {
                 if (Family.Views.IsEmpty() || !Family.Views[0]->bIsGameView || Family.Views[0]->bIsSceneCapture ||
@@ -60,6 +67,11 @@ namespace BridgeUpscaling
                         }
                     }
                 }
+#if PLATFORM_MAC
+                const bool bEncoded = BridgeMetalFX::ConsumeEncoded();
+                if (Family.Views[0]->AntiAliasingMethod == AAM_TemporalAA && !Family.GetTemporalUpscalerInterface())
+                    Method = bEncoded && Family.GetPrimarySpatialUpscalerInterface() ? EMethod::MetalFXSpatial : EMethod::TemporalAA;
+#endif
                 PendingMethod = Method;
                 if (GUsingNullRHI)
                 {
@@ -302,6 +314,8 @@ namespace BridgeUpscaling
         switch (Method)
         {
         case EMethod::TSR: return TEXT("TSR");
+        case EMethod::TemporalAA: return TEXT("TAA");
+        case EMethod::MetalFXSpatial: return TEXT("MetalFXSpatial");
         case EMethod::DLSS: return TEXT("DLSS");
         case EMethod::FSR: return TEXT("FSR");
         case EMethod::XeSS: return TEXT("XeSS");

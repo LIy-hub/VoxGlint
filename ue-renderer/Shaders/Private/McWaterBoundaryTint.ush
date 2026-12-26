@@ -1,0 +1,76 @@
+#ifndef MC_WATER_BOUNDARY_TINT
+#define MC_WATER_BOUNDARY_TINT
+
+#include "/MinecraftUEViewer/Private/McWaterP1.ush"
+
+#if PIXELSHADER
+float3 McWaterDecodeEdgeTint(float Encoded)
+{
+    const uint Color = (uint)Encoded;
+    return float3(Color & 255u, (Color >> 8) & 255u, (Color >> 16) & 255u) / 255.0;
+}
+
+bool McWaterFindEdgeTint(Texture2D Atlas, int2 Corner, int BaseY, uint Side, uint Mask, out float4 Data)
+{
+    uint Hash = (uint)Corner.x * 73856093u ^ (uint)Corner.y * 19349663u
+        ^ (uint)BaseY * 83492791u ^ Side * 2654435761u;
+    Hash ^= Hash >> 16;
+    const float4 Key = float4(Corner, BaseY, Side + 1u);
+    [loop] for (uint Probe = 0u; Probe < 16u; ++Probe)
+    {
+        const uint At = ((Hash + Probe) & Mask) * 2u;
+        const int2 Texel = int2(At & 255u, At >> 8);
+        const float4 Header = Atlas.Load(int3(Texel, 0));
+        if (Header.a == 0.0) break;
+        if (all(Header == Key))
+        {
+            Data = Atlas.Load(int3(Texel + int2(1, 0), 0));
+            return true;
+        }
+    }
+    Data = 0.0;
+    return false;
+}
+
+float4 McWaterEdgeTintOnAxis(Texture2D Atlas, float3 Local, uint Axis, uint Mask)
+{
+    const float Across = Local[Axis];
+    const float Along = Local[1u - Axis];
+    const float Plane = round(Across / 16.0) * 16.0;
+    const float Distance = abs(Across - Plane);
+    [branch] if (Distance >= 2.0) return 0.0;
+
+    const uint Side = Axis * 2u + (Across >= Plane ? 1u : 0u);
+    const int2 Corner = Axis == 0u ? int2(Plane, floor(Along)) : int2(floor(Along), Plane);
+    const int BaseY = (int)floor(Local.z);
+    const float Height = frac(Local.z);
+    const float OnEdge = frac(Along);
+    float Difference = 0.18;
+    float3 Color = 0.0;
+    [unroll] for (int Offset = -1; Offset <= 1; ++Offset)
+    {
+        if ((Offset < 0 && Height > 0.18) || (Offset > 0 && Height < 0.82)) continue;
+        float4 Data;
+        if (!McWaterFindEdgeTint(Atlas, Corner, BaseY + Offset, Side, Mask, Data)) continue;
+        const float Delta = abs(Height - (lerp(Data.z, Data.w, OnEdge) + float(Offset)));
+        if (Delta >= Difference) continue;
+        Difference = Delta;
+        Color = lerp(McWaterDecodeEdgeTint(Data.x), McWaterDecodeEdgeTint(Data.y), OnEdge);
+    }
+    const float Weight = (1.0 - smoothstep(0.03, 0.18, Difference)) * (1.0 - smoothstep(0.0, 2.0, Distance));
+    return float4(Color, Weight);
+}
+
+float3 McWaterBoundaryTint(FMaterialPixelParameters P, Texture2D Atlas, float4 Info, float4 Bounds, float3 SourceTint)
+{
+    [branch] if (Info.w < 1.0 || P.TangentToWorld[2].z <= 0.5) return SourceTint;
+    const float3 Local = McWaterRelativeMC(P, Info.xyz);
+    [branch] if (any(Local.xy < Bounds.xy - 2.0) || any(Local.xy > Bounds.zw + 2.0)) return SourceTint;
+    const float4 AlongZ = McWaterEdgeTintOnAxis(Atlas, Local, 0u, (uint)Info.w);
+    const float4 AlongX = McWaterEdgeTintOnAxis(Atlas, Local, 1u, (uint)Info.w);
+    const float4 Edge = AlongZ.a > AlongX.a ? AlongZ : AlongX;
+    return lerp(SourceTint, Edge.rgb, Edge.a);
+}
+#endif
+
+#endif

@@ -21,6 +21,6 @@ namespace BridgeFrameGeneration
     TOptional<float> GetPresentedFPS();
     bool IsFsrActive();
     FString TraceStatus();
-    bool WritesHudCoverage();
+    bool UsesIsolatedHud();
     const TCHAR* Name(int32 Backend);
 }

@@ -1,20 +1,32 @@
 #include "BridgeViewer.h"
 #include "BridgeQuality.h"
+#include "BridgeWaterOptics.h"
+#include "McTerrainRegionComponent.h"
 
 #if PLATFORM_WINDOWS
+#include "AnvilDynamicMaterials.h"
 #include "AnvilClipmapSource.h"
+#include "BridgeEndShellLod.h"
+#include "BridgeLodContract.h"
+#include "MinecraftAnvil.h"
 #include "Async/Async.h"
 #include "Camera/CameraActor.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/ExponentialHeightFogComponent.h"
 #include "Engine/Engine.h"
+#include "Engine/Texture2D.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "SceneInterface.h"
+#include "TextureResource.h"
 #include "VoxelClipmapActor.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Algo/AllOf.h"
@@ -24,6 +36,9 @@
 
 namespace
 {
+using MinecraftVoxelClipmap::ELodExecutionPolicy;
+using MinecraftVoxelClipmap::ELodFallbackFlags;
+
 TAutoConsoleVariable<int32> CVarClipmapEnabled(TEXT("mcue.Clipmap.Enabled"), 1,
     TEXT("Enable offline distant terrain in a live bridge scene."));
 TAutoConsoleVariable<int32> CVarClipmapAutoLoad(TEXT("mcue.Clipmap.AutoLoad"), 1,
@@ -38,11 +53,13 @@ TAutoConsoleVariable<int32> CVarClipmapCustomDensity(TEXT("mcue.Clipmap.CustomDe
     TEXT("Custom distant terrain detail scale in percent, 50 through 200."));
 TAutoConsoleVariable<int32> CVarClipmapCustomMaxVoxel(TEXT("mcue.Clipmap.CustomMaxVoxelSize"), 16,
     TEXT("Largest voxel in Custom quality: 4, 8 or 16 blocks."));
+TAutoConsoleVariable<int32> CVarClipmapAllLodTextures(TEXT("mcue.Clipmap.AllLodTextures"), 0,
+    TEXT("Use vanilla block textures across all distant LOD rings (0 = Ring 0 only, 1 = All LODs)."));
 
 struct FOfflineSettings
 {
     int32 Enabled = 1, AutoLoad = 1, Radius = MinecraftVoxelClipmap::RadiusChunks;
-    int32 LoadBudget = 1, Quality = 1, CustomDensity = 100, CustomMaxVoxel = 16;
+    int32 LoadBudget = 1, Quality = 1, CustomDensity = 100, CustomMaxVoxel = 16, AllLodTextures = 0;
 
     bool operator==(const FOfflineSettings&) const = default;
 
@@ -55,6 +72,7 @@ struct FOfflineSettings
         Quality = FMath::Clamp(Quality, 0, 4);
         CustomDensity = FMath::Clamp(CustomDensity, 50, 200);
         CustomMaxVoxel = CustomMaxVoxel == 4 || CustomMaxVoxel == 8 ? CustomMaxVoxel : 16;
+        AllLodTextures = AllLodTextures != 0;
     }
 
     static FOfflineSettings ReadCVars()
@@ -62,7 +80,7 @@ struct FOfflineSettings
         FOfflineSettings Settings{CVarClipmapEnabled.GetValueOnGameThread(), CVarClipmapAutoLoad.GetValueOnGameThread(),
             CVarClipmapRadius.GetValueOnGameThread(), CVarClipmapLoadBudget.GetValueOnGameThread(),
             CVarClipmapQuality.GetValueOnGameThread(), CVarClipmapCustomDensity.GetValueOnGameThread(),
-            CVarClipmapCustomMaxVoxel.GetValueOnGameThread()};
+            CVarClipmapCustomMaxVoxel.GetValueOnGameThread(), CVarClipmapAllLodTextures.GetValueOnGameThread()};
         Settings.Normalize();
         return Settings;
     }
@@ -76,6 +94,7 @@ struct FOfflineSettings
         CVarClipmapQuality->Set(Quality, Priority);
         CVarClipmapCustomDensity->Set(CustomDensity, Priority);
         CVarClipmapCustomMaxVoxel->Set(CustomMaxVoxel, Priority);
+        CVarClipmapAllLodTextures->Set(AllLodTextures, Priority);
     }
 
     static TOptional<FOfflineSettings> Load(const FString& Path)
@@ -90,6 +109,7 @@ struct FOfflineSettings
         FParse::Value(*Content, TEXT("Quality="), Settings.Quality);
         FParse::Value(*Content, TEXT("CustomDensityPercent="), Settings.CustomDensity);
         FParse::Value(*Content, TEXT("CustomMaxVoxelSize="), Settings.CustomMaxVoxel);
+        FParse::Value(*Content, TEXT("AllLodTextures="), Settings.AllLodTextures);
         Settings.Normalize();
         return Settings;
     }
@@ -100,8 +120,8 @@ struct FOfflineSettings
         IFileManager& Files = IFileManager::Get();
         Files.MakeDirectory(*FPaths::GetPath(Path), true);
         const FString Content = FString::Printf(TEXT("[Clipmap]\nEnabled=%d\nAutoLoad=%d\nRadius=%d\n")
-            TEXT("LoadBudget=%d\nQuality=%d\nCustomDensityPercent=%d\nCustomMaxVoxelSize=%d\n"),
-            Enabled, AutoLoad, Radius, LoadBudget, Quality, CustomDensity, CustomMaxVoxel);
+            TEXT("LoadBudget=%d\nQuality=%d\nCustomDensityPercent=%d\nCustomMaxVoxelSize=%d\nAllLodTextures=%d\n"),
+            Enabled, AutoLoad, Radius, LoadBudget, Quality, CustomDensity, CustomMaxVoxel, AllLodTextures);
         if (FFileHelper::SaveStringToFile(Content, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)
             && Files.Move(*Path, *Temp, true, false, false, true))
         {
@@ -149,6 +169,7 @@ public:
         {
             Effective = Candidate = FOfflineSettings::ReadCVars();
             bReady = bLogPending = true;
+            ++Revision;
         }
     }
 
@@ -171,6 +192,7 @@ public:
         {
             Candidate = Current;
             ApplyAt = Now + 0.275;
+            ++Revision;
         }
         if (Now >= ApplyAt && Candidate != Effective)
         {
@@ -204,6 +226,10 @@ public:
         return &Effective;
     }
 
+    const FOfflineSettings* Get() const { return bReady ? &Effective : nullptr; }
+    bool HasPendingChange() const { return Candidate != Effective; }
+    uint64 GetRevision() const { return Revision; }
+
 private:
     FString Path;
     TFuture<TOptional<FOfflineSettings>> Restore;
@@ -211,6 +237,7 @@ private:
     TOptional<FOfflineSettings> Saved;
     FOfflineSettings Candidate, Effective, SavingValue;
     double ApplyAt = 0, NextSave = 0;
+    uint64 Revision = 0;
     bool bReady = false, bHasBridgeSettings = false, bLogPending = false;
 };
 
@@ -225,9 +252,16 @@ struct FOfflineOptions
     FString ManualSave;
     FString ManualDimension;
     FString Cache;
+    FString PyramidDirectory;
     TOptional<int32> RadiusOverride;
+    TOptional<int32> NearOverride, DensityOverride, MaxVoxelOverride;
+    TOptional<ELodExecutionPolicy> PolicyOverride;
+    int64 MemoryBudgetBytes = MinecraftVoxelClipmap::LayoutBufferLimitBytes;
+    int32 CandidateTileLimit = MinecraftVoxelClipmap::LayoutCandidateTileLimit;
     bool bDiscoverLocalSave = false;
     bool bDisabled = false;
+    bool bInvalidContractOptions = false;
+    bool bRadiusNormalized = false;
 
     FOfflineOptions()
     {
@@ -235,15 +269,115 @@ struct FOfflineOptions
         FParse::Value(CommandLine, TEXT("ClipmapSave="), ManualSave);
         FParse::Value(CommandLine, TEXT("ClipmapDimension="), ManualDimension);
         FParse::Value(CommandLine, TEXT("ClipmapCache="), Cache);
+        FParse::Value(CommandLine, TEXT("ClipmapPyramidDir="), PyramidDirectory);
         int32 Radius;
         if (FParse::Value(CommandLine, TEXT("ClipmapRadius="), Radius))
         {
             RadiusOverride = MinecraftVoxelClipmap::NormalizeRadius(Radius);
+            bRadiusNormalized = *RadiusOverride != Radius;
+        }
+        const auto ReadInt = [this, CommandLine](const TCHAR* Key, int32 Min, int32 Max) -> TOptional<int32>
+        {
+            FString Text;
+            if (!FParse::Value(CommandLine, Key, Text)) return {};
+            int32 Value = 0;
+            if (LexTryParseString(Value, *Text) && Value >= Min && Value <= Max) return Value;
+            bInvalidContractOptions = true;
+            UE_LOG(LogTemp, Error, TEXT("Invalid LOD contract option %s%s"), Key, *Text);
+            return {};
+        };
+        NearOverride = ReadInt(TEXT("ClipmapRequestedNearRd="), 2, BridgeWire::MaxViewDistance);
+        DensityOverride = ReadInt(TEXT("ClipmapRequestedDensity="), 50, 200);
+        MaxVoxelOverride = ReadInt(TEXT("ClipmapRequestedMaxVoxel="), 4, 16);
+        if (MaxVoxelOverride && *MaxVoxelOverride != 4 && *MaxVoxelOverride != 8 && *MaxVoxelOverride != 16)
+        {
+            bInvalidContractOptions = true;
+            MaxVoxelOverride.Reset();
+            UE_LOG(LogTemp, Error, TEXT("ClipmapRequestedMaxVoxel must be 4, 8 or 16."));
+        }
+        TOptional<int32> MemoryMiB = ReadInt(TEXT("ClipmapMemoryBudgetMiB="), 1, 16384);
+        if (!MemoryMiB) MemoryMiB = ReadInt(TEXT("ClipmapBufferLimitMiB="), 1, 16384);
+        if (MemoryMiB) MemoryBudgetBytes = int64(*MemoryMiB) * 1024 * 1024;
+        constexpr int32 ExplicitCandidateTileLimitMax = 65536;
+        CandidateTileLimit = ReadInt(TEXT("ClipmapTileCap="), 1, ExplicitCandidateTileLimitMax).Get(CandidateTileLimit);
+        FString Policy;
+        if (FParse::Value(CommandLine, TEXT("ClipmapPolicy="), Policy))
+        {
+            if (Policy.Equals(TEXT("StrictCapture"), ESearchCase::IgnoreCase)
+                || Policy.Equals(TEXT("StrictCaptureMode"), ESearchCase::IgnoreCase))
+            {
+                PolicyOverride = ELodExecutionPolicy::StrictCaptureMode;
+            }
+            else if (Policy.Equals(TEXT("GameMode"), ESearchCase::IgnoreCase) || Policy.Equals(TEXT("Game"), ESearchCase::IgnoreCase))
+            {
+                PolicyOverride = ELodExecutionPolicy::GameMode;
+            }
+            else
+            {
+                bInvalidContractOptions = true;
+                UE_LOG(LogTemp, Error, TEXT("Invalid ClipmapPolicy=%s"), *Policy);
+            }
         }
         bDiscoverLocalSave = FParse::Param(CommandLine, TEXT("ClipmapAutoSave"));
         bDisabled = FParse::Param(CommandLine, TEXT("BridgeNoClipmap"));
     }
+
+    bool IsManual() const { return !ManualSave.IsEmpty() || bDiscoverLocalSave; }
+
+    void ApplyQualityOverrides(FLodQuality& Quality) const
+    {
+        Quality.Radius = RadiusOverride.Get(Quality.Radius);
+        Quality.Density = DensityOverride.Get(Quality.Density);
+        Quality.MaxVoxel = MaxVoxelOverride.Get(Quality.MaxVoxel);
+    }
 };
+
+const FOfflineOptions& GetOfflineOptions()
+{
+    static const FOfflineOptions Options;
+    return Options;
+}
+
+const TCHAR* ClientConfigSource(uint8 Source)
+{
+    constexpr const TCHAR* Names[] = {TEXT("MinecraftOptionsOrDefault"), TEXT("FabricJson"), TEXT("FabricCli")};
+    return Names[Source];
+}
+
+bool HasExplicitNearRequest(const FOfflineOptions& Options, const FLodContractRequest& Request)
+{
+    return Options.NearOverride.IsSet() || (Request.Sources & 3) != 0;
+}
+
+ELodExecutionPolicy ResolvePolicy(const FOfflineOptions& Options, const TOptional<FLodContractRequest>& Request, bool bShot)
+{
+    if (Options.PolicyOverride) return *Options.PolicyOverride;
+    if (bShot) return ELodExecutionPolicy::StrictCaptureMode;
+    return Request ? Request->Policy : ELodExecutionPolicy::GameMode;
+}
+
+MinecraftVoxelClipmap::FStreamingSettings ResolveStreaming(const FOfflineSettings& Settings,
+    const FOfflineOptions& Options, ELodExecutionPolicy Policy)
+{
+    auto Streaming = Settings.Streaming(Settings.Radius);
+    FLodQuality Quality = FLodQuality::FromBuild(Streaming.Build);
+    Options.ApplyQualityOverrides(Quality);
+    Streaming.Build.Radius = Quality.Radius;
+    Streaming.Build.DensityPercent = Quality.Density;
+    Streaming.Build.MaxVoxelSize = Quality.MaxVoxel;
+    Streaming.Build.Policy = Policy;
+    Streaming.Build.MemoryBudgetBytes = Options.MemoryBudgetBytes;
+    Streaming.Build.CandidateTileLimit = Options.CandidateTileLimit;
+    return Streaming;
+}
+
+// Match Minecraft 26.2 ChunkTrackingView.isInViewDistance (without the packet prefetch border).
+bool InNearFootprint(FIntPoint Offset, int32 Radius)
+{
+    const int64 X = FMath::Max<int64>(0, FMath::Abs(int64(Offset.X)) - 1);
+    const int64 Z = FMath::Max<int64>(0, FMath::Abs(int64(Offset.Y)) - 1);
+    return X * X + Z * Z < int64(Radius) * Radius;
+}
 
 FString GetDimension(BridgeWire::EDimension Dimension)
 {
@@ -385,34 +519,204 @@ private:
 }
 #endif
 
+bool ABridgeViewer::ApplyExternalLodShm(BridgeWire::FReader Reader, int32 Size)
+{
+    if (Size != 24) return false;
+#if PLATFORM_WINDOWS
+    const FGuid Id{Reader.U32(), Reader.U32(), Reader.U32(), Reader.U32()};
+    const uint64 Bytes = Reader.U64();
+    if (!Id.IsValid() || Bytes != MinecraftVoxelClipmap::ExternalLodMappingBytes) return false;
+    if (!GetWorld()->Scene || GetWorld()->Scene->GetShaderPlatform() != SP_PCD3D_SM6) return true;
+    if (ExternalLod) return ExternalLodMappingId == Id;
+    ExternalLodMappingId = Id;
+    ExternalLod = MakeShared<MinecraftVoxelClipmap::FExternalLodStream, ESPMode::ThreadSafe>(Id, SessionNonce, bExternalLodVoxyModels);
+#endif
+    return true;
+}
+
+void ABridgeViewer::ResetExternalClipmap()
+{
+#if PLATFORM_WINDOWS
+    if (AVoxelClipmapActor* Actor = ExternalClipmap.Get()) Actor->Destroy();
+#endif
+    ExternalClipmap.Reset();
+    ExternalMaterialDirty.Reset();
+    bShowExternalClipmap = bExternalClipmapRing0Pushed = false;
+}
+
+MinecraftVoxelClipmap::FExternalLodStatus ABridgeViewer::GetExternalClipmapStatus() const
+{
+#if PLATFORM_WINDOWS
+    if (const AVoxelClipmapActor* Actor = ExternalClipmap.Get()) return Actor->GetExternalLodStatus();
+    if (ExternalLod) return ExternalLod->GetStatus();
+#endif
+    return {};
+}
+
+void ABridgeViewer::TickExternalClipmap(bool bEnabled, bool bBuiltinAvailable)
+{
+#if PLATFORM_WINDOWS
+    using namespace MinecraftVoxelClipmap;
+    if (!ExternalLod) return;
+    const FExternalLodWorld World{OfflineDimension, SceneSerial, MinY, Height};
+    if (bEnabled && Height > 0 && !DynamicClipmapMaterials)
+    {
+        DynamicClipmapMaterials = MakeShared<MinecraftAnvil::FDynamicMaterialRegistry, ESPMode::ThreadSafe>();
+        DynamicClipmapMaterials->BeginScene();
+        for (const auto& Entry : InitialClipmapBiomes) DynamicClipmapMaterials->ApplyBiome(Entry.Key, Entry.Value);
+        InitialClipmapBiomes.Reset();
+        MinecraftAnvil::FDynamicMaterialRegistry::SetActive(DynamicClipmapMaterials);
+    }
+    ExternalLod->Pump(World, CameraPositionMC, Camera ? Camera->GetActorQuat() : FQuat::Identity,
+        DynamicClipmapMaterials, ExternalMaterialDirty);
+    ExternalMaterialDirty.Reset();
+    const FExternalLodConfig Config = ExternalLod->GetConfig();
+    auto* Actor = ExternalClipmap.Get();
+    const bool bCurrentWorld = Config.World == World && Height > 0;
+    if (!bEnabled || !bCurrentWorld || !Camera || !CameraFrames)
+    {
+        if (!bEnabled || !bCurrentWorld || Height == 0) ResetExternalClipmap();
+        if (!bEnabled || !bCurrentWorld || Height == 0) ExternalLod->TakeReady();
+        ExternalLod->PublishCommit(SceneSerial, 0, EExternalLodSource::Builtin);
+        return;
+    }
+
+    if (Config.Source == EExternalLodSource::Builtin)
+    {
+        const auto* Builtin = OfflineClipmap.Get();
+        const FIntPoint CameraChunk(FMath::FloorToInt32(CameraPositionMC.X / 16.0), FMath::FloorToInt32(CameraPositionMC.Z / 16.0));
+        const auto BuiltinStatus = Builtin ? Builtin->GetStreamingStatus() : FStreamingStatus{};
+        const FIntPoint Drift = BuiltinStatus.CenterChunk - CameraChunk;
+        const bool bBuiltinReady = Builtin && BuiltinStatus.CommittedLayouts > 0
+            && FMath::Max(FMath::Abs(Drift.X), FMath::Abs(Drift.Y)) < 8;
+        if (bBuiltinReady || !bBuiltinAvailable) ResetExternalClipmap();
+        if (!ExternalClipmap.IsValid())
+        {
+            ExternalLod->TakeReady();
+            ExternalLod->PublishCommit(SceneSerial, 0, EExternalLodSource::Builtin);
+            return;
+        }
+    }
+
+    const bool bNewActor = !Actor;
+    if (!Actor)
+    {
+        Actor = GetWorld()->SpawnActor<AVoxelClipmapActor>();
+        if (!Actor) return;
+        ExternalClipmap = Actor;
+        Actor->CameraTarget = Camera;
+        Actor->AddTickPrerequisiteActor(this);
+        Actor->EnableLoadedChunkMask();
+        Actor->SetExternalLodStream(ExternalLod, GetOfflineOptions().MemoryBudgetBytes);
+    }
+    if (Actor->IsHidden() != bSpaceTerrainHidden) Actor->SetActorHiddenInGame(bSpaceTerrainHidden);
+    if (bNewActor) Actor->SetLoadedChunkSections(OfflineLoadedSectionMasks);
+    else if (bOfflineMaskDirty) Actor->ApplyLoadedChunkSectionChanges(OfflineSectionMaskDelta);
+    const FOfflineSettings* CoverageSettings = RuntimeSettings().Get();
+    int32 CoverageMaxVoxel = CoverageSettings ? CoverageSettings->Streaming(CoverageSettings->Radius).Build.MaxVoxelSize : 16;
+    if (LodContract && LodContract->GetRequest()) CoverageMaxVoxel = LodContract->GetRequest()->Quality.MaxVoxel;
+    Actor->SetExternalLodCoverageMaxVoxel(GetOfflineOptions().MaxVoxelOverride.Get(CoverageMaxVoxel));
+    Actor->SetLayoutLocked(LodContract && LodContract->WantsLayoutLock() && bShowExternalClipmap);
+    if (!OfflineClipmap.IsValid())
+    {
+        OfflineMaskDelta.Reset();
+        OfflineSectionMaskDelta.Reset();
+        bOfflineMaskDirty = false;
+    }
+    PushClipmapRuntimeState(bNewActor, Actor);
+    const auto Status = Actor->GetExternalLodStatus();
+    if (Status.CommittedEpoch && Status.DrawablePublicationEpoch == Status.CommittedEpoch)
+    {
+        bShowExternalClipmap = true;
+        ExternalLod->PublishCommit(SceneSerial, Status.CommittedEpoch, Status.CommittedSource);
+    }
+#endif
+}
+
+void ABridgeViewer::TickClipmapMaterialQueries()
+{
+#if PLATFORM_WINDOWS
+    if (!DynamicClipmapMaterials) return;
+    UpdateClipmapMaterialTextures();
+    const auto Columns = DynamicClipmapMaterials->TakeAffectedColumns();
+    const auto Regions = DynamicClipmapMaterials->TakeAffectedRegions();
+    for (const FIntPoint Column : Columns) OfflineSavedColumns.Add(Column);
+    for (const FIntPoint Region : Regions) OfflineMaterialRegions.Add(Region);
+    if (ExternalLod)
+    {
+        using MinecraftAnvil::EMaterialDependencySource;
+        ExternalMaterialDirty.Append(DynamicClipmapMaterials->TakeAffectedColumns(EMaterialDependencySource::ExternalLod));
+        for (const FIntPoint Region : DynamicClipmapMaterials->TakeAffectedRegions(EMaterialDependencySource::ExternalLod))
+        {
+            const FIntPoint Origin = Region * 32;
+            for (int32 Z = 0; Z < 32; ++Z)
+                for (int32 X = 0; X < 32; ++X) ExternalMaterialDirty.Add(Origin + FIntPoint(X, Z));
+        }
+    }
+    if (!bReceivedClipmapMaterialPush || ClipmapMaterialInFlight.Num() >= 8) return;
+    auto Pending = DynamicClipmapMaterials->TakePendingQueries(BridgeWire::MaxClipmapQueryBlocks,
+        BridgeWire::MaxClipmapQueryBiomes, BridgeWire::MaxClipmapMaterialQueryBytes - BridgeWire::ClipmapMaterialQueryHeaderBytes);
+    if (Pending.IsEmpty()) return;
+    if (++NextClipmapMaterialRequest == 0) ++NextClipmapMaterialRequest;
+    auto Frame = BridgeWire::EncodeClipmapMaterialQuery({SceneSerial, NextClipmapMaterialRequest, Pending.Blocks, Pending.Biomes});
+    if (!Frame.IsEmpty() && EnqueueAuxFrame(MoveTemp(Frame))) ClipmapMaterialInFlight.Add(NextClipmapMaterialRequest, MoveTemp(Pending));
+    else DynamicClipmapMaterials->RetryQueries(Pending);
+#endif
+}
+
 void ABridgeViewer::TickOfflineClipmap()
 {
 #if PLATFORM_WINDOWS
-    static const FOfflineOptions Options;
+    if (DynamicClipmapMaterials) DynamicClipmapMaterials->TickPersistence(FPlatformTime::Seconds());
+    const FOfflineOptions& Options = GetOfflineOptions();
     const FOfflineSettings* Settings = RuntimeSettings().Tick(SceneSerial, Options.RadiusOverride);
-    if (!Settings || Options.bDisabled || Height == 0 || OfflineWorldEpoch != SceneSerial || !Camera || CameraFrames == 0
-        || !GetWorld()->Scene || GetWorld()->Scene->GetShaderPlatform() != SP_PCD3D_SM6) return;
-    const bool bManual = !Options.ManualSave.IsEmpty() || Options.bDiscoverLocalSave;
+    const bool bManual = Options.IsManual();
     const bool bHasBridgeSave = !OfflineSaveDirectory.IsEmpty() && !FPaths::IsRelative(OfflineSaveDirectory);
-    const bool bAutoLoad = Settings->AutoLoad && bHasBridgeSave && OfflineDimension == TEXT("minecraft:overworld");
+    const bool bAutoLoad = Settings && Settings->AutoLoad && bHasBridgeSave && OfflineDimension == TEXT("minecraft:overworld");
+    TickClipmapMaterialQueries();
+    TickExternalClipmap(Settings && Settings->Enabled && !Options.bDisabled, bAutoLoad || bManual);
+    RebuildClipmapRing0AtlasIfReady();
+    if (!LodContract || !Settings || Options.bDisabled || Height == 0 || OfflineWorldEpoch != SceneSerial || !Camera || CameraFrames == 0
+        || !GetWorld()->Scene || GetWorld()->Scene->GetShaderPlatform() != SP_PCD3D_SM6) return;
     if (!Settings->Enabled || (!bAutoLoad && !bManual))
     {
         UnloadOfflineClipmap();
         return;
     }
-    const int32 Radius = Options.RadiusOverride.Get(Settings->Radius);
-    const auto Streaming = Settings->Streaming(Radius);
+    if (bShowExternalClipmap && ExternalLod && ExternalLod->GetConfig().Source != MinecraftVoxelClipmap::EExternalLodSource::Builtin)
+    {
+        if (auto* Builtin = OfflineClipmap.Get())
+        {
+            Builtin->SetActorHiddenInGame(true);
+            Builtin->SetActorTickEnabled(false);
+        }
+        OfflineMaskDelta.Reset();
+        OfflineSectionMaskDelta.Reset();
+        bOfflineMaskDirty = false;
+        return;
+    }
+    const auto& Request = LodContract->GetRequest();
+    const auto& Near = LodContract->GetNearState();
+    const ELodExecutionPolicy Policy = ResolvePolicy(Options, Request, ShotCapture && ShotCapture->WantsStrictClipmap());
+    if (Policy == ELodExecutionPolicy::StrictCaptureMode
+        && (!Request || !Near || !HasExplicitNearRequest(Options, *Request)
+            || Near->EffectiveRd < Options.NearOverride.Get(Request->NearRd))) return;
+    auto Streaming = ResolveStreaming(*Settings, Options, Policy);
+    const int32 ActiveNearRd = Near ? Near->EffectiveRd : int32(ViewDistance);
+    Streaming.Build.MinRing0Chunks = FMath::Max(16, ActiveNearRd + 6);
     AVoxelClipmapActor* Actor = OfflineClipmap.Get();
+    const bool bInitialMask = !Actor || !Actor->IsActorTickEnabled();
     if (!Actor)
     {
+        FString Region;
         if (bAutoLoad && !bManual)
         {
             const double Now = FPlatformTime::Seconds();
             if (Now < NextOfflineSaveProbe) return;
             NextOfflineSaveProbe = Now + 1.0;
             // A newly opened world may be visible before Minecraft has created its region directory.
-            if (!IFileManager::Get().DirectoryExists(*(OfflineSaveDirectory / TEXT("dimensions/minecraft/overworld/region"))) &&
-                !IFileManager::Get().DirectoryExists(*(OfflineSaveDirectory / TEXT("region"))))
+            Region = MinecraftAnvil::FindRegionDirectory(OfflineSaveDirectory, OfflineDimension);
+            if (Region.IsEmpty())
             {
                 return;
             }
@@ -425,28 +729,83 @@ void ABridgeViewer::TickOfflineClipmap()
         }
         if (Dimension.IsEmpty()) return;
 
+        const bool bSceneDimension = Dimension == OfflineDimension;
+        const MinecraftVoxelClipmap::FAnvilSourceSettings Source{
+            Save, Dimension, Options.Cache, Options.PyramidDirectory, MinY, bSceneDimension ? Height : 0};
+        if (bHasBridgeSave && bSceneDimension && !DynamicClipmapMaterials)
+        {
+            if (Region.IsEmpty()) Region = MinecraftAnvil::FindRegionDirectory(Save, Dimension);
+            if (!Region.IsEmpty())
+            {
+                DynamicClipmapMaterials = MinecraftAnvil::FDynamicMaterialRegistry::Open(
+                    MinecraftVoxelClipmap::GetPyramidCacheDirectory(Source, Region));
+                DynamicClipmapMaterials->BeginScene();
+                for (const auto& Biome : InitialClipmapBiomes)
+                    DynamicClipmapMaterials->ApplyBiome(Biome.Key, Biome.Value);
+                InitialClipmapBiomes.Reset();
+                MinecraftAnvil::FDynamicMaterialRegistry::SetActive(DynamicClipmapMaterials);
+            }
+        }
+
         Actor = GetWorld()->SpawnActor<AVoxelClipmapActor>();
         if (!Actor) return;
         OfflineClipmap = Actor;
+        bClipmapRing0Pushed = false;
+        bExternalClipmapRing0Pushed = false;
         Actor->CameraTarget = Camera;
         Actor->AddTickPrerequisiteActor(this);
         Actor->EnableLoadedChunkMask();
         Actor->SetStreamingSettings(Streaming);
-        Actor->SetVoxelSource(MinecraftVoxelClipmap::MakeAnvilClipmapSource({Save, Dimension, Options.Cache}, true));
+        Actor->SetVoxelSource(MinecraftVoxelClipmap::MakeAnvilClipmapSource(Source, true), OfflineWorldEpoch);
         bOfflineMaskDirty = true;
-        UE_LOG(LogTemp, Display, TEXT("Clipmap live save: scene=%u dimension=%s radius=%d"),
-            OfflineWorldEpoch, *Dimension, Radius);
+        UE_LOG(LogTemp, Display, TEXT("Clipmap live save: scene=%u dimension=%s path=%s radius=%d min_ring0=%d"),
+            OfflineWorldEpoch, *Dimension, Save.IsEmpty() ? TEXT("(auto)") : *Save, Streaming.Build.Radius, Streaming.Build.MinRing0Chunks);
     }
     else
     {
+        if (bInitialMask)
+        {
+            Actor->SetActorTickEnabled(true);
+            bOfflineMaskDirty = true;
+        }
         Actor->SetStreamingSettings(Streaming);
+    }
+    if (DynamicClipmapMaterials)
+    {
+        const uint32 Revision = DynamicClipmapMaterials->GetVisualRevision();
+        if (bInitialMask || PushedClipmapMaterialRevision != Revision)
+        {
+            Actor->RefreshMaterialLut(DynamicClipmapMaterials->GetVisualProps());
+            PushedClipmapMaterialRevision = Revision;
+        }
+    }
+    PushClipmapRuntimeState(bInitialMask);
+    Actor->SetLayoutLocked(LodContract->WantsLayoutLock() && Actor->GetStreamingStatus().CommittedLayouts > 0);
+    if (auto Region = OfflineMaterialRegions.CreateIterator(); Region)
+    {
+        // Feed at most one overflow region per tick. The streaming source groups saved columns by Anvil region.
+        const FIntPoint Origin = *Region * 32;
+        for (int32 Z = 0; Z < 32; ++Z)
+        {
+            for (int32 X = 0; X < 32; ++X) OfflineSavedColumns.Add(Origin + FIntPoint(X, Z));
+        }
+        Region.RemoveCurrent();
+    }
+    if (!OfflineSavedColumns.IsEmpty())
+    {
+        Actor->QueueSavedColumns(OfflineSavedColumns.Array());
+        OfflineSavedColumns.Reset();
     }
     if (bOfflineMaskDirty)
     {
-        Actor->SetLoadedChunks(OfflineLoadedChunks);
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_QueueNearMaskAfterTerrain);
+        if (bInitialMask) Actor->SetLoadedChunkSections(OfflineLoadedSectionMasks);
+        else Actor->ApplyLoadedChunkSectionChanges(OfflineSectionMaskDelta);
+        OfflineMaskDelta.Reset();
+        OfflineSectionMaskDelta.Reset();
         bOfflineMaskDirty = false;
     }
-    bool bHide = bSpaceTerrainHidden;
+    bool bHide = bSpaceTerrainHidden || bShowExternalClipmap;
 #if WITH_DEV_AUTOMATION_TESTS
     static FClipmapLiveCapture Capture([]
     {
@@ -469,6 +828,530 @@ void ABridgeViewer::TickOfflineClipmap()
     {
         Actor->SetActorHiddenInGame(bHide);
     }
+#endif
+}
+
+bool ABridgeViewer::ShouldBurstNearPreflight() const
+{
+#if PLATFORM_WINDOWS
+    return LodContract && !LodContract->WantsLayoutLock() && !LodContract->GetSnapshot().bContractSatisfied &&
+        ResolvePolicy(GetOfflineOptions(), LodContract->GetRequest(), ShotCapture && ShotCapture->WantsStrictClipmap())
+            == ELodExecutionPolicy::StrictCaptureMode;
+#else
+    return false;
+#endif
+}
+
+void ABridgeViewer::TickLodContract()
+{
+#if PLATFORM_WINDOWS
+    if (!LodContract) return;
+    const double Now = FPlatformTime::Seconds();
+    const FOfflineOptions& Options = GetOfflineOptions();
+    const FOfflineSettingsRuntime& Runtime = RuntimeSettings();
+    const FOfflineSettings* Settings = Runtime.Get();
+    const auto& Request = LodContract->GetRequest();
+    const auto& Near = LodContract->GetNearState();
+    const bool bShot = ShotCapture && ShotCapture->WantsStrictClipmap();
+    const bool bPlatform = GetWorld()->Scene && GetWorld()->Scene->GetShaderPlatform() == SP_PCD3D_SM6;
+    const bool bAutoSave = !OfflineSaveDirectory.IsEmpty() && !FPaths::IsRelative(OfflineSaveDirectory)
+        && OfflineDimension == TEXT("minecraft:overworld");
+    FLodContractSnapshot S;
+    S.External = GetExternalClipmapStatus();
+    const bool bExternalRequested = S.External.Source != MinecraftVoxelClipmap::EExternalLodSource::Builtin;
+    const bool bExternalVisible = bShowExternalClipmap && S.External.CommittedEpoch != 0;
+    S.WorldEpoch = OfflineWorldEpoch;
+    S.SettingsRevision = Runtime.GetRevision();
+    S.Policy = ResolvePolicy(Options, Request, bShot);
+    S.PolicySource = Options.PolicyOverride ? TEXT("UnrealCli") : bShot ? TEXT("BridgeShotConfig")
+        : Request ? ClientConfigSource((Request->Sources >> 2) & 3) : TEXT("Default");
+    S.MemoryBudgetBytes = Options.MemoryBudgetBytes;
+    S.CandidateTileLimit = Options.CandidateTileLimit;
+    const bool bStrict = S.Policy == ELodExecutionPolicy::StrictCaptureMode;
+
+    if (Settings) S.Effective = FLodQuality::FromBuild(ResolveStreaming(*Settings, Options, S.Policy).Build);
+    S.Requested = Request ? Request->Quality : S.Effective;
+    Options.ApplyQualityOverrides(S.Requested);
+    S.RequestedFarSource = Options.RadiusOverride || Options.DensityOverride || Options.MaxVoxelOverride
+        ? TEXT("UnrealCliOverride") : Request ? TEXT("FabricClipmapSettings") : TEXT("LegacyRuntimeSettings");
+    S.ClientNearSource = Request ? ClientConfigSource(Request->Sources & 3) : TEXT("Unreported");
+    S.ClientPolicySource = Request ? ClientConfigSource((Request->Sources >> 2) & 3) : TEXT("Unreported");
+    S.RequestedNearSource = Options.NearOverride ? TEXT("UnrealCli") : Request ? S.ClientNearSource : TEXT("LegacyVideoSettings");
+    S.RequestedNearRd = Options.NearOverride.Get(Request ? Request->NearRd : ViewDistance);
+    S.EffectiveNearRd = Near ? Near->EffectiveRd : ViewDistance;
+    S.bNearViewStable = LodContract->IsNearViewStable(Now);
+    if (LodContract->HasEpochMismatch()) S.FallbackFlags |= ELodFallbackFlags::WorldEpochMismatch;
+    if (Height > 0 && (!bPlatform || (!Options.IsManual() && !bAutoSave && !bExternalRequested && !bExternalVisible)))
+        S.FallbackFlags |= ELodFallbackFlags::PlatformUnsupported;
+    if (Height > 0 && S.EffectiveNearRd > 0 && S.EffectiveNearRd < S.RequestedNearRd)
+    {
+        S.FallbackFlags |= ELodFallbackFlags::ClientViewMismatch;
+    }
+
+    const bool bValidCameraChunk = FMath::IsFinite(CameraPositionMC.X) && FMath::IsFinite(CameraPositionMC.Z)
+        && FMath::Abs(CameraPositionMC.X) <= 32000000.0 && FMath::Abs(CameraPositionMC.Z) <= 32000000.0;
+    const FIntPoint CameraChunk = bValidCameraChunk
+        ? FIntPoint(FMath::FloorToInt32(CameraPositionMC.X / 16.0), FMath::FloorToInt32(CameraPositionMC.Z / 16.0))
+        : FIntPoint::ZeroValue;
+    S.NearCenter = Near ? Near->Center : CameraChunk;
+    if (Near)
+    {
+        S.ClientOptionRd = Near->ClientOptionRd;
+        S.ServerNearRd = Near->ServerRd;
+        S.NearLimitReasons = Near->Reasons;
+        S.ClientSyncedNearColumns = Near->SyncedColumns;
+        if (Near->ClientOptionRd < S.RequestedNearRd) S.NearLimitReasons |= 1;
+        if (Near->ServerRd > 0 && Near->ServerRd < S.RequestedNearRd) S.NearLimitReasons |= 2;
+    }
+    if (LodCoverageRadius != S.RequestedNearRd || LodCoverageCenter != S.NearCenter || LodCoverageRevision != OfflineColumnsRevision)
+    {
+        LodCoverageRevision = OfflineColumnsRevision;
+        LodCoverageRadius = S.RequestedNearRd;
+        LodCoverageCenter = S.NearCenter;
+        LodCoverageRequired = LodCoverageRendered = 0;
+        for (int32 Z = -LodCoverageRadius; Z <= LodCoverageRadius; ++Z)
+        {
+            for (int32 X = -LodCoverageRadius; X <= LodCoverageRadius; ++X)
+            {
+                const FIntPoint Offset(X, Z);
+                if (InNearFootprint(Offset, LodCoverageRadius))
+                {
+                    ++LodCoverageRequired;
+                    LodCoverageRendered += OfflineLoadedChunks.Contains(LodCoverageCenter + Offset);
+                }
+            }
+        }
+    }
+    S.SetNearCoverage(LodCoverageRequired, LodCoverageRendered, bSpaceTerrainHidden);
+
+    const AVoxelClipmapActor* Actor = OfflineClipmap.Get();
+    if (TerrainMaterials.IsValidIndex(McTerrain::Water) && TerrainMaterials[McTerrain::Water])
+    {
+        // The clipmap actors upload the mask during their ticks. Bind that same published texture after both ticks.
+        const AVoxelClipmapActor* WaterClipmap = bExternalVisible ? ExternalClipmap.Get() : Actor;
+        FLinearColor MaskInfo = FLinearColor::Transparent;
+        UTexture* Mask = WaterClipmap ? WaterClipmap->GetWaterHandoffMask(MaskInfo) : nullptr;
+        UMaterialInstanceDynamic& NearWater = *TerrainMaterials[McTerrain::Water];
+        NearWater.SetVectorParameterValue(TEXT("WaterHandoffInfo"), MaskInfo);
+        NearWater.SetTextureParameterValue(TEXT("WaterHandoffSections"), Mask ? Mask : WaterGridTexture.Get());
+    }
+    const auto Streaming = Actor ? Actor->GetStreamingStatus() : MinecraftVoxelClipmap::FStreamingStatus{};
+    S.LayoutEpoch = LodContract->ObserveLayout(bExternalVisible ? (S.External.CommittedEpoch | 0x80000000u) : Streaming.CommittedLayouts, Now);
+    if (bExternalVisible)
+    {
+        S.RequestedFarSource = MinecraftVoxelClipmap::ExternalLodSourceName(S.External.Source);
+        S.Committed.Radius = ExternalLod ? ExternalLod->GetConfig().Radius : 0;
+        S.LayoutCenter = S.External.Coverage.Epoch ? S.External.Coverage.CenterBlock / MinecraftVoxelClipmap::ChunkEdge : CameraChunk;
+        if (const AVoxelClipmapActor* ExternalActor = ExternalClipmap.Get()) S.bLayoutLocked = ExternalActor->IsLayoutLocked();
+        S.VisibleTileCount = bSpaceTerrainHidden ? 0 : FMath::Max(0, S.External.ResidentPages - S.External.MaskedPages);
+        S.MaskedNearColumns = OfflineLoadedSectionMasks.Num();
+        S.GpuMemoryBytes = S.External.ArenaBytes + S.External.VoxyAtlasBytes;
+        S.StagingMemoryCurrentBytes = S.External.MeshStagingBytes;
+        S.ClipmapBackend = MinecraftVoxelClipmap::EClipmapBackend::PackedArena;
+        S.bPyramidCache = false;
+        S.bIncrementalStreaming = true;
+        S.StreamUploadedBytes = S.External.UploadBytes;
+        S.PendingUploadTasks = S.External.PendingPages;
+        if (S.External.bMemoryPressure) S.FallbackFlags |= ELodFallbackFlags::MemoryBudgetExceeded;
+        if (S.External.bStreamError || (!bStrict && S.External.MissingSamples > 0)) S.FallbackFlags |= ELodFallbackFlags::SourceDataMissing;
+        LodContract->ObserveFirstCommit(Now);
+    }
+    else if (Actor)
+    {
+        const auto Layout = Actor->GetLodLayoutStatus();
+        S.Effective = FLodQuality::FromBuild(Layout.EffectiveBuild);
+        if (Streaming.CommittedLayouts) S.Committed = FLodQuality::FromBuild(Layout.CommittedBuild);
+        S.LayoutCenter = Streaming.CenterChunk;
+        S.VisibleTileCount = Actor->IsHidden() ? 0 : FMath::Max(0, Streaming.VisibleTiles - Actor->GetFullyMaskedTileCount());
+        S.MaskedNearColumns = Streaming.MaskedChunks;
+        S.CommittedOuterVoxel = Layout.CommittedOuterVoxel;
+        S.FallbackFlags |= Layout.FallbackFlags;
+        S.bLayoutLocked = Layout.bLayoutLocked;
+        S.GpuMemoryBytes = Layout.GpuMemoryBytes;
+        S.StagingMemoryBytes = Layout.StagingMemoryBytes;
+        S.bIncrementalStreaming = Layout.bIncrementalStreaming;
+        S.bIncrementalFinalReady = Layout.bIncrementalFinalReady;
+        LodContract->ObserveFirstCommit(Layout.FirstCommitAt);
+        S.CoarseCompleteSeconds = LodContract->SecondsSinceWorld(Layout.CoarseCompleteAt);
+        S.CoverageT95Seconds = Layout.bIncrementalStreaming ? LodContract->SecondsSinceWorld(Layout.CoverageT95At)
+            : Streaming.CommittedLayouts ? LodContract->GetFirstCommitSeconds() : 0.0;
+        S.FullCoverageSeconds = Layout.bIncrementalStreaming ? LodContract->SecondsSinceWorld(Layout.FullCoverageAt)
+            : S.CoverageT95Seconds;
+        S.TileReuseRate = Layout.TileReuseRate;
+        S.StagingMemoryCurrentBytes = Layout.StagingMemoryCurrentBytes;
+        S.CpuStagingPeakBytes = Layout.CpuStagingPeakBytes;
+        S.CancelledTaskCount = Layout.CancelledTaskCount;
+        S.ArenaEvictionCount = Layout.ArenaEvictionCount;
+        S.MeshCacheHits = Layout.MeshCacheHits;
+        S.MeshedPages = Layout.MeshedPages;
+        S.StreamUploadedTiles = Layout.StreamUploadedTiles;
+        S.StreamUploadedBytes = Layout.StreamUploadedBytes;
+        S.StreamSlotPlan = Layout.StreamSlotPlan;
+        S.StreamSlotIssued = Layout.StreamSlotIssued;
+        S.StreamSlotApplied = Layout.StreamSlotApplied;
+        S.StreamSlotRenderFrame = Layout.StreamSlotRenderFrame;
+        S.StreamDisplayedCoarseTiles = Layout.StreamDisplayedCoarseTiles;
+        S.PendingIoTasks = Layout.PendingIoTasks;
+        S.PendingMeshTasks = Layout.PendingMeshTasks;
+        S.PendingUploadTasks = Layout.PendingUploadTasks;
+        S.CoarsePages = Layout.CoarsePages;
+        S.ReadyCoarsePages = Layout.ReadyCoarsePages;
+        S.FinalPages = Layout.FinalPages;
+        S.ReadyFinalPages = Layout.ReadyFinalPages;
+        S.ClipmapBackend = Streaming.CommittedLayouts ? Layout.CommittedBuild.Backend : Layout.EffectiveBuild.Backend;
+        S.Packed = Layout.Packed;
+        if (Actor->IsHidden())
+        {
+            S.Packed.ViewVisibleSubBricks = 0;
+            S.Packed.ViewVisibleQuads = 0;
+            S.Packed.HzbCulledTiles = 0;
+        }
+        S.MissingSourceColumns = Layout.Source.MissingChunks;
+        S.SkippedSourceColumns = Layout.Source.SkippedChunks;
+        S.bPyramidCache = Streaming.CommittedLayouts ? Layout.CommittedBuild.bPyramidCache : Layout.EffectiveBuild.bPyramidCache;
+        S.bPackedLayoutCacheHit = Layout.bLayoutCacheHit;
+        if (S.bPyramidCache) S.PyramidSource = Layout.Source;
+        S.McaDecompressions = Layout.Source.McaDecompressions;
+        S.bSavedTerrainPending = Streaming.bSavedTerrainPending;
+        S.CommittedRefreshes = Streaming.CommittedRefreshes;
+        S.LastRefreshMaskedColumns = Streaming.LastRefreshMaskedColumns;
+        S.LastRefreshTiles = Layout.LastRefreshTiles;
+        S.LastRefreshUploadBytes = Layout.LastRefreshUploadBytes;
+        S.PeakScheduleMs = Layout.PeakScheduleMs;
+        S.ScheduleOverruns = Layout.ScheduleOverruns;
+        S.LastRefreshSource = Layout.LastRefreshSource;
+        const int32 SourceReads = Layout.Source.CachedChunks + Layout.Source.ParsedChunks;
+        S.CacheHitRate = SourceReads ? double(Layout.Source.CachedChunks) / SourceReads : 0.0;
+    }
+
+    S.FirstCommitSeconds = LodContract->GetFirstCommitSeconds();
+    if (S.FallbackFlags != ELodFallbackFlags::None) S.BlockReason = TEXT("FallbackActive");
+    else if (Options.bInvalidContractOptions || (bStrict && Options.bRadiusNormalized)) S.BlockReason = TEXT("InvalidCaptureOptions");
+    else if (Height <= 0) S.BlockReason = TEXT("AwaitingWorld");
+    else if (bStrict && !Request) S.BlockReason = TEXT("AwaitingContractRequest");
+    else if (bStrict && !HasExplicitNearRequest(Options, *Request)) S.BlockReason = TEXT("ExplicitNearRequestRequired");
+    else if (bStrict && !Near) S.BlockReason = TEXT("AwaitingClientNearState");
+    else if (Near && !LodContract->IsNearStateFresh(Now)) S.BlockReason = TEXT("ClientNearStateStale");
+    else if (bStrict && !S.bNearViewStable) S.BlockReason = TEXT("NearViewSettling");
+    else if (!Settings) S.BlockReason = TEXT("AwaitingSettings");
+    else if (Options.bDisabled || !Settings->Enabled || (!Options.IsManual() && !Settings->AutoLoad && !bExternalRequested)) S.BlockReason = TEXT("ClipmapDisabled");
+    else if (CameraFrames <= 0 || ReadyScene != SceneSerial || bUiOpaque) S.BlockReason = TEXT("AwaitingScenePresentation");
+    else if (Runtime.HasPendingChange()) S.BlockReason = TEXT("LodSettingsPending");
+    else if (S.External.bVoxyAtlasError) S.BlockReason = TEXT("ExternalLodVoxyAtlasFailed");
+    else if (S.External.UnavailableVoxyModelPages > 0) S.BlockReason = TEXT("ExternalLodVoxyModelUnavailable");
+    else if (bExternalRequested && !bExternalVisible) S.BlockReason = TEXT("ExternalLodAwaitingGpuCommit");
+    else if (bExternalVisible && (S.External.Epoch != S.External.CommittedEpoch ||
+        (!S.bLayoutLocked && (S.External.PendingPages > 0 || S.External.WaitingMaterialPages > 0 ||
+            S.External.WaitingVoxyModelPages > 0 || S.External.UploadFencesPending > 0)))) S.BlockReason = TEXT("ExternalLodStreaming");
+    else if (bExternalVisible && S.External.UnavailableMaterialPages > 0) S.BlockReason = TEXT("ExternalLodMaterialUnavailable");
+    else if (bStrict && S.bSavedTerrainPending) S.BlockReason = TEXT("SavedTerrainPending");
+    else if (!bExternalVisible && S.Effective != S.Requested) S.BlockReason = TEXT("FarQualityMismatch");
+    else if (const TCHAR* NearBlock = S.NearCoverageBlock()) S.BlockReason = NearBlock;
+    else if (!bExternalVisible && (Streaming.bBuilding || Streaming.StagedTiles || Streaming.PendingUploads)) S.BlockReason = TEXT("FarLayoutBuilding");
+    else if (!S.LayoutEpoch || !S.VisibleTileCount) S.BlockReason = TEXT("FarLayoutUnavailable");
+    else if (!bExternalVisible && S.Committed != S.Requested) S.BlockReason = TEXT("FarQualityMismatch");
+    else if (bStrict && (!bValidCameraChunk || !InNearFootprint(CameraChunk - S.NearCenter, S.RequestedNearRd))) S.BlockReason = TEXT("CameraOutsideNearCoverage");
+    else if (bStrict && !FIntRect(S.LayoutCenter - FIntPoint(S.Committed.Radius),
+        S.LayoutCenter + FIntPoint(S.Committed.Radius)).Contains(CameraChunk)) S.BlockReason = TEXT("CameraOutsideLayout");
+    else if (bExternalVisible && bStrict) S.BlockReason = ExternalLodCaptureCoverageBlock(S);
+    LodContract->Observe(MoveTemp(S), Now);
+#endif
+}
+
+bool ABridgeViewer::ApplyLodContractRequest(BridgeWire::FReader Reader, int32 Size)
+{
+    if (Size != BridgeWire::LodContractRequestBytes) return false;
+#if PLATFORM_WINDOWS
+    FLodContractRequest Request;
+    Request.WorldEpoch = Reader.U32();
+    Request.Policy = static_cast<ELodExecutionPolicy>(Reader.Byte());
+    Request.NearRd = Reader.Byte();
+    Request.Quality = {Reader.U16(), Reader.U16(), Reader.Byte()};
+    Request.Sources = Reader.Byte();
+    const auto& Quality = Request.Quality;
+    if (!Request.WorldEpoch || Request.Policy > ELodExecutionPolicy::StrictCaptureMode || Request.NearRd < 2
+        || Request.NearRd > BridgeWire::MaxViewDistance || Quality.Radius != MinecraftVoxelClipmap::NormalizeRadius(Quality.Radius)
+        || Quality.Density < 50 || Quality.Density > 200 || (Quality.MaxVoxel != 4 && Quality.MaxVoxel != 8 && Quality.MaxVoxel != 16)
+        || (Request.Sources & ~15u) || (Request.Sources & 3) == 3 || ((Request.Sources >> 2) & 3) == 3) return false;
+    if (LodContract) LodContract->SetRequest(Request, OfflineWorldEpoch);
+#endif
+    return true;
+}
+
+bool ABridgeViewer::ApplyLodClientNearState(BridgeWire::FReader Reader, int32 Size)
+{
+    if (Size != BridgeWire::LodClientNearStateBytes) return false;
+#if PLATFORM_WINDOWS
+    FLodClientNearState State;
+    State.WorldEpoch = Reader.U32();
+    State.EffectiveRd = Reader.Byte();
+    State.ClientOptionRd = Reader.Byte();
+    State.ServerRd = Reader.Byte();
+    State.Reasons = Reader.Byte();
+    State.SyncedColumns = Reader.U16();
+    State.Center.X = Reader.I32();
+    State.Center.Y = Reader.I32();
+    constexpr int32 MaxNearEdge = 2 * BridgeWire::MaxViewDistance + 1;
+    constexpr int32 MaxNearColumns = MaxNearEdge * MaxNearEdge;
+    if (!State.WorldEpoch || State.EffectiveRd < 2 || State.EffectiveRd > BridgeWire::MaxViewDistance
+        || State.ClientOptionRd < 2 || (State.Reasons & ~15u) || State.SyncedColumns > MaxNearColumns
+        || FMath::Abs(int64(State.Center.X)) > 2000000 || FMath::Abs(int64(State.Center.Y)) > 2000000) return false;
+    if (LodContract) LodContract->SetNearState(State, OfflineWorldEpoch);
+#endif
+    return true;
+}
+
+bool ABridgeViewer::ApplyClipmapBlockTextures(BridgeWire::FReader Reader, int32 Size)
+{
+#if PLATFORM_WINDOWS
+    if (!ClipmapTextures.ParsePacket(Reader, Size)) return false;
+    bClipmapRing0Pushed = false;
+    bExternalClipmapRing0Pushed = false;
+    UE_LOG(LogTemp, Display, TEXT("Received Clipmap block texture map: entries=%d atlas=%dx%d rev=%u"),
+        ClipmapTextures.GetEntryCount(), ClipmapTextures.GetAtlasWidth(), ClipmapTextures.GetAtlasHeight(),
+        ClipmapTextures.GetRevision());
+    return true;
+#else
+    return true;
+#endif
+}
+
+bool ABridgeViewer::ApplyClipmapMaterialReply(BridgeWire::FReader Reader, int32 Size)
+{
+    BridgeWire::FClipmapMaterialReply Reply;
+    if (!BridgeWire::DecodeClipmapMaterialReply(Reader, Size, Reply)) return false;
+#if PLATFORM_WINDOWS
+    using namespace MinecraftAnvil;
+    if (Reply.WorldSerial != SceneSerial || OfflineWorldEpoch != SceneSerial || Height == 0) return true;
+    if (Reply.RequestId == 0)
+    {
+        if (!Reply.Blocks.IsEmpty() || Reply.Biomes.IsEmpty()) return false;
+        for (const auto& Biome : Reply.Biomes)
+            if (Biome.Status != 1) return false;
+        bReceivedClipmapMaterialPush = true;
+    }
+    else
+    {
+        const auto* Sent = ClipmapMaterialInFlight.Find(Reply.RequestId);
+        if (!Sent || !DynamicClipmapMaterials) return true;
+        const auto Matches = [](const TArray<FString>& Keys, const auto& Entries)
+        {
+            if (Keys.Num() != Entries.Num()) return false;
+            TSet<FString> Remaining(Keys);
+            for (const auto& Entry : Entries)
+                if (Remaining.Remove(Entry.Key) != 1 || Entry.Status > 1) return false;
+            return true;
+        };
+        if (!Matches(Sent->Blocks, Reply.Blocks) || !Matches(Sent->Biomes, Reply.Biomes)) return false;
+        for (const auto& Block : Reply.Blocks)
+            if (Block.TintKind > uint8(ETint::Water) || (Block.Flags & ~31u)) return false;
+        ClipmapMaterialInFlight.Remove(Reply.RequestId);
+    }
+
+    TArray<FDynamicMaterialRegistry::FBlockUpdate> Blocks;
+    TArray<FDynamicMaterialRegistry::FBiomeUpdate> Biomes;
+    Blocks.Reserve(Reply.Blocks.Num());
+    Biomes.Reserve(Reply.Biomes.Num());
+    for (auto& Block : Reply.Blocks)
+    {
+        if (Block.Status == 0)
+        {
+            Blocks.Add({MoveTemp(Block.Key), {}});
+            continue;
+        }
+        constexpr float Unit = 1.0f / 255.0f;
+        FBlockMaterial Material;
+        Material.LinearRGBA = FLinearColor(Block.Color.R * Unit, Block.Color.G * Unit, Block.Color.B * Unit, Block.Color.A * Unit);
+        Material.Roughness = Block.Roughness * Unit;
+        Material.Emissive = Block.Emissive * Unit;
+        Material.Tint = ETint(Block.TintKind);
+        Material.bIsWater = (Block.Flags & 1) != 0;
+        Material.bIsOpaque = (Block.Flags & 2) != 0;
+        Material.bIsAir = (Block.Flags & 4) != 0;
+        Material.bIsFineDetail = (Block.Flags & 8) != 0;
+        Material.bVegetation = (Block.Flags & 16) != 0;
+        Blocks.Add({MoveTemp(Block.Key), Material});
+    }
+    for (auto& Biome : Reply.Biomes)
+    {
+        if (Biome.Status == 0)
+        {
+            Biomes.Add({MoveTemp(Biome.Key), {}});
+            continue;
+        }
+        const FBiomeColors Colors{FLinearColor::FromSRGBColor(Biome.Grass),
+            FLinearColor::FromSRGBColor(Biome.Foliage), FLinearColor::FromSRGBColor(Biome.Water)};
+        if (DynamicClipmapMaterials) Biomes.Add({MoveTemp(Biome.Key), Colors});
+        else InitialClipmapBiomes.Add(Biome.Key, Colors);
+    }
+    if (DynamicClipmapMaterials) DynamicClipmapMaterials->ApplyReply(Blocks, Biomes);
+#endif
+    return true;
+}
+
+void ABridgeViewer::UpdateClipmapMaterialTextures()
+{
+#if PLATFORM_WINDOWS
+    if (!ClipmapTextures.HasEntries() || !TerrainAtlases[0].IsComplete()) return;
+    UTexture2D* Atlas = TerrainAtlases[0].Texture.Get();
+    if (!Atlas || (SampledClipmapTextureAtlas.Get() == Atlas && SampledClipmapTextureRevision == ClipmapTextures.GetRevision())) return;
+    const FTexturePlatformData* Data = Atlas->GetPlatformData();
+    if (!Data || Data->PixelFormat != PF_B8G8R8A8 || Data->Mips.IsEmpty()) return;
+    const FTexture2DMipMap& Mip = Data->Mips[0];
+    if (Mip.SizeX != ClipmapTextures.GetAtlasWidth() || Mip.SizeY != ClipmapTextures.GetAtlasHeight()
+        || Mip.BulkData.GetBulkDataSize() < int64(Mip.SizeX) * Mip.SizeY * int64(sizeof(FColor))) return;
+    const auto* Pixels = static_cast<const FColor*>(Mip.BulkData.LockReadOnly());
+    if (!Pixels) return;
+
+    TSet<FString> Keys;
+    TMap<FString, FLinearColor> UntintedTopColors;
+    for (const auto& Entry : ClipmapTextures.GetEntries())
+    {
+        const FAnsiStringView KeyView = ClipmapTextures.GetEntryKey(Entry);
+        if (!Entry.Top.IsValid() || !Entry.Side.IsValid() || !Entry.Bottom.IsValid()
+            || MinecraftAnvil::FindCanonicalBlockVisualIndex(KeyView) != INDEX_NONE) continue;
+        FString Key(KeyView.Len(), KeyView.GetData());
+        if ((Entry.TintFaceMask & FBridgeClipmapTextureRegistry::LutTintTop) != 0)
+        {
+            FLinearColor Sum(0, 0, 0, 0);
+            for (int32 Y = Entry.Top.Y; Y < Entry.Top.Y + Entry.Top.H; ++Y)
+                for (int32 X = Entry.Top.X; X < Entry.Top.X + Entry.Top.W; ++X)
+                {
+                    const FLinearColor Texel = FLinearColor::FromSRGBColor(Pixels[int64(Y) * Mip.SizeX + X]);
+                    Sum += FLinearColor(Texel.R * Texel.A, Texel.G * Texel.A, Texel.B * Texel.A, Texel.A);
+                }
+            if (Sum.A > 0.0f) UntintedTopColors.Add(Key, Sum / Sum.A);
+        }
+        Keys.Add(MoveTemp(Key));
+    }
+    Mip.BulkData.Unlock();
+    DynamicClipmapMaterials->SetTextureKeys(MoveTemp(Keys), MoveTemp(UntintedTopColors));
+    SampledClipmapTextureAtlas = Atlas;
+    SampledClipmapTextureRevision = ClipmapTextures.GetRevision();
+#endif
+}
+
+void ABridgeViewer::RebuildClipmapRing0AtlasIfReady()
+{
+#if PLATFORM_WINDOWS
+    if (!ClipmapTextures.HasEntries() || !TerrainAtlases[0].IsComplete() || !TerrainAtlases[0].Texture) return;
+    UTexture2D* VoxelAtlas = TerrainAtlases[0].Texture.Get();
+    const uint32 MaterialRevision = DynamicClipmapMaterials ? DynamicClipmapMaterials->GetVisualRevision() : 0;
+    if (BuiltClipmapTextureRevision == ClipmapTextures.GetRevision() && BuiltClipmapTextureAtlas.Get() == VoxelAtlas
+        && BuiltClipmapMaterialRevision == MaterialRevision
+        && ClipmapRing0AtlasArray.IsValid())
+    {
+        return;
+    }
+    TStrongObjectPtr<UTexture2DArray> Array;
+    TArray<FClipmapRing0FaceLutEntry> Entries;
+
+    const bool bBuilt = ClipmapTextures.BuildAtlasArray(
+        VoxelAtlas,
+        [this](FAnsiStringView Key)
+        {
+            const int32 Index = MinecraftAnvil::FindCanonicalBlockVisualIndex(Key);
+            return Index != INDEX_NONE || !DynamicClipmapMaterials ? Index
+                : DynamicClipmapMaterials->FindVisualIndex(FString(Key.Len(), Key.GetData()));
+        },
+        MinecraftAnvil::MaxCanonicalBlockVisuals,
+        Ring0Pool,
+        Array,
+        Entries);
+    if (bBuilt && Array.IsValid())
+    {
+        ClipmapRing0AtlasArray = MoveTemp(Array);
+        ClipmapRing0FaceLut = MoveTemp(Entries);
+        BuiltClipmapTextureRevision = ClipmapTextures.GetRevision();
+        BuiltClipmapMaterialRevision = MaterialRevision;
+        BuiltClipmapTextureAtlas = VoxelAtlas;
+        bClipmapRing0Pushed = false;
+        bExternalClipmapRing0Pushed = false;
+        // Existing external draws can have been pushed earlier this tick. Never expose new
+        // slice contents through the previous face table, even when the offline path returns early.
+        PushRing0Atlas(ExternalClipmap.Get(), bExternalClipmapRing0Pushed);
+        PushRing0Atlas(OfflineClipmap.Get(), bClipmapRing0Pushed);
+    }
+#endif
+}
+
+void ABridgeViewer::PushRing0Atlas(AVoxelClipmapActor* Actor, bool& bPushed)
+{
+#if PLATFORM_WINDOWS
+    if (!Actor || !ClipmapRing0AtlasArray || ClipmapRing0FaceLut.IsEmpty()) return;
+    TArray<MinecraftVoxelClipmap::FClipmapRing0FaceLutGpu> GpuLut;
+    GpuLut.SetNumUninitialized(ClipmapRing0FaceLut.Num());
+    for (int32 I = 0; I < ClipmapRing0FaceLut.Num(); ++I)
+    {
+        const FClipmapRing0FaceLutEntry& Src = ClipmapRing0FaceLut[I];
+        GpuLut[I] = {
+            uint32(Src.TopSlice) | (uint32(Src.SideSlice) << 16u),
+            uint32(Src.BottomSlice) | (uint32(Src.OverlaySlice) << 16u),
+            Src.TintAndFlags,
+            Src.FallbackLinearRGB8
+        };
+    }
+    Actor->SetRing0TextureAtlas(ClipmapRing0AtlasArray.Get(), GpuLut, Ring0Pool.SourceRects.Get());
+    bPushed = true;
+#endif
+}
+
+void ABridgeViewer::PushClipmapRuntimeState(bool bForceRing0Push, AVoxelClipmapActor* ExternalActor)
+{
+#if PLATFORM_WINDOWS
+    AVoxelClipmapActor* Actor = ExternalActor ? ExternalActor : OfflineClipmap.Get();
+    if (!Actor) return;
+    Actor->SetWaterbedLighting(TerrainMaterials.IsValidIndex(McTerrain::Solid) ? TerrainMaterials[McTerrain::Solid].Get() : nullptr);
+    const IConsoleManager& CVars = IConsoleManager::Get();
+    static const auto* LightingEnabled = CVars.FindTConsoleVariableDataInt(TEXT("mcue.LightingLod.Enabled"));
+    static const auto* LightingFill = CVars.FindTConsoleVariableDataInt(TEXT("mcue.LightingLod.Fill"));
+    static const auto* LightingEnergy = CVars.FindTConsoleVariableDataFloat(TEXT("mcue.LightingLod.Energy"));
+    // Read the same inputs as BindTerrainMaterials. TickOfflineClipmap runs
+    // before LightingLod::BeginFrame, so the previous frame's flag can be stale here.
+    const float BlockLightEnergy = Environment && LightingLod && LightingEnabled && LightingFill && LightingEnergy
+        && LightingEnabled->GetValueOnGameThread() != 0 && LightingFill->GetValueOnGameThread() != 0
+        ? FMath::Max(0.0f, LightingEnergy->GetValueOnGameThread()) * BridgeQuality::BlockLightScale() : 0.0f;
+    Actor->SetNightLighting(BlockLightEnergy,
+        Environment ? ClipmapMoonIlluminance : FLinearColor(0, 0, 0, 0),
+        Environment ? ClipmapMoonDirection : FLinearColor(0, 0, 1, 0));
+    const FOfflineOptions& Options = GetOfflineOptions();
+    const FString& LayoutDimension = !ExternalActor && Options.IsManual() && !Options.ManualDimension.IsEmpty()
+        ? Options.ManualDimension : OfflineDimension;
+    if (Environment && Environment->Dimension == BridgeWire::EDimension::End && EndKeyLight && EndKeyLight->IsVisible()
+        && (LayoutDimension.IsEmpty() || LayoutDimension == TEXT("minecraft:the_end")))
+    {
+        const auto EndKey = FBridgeEndShellLod::ReadKeyLighting(*EndKeyLight);
+        Actor->SetEndKeyLighting(EndKey.DirectionAndIlluminance, EndKey.Color);
+    }
+    else
+    {
+        Actor->SetEndKeyLighting(FLinearColor(0, 0, 1, 0), FLinearColor::Black);
+    }
+    if (WaterSim)
+    {
+        const float Ready = WaterSim->IsReady() ? 1.0f : 0.0f;
+        const float Wind = AtmosphereBus.WindStrength;
+        const float P2 = FBridgeWaterOptics::IsEnabled() ? 1.0f : 0.0f;
+        const float ReflectionHaze = TerrainFog && TerrainFog->IsVisible()
+            ? FMath::Min(1.0f, BridgeQuality::FogDensityScale()) : 0.0f;
+        FBridgeWaterBoundaryTint* BoundaryTint = WaterOptics ? &WaterOptics->GetBoundaryTint() : nullptr;
+        if (BoundaryTint && CameraFrames > 0)
+        {
+            const FIntPoint Origin((FMath::FloorToInt32(CameraPositionMC.X) >> 4) * 16,
+                (FMath::FloorToInt32(CameraPositionMC.Z) >> 4) * 16);
+            BoundaryTint->Update(OfflineLoadedSectionMasks, OfflineColumnsRevision, Origin, MinY);
+        }
+        Actor->SetWaterSimulationTextures(
+            WaterSim->GetDerivativesTexture(), WaterSim->GetSlopeMomentsTexture(),
+            Ready, Wind, P2, ReflectionHaze, WeatherSim.LocalRain, BridgeQuality::WaterOpticalScale(),
+            TerrainMaterials.IsValidIndex(McTerrain::Water) ? TerrainMaterials[McTerrain::Water].Get() : nullptr,
+            BoundaryTint ? BoundaryTint->GetTexture() : nullptr,
+            BoundaryTint ? BoundaryTint->GetInfo() : FLinearColor::Transparent,
+            BoundaryTint ? BoundaryTint->GetBounds() : FLinearColor::Transparent);
+    }
+    bool& bAtlasPushed = ExternalActor ? bExternalClipmapRing0Pushed : bClipmapRing0Pushed;
+    if (bForceRing0Push || !bAtlasPushed) PushRing0Atlas(Actor, bAtlasPushed);
+    Actor->SetAllLodTextures(CVarClipmapAllLodTextures.GetValueOnGameThread() != 0);
 #endif
 }
 
@@ -501,12 +1384,39 @@ bool ABridgeViewer::ApplyClipmapSettings(BridgeWire::FReader Reader, int32 Size)
 #if PLATFORM_WINDOWS
     const uint8 Flags = Reader.Byte();
     FOfflineSettings Settings{Flags & 1, (Flags >> 1) & 1, Reader.U16(), Reader.Byte(), Reader.Byte(),
-        Reader.U16(), Reader.Byte()};
+        Reader.U16(), Reader.Byte(), (Flags >> 2) & 1};
     FOfflineSettings Validated = Settings;
     Validated.Normalize();
-    if ((Flags & ~3u) != 0 || Validated != Settings) return false;
+    if ((Flags & ~7u) != 0 || Validated != Settings) return false;
     RuntimeSettings().SetFromBridge(Validated, !bReceivedClipmapSettings);
     bReceivedClipmapSettings = true;
+#endif
+    return true;
+}
+
+bool ABridgeViewer::ApplyDirtyChunkBatch(BridgeWire::FReader Reader, int32 Size)
+{
+    BridgeWire::FDirtyChunkBatch Batch;
+    if (!BridgeWire::DecodeDirtyChunkBatch(Reader, Size, Batch)) return false;
+#if PLATFORM_WINDOWS
+    const FOfflineOptions& Options = GetOfflineOptions();
+    if (!Batch.Matches(OfflineWorldEpoch, OfflineDimension) || OfflineSaveDirectory.IsEmpty()
+        || (!Options.ManualDimension.IsEmpty() && Options.ManualDimension != OfflineDimension))
+    {
+        UE_LOG(LogTemp, Display, TEXT("DirtyChunkBatch discarded: epoch=%u dimension=%s active_epoch=%u active_dimension=%s"),
+            Batch.WorldEpoch, *Batch.DimensionId, OfflineWorldEpoch, *OfflineDimension);
+        return true;
+    }
+    UE_LOG(LogTemp, Display, TEXT("DirtyChunkBatch received: epoch=%u dimension=%s columns=%d first=(%d,%d)"),
+        Batch.WorldEpoch, *Batch.DimensionId, Batch.Chunks.Num(), Batch.Chunks[0].X, Batch.Chunks[0].Y);
+    if (AVoxelClipmapActor* Actor = OfflineClipmap.Get())
+    {
+        Actor->QueueSavedColumns(Batch.Chunks);
+    }
+    else
+    {
+        for (const FIntPoint Chunk : Batch.Chunks) OfflineSavedColumns.Add(Chunk);
+    }
 #endif
     return true;
 }
@@ -526,32 +1436,105 @@ void ABridgeViewer::UnloadOfflineClipmap()
 
 void ABridgeViewer::ResetOfflineClipmap()
 {
+    ResetExternalClipmap();
     UnloadOfflineClipmap();
+#if PLATFORM_WINDOWS
+    if (LodContract) LodContract->ResetWorld();
+    if (DynamicClipmapMaterials)
+    {
+        DynamicClipmapMaterials->FlushPersistence();
+        MinecraftAnvil::FDynamicMaterialRegistry::SetActive(nullptr);
+        DynamicClipmapMaterials.Reset();
+    }
+    ClipmapMaterialInFlight.Reset();
+    InitialClipmapBiomes.Reset();
+    SampledClipmapTextureAtlas.Reset();
+    ClipmapTextures.Reset();
+    ClipmapRing0AtlasArray.Reset();
+    ClipmapRing0FaceLut.Reset();
+    BuiltClipmapTextureAtlas.Reset();
+    bReceivedClipmapMaterialPush = false;
+#endif
     OfflineWorldEpoch = 0;
     OfflineSaveDirectory.Reset();
     NextOfflineSaveProbe = 0;
     OfflineDimension.Reset();
+    OfflineSavedColumns.Reset();
+    OfflineMaterialRegions.Reset();
     OfflineLoadedChunks.Reset();
+    OfflineMaskDelta.Reset();
+    OfflineLoadedSectionMasks.Reset();
+    OfflineSectionMaskDelta.Reset();
+#if PLATFORM_WINDOWS
+    bClipmapRing0Pushed = false;
+#endif
+    ++OfflineColumnsRevision;
     bOfflineMaskDirty = false;
     bTrackOfflineChunks = false;
 }
 
 void ABridgeViewer::RefreshOfflineClipmapColumn(FIntPoint Column)
 {
-    bool bDrawn = false;
-    for (int32 Y = MinY / 16; Y < (MinY + Height) / 16 && !bDrawn; ++Y)
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_EvaluateNearColumn);
+    const int32 RegionWidth = BridgeQuality::TerrainRegionEdge();
+    const FIntVector Base(Column.X, MinY / 16, Column.Y);
+    const UMcTerrainRegionComponent* Region = TerrainRegions.FindRef(McTerrain::RegionOf(Base, RegionWidth));
+    int32 ReadySlot = INDEX_NONE;
+    uint32 SectionMask = 0u;
+    if (Region && Region->IsRegistered() && Region->IsVisible() && Region->GetSceneProxy())
     {
-        bDrawn = HasTerrainSection(FIntVector(Column.X, Y, Column.Y));
+        const int32 SectionCount = FMath::Min(Height / 16, 32);
+        bool bHasPendingInColumn = false;
+        for (int32 LocalY = 0; LocalY < SectionCount; ++LocalY)
+        {
+            const FIntVector SectionKey(Column.X, Base.Y + LocalY, Column.Y);
+            const int32 Slot = McTerrain::SlotOf(SectionKey, Base.Y, RegionWidth);
+            if (Region->HasSection(Slot))
+            {
+                SectionMask |= 1u << LocalY;
+                if (ReadySlot == INDEX_NONE) ReadySlot = Slot;
+            }
+            else if (PendingSections.Contains(SectionKey) || DecodingSections.Contains(SectionKey))
+            {
+                bHasPendingInColumn = true;
+            }
+        }
+        // Once all non-empty sections of a loaded column are committed (none pending/decoding),
+        // mask all 32 vertical sections so all-air sections above trees/terrain never leak coarse
+        // or Ring-0 LOD geometry over real Minecraft terrain.
+        if (SectionMask != 0u && !bHasPendingInColumn && TerrainColumns.Contains(Column))
+        {
+            SectionMask = 0xFFFFFFFFu;
+        }
     }
-    if (bDrawn == OfflineLoadedChunks.Contains(Column)) return;
-    if (bDrawn) OfflineLoadedChunks.Add(Column);
-    else OfflineLoadedChunks.Remove(Column);
+    const bool bDrawn = SectionMask != 0u;
+    const uint32 PreviousMask = OfflineLoadedSectionMasks.FindRef(Column);
+    if (SectionMask == PreviousMask) return;
+    if (bDrawn)
+    {
+        OfflineLoadedSectionMasks.Add(Column, SectionMask);
+        if (!OfflineLoadedChunks.Contains(Column))
+        {
+            OfflineLoadedChunks.Add(Column);
+            static const bool bTraceMask = FParse::Param(FCommandLine::Get(), TEXT("ClipmapNearMaskTrace"));
+            if (bTraceMask) Region->QueueClipmapMaskReadinessAudit(ReadySlot, Column, GFrameCounter);
+        }
+    }
+    else
+    {
+        OfflineLoadedSectionMasks.Remove(Column);
+        OfflineLoadedChunks.Remove(Column);
+    }
+    OfflineMaskDelta.Add(Column, bDrawn);
+    OfflineSectionMaskDelta.Add(Column, SectionMask);
+    ++OfflineColumnsRevision;
     bOfflineMaskDirty = true;
 }
 
 bool ABridgeViewer::HasOfflineEndTerrain() const
 {
 #if PLATFORM_WINDOWS
+    if (bShowExternalClipmap && GetExternalClipmapStatus().ResidentPages) return true;
     if (const AVoxelClipmapActor* Actor = OfflineClipmap.Get(); Actor && !Actor->IsHidden())
     {
         const auto Status = Actor->GetStreamingStatus();

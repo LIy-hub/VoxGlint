@@ -5,6 +5,7 @@
 #include "BridgeViewportClient.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GenericPlatform/ITextInputMethodSystem.h"
+#include "Interfaces/IProjectManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Widgets/SWindow.h"
@@ -13,6 +14,9 @@
 
 namespace
 {
+    FDelegateHandle StartupPhaseHandle;
+    TSharedPtr<FBridgeWindowsInput> StartupInput;
+
     bool KeyIsDown(int32 Key)
     {
         return ::GetKeyState(Key) < 0;
@@ -195,6 +199,45 @@ uint8 FBridgeWindowsInput::Modifiers()
         | ((::GetKeyState(VK_NUMLOCK) & 1) ? 32 : 0));
 }
 
+void FBridgeWindowsInput::PrepareStartup()
+{
+    if (!FParse::Param(FCommandLine::Get(), TEXT("BridgeWaitForMinecraft"))) return;
+    // Shipping ignores -NoLoadingScreen. The preload manager creates and shows the
+    // game window before the viewport exists, immediately after PostSplashScreen.
+    StartupPhaseHandle = IProjectManager::Get().OnLoadingPhaseComplete().AddLambda(
+        [](ELoadingPhase::Type Phase, bool bSuccess)
+        {
+            if (Phase != ELoadingPhase::PostSplashScreen || !bSuccess || !FSlateApplication::IsInitialized()
+                || FSlateApplication::Get().IsRenderingOffScreen()) return;
+            if (const TSharedPtr<GenericApplication> App = FSlateApplication::Get().GetPlatformApplication())
+            {
+                StartupInput = MakeShared<FBridgeWindowsInput>(StaticCastSharedRef<FWindowsApplication>(App.ToSharedRef()), nullptr);
+            }
+        });
+}
+
+void FBridgeWindowsInput::ShutdownStartup()
+{
+    if (StartupPhaseHandle.IsValid())
+    {
+        IProjectManager::Get().OnLoadingPhaseComplete().Remove(StartupPhaseHandle);
+        StartupPhaseHandle.Reset();
+    }
+    StartupInput.Reset();
+}
+
+TSharedRef<FBridgeWindowsInput> FBridgeWindowsInput::ForViewport(const TSharedRef<FWindowsApplication>& App,
+    UBridgeViewportClient* Viewport)
+{
+    // Keep the original handler and its cloaked HWND until the first HUD fence completes.
+    TSharedPtr<FBridgeWindowsInput> Input = MoveTemp(StartupInput);
+    ShutdownStartup();
+    if (!Input) return MakeShared<FBridgeWindowsInput>(App, Viewport);
+    check(Input->Application.Pin() == App);
+    Input->Owner = Viewport;
+    return Input.ToSharedRef();
+}
+
 FBridgeWindowsInput::FBridgeWindowsInput(const TSharedRef<FWindowsApplication>& InApplication,
     UBridgeViewportClient* InOwner)
     : Application(InApplication), Owner(InOwner),
@@ -327,6 +370,27 @@ void FBridgeWindowsInput::Reset()
     SetTextInputEnabled(false);
 }
 
+void FBridgeWindowsInput::RetireWindow()
+{
+    // Detach precedes the first native present. Stop covering the returning game
+    // without activating another application or destroying a live swap chain.
+    if (!Window || Window == CloakedWindow) return;
+    DWORD Pid = 0;
+    if (!::GetWindowThreadProcessId(Window, &Pid) || Pid != ::GetCurrentProcessId()) return;
+    const BOOL Cloak = 1;
+    const HRESULT Result = ::DwmSetWindowAttribute(Window, DWMWA_CLOAK, &Cloak, sizeof(Cloak));
+    if (SUCCEEDED(Result))
+    {
+        CloakedWindow = Window;
+        UE_LOG(LogTemp, Display, TEXT("VoxGlint presentation retired window cloaked."));
+    }
+    else
+    {
+        UE_LOG(LogTemp, Warning, TEXT("VoxGlint presentation cloak failed (0x%08x), hiding retired window."), uint32(Result));
+        ::ShowWindow(Window, SW_HIDE);
+    }
+}
+
 bool FBridgeWindowsInput::RevealWindow()
 {
     if (!Window || !::IsWindowVisible(Window))
@@ -335,6 +399,15 @@ bool FBridgeWindowsInput::RevealWindow()
     }
     if (CloakedWindow == Window)
     {
+        if (bAddedNoActivate)
+        {
+            const LONG_PTR Style = ::GetWindowLongPtrW(Window, GWL_EXSTYLE);
+            if (!::SetWindowLongPtrW(Window, GWL_EXSTYLE, Style & ~LONG_PTR(WS_EX_NOACTIVATE)))
+            {
+                return false;
+            }
+            bAddedNoActivate = false;
+        }
         const BOOL Cloak = 0;
         if (FAILED(::DwmSetWindowAttribute(Window, DWMWA_CLOAK, &Cloak, sizeof(Cloak))))
         {
@@ -351,13 +424,12 @@ bool FBridgeWindowsInput::ProcessMessage(HWND Hwnd, uint32 Message, WPARAM WPara
     int32& OutResult)
 {
     if (bWaitForMinecraft && !CloakedWindow &&
-        ((Message == WM_SHOWWINDOW && WParam != 0) ||
-         (Message == WM_WINDOWPOSCHANGING && (reinterpret_cast<const WINDOWPOS*>(LParam)->flags & SWP_SHOWWINDOW))))
+        (Message == WM_WINDOWPOSCHANGING || (Message == WM_SHOWWINDOW && WParam != 0)))
     {
         for (const TSharedRef<SWindow>& Candidate : FSlateApplication::Get().GetTopLevelWindows())
         {
             const TSharedPtr<FGenericWindow> Native = Candidate->GetNativeWindow();
-            if (Native && Native->GetOSWindowHandle() == Hwnd && !Candidate->GetParentWindow())
+            if (Native && Native->GetOSWindowHandle() == Hwnd && Candidate->IsRegularWindow() && !Candidate->GetParentWindow())
             {
                 // Keep the swap chain live while DWM withholds the startup window from the desktop.
                 CloakedWindow = Hwnd;
@@ -370,11 +442,25 @@ bool FBridgeWindowsInput::ProcessMessage(HWND Hwnd, uint32 Message, WPARAM WPara
                 }
                 else
                 {
+                    // The first reshape precedes ShowWindow. DWM cloaking alone still
+                    // allows SW_SHOW to minimize a fullscreen Minecraft on focus loss.
+                    const LONG_PTR Style = ::GetWindowLongPtrW(Hwnd, GWL_EXSTYLE);
+                    if (!(Style & WS_EX_NOACTIVATE))
+                    {
+                        ::SetLastError(ERROR_SUCCESS);
+                        bAddedNoActivate = ::SetWindowLongPtrW(Hwnd, GWL_EXSTYLE, Style | WS_EX_NOACTIVATE) != 0
+                            || ::GetLastError() == ERROR_SUCCESS;
+                        UE_CLOG(!bAddedNoActivate, LogTemp, Warning, TEXT("Could not prevent UE startup window activation."));
+                    }
                     ::EnableWindow(Hwnd, 0);
                 }
                 break;
             }
         }
+    }
+    if (bWaitForMinecraft && CloakedWindow == Hwnd && Message == WM_WINDOWPOSCHANGING)
+    {
+        reinterpret_cast<WINDOWPOS*>(LParam)->flags |= SWP_NOACTIVATE;
     }
     UBridgeViewportClient* Viewport = Owner.Get();
     if (!Viewport || Window != Hwnd)

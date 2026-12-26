@@ -1,0 +1,50 @@
+#ifndef MC_VOXGLINT_UDS_CLOUD_USH
+#define MC_VOXGLINT_UDS_CLOUD_USH
+
+#include "/MinecraftUEViewer/Private/McVolumeCloud.ush"
+
+float McUdsCloudFade(FMaterialPixelParameters parameters, float fade, float traceKm)
+{
+    const float distanceKm = McCloudViewDistanceKm(parameters);
+    const float grazing = 1.0 - smoothstep(0.025, 0.095, abs(parameters.CameraVector.z));
+    const float release = pow(1.0 - smoothstep(0.38, 0.96, distanceKm / max(1.0, traceKm)), 1.35);
+    const float horizon = 1.0 - 0.64 * grazing * smoothstep(22.0, max(58.0, 0.72 * traceKm), distanceKm);
+    return saturate(fade) * release * horizon;
+}
+
+float3 McUdsLightningEmission(FMaterialPixelParameters parameters, float3 extinction, float height,
+    float4 strikeHigh, float3 strikeLow)
+{
+    [branch] if (strikeHigh.w <= 0.0)
+        return 0.0;
+
+    const FDFVector3 world = WSToDF(GetWorldPosition(parameters));
+    const FDFVector3 anchor = MakeDFVector3(strikeHigh.xyz, strikeLow);
+    const float3 km = DFSubtractDemote(world, anchor) * 1.0e-5;
+    const float3 ellipticalKm = km * float3(1.0, 1.0, 1.45);
+    const float distanceSquared = dot(ellipticalKm, ellipticalKm);
+    const float radius = exp2(-0.25 * distanceSquared) * (1.0 - smoothstep(20.25, 36.0, distanceSquared));
+    const float lowerCloud = smoothstep(0.005, 0.12, height) * (1.0 - smoothstep(0.33, 0.62, height));
+    const float rim = lerp(1.0, 0.32, smoothstep(0.030, 0.18, dot(extinction, McCloudLuma)));
+    const float energy = 1.65 * radius * (0.20 + 0.80 * lowerCloud) * rim * saturate(strikeHigh.w);
+    return extinction * float3(0.78, 0.90, 1.0) * energy;
+}
+
+float3 McUdsCloudEmission(FMaterialPixelParameters parameters, float3 vendorEmission, float3 extinction,
+    float3 albedo, float height, float fade, float traceKm, float ambient, float3 sh0, float3 shX,
+    float3 shY, float3 shZ, float shStrength, float shCeiling, float4 moon, float4 strikeHigh, float3 strikeLow)
+{
+    const float visibility = McUdsCloudFade(parameters, fade, traceKm);
+    [branch] if (visibility <= 0.0)
+        return 0.0;
+
+    const float3 opticalDensity = max(0.0, extinction);
+    const float3 viewRay = -parameters.CameraVector;
+    const float3 aurora = McCloudDiffuseEmission(opticalDensity, saturate(albedo), 1.0 - saturate(height), ambient,
+        viewRay, sh0, shX, shY, shZ, shStrength, shCeiling, float3(0.38, 0.55, 0.78));
+    const float3 pearl = McCloudPearlEmission(opticalDensity, saturate(height), viewRay, moon);
+    const float3 lightning = McUdsLightningEmission(parameters, opticalDensity, height, strikeHigh, strikeLow);
+    return (vendorEmission + aurora + pearl + lightning) * visibility;
+}
+
+#endif

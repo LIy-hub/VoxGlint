@@ -1,8 +1,22 @@
 #include "BridgeGlassLighting.h"
 
-#include "ColoredTransmission.h"
+#if VOXGLINT_NATIVE_LIGHTS
+#include "ColoredTransmissionParameters.h"
+#include "EngineModule.h"
 #include "Engine/World.h"
 #include "TextureResource.h"
+#include "PixelShaderUtils.h"
+#include "RendererInterface.h"
+#include "SceneRendering.h"
+#else
+#include "Algo/AllOf.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/PointLightComponent.h"
+#include "Components/RectLightComponent.h"
+#include "Components/SkyAtmosphereComponent.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Rendering/SkyAtmosphereCommonData.h"
+#endif
 #include "Engine/Texture2D.h"
 #include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
@@ -21,7 +35,42 @@ namespace
     constexpr float BlockCm = float(BridgeWire::BlockSize);
 
     TAutoConsoleVariable<int32> GlassLightingEnabled(TEXT("mcue.Glass.Lighting"), 0,
-        TEXT("Enable native direct light filtering by streamed glass volumes (0=off by default, 1=on)."));
+        TEXT("Enable experimental direct light filtering by streamed glass volumes (0=off by default, 1=on)."));
+#if !VOXGLINT_NATIVE_LIGHTS
+
+    TAutoConsoleVariable<int32> GlassLocalRayShadowBudget(TEXT("mcue.Glass.LocalRayShadowBudget"), 12,
+        TEXT("Maximum affected local light samples using hardware ray traced shadows. "
+            "-1 uses hardware when available, 0 uses native shadow maps, positive values switch to shadow maps above budget."));
+
+    int32 LocalRayShadowBudget()
+    {
+        static const TOptional<int32> Override = []
+        {
+            int32 Budget;
+            if (FParse::Value(FCommandLine::Get(), TEXT("BridgeGlassLocalRayShadowBudget="), Budget))
+            {
+                return TOptional<int32>(Budget);
+            }
+            return TOptional<int32>();
+        }();
+        return FMath::Max(-1, Override.Get(GlassLocalRayShadowBudget.GetValueOnGameThread()));
+    }
+
+    uint8 VisibleChannels(const FLinearColor& Color)
+    {
+        return (Color.R > 0.f ? 1u : 0u) | (Color.G > 0.f ? 2u : 0u) | (Color.B > 0.f ? 4u : 0u);
+    }
+
+    int32 SamplesPerEmitter(const ULightComponent& Light)
+    {
+        return Light.IsA<URectLightComponent>() ? 4 : 1;
+    }
+
+    FLinearColor Parameter(const FVector3f& Value, float W = 0.f)
+    {
+        return FLinearColor(Value.X, Value.Y, Value.Z, W);
+    }
+#endif
 
     float Extinction(float T, float ReferenceDepth)
     {
@@ -33,7 +82,117 @@ namespace
     {
         return FIntPoint((Normal + 1) % 3, (Normal + 2) % 3);
     }
+
+#if !VOXGLINT_NATIVE_LIGHTS
+    void ApplyWaterCaustics(UMaterialInstanceDynamic& Target, UMaterialInterface* Function)
+    {
+        auto* Source = Cast<UMaterialInstanceDynamic>(Function);
+        const FName Strength(TEXT("P2CausticStrength"));
+        const float Factor = Source ? Source->K2_GetScalarParameterValue(Strength) : 0.f;
+        Target.SetScalarParameterValue(Strength, Factor);
+        if (Factor <= 0.f)
+        {
+            return;
+        }
+        for (const FName Name : {FName(TEXT("P2GridOriginCm")), FName(TEXT("P2ShadowCenterM")),
+            FName(TEXT("P2SunAir")), FName(TEXT("P2SunWater")), FName(TEXT("P2PatternPhaseM"))})
+        {
+            Target.SetVectorParameterValue(Name, Source->K2_GetVectorParameterValue(Name));
+        }
+        for (const FName Name : {FName(TEXT("P2WaterGrid")), FName(TEXT("P2AirShadow")),
+            FName(TEXT("P2WaterShadow")), FName(TEXT("CausticsTex"))})
+        {
+            Target.SetTextureParameterValue(Name, Source->K2_GetTextureParameterValue(Name));
+        }
+        const FName Radius(TEXT("P2ShadowRadiusM"));
+        Target.SetScalarParameterValue(Radius, Source->K2_GetScalarParameterValue(Radius));
+    }
+#endif
 }
+
+#if VOXGLINT_NATIVE_LIGHTS
+class FMcGlassViewPS final : public FGlobalShader
+{
+    DECLARE_GLOBAL_SHADER(FMcGlassViewPS);
+    SHADER_USE_PARAMETER_STRUCT(FMcGlassViewPS, FGlobalShader);
+    BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+        SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+        SHADER_PARAMETER_RDG_TEXTURE(Texture2D, OpaqueDepth)
+        SHADER_PARAMETER_STRUCT_INCLUDE(FColoredTransmissionParameters, Glass)
+        RENDER_TARGET_BINDING_SLOTS()
+    END_SHADER_PARAMETER_STRUCT()
+    static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& P)
+    {
+        return IsFeatureLevelSupported(P.Platform, ERHIFeatureLevel::SM5) && IsUsingGBuffers(P.Platform);
+    }
+};
+IMPLEMENT_GLOBAL_SHADER(FMcGlassViewPS, "/MinecraftUEViewer/Private/McGlassView.usf", "MainPS", SF_Pixel);
+
+// Direct lighting traces from the receiver to the light. The separate segment
+// from the eye to the receiver also filters a bright background (including sky).
+class FBridgeGlassScene
+{
+public:
+    explicit FBridgeGlassScene(FSceneInterface* InScene) : Scene(InScene) {}
+    FSceneInterface* const Scene;
+
+    void Publish(FTextureResource* Resource, FVector InOrigin, uint32 InCount, FBox3f InBounds)
+    {
+        check(IsInRenderingThread());
+        SetColoredTransmission(Scene, Resource, InOrigin, BlockCm, InCount, InBounds);
+        Volumes = Resource ? Resource->TextureRHI : FTextureRHIRef();
+        Origin = InOrigin;
+        Count = InCount;
+        Bounds = InBounds;
+        if (Volumes && Count)
+        {
+            if (!Handle.IsValid())
+                Handle = GetRendererModule().RegisterPostOpaqueRenderDelegate(
+                    FPostOpaqueRenderDelegate::CreateRaw(this, &FBridgeGlassScene::Render));
+        }
+        else if (Handle.IsValid())
+        {
+            GetRendererModule().RemovePostOpaqueRenderDelegate(Handle);
+            Handle.Reset();
+        }
+    }
+
+    void Clear() { Publish(nullptr, FVector::ZeroVector, 0, FBox3f(ForceInit)); }
+
+private:
+    void Render(FPostOpaqueRenderParameters& Pass)
+    {
+        const FViewInfo& View = *Pass.View;
+        if (View.Family->Scene != Scene || !View.bIsGameView || View.bIsSceneCapture || View.bIsReflectionCapture ||
+            !View.IsPerspectiveProjection() || View.Family->EngineShowFlags.PathTracing ||
+            !Pass.ColorTexture || !Pass.DepthTexture || Pass.ViewportRect.IsEmpty() ||
+            View.GetFeatureLevel() < ERHIFeatureLevel::SM5 || !IsUsingGBuffers(View.GetShaderPlatform())) return;
+        if (!View.ViewFrustum.IntersectBox(Origin + FVector(Bounds.GetCenter()) * BlockCm,
+            FVector(Bounds.GetExtent()) * BlockCm)) return;
+
+        FRDGBuilder& Graph = *Pass.GraphBuilder;
+        auto* P = Graph.AllocParameters<FMcGlassViewPS::FParameters>();
+        P->View = View.ViewUniformBuffer;
+        P->OpaqueDepth = Pass.DepthTexture;
+        P->Glass.CTVolumes = Volumes;
+        P->Glass.CTOriginScale = FVector4f(FVector3f(Origin + View.ViewMatrices.GetPreViewTranslation()), 1.f / BlockCm);
+        P->Glass.CTCount = Count;
+        P->Glass.CTMin = Bounds.Min;
+        P->Glass.CTMax = Bounds.Max;
+        P->RenderTargets[0] = FRenderTargetBinding(Pass.ColorTexture, ERenderTargetLoadAction::ELoad);
+        const auto* Map = GetGlobalShaderMap(View.GetFeatureLevel());
+        FPixelShaderUtils::AddFullscreenPass(Graph, Map, RDG_EVENT_NAME("Minecraft glass view transmission"),
+            TShaderMapRef<FMcGlassViewPS>(Map), P, Pass.ViewportRect,
+            TStaticBlendState<CW_RGB, BO_Add, BF_DestColor, BF_Zero>::GetRHI());
+    }
+
+    FDelegateHandle Handle;
+    FTextureRHIRef Volumes;
+    FVector Origin;
+    FBox3f Bounds;
+    uint32 Count = 0;
+};
+#endif
 
 bool FBridgeGlassLighting::Receive(const FIntVector& Section, BridgeWire::FReader Reader, int32 Size, bool bDefer)
 {
@@ -166,17 +325,39 @@ void FBridgeGlassLighting::Drop(const FIntVector& Section)
     if (Sections.Remove(Section)) ++Revision;
 }
 
+void FBridgeGlassLighting::CopySectionVolumes(const FIntVector& Section, TArray<FSectionGlassVolume>& Out) const
+{
+    Out.Reset();
+    if (const TArray<FVolume>* Found = Sections.Find(Section))
+    {
+        Out.Reserve(Found->Num());
+        for (const FVolume& Volume : *Found)
+        {
+            Out.Add({Volume.Min, Volume.Max, Volume.Extinction});
+        }
+    }
+}
+
 void FBridgeGlassLighting::Reset()
 {
+#if VOXGLINT_NATIVE_LIGHTS
     if (PublishedScene)
     {
-        ENQUEUE_RENDER_COMMAND(RemoveTransmission)([Scene = PublishedScene](FRHICommandListImmediate&)
+        ENQUEUE_RENDER_COMMAND(RemoveTransmission)([State = MoveTemp(PublishedScene)](FRHICommandListImmediate&)
         {
-            SetColoredTransmission(Scene, nullptr, FVector::ZeroVector, 1, 0, FBox3f(ForceInit));
+            State->Clear();
         });
-        PublishedScene = nullptr;
     }
     Previous.Reset();
+#else
+    for (auto& Pair : Replacements)
+    {
+        Release(*Pair.Key, Pair.Value, true);
+    }
+    Replacements.Reset();
+    PendingHandoffs = 0;
+    GridOccupancy.Reset();
+#endif
     BuiltRevision = MAX_uint64;
     PackedPlanes = 0;
     Sections.Reset();
@@ -188,6 +369,55 @@ void FBridgeGlassLighting::Reset()
     bReportedVolumeLimit = false;
     ++Revision;
 }
+
+#if !VOXGLINT_NATIVE_LIGHTS
+void FBridgeGlassLighting::Forget(ULocalLightComponent& Light)
+{
+    if (FReplacement* Replacement = Replacements.Find(&Light))
+    {
+        if (!Replacement->bSourceSuppressed) --PendingHandoffs;
+        Release(Light, *Replacement, false);
+        Replacements.Remove(&Light);
+    }
+}
+
+void FBridgeGlassLighting::UpdateLocalIntensity(ULocalLightComponent& Light) const
+{
+    if (const FReplacement* Replacement = Replacements.Find(&Light))
+    {
+        for (const FEmitterSample& Sample : Replacement->Samples)
+        {
+            Sample.Light->SetIntensity(Light.Intensity * Sample.IntensityFactor);
+        }
+    }
+}
+
+bool FBridgeGlassLighting::Replaces(ULightComponent& Light) const
+{
+    const FReplacement* Replacement = Replacements.Find(&Light);
+    return Replacement && Replacement->bSourceSuppressed;
+}
+
+FBridgeGlassLighting::FLocalShadowCounts FBridgeGlassLighting::LocalShadowCounts() const
+{
+    FLocalShadowCounts Counts;
+    for (const auto& Pair : Replacements)
+    {
+        const FReplacement& Source = Pair.Value;
+        if (!Source.bSun && Source.bSourceSuppressed)
+        {
+            if (Source.bHardwareShadows) ++Counts.RayTraced;
+            else ++Counts.ShadowMapped;
+        }
+    }
+    return Counts;
+}
+
+bool FBridgeGlassLighting::FiltersSun(UDirectionalLightComponent* Sun) const
+{
+    return Sun && Replaces(*Sun);
+}
+#endif
 
 void FBridgeGlassLighting::BuildNodes(FVolume* Begin, FVolume* End, FVolume* Root)
 {
@@ -278,6 +508,12 @@ bool FBridgeGlassLighting::AppendPlanarGrid(const TArray<FVolume>& Section, cons
     }
     const int32 FirstCell = GridData.Num();
     GridData.Append(Cells.GetData(), Cells.Num());
+#if !VOXGLINT_NATIVE_LIGHTS
+    for (const FVector4f& Cell : Cells)
+    {
+        GridOccupancy.Add(Cell.W != 0.f);
+    }
+#endif
     Gathered.Add({Bounds.Min + Offset, Bounds.Max + Offset, FVector3f::ZeroVector, Normal, FirstCell});
     return true;
 }
@@ -288,15 +524,23 @@ void FBridgeGlassLighting::Rebuild(const FVector& CameraCm)
     BuiltRevision = Revision;
     PackedPlanes = 0;
     Nodes.Reset();
+#if !VOXGLINT_NATIVE_LIGHTS
+    GridOccupancy.Reset();
+    VolumeTexture.Reset();
+#endif
     if (Sections.IsEmpty())
     {
         return;
     }
+#if VOXGLINT_NATIVE_LIGHTS
     // Keep packed coordinates stable across edits as the camera moves.
     if (!PublishedScene || FVector::DistSquared(CameraCm, AnchorCm) > FMath::Square(1024.0 * BlockCm))
     {
         AnchorCm = CameraCm.GridSnap(128.0 * BlockCm);
     }
+#else
+    AnchorCm = CameraCm.GridSnap(128.0 * BlockCm);
+#endif
     // A binary tree needs two nodes per box, minus its missing last branch. The device's
     // maximum 2D texture size is the limit for packing its three-texel nodes.
     const int32 MaxTextureDimension = int32(GetMax2DTextureDimension());
@@ -380,6 +624,7 @@ void FBridgeGlassLighting::Rebuild(const FVector& CameraCm)
     {
         FMemory::Memcpy(Data.GetData() + NodeTexels, GridData.GetData(), GridData.Num() * sizeof(FVector4f));
     }
+#if VOXGLINT_NATIVE_LIGHTS
     if (VolumeTexture && Previous.Num() >= Data.Num())
     {
         const int32 Pitch = TextureWidth * sizeof(FVector4f);
@@ -413,10 +658,298 @@ void FBridgeGlassLighting::Rebuild(const FVector& CameraCm)
             VolumeTexture->UpdateResource();
         }
     }
+#else
+    VolumeTexture.Reset(UTexture2D::CreateTransient(TextureWidth, Rows, PF_A32B32G32R32F, NAME_None,
+        TConstArrayView64<uint8>(reinterpret_cast<const uint8*>(Data.GetData()), int64(Data.Num()) * sizeof(FVector4f))));
+    if (VolumeTexture)
+    {
+        VolumeTexture->SRGB = false;
+        VolumeTexture->NeverStream = true;
+        VolumeTexture->Filter = TF_Nearest;
+        VolumeTexture->UpdateResource();
+    }
+#endif
     UE_CLOG(FParse::Param(FCommandLine::Get(), TEXT("BridgeTrace")), LogMinecraftGlassLighting, Display,
         TEXT("Glass volumes: sections=%d uploaded=%d received=%lld nodes=%d planarGrids=%d."),
         Sections.Num(), UploadedBoxes, BoxCount, Nodes.Num(), PackedPlanes);
 }
+
+#if !VOXGLINT_NATIVE_LIGHTS
+bool FBridgeGlassLighting::OverlapsGridCell(const FNode& Node, const FVector3f& Center, float RadiusSquared) const
+{
+    const FIntPoint Axes = PlanarAxes(Node.GridAxis);
+    const FVector3f Span = Node.Bounds.GetSize();
+    const int32 Width = int32(Span[Axes.X]);
+    const int32 Height = int32(Span[Axes.Y]);
+    for (int32 Y = 0; Y < Height; ++Y)
+    {
+        for (int32 X = 0; X < Width; ++X)
+        {
+            const int32 Index = Node.FirstGridCell + X + Y * Width;
+            if (!GridOccupancy[Index]) continue;
+            FVector3f Min = Node.Bounds.Min;
+            Min[Axes.X] += float(X);
+            Min[Axes.Y] += float(Y);
+            const FBox3f Cell(Min, Min + FVector3f::OneVector);
+            if (Cell.ComputeSquaredDistanceToPoint(Center) <= RadiusSquared) return true;
+        }
+    }
+    return false;
+}
+
+bool FBridgeGlassLighting::OverlapsLocalLight(const ULocalLightComponent& Light) const
+{
+    const FVector3f Center((Light.GetComponentLocation() - AnchorCm) / BlockCm);
+    const float RadiusSquared = FMath::Square(Light.AttenuationRadius / BlockCm);
+    for (int32 Index = 0; Index < Nodes.Num();)
+    {
+        const FNode& Node = Nodes[Index];
+        if (Node.Bounds.ComputeSquaredDistanceToPoint(Center) > RadiusSquared)
+        {
+            Index = Node.Escape;
+        }
+        else if (Node.Volume != INDEX_NONE && (Node.GridAxis == INDEX_NONE || OverlapsGridCell(Node, Center, RadiusSquared)))
+        {
+            return true;
+        }
+        else
+        {
+            ++Index;
+        }
+    }
+    return false;
+}
+
+bool FBridgeGlassLighting::UpdateReplacement(AActor& Owner, ULightComponent& Source, bool bSun, bool bHardwareShadows,
+    const FLinearColor& AtmosphereTransmission)
+{
+    const FLinearColor Color = Source.GetLightColor() * AtmosphereTransmission;
+    const float Radiance[] = {Color.R, Color.G, Color.B};
+    const uint8 ChannelMask = VisibleChannels(Color);
+    if (ChannelMask == 0 || Source.Intensity <= 0.f)
+    {
+        return false;
+    }
+
+    const auto* Rect = Cast<URectLightComponent>(&Source);
+    const auto* Point = Cast<UPointLightComponent>(&Source);
+    const auto* Directional = Cast<UDirectionalLightComponent>(&Source);
+    if (FReplacement* Previous = Replacements.Find(&Source); Previous && Previous->ChannelMask != ChannelMask)
+    {
+        Release(Source, *Previous, true);
+        Replacements.Remove(&Source);
+    }
+    FReplacement* State = Replacements.Find(&Source);
+    const bool bNew = State == nullptr;
+    if (!State)
+    {
+        State = &Replacements.Add(&Source, {});
+        State->bSun = bSun;
+        State->ChannelMask = ChannelMask;
+        State->IndirectIntensity = Source.IndirectLightingIntensity;
+        State->DiffuseScale = Source.DiffuseScale;
+        State->SpecularScale = Source.SpecularScale;
+        State->bAffectsTranslucency = Source.bAffectTranslucentLighting;
+        State->bAffectsReflection = Source.bAffectReflection;
+        State->bAffectsGi = Source.bAffectGlobalIllumination;
+    }
+
+    const auto ShadowMode = bHardwareShadows ? ECastRayTracedShadow::Enabled : ECastRayTracedShadow::Disabled;
+    const int32 SampleCount = SamplesPerEmitter(Source);
+    const FVector SourcePosition = Source.GetComponentLocation();
+    const FQuat Rotation = Source.GetComponentQuat();
+    const FVector3f TowardSun = bSun ? FVector3f(-Source.GetForwardVector()) : FVector3f::ZeroVector;
+    int32 Index = 0;
+    for (int32 Sample = 0; Sample < SampleCount; ++Sample)
+    {
+        FVector Position = SourcePosition;
+        if (Rect)
+        {
+            const double Side = (Sample & 1) != 0 ? 0.25 : -0.25;
+            const double Up = (Sample & 2) != 0 ? 0.25 : -0.25;
+            // Deferred shadow rays do not have the MegaLights end bias that clears the emitting face.
+            const double Offset = Rect->bOverrideRayEndBias ? FMath::Max(0.5, double(Rect->RayEndBias) - 0.5) : 0.5;
+            Position += Rotation.RotateVector(FVector(Offset, Side * Rect->SourceWidth, Up * Rect->SourceHeight));
+        }
+        const FVector3f Destination = bSun ? TowardSun : FVector3f((Position - AnchorCm) / BlockCm);
+        const FVector4f Ray(Destination, bSun ? 1.f : 0.f);
+        for (int32 Channel = 0; Channel < 3; ++Channel)
+        {
+            if ((ChannelMask & (1u << Channel)) == 0) continue;
+            if (bNew)
+            {
+                auto& SampleState = State->Samples.AddDefaulted_GetRef();
+                SampleState.Light.Reset(NewObject<ULightComponent>(&Owner, Source.GetClass(), NAME_None, RF_Transient));
+                SampleState.Filter.Reset(UMaterialInstanceDynamic::Create(Base.Get(), SampleState.Light.Get()));
+                ULightComponent& Light = *SampleState.Light.Get();
+                Light.SetMobility(EComponentMobility::Movable);
+                Light.bAllowMegaLights = false;
+                Light.SetCastShadows(true);
+                Light.SetLightFunctionMaterial(SampleState.Filter.Get());
+                Light.SetLightFunctionFadeDistance(1.e9f);
+                Light.SetLightFunctionDisabledBrightness(1.f);
+                Light.SetLightColor(FLinearColor(Channel == 0, Channel == 1, Channel == 2));
+                // A delayed UE PSO may leave this registered component without a scene proxy.
+                // Keep any proxies that arrive early from contributing while the original light is active.
+                Light.SetLightingChannels(false, false, false);
+                Light.SetIndirectLightingIntensity(0.f);
+                Light.SetAffectReflection(false);
+                Light.SetAffectGlobalIllumination(false);
+                Light.SetAffectTranslucentLighting(false);
+                Light.SetVolumetricScatteringIntensity(0.f);
+                const FVector3f ChannelVector(Channel == 0, Channel == 1, Channel == 2);
+                SampleState.Filter->SetVectorParameterValue(TEXT("GlassChannel"), Parameter(ChannelVector));
+                if (Point)
+                {
+                    auto& Target = *CastChecked<UPointLightComponent>(&Light);
+                    Target.SetIESBrightnessScale(Point->IESBrightnessScale);
+                    Target.SetUseIESBrightness(Point->bUseIESBrightness);
+                    Target.SetIESTexture(Point->IESTexture);
+                }
+                if (Directional)
+                {
+                    auto& Target = *CastChecked<UDirectionalLightComponent>(&Light);
+                    Target.SetAtmosphereSunLight(false);
+                    Target.SetLightSourceAngle(Directional->LightSourceAngle);
+                    Target.SetLightSourceSoftAngle(Directional->LightSourceSoftAngle);
+                    Target.ContactShadowLength = Directional->ContactShadowLength;
+                    Target.ContactShadowLengthInWS = Directional->ContactShadowLengthInWS;
+                    Target.ContactShadowCastingIntensity = Directional->ContactShadowCastingIntensity;
+                    Target.ContactShadowNonCastingIntensity = Directional->ContactShadowNonCastingIntensity;
+                }
+            }
+            auto& SampleState = State->Samples[Index++];
+            ULightComponent& Light = *SampleState.Light.Get();
+            UMaterialInstanceDynamic& Filter = *SampleState.Filter.Get();
+            if (SampleState.UploadedRevision != BuiltRevision)
+            {
+                const FVector3f High(AnchorCm);
+                const FVector3f Low(AnchorCm - FVector(High));
+                Filter.SetVectorParameterValue(TEXT("GlassAnchorHigh"), Parameter(High));
+                Filter.SetVectorParameterValue(TEXT("GlassAnchorLow"), Parameter(Low));
+                Filter.SetScalarParameterValue(TEXT("GlassNodeCount"), float(Nodes.Num()));
+                Filter.SetTextureParameterValue(TEXT("GlassVolumes"), VolumeTexture.Get());
+                SampleState.UploadedRevision = BuiltRevision;
+            }
+            if (bNew || Ray != SampleState.LastRay)
+            {
+                Filter.SetVectorParameterValue(TEXT("GlassRay"), Parameter(FVector3f(Ray.X, Ray.Y, Ray.Z), Ray.W));
+                SampleState.LastRay = Ray;
+            }
+            if (bNew || Light.GetComponentLocation() != Position || !Light.GetComponentQuat().Equals(Rotation))
+            {
+                Light.SetWorldLocationAndRotation(Position, Rotation);
+            }
+            if (bNew || State->bHardwareShadows != bHardwareShadows)
+            {
+                Light.SetCastRaytracedShadows(ShadowMode);
+            }
+            SampleState.IntensityFactor = Radiance[Channel] / float(SampleCount);
+            Light.SetIntensity(Source.Intensity * SampleState.IntensityFactor);
+            Light.SetDiffuseScale(State->bSourceSuppressed ? (bSun ? State->DiffuseScale : Source.DiffuseScale) : 0.f);
+            Light.SetSpecularScale(State->bSourceSuppressed ? (bSun ? State->SpecularScale : Source.SpecularScale) : 0.f);
+            if (const auto* Local = Cast<ULocalLightComponent>(&Source))
+            {
+                auto& Target = *CastChecked<ULocalLightComponent>(&Light);
+                Target.SetIntensityUnits(Local->IntensityUnits);
+                Target.SetAttenuationRadius(Local->AttenuationRadius);
+            }
+            if (Rect)
+            {
+                auto& Target = *CastChecked<URectLightComponent>(&Light);
+                Target.SetSourceWidth(FMath::Max(0.01f, Rect->SourceWidth * 0.5f));
+                Target.SetSourceHeight(FMath::Max(0.01f, Rect->SourceHeight * 0.5f));
+                Target.SetBarnDoorAngle(Rect->BarnDoorAngle);
+                Target.SetBarnDoorLength(Rect->BarnDoorLength);
+            }
+            else if (Point)
+            {
+                auto& Target = *CastChecked<UPointLightComponent>(&Light);
+                Target.SetSourceRadius(Point->SourceRadius);
+                Target.SetSoftSourceRadius(Point->SoftSourceRadius);
+            }
+            else if (bSun)
+            {
+                ApplyWaterCaustics(Filter, Source.LightFunctionMaterial);
+            }
+            if (bNew)
+            {
+                Light.RegisterComponentWithWorld(Owner.GetWorld());
+            }
+        }
+    }
+    State->bHardwareShadows = bHardwareShadows;
+    return true;
+}
+
+bool FBridgeGlassLighting::TryActivateReplacement(ULightComponent& Source, FReplacement& Replacement)
+{
+    if (Replacement.bSourceSuppressed)
+    {
+        return true;
+    }
+    if (!Algo::AllOf(Replacement.Samples, [](const FEmitterSample& Sample) { return Sample.Light->SceneProxy != nullptr; }))
+    {
+        return false;
+    }
+
+    for (const FEmitterSample& Sample : Replacement.Samples)
+    {
+        ULightComponent& Light = *Sample.Light.Get();
+        Light.SetLightingChannels(true, false, false);
+        Light.SetDiffuseScale(Replacement.bSun ? Replacement.DiffuseScale : Source.DiffuseScale);
+        Light.SetSpecularScale(Replacement.bSun ? Replacement.SpecularScale : Source.SpecularScale);
+        Light.SetIndirectLightingIntensity(Replacement.IndirectIntensity);
+        Light.SetAffectReflection(Replacement.bAffectsReflection);
+        Light.SetAffectGlobalIllumination(Replacement.bAffectsGi);
+        Light.SetAffectTranslucentLighting(Replacement.bAffectsTranslucency);
+        Light.SetVolumetricScatteringIntensity(Replacement.bSun ? 0.f : Source.VolumetricScatteringIntensity);
+    }
+    if (Replacement.bSun)
+    {
+        // The atmospheric sun keeps its sky and water state while the filtered lamps supply the surface light.
+        Source.SetLightingChannels(false, false, false);
+        Source.SetDiffuseScale(0.f);
+        Source.SetSpecularScale(0.f);
+        Source.SetAffectTranslucentLighting(false);
+        Source.SetAffectReflection(false);
+        Source.SetAffectGlobalIllumination(false);
+        Source.SetIndirectLightingIntensity(0.f);
+    }
+    else
+    {
+        Source.SetVisibility(false);
+    }
+    Replacement.bSourceSuppressed = true;
+    return true;
+}
+
+void FBridgeGlassLighting::Release(ULightComponent& Source, FReplacement& Replacement, bool bRestore)
+{
+    for (auto& Sample : Replacement.Samples)
+    {
+        Sample.Light->DestroyComponent();
+    }
+    if (!bRestore || !Replacement.bSourceSuppressed)
+    {
+        return;
+    }
+    if (Replacement.bSun)
+    {
+        Source.SetLightingChannels(true, false, false);
+        Source.SetDiffuseScale(Replacement.DiffuseScale);
+        Source.SetSpecularScale(Replacement.SpecularScale);
+        Source.SetAffectTranslucentLighting(Replacement.bAffectsTranslucency);
+        Source.SetAffectReflection(Replacement.bAffectsReflection);
+        Source.SetAffectGlobalIllumination(Replacement.bAffectsGi);
+        Source.SetIndirectLightingIntensity(Replacement.IndirectIntensity);
+    }
+    else
+    {
+        Source.SetVisibility(true);
+    }
+}
+#endif
 
 bool FBridgeGlassLighting::IsEnabled() const
 {
@@ -424,11 +957,12 @@ bool FBridgeGlassLighting::IsEnabled() const
     return !bDisabled && GlassLightingEnabled.GetValueOnGameThread() != 0;
 }
 
+#if VOXGLINT_NATIVE_LIGHTS
 void FBridgeGlassLighting::Update(AActor& Owner, const FVector& CameraCm)
 {
     UWorld* World = Owner.GetWorld();
     FSceneInterface* Scene = World && IsEnabled() && !Sections.IsEmpty() ? World->Scene : nullptr;
-    if (Scene && Scene == PublishedScene && WorldOrigin == World->OriginLocation && BuiltRevision == Revision &&
+    if (Scene && PublishedScene && Scene == PublishedScene->Scene && WorldOrigin == World->OriginLocation && BuiltRevision == Revision &&
         FVector::DistSquared(CameraCm + FVector(WorldOrigin), AnchorCm) <= FMath::Square(1024.0 * BlockCm)) return;
 
     if (Scene)
@@ -437,20 +971,153 @@ void FBridgeGlassLighting::Update(AActor& Owner, const FVector& CameraCm)
         Rebuild(CameraCm + FVector(WorldOrigin));
         if (!VolumeTexture || Nodes.IsEmpty()) Scene = nullptr;
     }
-    FTextureResource* Resource = Scene ? VolumeTexture->GetResource() : nullptr;
-    ENQUEUE_RENDER_COMMAND(PublishTransmission)([Old = PublishedScene, Scene, Resource,
-        Origin = AnchorCm - FVector(WorldOrigin), Count = Nodes.Num(),
-        Bounds = Scene ? Nodes[0].Bounds : FBox3f(ForceInit)](FRHICommandListImmediate&)
+    if (PublishedScene && PublishedScene->Scene != Scene)
     {
-        if (Old && Old != Scene) SetColoredTransmission(Old, nullptr, Origin, BlockCm, 0, Bounds);
-        if (Scene) SetColoredTransmission(Scene, Resource, Origin, BlockCm, Count, Bounds);
-    });
-    PublishedScene = Scene;
-    if (!Scene)
+        ENQUEUE_RENDER_COMMAND(UnpublishTransmission)([Old = MoveTemp(PublishedScene)](FRHICommandListImmediate&)
+        {
+            Old->Clear();
+        });
+    }
+    if (Scene)
+    {
+        if (!PublishedScene) PublishedScene = MakeShared<FBridgeGlassScene, ESPMode::ThreadSafe>(Scene);
+        ENQUEUE_RENDER_COMMAND(PublishTransmission)([State = PublishedScene, Resource = VolumeTexture->GetResource(),
+            Origin = AnchorCm - FVector(WorldOrigin), Count = Nodes.Num(), Bounds = Nodes[0].Bounds](FRHICommandListImmediate&)
+        {
+            State->Publish(Resource, Origin, Count, Bounds);
+        });
+    }
+    else
     {
         VolumeTexture.Reset();
         Previous.Empty();
         Nodes.Empty();
         PackedPlanes = 0;
     }
+}
+#else
+void FBridgeGlassLighting::Update(AActor& Owner, const FVector& CameraCm, UDirectionalLightComponent& Sun,
+    const USkyAtmosphereComponent* Atmosphere, TConstArrayView<ULocalLightComponent*> Lights,
+    uint64 LocalLightsRevision, bool bHardwareShadows)
+{
+    const bool bEnabled = IsEnabled() && !Sections.IsEmpty();
+    if (bEnabled && !bTriedMaterial)
+    {
+        bTriedMaterial = true;
+        Base.Reset(LoadObject<UMaterialInterface>(nullptr,
+            TEXT("/Game/Bridge/M_McGlassLightFunction.M_McGlassLightFunction"), nullptr, LOAD_NoWarn));
+        if (Base)
+        {
+            Base->EnsureIsComplete();
+        }
+        else
+        {
+            UE_LOG(LogMinecraftGlassLighting, Warning, TEXT("The cooked glass light function is unavailable."));
+        }
+    }
+
+    TSet<ULightComponent*> Keep;
+    bool bRecheckLocal = true;
+    if (bEnabled && Base)
+    {
+        if (BuiltRevision != Revision || FVector::DistSquared(CameraCm, AnchorCm) > FMath::Square(1024.0 * BlockCm))
+        {
+            // Moving the anchor also invalidates per-light material parameters.
+            if (BuiltRevision == Revision) ++Revision;
+            Rebuild(CameraCm);
+        }
+        if (VolumeTexture)
+        {
+            if (Sun.IsVisible())
+            {
+                static const IConsoleVariable* SkyEnabled = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkyAtmosphere"));
+                const FLinearColor Transmission = Atmosphere && Atmosphere->IsVisible() && (!SkyEnabled || SkyEnabled->GetInt())
+                    ? FAtmosphereSetup(*Atmosphere).GetTransmittanceAtGroundLevel(-Sun.GetForwardVector()) : FLinearColor::White;
+                const bool bUseSunHardwareShadow = bHardwareShadows && Sun.GetCastRaytracedShadow() == ECastRayTracedShadow::Enabled;
+                if (UpdateReplacement(Owner, Sun, true, bUseSunHardwareShadow, Transmission))
+                {
+                    Keep.Add(&Sun);
+                }
+            }
+            const int32 Budget = LocalRayShadowBudget();
+            const bool bPolicyChanged = LastLocalRayShadowBudget != Budget || bLocalHardwareShadows != bHardwareShadows;
+            bRecheckLocal = LastLocalLightsRevision != LocalLightsRevision || LastLocalVolumesRevision != BuiltRevision || bPolicyChanged;
+            if (bRecheckLocal)
+            {
+                LastLocalLightsRevision = LocalLightsRevision;
+                LastLocalVolumesRevision = BuiltRevision;
+                LastLocalRayShadowBudget = Budget;
+                bLocalHardwareShadows = bHardwareShadows;
+                TArray<ULocalLightComponent*, TInlineAllocator<64>> Affected;
+                int32 FilteredLightCount = 0;
+                for (ULocalLightComponent* Light : Lights)
+                {
+                    if (Light->Intensity > 0.f && OverlapsLocalLight(*Light))
+                    {
+                        Affected.Add(Light);
+                        FilteredLightCount += FMath::CountBits(uint32(VisibleChannels(Light->GetLightColor()))) * SamplesPerEmitter(*Light);
+                    }
+                }
+
+                // Enter native shadow maps above the budget and wait for headroom before
+                // switching back. This avoids thrashing shadow caches as lights stream in and out.
+                const int32 Threshold = bPolicyChanged || bLocalUsesRayShadows ? Budget : Budget - Budget / 4;
+                const bool bUseRayShadows = bHardwareShadows && (Budget < 0 || (Budget > 0 && FilteredLightCount <= Threshold));
+                UE_CLOG((bPolicyChanged || bUseRayShadows != bLocalUsesRayShadows) && FParse::Param(FCommandLine::Get(), TEXT("BridgeTrace")),
+                    LogMinecraftGlassLighting, Display, TEXT("Glass local shadows: mode=%s affected=%d filteredLights=%d rayBudget=%d."),
+                    bUseRayShadows ? TEXT("ray tracing") : TEXT("shadow maps"), Affected.Num(), FilteredLightCount, Budget);
+                bLocalUsesRayShadows = bUseRayShadows;
+
+                for (ULocalLightComponent* Light : Affected)
+                {
+                    if (UpdateReplacement(Owner, *Light, false, bUseRayShadows))
+                    {
+                        Keep.Add(Light);
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+        PackedPlanes = 0;
+        Nodes.Reset();
+        GridOccupancy.Reset();
+        VolumeTexture.Reset();
+        BuiltRevision = MAX_uint64;
+    }
+    if (!bEnabled || !VolumeTexture)
+    {
+        LastLocalVolumesRevision = MAX_uint64;
+        LastLocalRayShadowBudget = MAX_int32;
+    }
+    PendingHandoffs = 0;
+    for (auto It = Replacements.CreateIterator(); It; ++It)
+    {
+        if ((It.Value().bSun || bRecheckLocal) && !Keep.Contains(It.Key()))
+        {
+            Release(*It.Key(), It.Value(), true);
+            It.RemoveCurrent();
+        }
+        else if (!TryActivateReplacement(*It.Key(), It.Value()))
+        {
+            ++PendingHandoffs;
+        }
+    }
+}
+#endif
+
+bool FBridgeGlassLighting::MayIntersect(const FBox& Bounds) const
+{
+    const auto IntersectsSection = [&Bounds](const auto& Entries)
+    {
+        for (const auto& Pair : Entries)
+        {
+            const FVector Min = FVector(Pair.Key) * 16.0;
+            if (Bounds.Intersect(FBox(Min, Min + FVector(16.0)))) return true;
+        }
+        return false;
+    };
+    return IntersectsSection(Sections) || IntersectsSection(Pending) ||
+        IntersectsSection(AwaitingMesh) || IntersectsSection(Staged);
 }

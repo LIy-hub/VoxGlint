@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [string]$Project = (Join-Path $PSScriptRoot '..\MinecraftUEViewer.uproject'),
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
+    [string]$EngineRoot = 'D:\Program Files\Epic Games\UE_5.8',
     [ValidateRange(1024,65535)][int]$Port = 39957,
     [string[]]$Captures = @()
 )

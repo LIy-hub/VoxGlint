@@ -42,6 +42,21 @@ public final class TerrainSharedMemoryContract {
             long batch = 0x1234_5678_9ABC_DEF0L;
             verify(arena.publish(3, true, batch, largeMesh, largeLights),
                     ++token, largeStart, maxMeshBytes, maxLightBytes, true, batch);
+            require(FrameStamp.capture(0) == null && FrameStamp.bytes(null) == 0, "disabled timing uses original layout");
+            var first = FrameStamp.capture(77);
+            var second = FrameStamp.capture(77);
+            require(first.counter() > 0 && second.counter() >= first.counter() && first.frequency() > 0
+                    && first.frequency() == second.frequency(), "monotonic UE clock with stable frequency");
+            for (long edit : new long[]{0, batch}) {
+                require(arena.release(token), "release before timed descriptor");
+                var timed = arena.publish(3, true, edit, largeMesh, largeLights, first);
+                int base = edit == 0 ? BridgeWire.TERRAIN_SHM_BYTES : BridgeWire.TERRAIN_SHM_BATCHED_BYTES;
+                require(timed.getInt(0) == base + 21 && timed.getLong(9) == ++token && timed.limit() == base + 25,
+                        "timed descriptor preserves token and exact framing");
+                timed.position(5 + base);
+                require(timed.getInt() == 77 && timed.getLong() == first.counter() && timed.getLong() == first.frequency()
+                        && !timed.hasRemaining(), "timing trailer");
+            }
             require(mesh.position() == 0 && lights.position() == 0, "caller retains input views");
         }
         System.out.printf("v27 terrain arena contract passed (max mesh %d bytes, max combined %d bytes, mapping %d bytes)%n",

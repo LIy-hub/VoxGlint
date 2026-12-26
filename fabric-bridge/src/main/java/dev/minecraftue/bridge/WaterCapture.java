@@ -12,9 +12,7 @@ import net.minecraft.util.ARGB;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
-import net.minecraft.world.level.block.TransparentBlock;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.material.FlowingFluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -25,6 +23,7 @@ import java.util.List;
 
 /** Associates vanilla fluid vertices with their source cells before translucent sorting. */
 final class WaterCapture {
+    static final float SOURCE_SURFACE_HEIGHT = 14.0f / 16.0f;
     static final int TOP = 0, OPEN_SIDE = 1, TRANSPARENT = 2, CLOSED = 3;
     static final int STILL = 0, FLOW = 1, FALL = 2;
     static final int EXPOSED_SKY_LIGHT = 1, INCOMPLETE_DROP = 2;
@@ -67,7 +66,7 @@ final class WaterCapture {
             tintSample = new BlockPos.MutableBlockPos();
         }
         int x = cell.getX(), y = cell.getY(), z = cell.getZ();
-        float shade = tinted.cardinalLighting().up();
+        float shade = McLayers.upShade(tinted);
         int center = biomeWaterColor(tinted, x, y, z);
         if ((ARGB.scaleRGB(center, shade) & 0xffffff) != (vanillaColor & 0xffffff)) {
             return vanillaColor;
@@ -169,8 +168,8 @@ final class WaterCapture {
                 impact = Math.max(impact, directImpact(next) * (4 - step) / 6);
             }
         }
-        Cell result = new Cell(pos.immutable(), fluid, falling, flow, Math.clamp(strength, 0, 1),
-                Math.clamp(turbulence * strength, 0, 1), impact, drop, fromLip, toToe, incomplete, corners(region, pos, fluid));
+        Cell result = new Cell(pos.immutable(), fluid, falling, flow, BridgeMath.clamp(strength, 0, 1),
+                BridgeMath.clamp(turbulence * strength, 0, 1), impact, drop, fromLip, toToe, incomplete, corners(region, pos, fluid));
         cells.put(key, result);
         return result;
     }
@@ -189,8 +188,7 @@ final class WaterCapture {
     }
 
     private static boolean falling(FluidState state) {
-        return state.is(FluidTags.WATER) && state.hasProperty(FlowingFluid.FALLING)
-                && state.getValue(FlowingFluid.FALLING);
+        return state.is(FluidTags.WATER) && McBlockShading.falling(state);
     }
 
     private float[] contactCorners(BlockPos pos, FluidState fluid) {
@@ -200,7 +198,7 @@ final class WaterCapture {
     }
 
     static float[] corners(BlockGetter level, BlockPos pos, FluidState fluid) {
-        float center = fluid.getHeight(level, pos);
+        float center = height(level, pos, fluid);
         if (center >= 1) return new float[]{1, 1, 1, 1};
         float west = height(level, pos.west());
         float east = height(level, pos.east());
@@ -217,7 +215,28 @@ final class WaterCapture {
     private static float height(BlockGetter level, BlockPos pos) {
         BlockState block = level.getBlockState(pos);
         FluidState fluid = block.getFluidState();
-        return fluid.is(FluidTags.WATER) ? fluid.getHeight(level, pos) : block.isSolid() ? -1 : 0;
+        return fluid.is(FluidTags.WATER) ? height(level, pos, fluid) : block.isSolid() ? -1 : 0;
+    }
+
+    static float height(BlockGetter level, BlockPos pos, FluidState fluid) {
+        return calibrateHeight(fluid.getHeight(level, pos), fluid.isSource());
+    }
+
+    static float exposedHeight(FluidState fluid) {
+        return calibrateHeight(fluid.getOwnHeight(), fluid.isSource());
+    }
+
+    static float calibrateHeight(float vanillaHeight, boolean source) {
+        return source && vanillaHeight < 1.0f ? SOURCE_SURFACE_HEIGHT : vanillaHeight;
+    }
+
+    static float exportedVertexY(Cell cell, float x, float y, float z) {
+        int baseY = cell.pos().getY() & 15;
+        if (y - baseY <= 0.003f) return y;
+        int baseX = cell.pos().getX() & 15;
+        int baseZ = cell.pos().getZ() & 15;
+        int corner = (x - baseX > 0.5f ? 1 : 0) | (z - baseZ > 0.5f ? 2 : 0);
+        return baseY + cell.corners()[corner];
     }
 
     private static float corner(BlockGetter level, BlockPos diagonal, float center, float a, float b) {
@@ -237,7 +256,7 @@ final class WaterCapture {
     }
 
     private static boolean glass(BlockState state) {
-        return state.getBlock() instanceof TransparentBlock
+        return McBlocks.transparent(state.getBlock())
                 || state.getBlock() instanceof StainedGlassPaneBlock
                 || state.is(Blocks.GLASS_PANE) || state.is(Blocks.TINTED_GLASS);
     }
@@ -300,18 +319,18 @@ final class WaterCapture {
         int motion = cell.falling() ? FALL : cell.flow() == Vec3.ZERO ? STILL : FLOW;
         int flags = role | (motion << 2) | (cell.fluid().isSource() ? 16 : 0)
                 | (cell.falling() ? 32 : 0);
-        target.put((byte) flags).put((byte) Math.clamp(cell.fluid().getAmount(), 0, 255))
+        target.put((byte) flags).put((byte) BridgeMath.clamp(cell.fluid().getAmount(), 0, 255))
                 .put((byte) Math.round(cell.flow().x * 127)).put((byte) Math.round(cell.flow().z * 127))
                 .put(unit(cell.strength())).put(unit(cell.turbulence()))
                 .put((byte) ((skyLight == 15 ? EXPOSED_SKY_LIGHT : 0) | (cell.incomplete() ? INCOMPLETE_DROP : 0)))
                 .put((byte) edges);
-        for (float height : corners) target.put((byte) Math.round(Math.clamp(height, 0, 1) * 64));
+        for (float height : corners) target.put((byte) Math.round(BridgeMath.clamp(height, 0, 1) * 64));
         target.put((byte) cell.drop()).put((byte) (role == TOP ? cell.impact() : 0))
                 .put((byte) cell.fromLip()).put((byte) cell.toToe());
     }
 
     private static byte unit(float value) {
-        return (byte) Math.round(Math.clamp(value, 0, 1) * 255);
+        return (byte) Math.round(BridgeMath.clamp(value, 0, 1) * 255);
     }
 
     /**
@@ -346,7 +365,7 @@ final class WaterCapture {
                 if (!fluid.is(FluidTags.WATER) || region.getFluidState(p.above()).is(FluidTags.WATER)) continue;
                 float[] h = contactCorners(p, fluid);
                 double t0 = Math.max(minT, t), t1 = Math.min(maxT, t + 1);
-                double across = Math.clamp(plane - normalCell, 0, 1);
+                double across = BridgeMath.clamp(plane - normalCell, 0, 1);
                 double y0 = surfaceHeight(h, constantX ? across : t0 - t, constantX ? t0 - t : across) + height;
                 double y1 = surfaceHeight(h, constantX ? across : t1 - t, constantX ? t1 - t : across) + height;
                 if (Math.max(y0, y1) < minY - 0.37 || Math.min(y0, y1) > maxY + 0.02) continue;
@@ -389,8 +408,8 @@ final class WaterCapture {
     }
 
     static double surfaceHeight(float[] h, double x, double z) {
-        x = Math.clamp(x, 0, 1);
-        z = Math.clamp(z, 0, 1);
+        x = BridgeMath.clamp(x, 0, 1);
+        z = BridgeMath.clamp(z, 0, 1);
         return x >= z ? h[0] + x * (h[1] - h[0]) + z * (h[3] - h[1])
                 : h[0] + z * (h[2] - h[0]) + x * (h[3] - h[2]);
     }
@@ -399,4 +418,3 @@ final class WaterCapture {
         return block.is(BlockTags.ICE);
     }
 }
-

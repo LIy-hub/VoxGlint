@@ -2,8 +2,19 @@
   "license": "CC0-1.0",
   "fallback": {"roughness": 0.90, "metallic": 0.0, "emissive": 0.0, "ao": 1.0, "porosity": 0.65},
   "materials": [
+    {"roughness": 0.92, "emissive": 1.0, "porosity": 0.0, "textures": [
+      "minecraft:block/lava_*"
+    ]},
     {"roughness": 0.38, "emissive": 1.0, "porosity": 0.0, "textures": [
-      "minecraft:block/lava_*", "minecraft:block/glowstone", "minecraft:block/sea_lantern", "minecraft:block/*_froglight_*"
+      "minecraft:block/glowstone", "minecraft:block/shroomlight",
+      "minecraft:block/nether_portal", "minecraft:block/sea_lantern", "minecraft:block/*_froglight_*"
+    ]},
+    {"roughness": 0.14, "emissive": 0.90, "porosity": 0.0, "textures": [
+      "minecraft:block/respawn_anchor_top", "minecraft:block/respawn_anchor_side1",
+      "minecraft:block/respawn_anchor_side2", "minecraft:block/respawn_anchor_side3", "minecraft:block/respawn_anchor_side4"
+    ]},
+    {"roughness": 0.14, "emissive": 0.32, "porosity": 0.0, "textures": [
+      "minecraft:block/crying_obsidian"
     ]},
     {"roughness": 0.52, "emissive": 0.8, "porosity": 0.0, "textures": [
       "minecraft:block/redstone_lamp_on", "minecraft:block/*_copper_bulb_lit*", "minecraft:block/copper_bulb_lit*",
@@ -13,7 +24,10 @@
       "minecraft:block/fire_*", "minecraft:block/soul_fire_*"
     ]},
     {"roughness": 0.74, "emissive": 0.25, "porosity": 0.25, "textures": [
-      "minecraft:block/magma", "minecraft:block/crying_obsidian", "minecraft:block/glow_lichen", "minecraft:block/sculk_vein"
+      "minecraft:block/magma", "minecraft:block/glow_lichen"
+    ]},
+    {"roughness": 0.74, "porosity": 0.25, "textures": [
+      "minecraft:block/sculk_vein"
     ]},
     {"roughness": 0.035, "metallic": 1.0, "porosity": 0.0, "textures": [
       "minecraft:block/iron_block", "minecraft:block/gold_block", "minecraft:block/copper_block",
@@ -23,6 +37,12 @@
       "minecraft:block/iron_bars", "minecraft:block/iron_chain", "minecraft:block/chain",
       "minecraft:block/iron_door_*", "minecraft:block/iron_trapdoor", "minecraft:block/copper_bars",
       "minecraft:block/copper_chain", "minecraft:block/copper_door_*", "minecraft:block/copper_grate", "minecraft:block/copper_trapdoor"
+    ]},
+    {"roughness": 0.38, "metallic": 0.45, "porosity": 0.10, "textures": [
+      "minecraft:block/ancient_debris_*"
+    ]},
+    {"roughness": 0.40, "metallic": 0.25, "porosity": 0.15, "textures": [
+      "minecraft:block/gilded_blackstone"
     ]},
     {"roughness": 0.57, "metallic": 0.65, "porosity": 0.15, "textures": [
       "minecraft:block/exposed_copper*", "minecraft:block/exposed_cut_copper", "minecraft:block/exposed_chiseled_copper",
@@ -41,25 +61,67 @@
       "minecraft:block/ice", "minecraft:block/packed_ice", "minecraft:block/blue_ice", "minecraft:block/frosted_ice_*",
       "minecraft:block/obsidian"
     ]},
+    {"roughness": 0.12, "porosity": 0.0, "textures": [
+      "minecraft:block/respawn_anchor_bottom", "minecraft:block/respawn_anchor_side0", "minecraft:block/respawn_anchor_top_off"
+    ]},
     {"roughness": 0.25, "porosity": 0.05, "textures": [
       "minecraft:block/diamond_block", "minecraft:block/emerald_block", "minecraft:block/amethyst_block",
       "minecraft:block/amethyst_cluster", "minecraft:block/*_amethyst_bud", "minecraft:block/budding_amethyst"
+    ]},
+    {"roughness": 0.32, "porosity": 0.12, "textures": [
+      "minecraft:block/polished_blackstone*", "minecraft:block/chiseled_polished_blackstone",
+      "minecraft:block/polished_basalt*", "minecraft:block/smooth_basalt"
     ]},
     {"roughness": 0.40, "porosity": 0.25, "textures": [
       "minecraft:block/*_glazed_terracotta", "minecraft:block/polished_*", "minecraft:block/smooth_stone*",
       "minecraft:block/quartz_block_*", "minecraft:block/quartz_pillar_*"
     ]},
+    {"roughness": 0.48, "porosity": 0.22, "textures": [
+      "minecraft:block/blackstone*", "minecraft:block/basalt*",
+      "minecraft:block/nether_bricks", "minecraft:block/red_nether_bricks",
+      "minecraft:block/chiseled_nether_bricks", "minecraft:block/cracked_nether_bricks",
+      "minecraft:block/cracked_polished_blackstone_bricks"
+    ]},
+    {"roughness": 0.56, "porosity": 0.42, "textures": [
+      "minecraft:block/nether_wart_block", "minecraft:block/warped_wart_block", "minecraft:block/*_nylium*",
+      "minecraft:block/crimson_stem*", "minecraft:block/warped_stem*",
+      "minecraft:block/stripped_crimson_stem*", "minecraft:block/stripped_warped_stem*",
+      "minecraft:block/crimson_fungus", "minecraft:block/warped_fungus",
+      "minecraft:block/crimson_roots*", "minecraft:block/warped_roots*",
+      "minecraft:block/weeping_vines*", "minecraft:block/twisting_vines*", "minecraft:block/nether_sprouts"
+    ]},
     {"roughness": 0.71, "porosity": 0.72, "textures": [
       "minecraft:block/*_planks", "minecraft:block/*_stem_top", "minecraft:block/*_log", "minecraft:block/*_log_top",
-      "minecraft:block/crimson_stem", "minecraft:block/warped_stem", "minecraft:block/bamboo_block*"
+      "minecraft:block/bamboo_block*"
     ]},
     {"roughness": 0.83, "porosity": 0.65, "textures": [
       "minecraft:block/stone", "minecraft:block/cobblestone", "minecraft:block/*_ore", "minecraft:block/raw_*_block",
       "minecraft:block/*sandstone*", "minecraft:block/*_concrete", "minecraft:block/*terracotta", "minecraft:block/*bricks"
     ]},
+    {"roughness": 0.92, "porosity": 0.85, "textures": [
+      "minecraft:block/netherrack", "minecraft:block/soul_sand", "minecraft:block/soul_soil", "minecraft:block/bone_block*"
+    ]},
     {"roughness": 0.98, "porosity": 0.90, "textures": [
       "minecraft:block/*_wool", "minecraft:block/*_leaves", "minecraft:block/dirt", "minecraft:block/grass_block_*",
       "minecraft:block/sand", "minecraft:block/red_sand", "minecraft:block/*_concrete_powder", "minecraft:block/snow", "minecraft:block/gravel"
+    ]},
+    {"roughness": 0.98, "textures": [
+      "minecraft:block/short_grass", "minecraft:block/tall_grass_*", "minecraft:block/short_dry_grass", "minecraft:block/tall_dry_grass",
+      "minecraft:block/fern", "minecraft:block/large_fern_*", "minecraft:block/bush", "minecraft:block/dead_bush",
+      "minecraft:block/dandelion", "minecraft:block/poppy", "minecraft:block/blue_orchid", "minecraft:block/allium",
+      "minecraft:block/azure_bluet", "minecraft:block/*_tulip", "minecraft:block/oxeye_daisy", "minecraft:block/cornflower",
+      "minecraft:block/lily_of_the_valley", "minecraft:block/wither_rose", "minecraft:block/closed_eyeblossom",
+      "minecraft:block/sunflower_*", "minecraft:block/lilac_*", "minecraft:block/rose_bush_*", "minecraft:block/peony_*",
+      "minecraft:block/pink_petals*", "minecraft:block/wildflowers*", "minecraft:block/spore_blossom*", "minecraft:block/cactus_flower",
+      "minecraft:block/*_sapling", "minecraft:block/mangrove_propagule*", "minecraft:block/azalea_plant",
+      "minecraft:block/bamboo_stage0", "minecraft:block/bamboo_singleleaf", "minecraft:block/bamboo_stalk",
+      "minecraft:block/vine", "minecraft:block/cave_vines", "minecraft:block/cave_vines_plant",
+      "minecraft:block/pale_hanging_moss*", "minecraft:block/hanging_roots", "minecraft:block/lily_pad",
+      "minecraft:block/big_dripleaf_*", "minecraft:block/small_dripleaf_*",
+      "minecraft:block/wheat_stage*", "minecraft:block/carrots_stage*", "minecraft:block/potatoes_stage*", "minecraft:block/beetroots_stage*",
+      "minecraft:block/cocoa_stage*", "minecraft:block/nether_wart_stage*", "minecraft:block/sweet_berry_bush_stage*",
+      "minecraft:block/pumpkin_stem", "minecraft:block/attached_pumpkin_stem", "minecraft:block/melon_stem", "minecraft:block/attached_melon_stem",
+      "minecraft:block/sugar_cane", "minecraft:block/torchflower", "minecraft:block/torchflower_crop_stage*", "minecraft:block/pitcher_crop_*"
     ]}
   ]
 }

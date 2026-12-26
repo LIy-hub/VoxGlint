@@ -1,6 +1,7 @@
 """Exercise terrain edits over the live v30 transport in a separate UE process."""
 
 import argparse
+import json
 import os
 import re
 import struct
@@ -161,11 +162,13 @@ def exercise_boundary(bridge, trace, work, test, batch, require_rt):
             begin = terrain_edit_batch(SCENE, batch, (test.front, test.back))
             sent_at = time.perf_counter()
             bridge.socket.sendall(begin + first)
+            # Stage, screenshot and commit are checked in order below. Waiting for
+            # two buffered log writes here can exhaust the 200 ms batch deadline.
             if held_picture:
-                stage(trace, start, batch, token_a)
+                time.sleep(.050)
                 request_capture(work, label)
-                trace.wait(rf"Bridge screenshot requested: {label}\.", start, timeout=.150)
-            while (remaining := sent_at + .050 - time.perf_counter()) > 0:
+            due = sent_at + (.150 if held_picture else .050)
+            while (remaining := due - time.perf_counter()) > 0:
                 time.sleep(remaining)
             gap = (time.perf_counter() - sent_at) * 1000
             bridge.socket.sendall(second)
@@ -175,6 +178,16 @@ def exercise_boundary(bridge, trace, work, test, batch, require_rt):
             frame_id = check_commit(trace, start, batch, (token_a, token_b))
             stage_a = stage(trace, start, batch, token_a)
             stage_b = stage(trace, start, batch, token_b)
+            if held_picture:
+                lines = trace.lines(start)
+                def position(marker):
+                    indexes = [i for i, line in enumerate(lines) if marker in line]
+                    assert len(indexes) == 1, (marker, indexes)
+                    return indexes[0]
+                staged = position(f"Terrain edit batch staged scene={SCENE} batch={batch} token={token_a} ")
+                requested = position(f"Bridge screenshot requested: {label}.")
+                second_staged = position(f"Terrain edit batch staged scene={SCENE} batch={batch} token={token_b} ")
+                assert staged < requested < second_staged and stage_a < stage_b, (label, stage_a, stage_b, gap)
             staged_frames.append(stage_a != stage_b)
 
             n_regions = 1 if test.name == "vertical" else 2
@@ -243,7 +256,28 @@ def verify_fallback_and_overlap(bridge, trace, work, test, batch):
     print("PASS unload cancels a missing member and releases a late lease", flush=True)
 
 
-def run_cases(port, work, require_rt):
+def isolated_edits(bridge, trace, work, test, count, early):
+    """Only UE descriptor-to-commit time. Never label this as player input latency."""
+    rows = []
+    for i in range(count):
+        start = trace.end()
+        token, packet = descriptor(bridge, test.front_removed if i % 2 == 0 else test.front_intact)
+        bridge.socket.sendall(packet)
+        bridge.wait_until(lambda: not bridge.terrain_leases, timeout=10)
+        line, = trace.wait(rf"terrain near commit scene={SCENE} token={token} .* batch=0 ", start)
+        dispatch, = trace.wait(rf"terrain near dispatch scene={SCENE} token={token} ", start)
+        assert f"early={int(early)}" in dispatch, dispatch
+        elapsed = float(re.search(r"sinceDescriptorMs=([\d.]+) ", line)[1])
+        rows.append(dict(token=token, frame=submitted_frame(line), descriptorToCommitMs=elapsed))
+    values = sorted(row["descriptorToCommitMs"] for row in rows)
+    summary = dict(early=early, count=len(rows), p50=values[(count * 50 - 1) // 100],
+                   p95=values[(count * 95 - 1) // 100], maximum=values[-1])
+    (work / "isolated-edits.json").write_text(json.dumps(dict(summary=summary, samples=rows), indent=2),
+                                               encoding="utf-8")
+    print("Isolated descriptor-to-commit (ms)", summary, flush=True)
+
+
+def run_cases(port, work, require_rt, isolated=0, early=True, isolated_only=False):
     trace = Trace(work / "renderer.log")
     horizontal, vertical = boundary(False), boundary(True)
     environment = struct.pack(">IBBBB6fI3ff4fBBH", SCENE, 0, 0, 0, 0, .33, 0, 0, 0, 0, 0, 0x88A9FF,
@@ -257,6 +291,10 @@ def run_cases(port, work, require_rt):
         bridge.socket.sendall(initial + frame(15, struct.pack(">I", SCENE)))
         bridge.wait_until(lambda: bridge.ready_scene == SCENE and not bridge.terrain_leases, timeout=60)
         time.sleep(2)
+        if isolated:
+            isolated_edits(bridge, trace, work, horizontal, isolated, early)
+            if isolated_only:
+                return
         batch = exercise_boundary(bridge, trace, work, horizontal, 1, require_rt)
         batch = exercise_boundary(bridge, trace, work, vertical, batch, require_rt)
         verify_fallback_and_overlap(bridge, trace, work, horizontal, batch)
@@ -269,14 +307,19 @@ def run_cases(port, work, require_rt):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parent.parent / "MinecraftUEViewer.uproject")
-    engine_root = os.environ.get("UE_ROOT")
-    program_files = os.environ.get("ProgramFiles")
-    if not engine_root and program_files:
-        engine_root = Path(program_files) / "Epic Games" / "UE_5.8"
-    parser.add_argument("--engine", type=Path, default=engine_root, required=not engine_root)
+    parser.add_argument("--engine", type=Path, default=Path(r"D:\Program Files\Epic Games\UE_5.8"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--require-rt", action="store_true")
+    parser.add_argument("--quality", choices=("Performance", "Balanced", "High", "Ultra", "Cinematic", "RasterHigh"),
+                        help="pin the same UE quality preset on both runs, otherwise use the project default")
+    parser.add_argument("--isolated-edits", type=int, default=0, help="even count of additional single-section edits")
+    parser.add_argument("--isolated-only", action="store_true", help="time dispatch separately from screenshot validation")
+    parser.add_argument("--defer-decode", action="store_true", help="control run without early UE dispatch")
     args = parser.parse_args()
+    if args.isolated_edits < 0 or args.isolated_edits % 2:
+        parser.error("--isolated-edits must be even and non-negative to restore the scene")
+    if args.isolated_only and (not args.isolated_edits or args.require_rt):
+        parser.error("--isolated-only requires --isolated-edits and cannot verify --require-rt")
     work = args.output.resolve()
     work.mkdir(parents=True)
     temp = work / "tmp"
@@ -291,7 +334,9 @@ def main():
              "-BridgeHideDebugPanel -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient")
     params = {"ResX": SIZE[0], "ResY": SIZE[1], "AbsLog": work / "renderer.log", "UserDir": work / "profile",
               "BridgeWaterP2CaptureDir": work, "BridgeQualityFile": work / "quality.txt",
-              "ExecCmds": "t.MaxFPS 60,r.AntiAliasingMethod 1"}
+              "ExecCmds": f"t.MaxFPS 60,r.AntiAliasingMethod 1,r.VoxGlint.EarlyTerrainDecode {int(not args.defer_decode)}"}
+    if args.quality:
+        params["BridgeQuality"] = args.quality
     command = subprocess.list2cmdline((str(exe), str(project))) + " " + flags + " "
     command += " ".join(f'-{key}="{value}"' for key, value in params.items())
     env = {**os.environ, "MCUE_READY_FILE": str(ready), "TEMP": str(temp), "TMP": str(temp)}
@@ -308,9 +353,10 @@ def main():
             time.sleep(.10)
         pid, version, port = map(int, ready.read_text(encoding="ascii").split())
         assert (pid, version) == (process.pid, VERSION)
-        run_cases(port, work, args.require_rt)
+        run_cases(port, work, args.require_rt, args.isolated_edits, not args.defer_decode, args.isolated_only)
         # The legacy path must receive and clear both sources. Selection of active lights depends on the quality preset.
-        verify_priority(port, Log(work / "renderer.log"), require_active_lights=False)
+        if not args.isolated_only:
+            verify_priority(port, Log(work / "renderer.log"), require_active_lights=False)
     finally:
         if process.poll() is None:
             process.terminate()

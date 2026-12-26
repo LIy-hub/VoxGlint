@@ -1,0 +1,9 @@
+def geometry = tasks.register('verifySectionLayout', JavaExec) {
+    group = 'verification'
+    description = 'Round-trip sorted block and fluid instances through the Minecraft section builder.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.SectionLayoutContract'
+    jvmArgs '-Djava.awt.headless=true', '--enable-native-access=ALL-UNNAMED'
+}
+tasks.named('check') { dependsOn geometry }

@@ -3,8 +3,8 @@ package dev.minecraftue.bridge;
 import com.sun.jna.Library;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
-import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.UUID;
 
 final class MacSharedMemory implements SharedMemory {
@@ -22,13 +22,17 @@ final class MacSharedMemory implements SharedMemory {
     private static final int O_RDWR = 2, O_CREAT = 0x200, O_EXCL = 0x800;
     private static final int PROT_READ_WRITE = 3, MAP_SHARED = 1;
     private final String name;
-    private final Arena arena = Arena.ofShared();
-    private final MemorySegment view;
+    private final Pointer address;
+    private final long size;
+    private final ByteBuffer view;
+    private boolean closed;
 
-    private MacSharedMemory(String name, Pointer address, long size) {
+    private MacSharedMemory(String name, Pointer address, long size, long bytes) {
         this.name = name;
-        view = MemorySegment.ofAddress(Pointer.nativeValue(address)).reinterpret(size, arena,
-                segment -> LIB.munmap(address, size));
+        this.address = address;
+        this.size = size;
+        // mmap is page aligned. Expose only the protocol payload to Java.
+        view = address.getByteBuffer(0, bytes).order(ByteOrder.LITTLE_ENDIAN);
     }
 
     static MacSharedMemory create(UUID id, long bytes) {
@@ -42,7 +46,12 @@ final class MacSharedMemory implements SharedMemory {
             if (LIB.ftruncate(fd, size) != 0) throw failure("ftruncate");
             Pointer address = LIB.mmap(null, size, PROT_READ_WRITE, MAP_SHARED, fd, 0);
             if (Pointer.nativeValue(address) == -1L) throw failure("mmap");
-            return new MacSharedMemory(name, address, size);
+            try {
+                return new MacSharedMemory(name, address, size, bytes);
+            } catch (RuntimeException | Error e) {
+                LIB.munmap(address, size);
+                throw e;
+            }
         } catch (RuntimeException | Error e) {
             LIB.shm_unlink(name);
             throw e;
@@ -55,12 +64,15 @@ final class MacSharedMemory implements SharedMemory {
         return new IllegalStateException(operation + " failed with errno " + Native.getLastError());
     }
 
-    @Override public MemorySegment segment() { return view; }
+    @Override public ByteBuffer buffer() {
+        if (closed) throw new IllegalStateException("Mapping already closed");
+        return view;
+    }
 
     @Override public synchronized void close() {
-        if (arena.scope().isAlive()) {
-            LIB.shm_unlink(name);
-            arena.close();
-        }
+        if (closed) return;
+        closed = true;
+        LIB.shm_unlink(name);
+        if (LIB.munmap(address, size) != 0) throw failure("munmap");
     }
 }

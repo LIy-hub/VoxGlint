@@ -6,8 +6,8 @@
   "Description": "Offline Minecraft Java chunk extraction and local tile caching",
   "CanContainContent": false,
   "EnabledByDefault": false,
-  "SupportedTargetPlatforms": ["Win64"],
+  "SupportedTargetPlatforms": ["Win64", "Mac"],
   "Modules": [
-    { "Name": "MinecraftAnvil", "Type": "Runtime", "LoadingPhase": "PostDefault", "PlatformAllowList": ["Win64"] }
+    { "Name": "MinecraftAnvil", "Type": "Runtime", "LoadingPhase": "PostDefault", "PlatformAllowList": ["Win64", "Mac"] }
   ]
 }

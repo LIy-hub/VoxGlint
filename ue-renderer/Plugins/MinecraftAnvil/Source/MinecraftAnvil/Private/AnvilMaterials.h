@@ -1,31 +1,10 @@
 #pragma once
 
-#include "MinecraftAnvil.h"
+#include "AnvilDynamicMaterials.h"
 #include "Misc/StringBuilder.h"
 
 namespace MinecraftAnvil
 {
-enum class ETint : uint8 { None, Grass, Foliage, Water };
-
-struct FBlockMaterial
-{
-    FLinearColor LinearRGBA = FLinearColor::White;
-    float Roughness = 0.9f;
-    float Emissive = 0;
-    ETint Tint = ETint::None;
-    bool bIsWater = false;
-    bool bIsOpaque = true;
-    bool bIsAir = false;
-    bool bIsFineDetail = false;
-};
-
-struct FBiomeColors
-{
-    FLinearColor Grass;
-    FLinearColor Foliage;
-    FLinearColor Water;
-};
-
 struct FStateProperty
 {
     FAnsiStringView Name;
@@ -35,17 +14,21 @@ struct FStateProperty
 class FMaterialTable
 {
 public:
+    void BeginColumn(FIntPoint At) { Column = At; bUsedDynamic = false; }
     bool LoadOverrides(const FString& Path, FString& OutError);
     FBlockMaterial ResolveBlock(FAnsiStringView Name, TArrayView<FStateProperty> Properties);
     FBiomeColors ResolveBiome(FAnsiStringView Name) const;
     static FBiomeColors DefaultBiome();
 
     uint64 OverridesHash = 0;
+    TSharedPtr<FDynamicMaterialRegistry, ESPMode::ThreadSafe> Dynamic;
+    mutable bool bUsedDynamic = false;
 
 private:
     TArray<ANSICHAR> OverrideKeys;
     TMap<FAnsiStringView, FBlockMaterial> Blocks;
     TMap<FAnsiStringView, FBiomeColors> Biomes;
     TAnsiStringBuilder<256> StateKey;
+    FIntPoint Column = FIntPoint::ZeroValue;
 };
 }

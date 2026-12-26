@@ -134,6 +134,8 @@ bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
 
     if (PendingUiSlot != INDEX_NONE)
     {
+        if (PerfCapture.ContainsCounter(PendingCpuHudCounter))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneSerial, PendingCpuHudKey, PendingCpuHudDetail);
         ReleasedUiSlots |= 1 << PendingUiSlot;
         bInputDirty = true;
     }
@@ -142,6 +144,15 @@ bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
     PendingUiGeneration = Generation;
     bPendingUiOpaque = Flags == 1;
     UiReadbackMs = ReadbackMicros / 1000.0;
+    PendingCpuHudCounter = 0;
+    if (PerfCapture.IsCapturing())
+    {
+        PendingCpuHudKey = ((uint64(MemoryId.A) << 32) | MemoryId.B) ^ uint64(Slot);
+        PendingCpuHudDetail = (uint64(Generation) << 32) | ReadbackMicros;
+        PendingCpuHudCounter = FPlatformTime::Cycles64();
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuReceived, SceneSerial, PendingCpuHudKey,
+            PendingCpuHudDetail, PendingCpuHudCounter);
+    }
     return true;
 }
 
@@ -154,6 +165,9 @@ void ABridgeViewer::UploadUi()
     }
     if (!MatchesHudViewport(PendingUiGeneration, PendingUiSize))
     {
+        if (PerfCapture.ContainsCounter(PendingCpuHudCounter))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneSerial, PendingCpuHudKey, PendingCpuHudDetail);
+        PendingCpuHudCounter = 0;
         ReleasedUiSlots |= 1 << PendingUiSlot;
         PendingUiSlot = INDEX_NONE;
         bInputDirty = true;
@@ -252,5 +266,13 @@ void ABridgeViewer::UploadUi()
         PendingUiGeneration, Width, HeightPx, int32(bPendingUiOpaque));
     UiTextureGeneration = PendingUiGeneration;
     UiUploadMs = (FPlatformTime::Seconds() - StartedAt) * 1000;
+    if (PerfCapture.ContainsCounter(UploadedCpuHudCounter))
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneSerial, UploadedCpuHudKey, UploadedCpuHudDetail);
+    UploadedCpuHudKey = PendingCpuHudKey;
+    UploadedCpuHudDetail = PendingCpuHudDetail;
+    UploadedCpuHudCounter = PendingCpuHudCounter;
+    PendingCpuHudCounter = 0;
+    if (PerfCapture.ContainsCounter(UploadedCpuHudCounter))
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuUploaded, SceneSerial, UploadedCpuHudKey, UploadedCpuHudDetail);
     ++UiFrames;
 }

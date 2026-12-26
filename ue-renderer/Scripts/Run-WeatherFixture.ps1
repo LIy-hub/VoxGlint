@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateRange(1024, 65534)][int]$Port = 40688,
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
+    [string]$EngineRoot = 'D:\Program Files\Epic Games\UE_5.8',
     [string]$FabricGolden = '',
     [string]$FabricLightningGolden = '',
     [switch]$D3D12
@@ -19,9 +19,11 @@ $output = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $log = Join-Path $output 'renderer.log'
 $profile = (New-Item -ItemType Directory -Path (Join-Path $output 'renderer-user')).FullName
 $quality = Join-Path $output 'quality.txt'
+# NullRHI reports no VRAM. Auto would select Performance and disable the wet-footstep simulation under test.
+Set-Content -LiteralPath $quality -Value 'High' -Encoding ascii
 $graphics = Join-Path $output 'minecraftue-graphics.txt'
 $render = if ($D3D12) { '-RenderOffscreen -d3d12 -sm6 -windowed -ResX=854 -ResY=480 -ForceRes -BridgeWeatherProbeGpu' } else { '-nullrhi' }
-$launch = '"{0}" -game {1} -unattended -NoSplash -NoLiveCoding -NoSound -NoCrashDialog -NoPauseWhenUnfocused -BridgeWeatherProbeDir="{2}" -BridgePort={3} -AbsLog="{4}" -UserDir="{5}" -BridgeQualityFile="{6}" -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient' -f $project, $render, $output, $Port, $log, $profile, $quality
+$launch = '"{0}" -game {1} -unattended -Multiprocess -NoSplash -NoLiveCoding -NoSound -NoCrashDialog -NoPauseWhenUnfocused -BridgeWeatherProbeDir="{2}" -BridgePort={3} -AbsLog="{4}" -UserDir="{5}" -BridgeQualityFile="{6}" -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient' -f $project, $render, $output, $Port, $log, $profile, $quality
 $viewer = Start-Process -FilePath $viewerExe -ArgumentList $launch -WindowStyle Hidden -PassThru
 try {
     $deadline = [DateTime]::UtcNow.AddMinutes(5)

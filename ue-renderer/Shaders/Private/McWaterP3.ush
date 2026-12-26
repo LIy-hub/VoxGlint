@@ -20,9 +20,11 @@ float4 McRippleRead(float2 Local, Texture2D Ripple, float4 Domain)
 }
 
 #if VERTEXSHADER
+#include "/MinecraftUEViewer/Private/McWaterHandoff.ush"
+
 float3 McWaterGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Texture2D Field,
     float4 GridInfo, Texture2DArray Displacement, Texture2D Ripple, float4 Domain,
-    float VertexMask, float Wind, float Enabled, float Ready)
+    Texture2D LoadedChunks, float4 HandoffInfo, float VertexMask, float Wind, float Enabled, float Ready)
 {
     // VertexMask's bit 6 is the mesher's flat, still top eligibility (both windings).
     [branch] if (Enabled < 0.5 || Ready < 0.5 || GridInfo.w < 0.5 || ((uint)round(VertexMask * 255.0) & 64u) == 0)
@@ -54,6 +56,8 @@ float3 McWaterGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Textur
     WaveDamping *= EyeAnchor * Near;
     RippleDamping *= EyeAnchor * Near;
     [branch] if (max(WaveDamping, RippleDamping) <= 0.0) return 0.0;
+    const float Handoff = McWaterHandoffWeight(LoadedChunks, Local + (GridInfo.xyz - HandoffInfo.xyz), int(HandoffInfo.w));
+    [branch] if (Handoff <= 0.0) return 0.0;
 
     FDFVector3 OriginUE = DFTwoProduct(float3(GridInfo.y, -GridInfo.x, GridInfo.z), float3(100.0, 100.0, 100.0));
     FDFVector3 Position = DFAdd(OriginUE, float3(Local.y, -Local.x, Local.z) * 100.0);
@@ -64,7 +68,7 @@ float3 McWaterGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Textur
     float WaveCm = clamp((H0 + 0.45 * H1) * 22.0, -1.0, 1.0) * CrestCm * WaveDamping;
     float RippleCm = clamp(LocalH * 115.0, -8.0, 8.0) * RippleDamping;
     float Offset = clamp(WaveCm + RippleCm, -8.0, 8.0);
-    return float3(0.0, 0.0, Offset);
+    return float3(0.0, 0.0, Offset * Handoff);
 }
 #endif
 
@@ -79,6 +83,20 @@ float4 McWaterLocalRipple(FMaterialPixelParameters P, Texture2D Ripple, float4 D
     float4 Surface = McRippleRead(Local.xy, Ripple, Domain);
     Surface.xy *= MipFade;
     return Surface;
+}
+
+float McWaterRainWithLocalRipple(FMaterialPixelParameters P, Texture2D RainGrid, float3 RainOrigin, float GridValid,
+    float LocalRain, float GlobalRain, float P1, float Role, float4 Site, float Coverage,
+    float3 RippleDomain, float RippleRain, float3 WaterOrigin)
+{
+    float Exposed = P1 < 0.5 ? McWaterRainExposure(P, RainGrid, RainOrigin, GridValid, LocalRain)
+        : McWaterP1Rain(P, RainGrid, RainOrigin, GridValid, GlobalRain, Site, Role) * Coverage;
+    if (RippleDomain.z > 0.0 && RippleRain > 0.0 && Site.x >= 0.0)
+    {
+        const float2 Local = McWaterRelativeMC(P, WaterOrigin).xy - RippleDomain.xy;
+        Exposed *= 1.0 - RippleRain * McRippleFade(Local, RippleDomain.z);
+    }
+    return Exposed;
 }
 
 float McWaterIceCell(Texture2D Field, int2 Cell)
@@ -133,10 +151,21 @@ float3 McWaterP3Reflection(FMaterialPixelParameters P, float4 Strike, float2 Sky
 #if MATERIAL_SHADINGMODEL_SINGLELAYERWATER && !HIT_PROXY_SHADER && !SCENE_TEXTURES_DISABLED && !SHADING_PATH_MOBILE && SINGLE_LAYER_WATER_SHADING_QUALITY == SINGLE_LAYER_WATER_SHADING_QUALITY_FULL && defined(PreIntegratedGF)
     // SSR can supply local highlights with the real skylight disabled. Sample the
     // atmosphere in that case so off-screen sky still lights open-water waves.
+    // Only smooth the visibility ray. The full wave normal still controls SSR,
+    // Fresnel and the atmosphere sample, keeping ripples on open water.
+    const bool OccludeSky = HasP3 && SkyFallback > 1.5;
+    float Visibility = 1.0;
     [branch] if (HasP3 && SkyFallback > 0.5)
     {
         float3 SkyRay = normalize(float3(Ray.xy, max(0.01, Ray.z + Roughness * Roughness * 0.1)));
-        Sky = McWaterExitSky(SkyRay) * 0.82;
+        [branch] if (OccludeSky)
+        {
+            float3 SmoothN = normalize(lerp(N, normalize(P.TangentToWorld[2]), 0.42));
+            Visibility = McWaterSkyVisibility(P, reflect(-P.CameraVector, SmoothN));
+        }
+        // The SSR lobe cannot recover all incoming radiance at a silhouette.
+        // Keep a small ambient floor on the sky term, never on the moon.
+        Sky = McWaterExitSky(SkyRay) * (0.82 * lerp(0.04, 1.0, Visibility));
     }
     #if PROJECT_SUPPORT_SKY_ATMOSPHERE && !LUMEN_CARD_CAPTURE
     [branch] if (ResolvedView.RenderingReflectionCaptureMask == 0.0)
@@ -146,7 +175,10 @@ float3 McWaterP3Reflection(FMaterialPixelParameters P, float4 Strike, float2 Sky
         [branch] if (HasP3 && NightEnabled > 0.5)
             Night += McWaterNightReflection(Ray, AngularFootprintSq, Roughness, NightProjection, NightProjectionSampler);
         [branch] if (any(Night > 0.0))
-            Sky += Night * McWaterSkyVisibility(P, Ray);
+        {
+            [branch] if (!OccludeSky) Visibility = McWaterSkyVisibility(P, Ray);
+            Sky += Night * Visibility;
+        }
     }
     #endif
 #endif

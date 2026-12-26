@@ -24,7 +24,8 @@ final class VoxGlintProfiles {
             new BuiltinProfile("主流显卡", "Mainstream GPU", BridgeQuality.Balanced),
             new BuiltinProfile("RTX 3060（基准）", "RTX 3060 (Baseline)", BridgeQuality.High),
             new BuiltinProfile("中高端显卡", "Enthusiast GPU", BridgeQuality.Ultra),
-            new BuiltinProfile("电影级", "Cinematic", BridgeQuality.Cinematic)
+            new BuiltinProfile("电影级", "Cinematic", BridgeQuality.Cinematic),
+            new BuiltinProfile("纯光栅高画质", "Pure Raster High", BridgeQuality.RasterHigh)
     );
 
     private VoxGlintProfiles() {}

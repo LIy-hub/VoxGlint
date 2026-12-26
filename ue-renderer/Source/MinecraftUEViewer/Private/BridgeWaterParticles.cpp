@@ -19,6 +19,7 @@ namespace
     constexpr int32 RunBytes = 6;
     constexpr int32 MaxRuns = 4096;
     constexpr int32 MaxLive = 88;
+    constexpr int32 MaxSurfaceSplashes = 64;
 
     void AddWaterfallFog(UNiagaraComponent& Effect, UWorld& World)
     {
@@ -95,11 +96,17 @@ void FBridgeWaterParticles::Reset()
     bInitialized = false;
 }
 
+bool FBridgeWaterParticles::CanSpawnRainCrown() const
+{
+    return CVarWaterSurfaceParticles.GetValueOnGameThread() != 0 && World.IsValid() &&
+        RainCrown.IsValid() && Splashes.Num() < MaxSurfaceSplashes;
+}
+
 void FBridgeWaterParticles::SpawnSurfaceSplash(const FVector& Position, bool bRain, float Scale)
 {
     if (CVarWaterSurfaceParticles.GetValueOnGameThread() == 0) return;
     UNiagaraSystem* System = bRain ? RainCrown.Get() : EntrySplash.Get();
-    if (!System || !World.IsValid() || Splashes.Num() >= 22) return;
+    if (!System || !World.IsValid() || Splashes.Num() >= MaxSurfaceSplashes) return;
     if (UNiagaraComponent* FX = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World.Get(), System, Position,
         FRotator::ZeroRotator, FVector(Scale), true, true, ENCPoolMethod::None, true))
     {

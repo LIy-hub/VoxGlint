@@ -1,0 +1,2 @@
+ce5acb3f6d8d6b6139e74468cbd5de1708afe927cc652b2d605b5ea138b21f5b  Engine/Source/Runtime/Renderer/Private/Lumen/LumenSceneDirectLighting.cpp
+36a227957e7d717d490b407331e1e464eae016457bf5e1f27ab86033057935ef  Engine/Shaders/Private/Lumen/LumenSceneDirectLightingCulling.usf

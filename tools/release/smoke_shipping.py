@@ -225,17 +225,53 @@ def vendor_module_paths(modules, vendor):
             for name in VENDOR_SR_RUNTIMES[vendor] for record in modules.get(name, [])}
 
 
-def lumen_expectations(startup, args):
+def software_auto_preset(startup):
+    # Mirror ChooseAutomaticPreset for this D3D12 SM6 project with mesh distance fields.
+    memory = []
+    for key in ("DedicatedVramMiB", "VramBudgetMiB"):
+        value = startup.get(key, "")
+        if not re.fullmatch(r"[0-9]+", value):
+            raise RuntimeError(f"Invalid startup {key}: {value!r}")
+        memory.append(int(value))
+    dedicated, budget = memory
+    if 0 < dedicated <= 4096 or 0 < budget <= 3072:
+        return "Performance"
+    return "Balanced" if max(dedicated, budget) >= 5120 else "Performance"
+
+
+def preset_lighting(preset, hardware):
+    # glass_fall() sends no VXG1 volumes. Even a voxel-capable viewer must keep
+    # DDA inactive here and use software Lumen for non-raster presets without HWRT.
+    if preset in ("Performance", "RasterHigh"):
+        return dict(HWRT=0, MegaLights=0, SoftwareLumen=0, LumenGi=0, LumenReflections=0,
+                    HardGi=0, HardReflections=0, VoxelGi=0, VoxelReflections=0)
+    if preset not in ("Balanced", "High", "Ultra", "Cinematic"):
+        raise RuntimeError(f"Unexpected lighting preset: {preset}")
+    if not hardware:
+        return dict(HWRT=0, MegaLights=0, SoftwareLumen=1, LumenGi=1, LumenReflections=1,
+                    HardGi=0, HardReflections=0, VoxelGi=0, VoxelReflections=0)
+    # Balanced uses hardware GI but software reflections. MegaLights support
+    # depends on the adapter and the shader permutations available in the build.
+    return dict(HWRT=1, SoftwareLumen=0, LumenGi=1, LumenReflections=1,
+                HardGi=1, HardReflections=int(preset != "Balanced"), VoxelGi=0, VoxelReflections=0)
+
+
+def verify_startup_lighting(startup, args):
+    if startup.get("RayTracingAvailable") not in ("0", "1"):
+        raise RuntimeError("Startup did not report a valid RayTracingAvailable flag")
+    hardware = startup["RayTracingAvailable"] == "1"
     if args.software:
-        return "software-lumen", dict(HWRT=0, MegaLights=0, SoftwareLumen=1, LumenGi=1, LumenReflections=1,
-                                     HardGi=0, HardReflections=0)
-    if startup["RayTracingAvailable"] == "1":
-        # Balanced defaults to hardware GI with software Lumen reflections.
-        return "hardware-lumen", dict(HWRT=1, SoftwareLumen=0, LumenGi=1, LumenReflections=1,
-                                     HardGi=1, HardReflections=0)
-    if args.expect_vendor_rendering:
+        require(startup, RayTracingAvailable=0)
+    elif args.expect_vendor_rendering and not hardware:
         raise RuntimeError("The hardware QA run requires ray tracing to validate hardware Lumen")
-    return "raster-fallback", dict(HWRT=0, MegaLights=0, SoftwareLumen=0, HardGi=0, HardReflections=0)
+    preset = startup.get("QualityPreset")
+    if hardware:
+        if preset not in ("Performance", "Balanced", "High"):
+            raise RuntimeError(f"Automatic startup selected unexpected preset: {preset}")
+    else:
+        require(startup, QualityPreset=software_auto_preset(startup))
+    require(startup, **preset_lighting(preset, hardware))
+    return hardware
 
 
 def wait_balanced_render(viewer, effective, replay, phase, upscaler, lumen, **features):
@@ -324,29 +360,25 @@ def main():
                             "FrameGenMultiplier": 0, **FEATURE_DEFAULTS}
         startup = wait_effective(viewer, effective, "startup", "default RC2 settings",
                                  lambda fields: matches_status(fields, startup_defaults), replay)
-        if startup.get("QualityPreset") not in {"Performance", "Balanced", "High"}:
-            raise RuntimeError(f"Automatic startup selected unexpected preset: {startup.get('QualityPreset')}")
-        if args.software:
-            require(startup, QualityPreset="Performance", RayTracingAvailable=0, HWRT=0, MegaLights=0,
-                    HardGi=0, HardReflections=0)
+        hardware = verify_startup_lighting(startup, args)
         if args.require_vendor_runtimes:
             write_json(viewer.out / "modules-startup.json", mapped_runtime_modules(viewer.process.pid, viewer.bundle))
         leases = replay_scene(replay)
 
         for selection, preset in [
             ("0", "Performance"), ("1", "Balanced"), ("2", "High"), ("3", "Ultra"), ("4", "High"),
+            ("5", "RasterHigh"), ("RasterHigh", "RasterHigh"),
             ("Cinematic", "Cinematic"), ("Baseline", "High"), ("Balanced", "Balanced"),
             ("2K_HighVisual_40Plus", "High"), ("Performance", "Performance"),
         ]:
             write(quality, selection)
             status = wait_quality(viewer, effective, f"requested-{selection}", preset, replay)
             require(status, QualityPreset=preset, RenderedUpscaler="TSR", FrameGenMultiplier=0,
-                    **FEATURE_DEFAULTS)
+                    **FEATURE_DEFAULTS, **preset_lighting(preset, hardware))
             selected_presets[selection] = preset
-            if args.software:
-                require(status, HWRT=0, MegaLights=0, HardGi=0, HardReflections=0)
 
-        lighting, lumen = lumen_expectations(startup, args)
+        lighting = "hardware-lumen" if hardware else "software-lumen"
+        lumen = preset_lighting("Balanced", hardware)
         # Exercise Lumen with no lightingLod or endSkyFlash key in the fresh profile.
         profile = ("upscalerQuality=1\ncaveBrightness=72\nframeGenMultiplier=0\n"
                    f"hardwareLighting={2 if args.software else 1}\nhardwareGi=1\nhardwareReflections=1\n")
@@ -410,7 +442,8 @@ def main():
         "protocol": VERSION, "resolution": [854, 480],
         "startup": {key: startup.get(key) for key in
                     ("QualityPreset", "RayTracingAvailable", "DedicatedVramMiB", "VramBudgetMiB", "VramBudgetSource",
-                     "HWRT", "MegaLights", "RequestedUpscaler", "RenderedUpscaler", "FrameGenMultiplier",
+                     "HWRT", "MegaLights", "SoftwareLumen", "VoxelGi", "VoxelReflections",
+                     "RequestedUpscaler", "RenderedUpscaler", "FrameGenMultiplier",
                      *FEATURE_DEFAULTS)},
         "scene": 1, "terrainAcknowledgements": leases, "profileTransitions": selected_presets,
         "vendorUpscalers": vendors, "vendorRestart": persisted_vendor, "savedScalability": saved_groups,
@@ -418,9 +451,9 @@ def main():
         "gracefulExitCodes": [first_exit, restart_exit], "legacyColdProfiles": migrations, "lumenMode": lighting,
         "lumenLightingLodDefault": {
             "first": {key: first[key] for key in
-                      ("RendererPid", "HWRT", "SoftwareLumen", "mcue.LightingLod.Enabled", "RenderInput", "RenderOutput")},
+                      ("RendererPid", *lumen, "mcue.LightingLod.Enabled", "RenderInput", "RenderOutput")},
             "restart": {key: restart[key] for key in
-                        ("RendererPid", "HWRT", "SoftwareLumen", "mcue.LightingLod.Enabled", "RenderInput", "RenderOutput")},
+                        ("RendererPid", *lumen, "mcue.LightingLod.Enabled", "RenderInput", "RenderOutput")},
             "firstEffective": "balanced-personal.effective", "beforeCloseEffective": "before-close.effective",
             "restartEffective": "restart.effective",
             "restartTerrainAcknowledgements": restart_leases,

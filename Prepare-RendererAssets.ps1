@@ -9,7 +9,7 @@ run this preparation before cooking or launching the renderer.
 #>
 
 param(
-    [string]$EngineRoot = $(if ($env:UE_ROOT) { $env:UE_ROOT } else { Join-Path $env:ProgramFiles 'Epic Games\UE_5.8' }),
+    [string]$EngineRoot = $env:UE_ROOT,
     [string]$LunarInputDirectory,
     [switch]$SkipEditorBuild
 )
@@ -39,6 +39,11 @@ if (!$buildMaterials -and !$buildClouds -and !$buildNiagara) {
     return
 }
 
+# Standalone preparation follows the same source/installed engine selection as launch.
+. (Join-Path $projectDirectory 'EnginePatches\Initialize-SourceEngine.ps1')
+if (!$SkipEditorBuild -or !$EngineRoot) {
+    $EngineRoot = Resolve-VoxGlintEngine $EngineRoot
+}
 $engineAssets = @()
 if ($buildClouds) {
     $engineAssets += @('Engine/Content/EngineSky/VolumetricClouds/m_SimpleVolumetricCloud.uasset', 'Engine/Content/EngineSky/VolumetricClouds/m_SimpleVolumetricCloud_Inst.uasset')
@@ -62,13 +67,12 @@ if ($LunarInputDirectory) {
     }
 }
 
+if (!$SkipEditorBuild) {
+    Initialize-VoxGlintEngine $EngineRoot $project
+}
 $editor = Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor-Cmd.exe'
 if (!(Test-Path -LiteralPath $editor -PathType Leaf)) {
     throw "UnrealEditor-Cmd.exe not found. Set UE_ROOT or pass -EngineRoot to locate UE 5.8.4."
-}
-if (!$SkipEditorBuild) {
-    & (Join-Path $EngineRoot 'Engine\Build\BatchFiles\Build.bat') MinecraftUEViewerEditor Win64 Development "-Project=$project" -WaitMutex -NoHotReload -NoHotReloadFromIDE
-    if ($LASTEXITCODE -ne 0) { throw "Unreal Editor build failed with exit code $LASTEXITCODE." }
 }
 
 $commonArgs = @($project, '-unattended', '-nosplash', '-nosound', '-nop4', '-NullRHI', '-NoLiveCoding',

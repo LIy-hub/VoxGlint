@@ -165,6 +165,7 @@ def main():
     metadata = {
         "file": archive.name, "version": args.version, "protocol": args.protocol,
         "archiveBytes": archive.stat().st_size, "sha256": sha256(archive),
+        "manifestSha256": hashlib.sha256(manifest).hexdigest(),
         "installedBytes": sum(entry["bytes"] for entry in inventory) + len(manifest),
         "entries": len(inventory) + 1, "upscalers": selected, "vendorRuntimeDlls": vendor_dlls, "files": inventory,
     }

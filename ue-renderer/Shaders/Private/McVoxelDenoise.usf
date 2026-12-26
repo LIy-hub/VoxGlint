@@ -1,0 +1,391 @@
+#include "/MinecraftUEViewer/Private/McVoxelView.ush"
+
+Texture2D<float4> InGeo;
+Texture2D<float4> InDiffuse;
+Texture2D<float4> InSpecular;
+Texture2D<float4> Reproject;
+Texture2D<float4> PrevGeo;
+Texture2D<float4> PrevDiffuse;
+Texture2D<float4> PrevSpecular;
+Texture2D<float4> PrevMoments;
+Texture2D<float4> Moments;
+RWTexture2D<float4> OutDiffuse;
+RWTexture2D<float4> OutSpecular;
+RWTexture2D<float4> OutMoments;
+float2 HistoryLimit;
+uint HistoryValid;
+int FilterStep;
+float IndirectScale;
+uint DebugMode;
+float3 Ray00;
+float3 RayDx;
+float3 RayDy;
+float3 PrevRay00;
+float3 PrevRayDx;
+float3 PrevRayDy;
+float2 LastSample;
+
+// Scene-referred radiance, before material albedo, BRDF and pre-exposure. Moments use
+// log luminance to keep noon sunlight and tiny torch interiors in the same FP16 range.
+float McLogLuma(float3 C)
+{
+    return log2(1.0 + dot(max(C, 0.0), float3(.2126,.7152,.0722)));
+}
+
+// Project the three ray basis vectors onto the center normal once per pixel.
+// Testing linear depth alone rejects valid samples along a grazing wall and
+// leaves a comb of unlit pixels when reconstructing from half resolution.
+float3 McPlane(float3 N)
+{
+    return float3(dot(N, RayDx), dot(N, RayDy), dot(N, Ray00));
+}
+
+float McPlanePosition(float3 Plane, float2 Q, float Depth)
+{
+    return Depth * (dot(Plane.xy, Q) + Plane.z);
+}
+
+float McEdge(float3 N, float3 Plane, float Center, float4 G, int2 P, float Radius)
+{
+    float Dz = abs(Center - McPlanePosition(Plane, min(float2(P), LastSample), G.z));
+    float Tolerance = .008 + min(.072, G.z * (.0015 + .0006 * Radius));
+    float Nd = saturate(dot(N, OctahedronToUnitVector(G.xy)));
+    return (G.z > 0.0) ? saturate(1.0 - Dz / Tolerance) * saturate((Nd - .82) * 5.56) : 0;
+}
+
+float McVariance(float2 M)
+{
+    return max(0.0, M.y - M.x * M.x);
+}
+
+// For a polished mirror a new distance usually indicates a new reflected
+// surface. The same is not true of a broad BRDF: even at a fixed eye and on
+// the same tile, one ray can see the window while the next sees the floor.
+float McGlossyCone(float Roughness)
+{
+    return smoothstep(.105, .225, Roughness);
+}
+
+// Age is an integer up to 16. In FP16 a short hit / 64 can round to
+// zero beside this integer. The longest ray is 32 blocks (fraction .5),
+// so reserve .75 for an inactive lobe and keep zero valid for near hits.
+bool McHasReflection(float Packed)
+{
+    return frac(Packed) < .625;
+}
+
+float3 McClipHistory(float3 H, float3 Lo, float3 Hi, float Sigma)
+{
+    float3 Margin = (Hi - Lo) * .1 + (Hi + .03) * min(.28, Sigma * .12);
+    return clamp(H, Lo - Margin, Hi + Margin);
+}
+
+// A static planar mirror moves with its surface, but the object seen in it
+// moves like a virtual point behind that plane. Project that extra distance
+// through the previous camera without another history texture.
+float2 McMirrorMotion(float2 Q, float4 Motion, float Hit, float Roughness)
+{
+    if (Hit <= 0.0 || Motion.w < .75 || Roughness >= .26) return Motion.xy;
+    float3 Ray = normalize(Ray00 + Q.x * RayDx + Q.y * RayDy);
+    float2 Prev = Q + Motion.xy;
+    float3 OldRay = PrevRay00 + Prev.x * PrevRayDx + Prev.y * PrevRayDy;
+    float3 Axis = cross(PrevRayDx, PrevRayDy);
+    float3 Segment = Ray * Hit;
+    float Depth = dot(Axis, Segment) / dot(Axis, PrevRay00);
+    float3 Difference = Segment - Depth * OldRay;
+    float2 Shift = float2(dot(Difference, PrevRayDx), dot(Difference, PrevRayDy)) /
+        float2(dot(PrevRayDx, PrevRayDx), dot(PrevRayDy, PrevRayDy));
+    if (Motion.z + Depth <= .0001) return Motion.xy;
+    Shift /= Motion.z + Depth;
+    // On a broad BRDF the hit distance itself is a noisy estimate.
+    return clamp(Motion.xy + Shift * (1.0 - smoothstep(.14, .26, Roughness)), -65000.0, 65000.0);
+}
+
+[numthreads(8,8,1)]
+void TemporalCS(uint3 Dispatch : SV_DispatchThreadID)
+{
+    int2 Q = int2(Dispatch.xy);
+    if (any(Q >= WorkSize)) return;
+    float4 G = InGeo[Q];
+    float4 D = InDiffuse[Q], S = InSpecular[Q];
+    float4 Motion = Reproject[Q];
+    float Ld = McLogLuma(D.rgb), Ls = McLogLuma(S.rgb);
+    float4 M = float4(Ld, Ld * Ld, Ls, Ls * Ls);
+    float2 Count = 1.0;
+    if (HistoryValid != 0u && G.z > 0.0 && G.z < 55.0)
+    {
+        float3 N = OctahedronToUnitVector(G.xy);
+        float Cone = S.a > 0.0 ? McGlossyCone(G.w) : 0.0;
+        float3 Previous = float3(dot(N, PrevRayDx), dot(N, PrevRayDy), dot(N, PrevRay00));
+        float PreviousCenter = McPlanePosition(Previous, float2(Q) + Motion.xy, Motion.z);
+        float4 OldD = 0, OldS = 0, OldM = 0;
+        float2 Sum = 0;
+        int2 Start = Q + int2(floor(Motion.xy));
+        float2 Frac = frac(Motion.xy);
+        float2 GlossyMotion = McMirrorMotion(min(float2(Q), LastSample), Motion, S.a, G.w);
+        int2 MirrorStart = Q + int2(floor(GlossyMotion));
+        float2 MirrorFrac = frac(GlossyMotion);
+        MirrorFrac = lerp(MirrorFrac, smoothstep(0.0, 1.0, MirrorFrac), 1.0 - smoothstep(.13, .22, G.w));
+        [unroll] for (int I = 0; I < 4; ++I)
+        {
+            int2 Offset = int2(I & 1, I >> 1);
+            int2 P = Start + Offset;
+            if (Motion.w <= 0.0) continue;
+            float4 H = 0, Hm = 0;
+            if (all(uint2(P) < uint2(WorkSize)))
+            {
+                H = PrevGeo[P];
+                float2 W = lerp(1.0 - Frac, Frac, float2(Offset));
+                float Wd = W.x * W.y * McEdge(N, Previous, PreviousCenter, H, P, 1.0);
+                float4 Hd = PrevDiffuse[P];
+                Hm = PrevMoments[P];
+                OldD += float4(Hd.rgb, floor(Hd.a)) * Wd;
+                OldM.xy += Hm.xy * Wd;
+                Sum.x += Wd;
+            }
+            int2 Mirror = MirrorStart + Offset;
+            if (S.a <= 0.0 || any(uint2(Mirror) >= uint2(WorkSize))) continue;
+            if (any(Mirror != P))
+            {
+                H = PrevGeo[Mirror];
+                Hm = PrevMoments[Mirror];
+            }
+            // Even the reflected point must be visible through the same
+            // receiving plane, with compatible normals and roughness.
+            float2 W = lerp(1.0 - MirrorFrac, MirrorFrac, float2(Offset));
+            float Ws = W.x * W.y * McEdge(N, Previous, PreviousCenter, H, Mirror, 1.0);
+            if (Ws <= 0.0) continue;
+            float4 Hs = PrevSpecular[Mirror];
+            float HitDelta = abs(frac(Hs.a) * 64.0 - S.a);
+            float Match = saturate(1.0 - HitDelta / (.65 + .25 * S.a));
+            Ws *= (McHasReflection(Hs.a) ? 1.0 : 0.0)
+                * saturate(1.0 - abs(G.w - H.w) * 12.0)
+                * lerp(Match, 1.0, Cone)
+                * saturate((dot(N, OctahedronToUnitVector(H.xy)) - .95) * 20.0);
+            OldS += float4(Hs.rgb, floor(Hs.a)) * Ws;
+            OldM.zw += Hm.zw * Ws;
+            Sum.y += Ws;
+        }
+        // Also gather the immediate coplanar neighbors on newly visible pixels.
+        // Their history is invalid, but the subsequent wavelet pass starts at step 2.
+        float3 LoD = D.rgb, HiD = D.rgb, LoS = S.rgb, HiS = S.rgb;
+        float3 PlaneDiffuse = D.rgb;
+        float PlaneWeight = 1.0;
+        float3 PlaneGlossy = S.rgb;
+        float2 GlossyMoments = M.zw;
+        float GlossyWeight = 1.0;
+        float3 Plane = McPlane(N);
+        float Center = McPlanePosition(Plane, min(float2(Q), LastSample), G.z);
+        [unroll] for (int Y = -1; Y <= 1; ++Y)
+        [unroll] for (int X = -1; X <= 1; ++X)
+        {
+            if (X == 0 && Y == 0) continue;
+            int2 P = clamp(Q + int2(X,Y), 0, WorkSize - 1);
+            float4 H = InGeo[P];
+            float Edge = McEdge(N, Plane, Center, H, P, 1.5);
+            if (Edge < .05) continue;
+            float3 SampleD = InDiffuse[P].rgb;
+            LoD = min(LoD, SampleD);
+            HiD = max(HiD, SampleD);
+            PlaneDiffuse += SampleD * Edge;
+            PlaneWeight += Edge;
+            if (S.a > 0.0 && abs(G.w - H.w) < .10)
+            {
+                float4 SampleS = InSpecular[P];
+                LoS = min(LoS, SampleS.rgb);
+                HiS = max(HiS, SampleS.rgb);
+                if (Cone > 0.0 && SampleS.a > 0.0)
+                {
+                    float Weight = Edge * saturate(1.0 - abs(G.w - H.w) * 16.0)
+                        * saturate((dot(N, OctahedronToUnitVector(H.xy)) - .96) * 25.0);
+                    float L = McLogLuma(SampleS.rgb);
+                    PlaneGlossy += SampleS.rgb * Weight;
+                    GlossyMoments += float2(L, L * L) * Weight;
+                    GlossyWeight += Weight;
+                }
+            }
+        }
+        D.rgb = lerp(D.rgb, PlaneDiffuse / PlaneWeight, .9);
+        // Pool raw moments, not the moments of a smoothed color. Otherwise
+        // a rare bright sample appears to be a stable gray neighborhood.
+        // Match hit distances and pool radiance at different thresholds:
+        // metallic surfaces may see multiple depths while retaining sharp lines.
+        float Broad = smoothstep(.145, .255, G.w);
+        S.rgb = lerp(S.rgb, PlaneGlossy / GlossyWeight, Cone * lerp(.25, 1.0, Broad));
+        M.zw = lerp(M.zw, GlossyMoments / GlossyWeight, Cone);
+        if (Sum.x > .05)
+        {
+            OldD /= Sum.x;
+            OldS /= max(Sum.y, .0001);
+            OldM /= max(Sum.xxyy, .0001);
+            float2 Variance = float2(McVariance(OldM.xy), McVariance(OldM.zw));
+            float2 SpeedLimit = max(float2(2,1), HistoryLimit / (1.0 + float2(length(Motion.xy),length(GlossyMotion)) * float2(.04,.16)));
+            // Bilinear reprojection repeatedly broadens narrow reflections,
+            // even on a stationary, subpixel-jittered camera.
+            SpeedLimit.y = min(SpeedLimit.y, lerp(6.0, HistoryLimit.y, Broad));
+            Count = min(SpeedLimit, 1.0 + float2(OldD.a, OldS.a) * saturate(Sum * 3.0));
+            if (Sum.y < .05) Count.y = 1.0;
+            Count = floor(Count + .0001);
+            float2 Alpha = rcp(Count);
+            // In a dim room, a small bright opening may be missed by all nine fresh rays.
+            // Avoid deleting its accumulated energy in one frame. Motion and disocclusion
+            // still use the strict geometric and validity tests above.
+            float Trust = saturate(sqrt(Variance.x) * .5) * saturate(1.0 - length(Motion.xy) * .2);
+            float3 Clipped = McClipHistory(OldD.rgb, LoD, HiD, sqrt(Variance.x));
+            D.rgb = lerp(lerp(Clipped, OldD.rgb, Trust * .95), D.rgb, Alpha.x);
+            float3 ClipS = McClipHistory(OldS.rgb, LoS, HiS, sqrt(Variance.y));
+            // Rate-limit clipping only for a noisy, geometrically valid lobe.
+            // On disocclusion Count is one, so the current sample wins immediately.
+            float TrustS = Cone * smoothstep(.002, .18, Variance.y) * saturate(Sum.y * 2.0);
+            float ClipRate = lerp(1.0, max(Alpha.y, saturate(length(Motion.xy) * .06)), TrustS);
+            S.rgb = lerp(lerp(OldS.rgb, ClipS, ClipRate), S.rgb, Alpha.y);
+            M = lerp(OldM, M, Alpha.xxyy);
+        }
+    }
+    OutDiffuse[Q] = float4(max(D.rgb, 0), Count.x + .5 * D.a);
+    OutSpecular[Q] = float4(max(S.rgb, 0), Count.y + (S.a > 0.0 ? S.a * (1.0 / 64.0) : .75));
+    OutMoments[Q] = M;
+}
+
+[numthreads(8,8,1)]
+void SpatialCS(uint3 Dispatch : SV_DispatchThreadID)
+{
+    int2 Q = int2(Dispatch.xy);
+    if (any(Q >= WorkSize)) return;
+    float4 G = InGeo[Q], D = InDiffuse[Q], S = InSpecular[Q];
+    float3 AccumD = D.rgb, AccumS = S.rgb;
+    float2 Weight = 1;
+    if (G.z > 0.0 && G.z < 55.0)
+    {
+        float3 N = OctahedronToUnitVector(G.xy);
+        float3 Plane = McPlane(N);
+        float CenterPosition = McPlanePosition(Plane, min(float2(Q), LastSample), G.z);
+        float4 M = Moments[Q];
+        float2 Variance = float2(McVariance(M.xy), McVariance(M.zw));
+        // Use the wide kernel on unresolved walls and broad glossy lobes only.
+        bool Wide = FilterStep >= 8;
+        float Strength = Wide ? smoothstep(.035, .55, Variance.x) : 1.0;
+        float Spread = smoothstep(.105 + .018 * FilterStep, .205 + .030 * FilterStep, G.w);
+        // A nearby reflected object can occupy just a fraction of a work pixel.
+        // Bound the kernel by the projected angular footprint of its reflection.
+        // Blend out the distance dependence for large lobes whose hits vary wildly.
+        float Hit = frac(S.a) * 64.0;
+        float Radius = G.w * G.w * Hit / max(.0001, length(RayDx) * (G.z + Hit));
+        // The first 3x3 pool and temporal bilinear taps have already
+        // integrated a portion of the footprint before the first wavelet.
+        float Footprint = lerp(smoothstep(1.0, 2.7, Radius / float(FilterStep)), 1.0, smoothstep(.22, .36, G.w));
+        float GlossStrength = McHasReflection(S.a) ? Footprint * (Wide ? Spread * smoothstep(.01, .25, Variance.y) : 1.0) : 0.0;
+        if (Strength == 0.0 && GlossStrength == 0.0)
+        {
+            OutDiffuse[Q] = D;
+            OutSpecular[Q] = S;
+            return;
+        }
+        float2 Sigma = float2(.55, .10) + sqrt(Variance) * float2(3.0, 1.35);
+        Sigma += float2(2,1) / max(floor(float2(D.a,S.a)), 1.0);
+        float2 Center = float2(McLogLuma(D.rgb), McLogLuma(S.rgb));
+        [unroll] for (int Y = -1; Y <= 1; ++Y)
+        [unroll] for (int X = -1; X <= 1; ++X)
+        {
+            if (X == 0 && Y == 0) continue;
+            int2 P = clamp(Q + int2(X,Y) * FilterStep, 0, WorkSize - 1);
+            float4 H = InGeo[P];
+            float Kernel = (X == 0 || Y == 0) ? .5 : .25;
+            float Edge = Kernel * McEdge(N, Plane, CenterPosition, H, P, 1.5 * FilterStep);
+            if (Edge <= 0) continue;
+            if (Strength > 0.0)
+            {
+                float3 A = InDiffuse[P].rgb;
+                float Delta = Center.x - McLogLuma(A);
+                // A one-stop difference gets only 1/256 weight at the widest scale.
+                float Wd = Edge * (Wide ? exp2(-8.0 * Delta * Delta) : max(.45, exp2(-abs(Delta) / Sigma.x)));
+                AccumD += A * Wd;
+                Weight.x += Wd;
+            }
+            if (GlossStrength > 0.0)
+            {
+                float4 B = InSpecular[P];
+                if (!McHasReflection(B.a)) continue;
+                float Ws = GlossStrength * Edge * saturate(1.0 - abs(G.w - H.w) * 16.0)
+                    * saturate((dot(N, OctahedronToUnitVector(H.xy)) - .96) * 25.0);
+                if (Wide)
+                {
+                    // Use the already filtered signal to recover reflected
+                    // light bands. A single raw ray is never an edge test.
+                    float Delta = Center.y - McLogLuma(B.rgb);
+                    float Stable = saturate((floor(S.a) - 2.0) * .2);
+                    Ws *= lerp(1.0, .35 * exp2(-3.0 * Delta * Delta), Stable);
+                }
+                else if (Spread < 1.0)
+                {
+                    float Mirror = exp2(-abs(Center.y - McLogLuma(B.rgb)) / Sigma.y)
+                        * saturate(1.0 - abs(frac(B.a) - frac(S.a)) * 22.0);
+                    Ws *= lerp(Mirror, 1.0, Spread);
+                }
+                AccumS += B.rgb * Ws;
+                Weight.y += Ws;
+            }
+        }
+        if (Wide) AccumD = lerp(D.rgb * Weight.x, AccumD, Strength);
+    }
+    OutDiffuse[Q] = float4(AccumD / Weight.x, D.a);
+    OutSpecular[Q] = float4(AccumS / Weight.y, S.a);
+}
+
+float4 CompositePS(float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    int2 Pixel = int2(SvPosition.xy);
+    FGBufferData Surface = GetGBufferDataUint(Pixel);
+    if (!McLit(Surface)) return 0;
+    float3 N = McAxes(Surface.WorldNormal);
+    float Depth = Surface.Depth * .01;
+    float2 SamplePos = (float2(Pixel - PixelMin) - PixelStep / 2) / float(PixelStep);
+    float3 Plane = McPlane(N);
+    float Center = McPlanePosition(Plane, SamplePos, Depth);
+    int2 Start = int2(floor(SamplePos));
+    float2 Frac = frac(SamplePos);
+    float3 D = 0;
+    float2 Support = 0;
+    float3 S = 0;
+    float2 Sum = 0;
+    [unroll] for (int I = 0; I < 4; ++I)
+    {
+        int2 Offset = int2(I & 1, I >> 1);
+        int2 P = clamp(Start + Offset, 0, WorkSize - 1);
+        float4 G = InGeo[P];
+        float2 W = lerp(1.0 - Frac, Frac, float2(Offset));
+        float Wd = max(.025, W.x * W.y) * McEdge(N, Plane, Center, G, P, float(PixelStep));
+        float Ws = Wd * saturate(1.0 - abs(G.w - Surface.Roughness) * 10.0);
+        float4 Tap = InDiffuse[P];
+        D += Tap.rgb * Wd;
+        // The integer age and fractional cache confidence must be unpacked before averaging.
+        if (DebugMode >= 3u)
+            Support += float2(floor(Tap.a), 2.0 * frac(Tap.a)) * Wd;
+        S += InSpecular[P].rgb * Ws;
+        Sum += float2(Wd, Ws);
+    }
+    D /= max(Sum.x, .0001);
+    S /= max(Sum.y, .0001);
+    [branch] if (Depth > 54.0 && Sum.x < .0001) D = McFarSky(N) * McReceiverSkyVisibility(Surface, Pixel);
+    float3 Diffuse = D * Surface.DiffuseColor;
+    float3 Specular = 0;
+    if (Surface.Roughness < ReflectionLimit)
+    {
+        float DeviceZ = SceneTexturesStruct.SceneDepthTexture.Load(int3(Pixel, 0)).r;
+        float3 V = normalize(-McEyeRay(Pixel, DeviceZ));
+        float NoV = saturate(dot(N, V));
+        float F = pow(1.0 - NoV, 5.0);
+        float3 Fresnel = lerp(Surface.SpecularColor, 1.0, F);
+        Specular = S * Fresnel * McSpecularWeight(Surface.Roughness);
+    }
+    float3 Signal = Diffuse + Specular;
+    // Diagnostics for isolating shimmer in the composited image. Leave the
+    // actual ray count, history, UE lights and exposure settings unchanged.
+    if (DebugMode == 5u) Signal = Diffuse;
+    if (DebugMode == 6u) Signal = 0;
+    if (DebugMode == 1u) Signal = D;
+    if (DebugMode == 2u) Signal = S;
+    if (DebugMode == 3u) Signal = float3(0.0, Support.x / max(Sum.x, .0001), 0.0);
+    if (DebugMode == 4u) Signal = float3(0.0, 0.0, Support.y * 8.0 / max(Sum.x, .0001));
+    return float4(min(max(Signal * IndirectScale * View.PreExposure, 0.0), 60000.0), 0);
+}

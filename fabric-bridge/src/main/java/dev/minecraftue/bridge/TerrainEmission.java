@@ -1,17 +1,16 @@
 package dev.minecraftue.bridge;
 
+import java.nio.ByteBuffer;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.ResourceManager;
 
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 final class TerrainEmission {
-    private static final Identifier LIT_REDSTONE_LAMP = Identifier.withDefaultNamespace("block/redstone_lamp_on");
+    private static final Identifier LIT_REDSTONE_LAMP = McResources.vanilla("block/redstone_lamp_on");
     private static final double[] SRGB_TO_LINEAR = new double[256];
 
     static {
@@ -51,6 +50,9 @@ final class TerrainEmission {
         }
 
         BitSet stableMask(TerrainAtlas.Sprite sprite) {
+            if (sprite.width() <= 0 || sprite.height() <= 0) {
+                return null;
+            }
             int pixels = sprite.width() * sprite.height();
             var mask = new BitSet(pixels);
             if (this == LANTERN || this == TORCH || this == REDSTONE_TORCH) {
@@ -84,7 +86,7 @@ final class TerrainEmission {
                     int minA = 255, minR = 255, minG = 255, minB = 255;
                     int maxA = 0, maxR = 0, maxG = 0, maxB = 0;
                     for (int i = 0; i < frames.length; i++) {
-                        int pixel = albedo.getPixel(frameX[i] + x, frameY[i] + y);
+                        int pixel = McAtlas.pixel(albedo, frameX[i] + x, frameY[i] + y);
                         int a = pixel >>> 24;
                         int r = (pixel >>> 16) & 255;
                         int g = (pixel >>> 8) & 255;
@@ -121,10 +123,23 @@ final class TerrainEmission {
         }
     }
 
-    static Map<Identifier, Color> readColors(List<TerrainAtlas.Sprite> sprites, MemorySegment packedAtlas, int atlasWidth,
+    static Map<Identifier, Color> readColors(List<TerrainAtlas.Sprite> sprites, ByteBuffer packedAtlas, int atlasWidth,
                                              ResourceManager resources) {
+        return readColors(sprites, packedAtlas, atlasWidth, resources, 0);
+    }
+
+    static Map<Identifier, Color> readColors(List<TerrainAtlas.Sprite> sprites, ByteBuffer packedAtlas, int atlasWidth,
+                                             ResourceManager resources, int scaleShift) {
         Map<Identifier, Color> colors = new HashMap<>();
+        Map<Identifier, TerrainAtlas.Sprite> byName = new HashMap<>(sprites.size() * 2);
         for (var sprite : sprites) {
+            byName.put(sprite.name(), sprite);
+        }
+        int atlasHeight = Math.max(1, (int) (packedAtlas.capacity() / (4L * atlasWidth)));
+        for (var sprite : sprites) {
+            if (sprite.width() <= 0 || sprite.height() <= 0 || TerrainMaterialAtlas.isSidecarSprite(sprite.name(), byName)) {
+                continue;
+            }
             boolean authored = resources.getResource(TerrainMaterialAtlas.sidecarPath(sprite.name(), "_s")).isPresent();
             var pattern = builtinPattern(sprite.name());
             var rule = TextureEmission.rule(sprite.name());
@@ -132,8 +147,10 @@ final class TerrainEmission {
             int mode = generic ? TextureEmission.AUTOMATIC : !authored && rule != null
                     ? TextureEmission.mode(sprite, rule) : TextureEmission.PACKED;
             var albedo = sprite.images()[0];
-            int left = sprite.x() + sprite.padding();
-            int top = sprite.y() + sprite.padding();
+            int left = BridgeMath.clamp((sprite.x() + sprite.padding()) >> scaleShift, 0, atlasWidth - 1);
+            int top = BridgeMath.clamp((sprite.y() + sprite.padding()) >> scaleShift, 0, atlasHeight - 1);
+            int pbrWidth = Math.max(1, sprite.width() >> scaleShift);
+            int pbrHeight = Math.max(1, sprite.height() >> scaleShift);
             double r = 0.0, g = 0.0, b = 0.0;
             int width = generic ? Math.min(sprite.width(), 32) : sprite.width();
             int height = generic ? Math.min(sprite.height(), 32) : sprite.height();
@@ -145,22 +162,28 @@ final class TerrainEmission {
             tile.animated = sprite.frames().length > 1;
             tile.sampleMode = mode;
             if (sprite.name().getPath().equals("block/lava_flow")) {
-                double atlasHeight = packedAtlas.byteSize() / (4L * atlasWidth);
-                tile.bounds = new SurfaceEmission.AtlasRect((double)left/atlasWidth, top/atlasHeight,
-                        (double)(left+sprite.width())/atlasWidth,(top+sprite.height())/atlasHeight);
+                tile.bounds = new SurfaceEmission.AtlasRect((double) left / atlasWidth, (double) top / atlasHeight,
+                        (double) Math.min(atlasWidth, left + pbrWidth) / atlasWidth,
+                        (double) Math.min(atlasHeight, top + pbrHeight) / atlasHeight);
             }
+            int maxImgX = Math.max(0, albedo.getWidth() - 1);
+            int maxImgY = Math.max(0, albedo.getHeight() - 1);
             for (int y = 0; y < height; y++) {
                 int sy = (int) ((y + .5) * sprite.height() / height);
-                long row = ((long) (top + sy) * atlasWidth + left) * Integer.BYTES;
+                int pbrY = Math.min(atlasHeight - 1, top + (int) ((y + .5) * pbrHeight / height));
+                long row = (long) pbrY * atlasWidth * Integer.BYTES;
+                int ay = BridgeMath.clamp(sprite.frameY() + sy, 0, maxImgY);
                 for (int x = 0; x < width; x++) {
                     int sx = (int) ((x + .5) * sprite.width() / width);
+                    int pbrX = Math.min(atlasWidth - 1, left + (int) ((x + .5) * pbrWidth / width));
                     // The cached PBR atlas is BGRA, with emissive in the first byte.
-                    int emissive = generic ? 255 : Byte.toUnsignedInt(packedAtlas.get(ValueLayout.JAVA_BYTE, row + (long) sx * Integer.BYTES));
+                    int emissive = generic ? 255 : Byte.toUnsignedInt(packedAtlas.get(Math.toIntExact(row + (long) pbrX * Integer.BYTES)));
                     if (emissive == 0 && mode != TextureEmission.SEA) {
                         continue;
                     }
                     if (tile.animated) tile.allow(x,y);
-                    int argb = albedo.getPixel(sprite.frameX() + sx, sprite.frameY() + sy);
+                    int ax = BridgeMath.clamp(sprite.frameX() + sx, 0, maxImgX);
+                    int argb = McAtlas.pixel(albedo, ax, ay);
                     double strength = 255.0 * (argb >>> 24) * TextureEmission.weight(mode, emissive / 255.0,
                             linear(argb >> 16 & 255), linear(argb >> 8 & 255), linear(argb & 255));
                     double red = strength * SRGB_TO_LINEAR[(argb >>> 16) & 255];
@@ -176,7 +199,8 @@ final class TerrainEmission {
             tile.finish();
             // A declared but black mask must suppress the legacy lamp in material-aware viewers.
             colors.put(sprite.name(), new Color(r * scale, g * scale, b * scale, tile, authored, generic, mode,
-                    !authored && rule == TextureEmission.Rule.ORE));
+                    !authored && (rule == TextureEmission.Rule.ORE || rule == TextureEmission.Rule.STEM_VEINS),
+                    !authored && rule == TextureEmission.Rule.SCULK));
         }
         return Map.copyOf(colors);
     }
@@ -199,9 +223,10 @@ final class TerrainEmission {
         return (int) Math.round(255.0 * value);
     }
 
-    record Color(double red, double green, double blue, SurfaceEmission.Tile tile, boolean authored, boolean generic, int mode, boolean ore) {
+    record Color(double red, double green, double blue, SurfaceEmission.Tile tile, boolean authored, boolean generic,
+                 int mode, boolean ore, boolean sculkGlow) {
         Color(double red, double green, double blue, SurfaceEmission.Tile tile) {
-            this(red, green, blue, tile, true, false, TextureEmission.PACKED, false);
+            this(red, green, blue, tile, true, false, TextureEmission.PACKED, false, false);
         }
         Color(double red, double green, double blue) { this(red, green, blue, null); }
     }

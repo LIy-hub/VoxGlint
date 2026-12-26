@@ -3,42 +3,8 @@ import sys
 import unreal
 
 
-TERRAIN_SAMPLE = r"""
-// Restrict the bilinear transition to one screen pixel when the texels are magnified.
-// For minification, use the unmodified UV gradients to select the Minecraft mips.
-if (Mode > 2.5)
-    return Texture2DSampleLevel(Atlas, GlobalPointClampedSampler, UV, 0);
-
-float2 size = Dimensions.xy;
-float2 dx = ddx(UV);
-float2 dy = ddy(UV);
-float2 footprint = sqrt(dx * dx + dy * dy);
-float2 centerSpace = UV * size - 0.5;
-float2 edge = (frac(centerSpace) - 0.5) / max(footprint * size, 1.e-5);
-float2 sharpenedUV = (floor(centerSpace) + 0.5 + saturate(edge + 0.5)) / size;
-if (Mode > 1.5)
-    return Texture2DSampleGrad(Atlas, AtlasSampler, sharpenedUV, dx, dy);
-
-float4 filtered = Texture2DSampleGrad(Atlas, GlobalTrilinearClampedSampler, sharpenedUV, dx, dy);
-if (Mode < 0.5)
-    return filtered;
-
-float atlasEdge = max(size.x, size.y);
-float weight = smoothstep(1.0, 2.0, max(footprint.x, footprint.y) * atlasEdge);
-if (weight <= 0.0)
-    return filtered;
-
-// Rotated grid with bilinear texels and interpolated mip levels.
-float lod = log2(max(1.0, sqrt(length(dx) * length(dy)) * atlasEdge));
-const float2 taps[4] = {
-    float2(0.125, 0.375), float2(-0.125, -0.375),
-    float2(0.375, -0.125), float2(-0.375, 0.125)
-};
-float4 sum = 0.0;
-[unroll] for (int tap = 0; tap < 4; ++tap)
-    sum += Texture2DSampleLevel(Atlas, GlobalTrilinearClampedSampler, UV + taps[tap] / size, lod);
-return lerp(filtered, sum * 0.25, weight);
-"""
+TERRAIN_ATLAS_INCLUDE = "/MinecraftUEViewer/Private/McTerrainAtlasSampling.ush"
+TERRAIN_SAMPLE = "return McSampleTerrainAtlas(Atlas, AtlasSampler, UV, Dimensions.xy, Mode, ddx(UV), ddy(UV));"
 
 PARTICLE_SAMPLE = "return Texture2DSampleLevel(Atlas, GlobalPointClampedSampler, UV, 0);"
 
@@ -103,6 +69,8 @@ def build(name, blend, particle=False, shading=unreal.MaterialShadingModel.MSM_U
     sample.set_editor_property("inputs", custom_inputs("Atlas", "UV") if particle else
                                custom_inputs("Atlas", "UV", "Dimensions", "Mode"))
     code = PARTICLE_SAMPLE if particle else TERRAIN_SAMPLE
+    if not particle:
+        sample.set_editor_property("include_file_paths", [TERRAIN_ATLAS_INCLUDE])
     if foliage or water:
         code = ("#if RAYHITGROUPSHADER\nreturn Texture2DSampleLevel(Atlas, AtlasSampler, UV, 0);\n#else\n"
                 + code + "\n#endif")

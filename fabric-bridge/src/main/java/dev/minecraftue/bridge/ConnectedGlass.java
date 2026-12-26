@@ -3,7 +3,6 @@ package dev.minecraftue.bridge;
 import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
-import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
@@ -46,9 +45,9 @@ final class ConnectedGlass {
     }
 
     BakedQuad connect(BlockGetter region, BlockPos pos, BlockState state, BakedQuad quad) {
-        var material = quad.materialInfo();
+        var material = McQuads.material(quad);
         TextureAtlasSprite sprite = material.sprite();
-        if (material.layer() != ChunkSectionLayer.TRANSLUCENT || sprite.isAnimated() || state.hasOffsetFunction()) {
+        if (!McLayers.translucent(McQuads.layer(quad, state)) || McQuads.animated(sprite) || state.hasOffsetFunction()) {
             return quad;
         }
         var name = sprite.contents().name();
@@ -66,7 +65,7 @@ final class ConnectedGlass {
             return quad;
         }
 
-        Direction face = quad.direction();
+        Direction face = McQuads.direction(quad);
         // Matching caps are interior, including the individual arms of panes stacked vertically.
         if (faceBounds.touches(face) && hasMatchingFace(region, pos, state, faceBounds, face, face.getOpposite(), sprite)) {
             return null;
@@ -80,17 +79,16 @@ final class ConnectedGlass {
             if (edge.getAxis() != face.getAxis() && faceBounds.touches(edge)
                     && hasMatchingFace(region, pos, state, faceBounds, edge, face, sprite)) {
                 if (uv == null) {
-                    uv = new long[] {quad.packedUV0(), quad.packedUV1(), quad.packedUV2(), quad.packedUV3()};
+                    uv = new long[] {McQuads.uv(quad, 0), McQuads.uv(quad, 1), McQuads.uv(quad, 2), McQuads.uv(quad, 3)};
                 }
                 trimEdge(quad, sprite, edge, uv);
             }
         }
-        if (uv == null || (quad.packedUV0() == uv[0] && quad.packedUV1() == uv[1]
-                && quad.packedUV2() == uv[2] && quad.packedUV3() == uv[3])) {
+        if (uv == null || (McQuads.uv(quad, 0) == uv[0] && McQuads.uv(quad, 1) == uv[1]
+                && McQuads.uv(quad, 2) == uv[2] && McQuads.uv(quad, 3) == uv[3])) {
             return quad;
         }
-        return new BakedQuad(quad.position0(), quad.position1(), quad.position2(), quad.position3(),
-                uv[0], uv[1], uv[2], uv[3], face, material);
+        return McQuads.withUv(quad, uv);
     }
 
     private boolean hasMatchingFace(BlockGetter region, BlockPos pos, BlockState state, FaceBounds faceBounds,
@@ -101,22 +99,21 @@ final class ConnectedGlass {
             return false;
         }
         parts.clear();
-        random.setSeed(neighbor.getSeed(adjacent));
-        models.get(neighbor).collectParts(random, parts);
+        McQuads.collect(models, neighbor, random, neighbor.getSeed(adjacent), parts);
         for (BlockStateModelPart part : parts) {
-            if (matches(part.getQuads(expected), faceBounds, offset, expected, sprite)
-                    || matches(part.getQuads(null), faceBounds, offset, expected, sprite)) {
+            if (matches(neighbor, part.getQuads(expected), faceBounds, offset, expected, sprite)
+                    || matches(neighbor, part.getQuads(null), faceBounds, offset, expected, sprite)) {
                 return true;
             }
         }
         return false;
     }
 
-    private boolean matches(List<BakedQuad> faces, FaceBounds faceBounds, Direction offset, Direction expected,
+    private boolean matches(BlockState neighbor, List<BakedQuad> faces, FaceBounds faceBounds, Direction offset, Direction expected,
                             TextureAtlasSprite sprite) {
         for (BakedQuad candidate : faces) {
-            if (candidate.direction() == expected && candidate.materialInfo().sprite() == sprite
-                    && candidate.materialInfo().layer() == ChunkSectionLayer.TRANSLUCENT) {
+            if (McQuads.direction(candidate) == expected && McQuads.material(candidate).sprite() == sprite
+                    && McLayers.translucent(McQuads.layer(candidate, neighbor))) {
                 FaceBounds candidateBounds = bounds.computeIfAbsent(candidate, FaceBounds::of);
                 if (candidateBounds != null && candidateBounds.touches(offset.getOpposite())
                         && faceBounds.sameAlongSeam(candidateBounds, offset.getAxis())) {
@@ -131,8 +128,8 @@ final class ConnectedGlass {
         int first = -1;
         int second = -1;
         int opposite = -1;
-        for (int i = 0; i < BakedQuad.VERTEX_COUNT; i++) {
-            if (near(quad.position(i).get(edge.getAxis().ordinal()), boundary(edge))) {
+        for (int i = 0; i < McQuads.CORNERS; i++) {
+            if (near(McQuads.position(quad, i).get(edge.getAxis().ordinal()), boundary(edge))) {
                 if (first == -1) {
                     first = i;
                 } else {
@@ -147,9 +144,9 @@ final class ConnectedGlass {
         }
 
         // Baked UVs can be rotated or mirrored. Only move the coordinate constant along this edge.
-        long a = quad.packedUV(first);
-        long b = quad.packedUV(second);
-        long far = quad.packedUV(opposite);
+        long a = McQuads.uv(quad, first);
+        long b = McQuads.uv(quad, second);
+        long far = McQuads.uv(quad, opposite);
         float u = UVPair.unpackU(a);
         float v = UVPair.unpackV(a);
         if (u == UVPair.unpackU(b) && v != UVPair.unpackV(b)) {
@@ -165,10 +162,10 @@ final class ConnectedGlass {
 
     private static float trimCoordinate(float value, float opposite, float start, float end) {
         float inset = (end - start) * FRAME_INSET;
-        float target = Math.clamp(value, start + inset, end - inset);
+        float target = BridgeMath.clamp(value, start + inset, end - inset);
         // Keep short, cropped UV rectangles from collapsing or changing orientation.
         float limit = value + (opposite - value) * 0.75f;
-        return Math.clamp(target, Math.min(value, limit), Math.max(value, limit));
+        return BridgeMath.clamp(target, Math.min(value, limit), Math.max(value, limit));
     }
 
     private static float boundary(Direction direction) {
@@ -181,22 +178,22 @@ final class ConnectedGlass {
 
     private record FaceBounds(Vector3fc min, Vector3fc max) {
         static FaceBounds of(BakedQuad quad) {
-            var min = new Vector3f(quad.position0());
+            var min = new Vector3f(McQuads.position(quad, 0));
             var max = new Vector3f(min);
-            for (int i = 1; i < BakedQuad.VERTEX_COUNT; i++) {
-                min.min(quad.position(i));
-                max.max(quad.position(i));
+            for (int i = 1; i < McQuads.CORNERS; i++) {
+                min.min(McQuads.position(quad, i));
+                max.max(McQuads.position(quad, i));
             }
-            int normal = quad.direction().getAxis().ordinal();
+            int normal = McQuads.direction(quad).getAxis().ordinal();
             if (!near(min.get(normal), max.get(normal))) {
                 return null;
             }
             int corners = 0;
-            for (int i = 0; i < BakedQuad.VERTEX_COUNT; i++) {
+            for (int i = 0; i < McQuads.CORNERS; i++) {
                 int corner = 0;
                 for (Direction.Axis axis : AXES) {
                     int index = axis.ordinal();
-                    float coordinate = quad.position(i).get(index);
+                    float coordinate = McQuads.position(quad, i).get(index);
                     if (!near(coordinate, min.get(index))) {
                         if (!near(coordinate, max.get(index))) {
                             return null;
@@ -206,7 +203,7 @@ final class ConnectedGlass {
                 }
                 corners |= 1 << corner;
             }
-            return Integer.bitCount(corners) == BakedQuad.VERTEX_COUNT ? new FaceBounds(min, max) : null;
+            return Integer.bitCount(corners) == McQuads.CORNERS ? new FaceBounds(min, max) : null;
         }
 
         boolean touches(Direction direction) {

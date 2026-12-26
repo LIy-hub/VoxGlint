@@ -10,11 +10,16 @@ namespace
     constexpr float FillPerSecond = 0.18f;
     constexpr float DryPerSecond = 0.028f;
     constexpr float DrainPerSecond = 0.055f;
+    constexpr float SnowPerSecond = 0.048f;
+    constexpr float SnowMeltPerSecond = 0.039f;
+    constexpr float MeltFilmDryPerSecond = 0.032f;
 
-    uint16 RainSurfaceHeight(uint16 Cell)
+    uint16 WeatherSurface(uint16 Cell)
     {
-        return (Cell & BridgeWire::PrecipValidBit) != 0 && BridgeWire::PrecipType(Cell) == 1
-            ? Cell & BridgeWire::PrecipHeightMask : 0;
+        const uint8 Type = BridgeWire::PrecipType(Cell);
+        const uint16 Height = Cell & BridgeWire::PrecipHeightMask;
+        return (Cell & BridgeWire::PrecipValidBit) != 0 && Type != 0 && Type != 3 && Height != 0
+            ? Height | (uint16(Type) << 12) : 0;
     }
 }
 
@@ -22,15 +27,21 @@ bool FBridgeSurfaceWetness::ReplaceChunk(FIntPoint Position, TConstArrayView<uin
 {
     check(Precipitation.Num() == ColumnsPerChunk);
     FChunk* History = Chunks.Find(Position);
-    bool bHasRainSurfaces = false;
-    bool bHasMoisture = false;
-    bool bCanSoak = false;
+    bool bHasSurfaces = false;
     bool bClearedMoisture = false;
-    const bool bRainPending = PendingIntervals.ContainsByPredicate([](float Interval) { return Interval > 0.0f; });
+    const bool bPrecipitationPending = !PendingIntervals.IsEmpty() &&
+        PendingIntervals.ContainsByPredicate([](const FInterval& Interval) { return Interval.RainOrDryingSeconds > 0.0f; });
+    if (History)
+    {
+        History->bHasRainHistory = false;
+        History->bHasSnowHistory = false;
+        History->bCanSoak = false;
+        History->bCanAccumulateSnow = false;
+    }
     for (int32 Index = 0; Index < ColumnsPerChunk; ++Index)
     {
-        const uint16 SurfaceHeight = RainSurfaceHeight(Precipitation[Index]);
-        if (!History && SurfaceHeight != 0)
+        const uint16 Column = WeatherSurface(Precipitation[Index]);
+        if (!History && Column != 0)
         {
             History = &Chunks.Add(Position, FChunk{});
         }
@@ -39,23 +50,17 @@ bool FBridgeSurfaceWetness::ReplaceChunk(FIntPoint Position, TConstArrayView<uin
             continue;
         }
         FSurface& Surface = History->Surfaces[Index];
-        if (Surface.RelativeHeight != SurfaceHeight)
+        if (Surface.Column != Column)
         {
-            bClearedMoisture |= Surface.Moisture.Wetness > 0.0f || Surface.Moisture.Puddles > 0.0f;
-            Surface = {{}, SurfaceHeight, bRainPending};
+            bClearedMoisture |= Surface.Moisture != FMoisture{};
+            Surface = {{}, Column, bPrecipitationPending};
         }
-        bHasRainSurfaces |= SurfaceHeight != 0;
-        bHasMoisture |= Surface.Moisture.Wetness > 0.0f || Surface.Moisture.Puddles > 0.0f;
-        bCanSoak |= SurfaceHeight != 0 && Surface.Moisture.Puddles < 1.0f;
+        bHasSurfaces |= Column != 0;
+        TrackSurface(*History, Surface);
     }
-    if (!bHasRainSurfaces)
+    if (!bHasSurfaces)
     {
         Chunks.Remove(Position);
-    }
-    else
-    {
-        History->bHasMoisture = bHasMoisture;
-        History->bCanSoak = bCanSoak;
     }
     return bClearedMoisture;
 }
@@ -63,7 +68,7 @@ bool FBridgeSurfaceWetness::ReplaceChunk(FIntPoint Position, TConstArrayView<uin
 bool FBridgeSurfaceWetness::DropChunk(FIntPoint Position)
 {
     const FChunk* History = Chunks.Find(Position);
-    const bool bClearedMoisture = History && History->bHasMoisture;
+    const bool bClearedMoisture = History && (History->bHasRainHistory || History->bHasSnowHistory);
     Chunks.Remove(Position);
     return bClearedMoisture;
 }
@@ -83,17 +88,21 @@ void FBridgeSurfaceWetness::ResetMoisture()
     GlobalMoisture = {};
     for (auto& Entry : Chunks)
     {
-        for (FSurface& Surface : Entry.Value.Surfaces)
+        FChunk& Chunk = Entry.Value;
+        Chunk.bHasRainHistory = false;
+        Chunk.bHasSnowHistory = false;
+        Chunk.bCanSoak = false;
+        Chunk.bCanAccumulateSnow = false;
+        for (FSurface& Surface : Chunk.Surfaces)
         {
             Surface.Moisture = {};
             Surface.bNewThisInterval = false;
+            TrackSurface(Chunk, Surface);
         }
-        Entry.Value.bHasMoisture = false;
-        Entry.Value.bCanSoak = true;
     }
 }
 
-void FBridgeSurfaceWetness::Integrate(FMoisture& Moisture, float RainOrDryingSeconds)
+void FBridgeSurfaceWetness::IntegrateRain(FMoisture& Moisture, float RainOrDryingSeconds)
 {
     if (RainOrDryingSeconds > 0.0f)
     {
@@ -109,53 +118,99 @@ void FBridgeSurfaceWetness::Integrate(FMoisture& Moisture, float RainOrDryingSec
     }
 }
 
+void FBridgeSurfaceWetness::IntegrateSnow(FMoisture& Moisture, const FInterval& Interval)
+{
+    const float Before = Moisture.SnowCover;
+    const float Rate = Interval.SnowOrMeltSeconds > 0.0f ? SnowPerSecond : SnowMeltPerSecond;
+    Moisture.SnowCover = FMath::Clamp(Before + Rate * Interval.SnowOrMeltSeconds, 0.0f, 1.0f);
+    const float Melt = FMath::Max(0.0f, Before - Moisture.SnowCover);
+    // The film dries even when new snow falls, and is driven only by the snow that actually melted.
+    Moisture.SnowMelt = FMath::Clamp(Moisture.SnowMelt + 2.6f * Melt -
+        MeltFilmDryPerSecond * Interval.FilmDryingSeconds, 0.0f, 1.0f);
+}
+
+void FBridgeSurfaceWetness::TrackSurface(FChunk& Chunk, const FSurface& Surface)
+{
+    const uint8 Type = BridgeWire::PrecipType(Surface.Column);
+    const FMoisture& Moisture = Surface.Moisture;
+    Chunk.bHasRainHistory |= Moisture.Wetness > 0.0f || Moisture.Puddles > 0.0f;
+    Chunk.bHasSnowHistory |= Moisture.SnowCover > 0.0f || Moisture.SnowMelt > 0.0f;
+    Chunk.bCanSoak |= Type == 1 && Moisture.Puddles < 1.0f;
+    Chunk.bCanAccumulateSnow |= Type == 2 && Moisture.SnowCover < 1.0f;
+}
+
 bool FBridgeSurfaceWetness::AdvanceChunk(FChunk& Chunk) const
 {
-    if (PendingIntervals.Num() == 1 &&
-        (PendingIntervals[0] > 0.0f ? !Chunk.bCanSoak : !Chunk.bHasMoisture))
+    if (PendingIntervals.Num() == 1)
     {
-        return false;
+        const bool bPrecipitating = PendingIntervals[0].RainOrDryingSeconds > 0.0f;
+        const bool bRainChanges = bPrecipitating ? Chunk.bCanSoak : Chunk.bHasRainHistory;
+        const bool bSnowChanges = bPrecipitating ? Chunk.bCanAccumulateSnow || Chunk.bHasSnowHistory : Chunk.bHasSnowHistory;
+        if (!bRainChanges && !bSnowChanges)
+        {
+            return false;
+        }
     }
     bool bChanged = false;
-    Chunk.bHasMoisture = false;
+    Chunk.bHasRainHistory = false;
+    Chunk.bHasSnowHistory = false;
     Chunk.bCanSoak = false;
+    Chunk.bCanAccumulateSnow = false;
     for (FSurface& Surface : Chunk.Surfaces)
     {
-        if (Surface.RelativeHeight == 0)
+        if (Surface.Column == 0)
         {
             continue;
         }
         if (Surface.bNewThisInterval)
         {
-            // The previous roof or surface owned the pending rain. This replacement starts dry.
+            // The previous surface owned the accumulated precipitation in this interval.
             Surface.bNewThisInterval = false;
         }
         else
         {
             const FMoisture Before = Surface.Moisture;
-            for (float Interval : PendingIntervals)
+            if (BridgeWire::PrecipType(Surface.Column) == 1)
             {
-                Integrate(Surface.Moisture, Interval);
+                for (const FInterval& Interval : PendingIntervals)
+                {
+                    IntegrateRain(Surface.Moisture, Interval.RainOrDryingSeconds);
+                }
             }
-            bChanged |= Before.Wetness != Surface.Moisture.Wetness || Before.Puddles != Surface.Moisture.Puddles;
+            else
+            {
+                for (const FInterval& Interval : PendingIntervals)
+                {
+                    IntegrateSnow(Surface.Moisture, Interval);
+                }
+            }
+            bChanged |= Before != Surface.Moisture;
         }
-        Chunk.bHasMoisture |= Surface.Moisture.Wetness > 0.0f || Surface.Moisture.Puddles > 0.0f;
-        Chunk.bCanSoak |= Surface.Moisture.Puddles < 1.0f;
+        TrackSurface(Chunk, Surface);
     }
     return bChanged;
 }
 
-bool FBridgeSurfaceWetness::Advance(float DeltaSeconds, float RainRate, float DryingScale, const FIntRect& ProjectedChunks)
+bool FBridgeSurfaceWetness::Advance(float DeltaSeconds, float PrecipitationRate, float DryingScale,
+    float SnowMeltScale, const FIntRect& ProjectedChunks)
 {
     if (DeltaSeconds <= 0.0f)
     {
         return false;
     }
-    const float Interval = DeltaSeconds * (RainRate > 0.0f ? RainRate : -DryingScale);
-    Integrate(GlobalMoisture, Interval);
-    if (!PendingIntervals.IsEmpty() && PendingIntervals.Last() * Interval > 0.0f)
+    const bool bPrecipitating = PrecipitationRate > 0.0f;
+    const FInterval Interval{
+        DeltaSeconds * (bPrecipitating ? PrecipitationRate : -DryingScale),
+        DeltaSeconds * (bPrecipitating ? PrecipitationRate : -SnowMeltScale),
+        DeltaSeconds * DryingScale,
+    };
+    IntegrateRain(GlobalMoisture, Interval.RainOrDryingSeconds);
+    if (!PendingIntervals.IsEmpty() && (PendingIntervals.Last().RainOrDryingSeconds > 0.0f) == bPrecipitating)
     {
-        PendingIntervals.Last() += Interval;
+        FInterval& Last = PendingIntervals.Last();
+        Last.RainOrDryingSeconds += Interval.RainOrDryingSeconds;
+        Last.SnowOrMeltSeconds += Interval.SnowOrMeltSeconds;
+        Last.FilmDryingSeconds += Interval.FilmDryingSeconds;
     }
     else
     {

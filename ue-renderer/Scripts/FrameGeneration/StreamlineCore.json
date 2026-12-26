@@ -1,0 +1,105 @@
+{
+  "plugin": "StreamlineCore",
+  "version": "8.9.0-SL2.14.16",
+  "files": [
+    {
+      "file": "Source/StreamlineCore/Public/StreamlineCore.h",
+      "original": "17be9e0453e7623b41b424fdb99871fdfc9afb1dc7bb4d22a9ba61f9ccd044d9",
+      "patched": "0630dfa5868a58fe715a997c63d4f432cd3e0521eb8455dcb06ba7f5a5992f24",
+      "edits": [
+        {
+          "line": 14,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "#include \"RHIResources.h\"",
+            ""
+          ]
+        },
+        {
+          "line": 17,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "class SWindow;",
+            ""
+          ]
+        },
+        {
+          "line": 62,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\tusing FGameUiTextureProvider = FTextureRHIRef (*)(SWindow&, FRHITexture*);",
+            "\tstatic STREAMLINECORE_API void SetGameUiTextureProvider(FGameUiTextureProvider Provider);",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "file": "Source/StreamlineCore/Private/StreamlineDLSSG.cpp",
+      "original": "e0d525a58a25ed09ea4c9e28d29591003ced922b14b0ea6eb40f54b690fb91f9",
+      "patched": "c6c392cd61356631bd948f241741c5a9fc642f4f305c1069be55055437c1b954",
+      "edits": [
+        {
+          "line": 37,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "",
+            "static TAtomic<FStreamlineCoreModule::FGameUiTextureProvider> GameUiTextureProvider{nullptr};",
+            "",
+            "void FStreamlineCoreModule::SetGameUiTextureProvider(FGameUiTextureProvider Provider)",
+            "{",
+            "\tGameUiTextureProvider.Store(Provider);",
+            "}",
+            ""
+          ]
+        },
+        {
+          "line": 220,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\tconst auto Provider = GameUiTextureProvider.Load();",
+            "\tconst FTextureRHIRef GameUi = Provider ? Provider(InWindow, BackBuffer) : nullptr;",
+            ""
+          ]
+        },
+        {
+          "line": 334,
+          "column": 31,
+          "remove": 0,
+          "insert": [
+            "GameUi.IsValid() || "
+          ]
+        },
+        {
+          "line": 378,
+          "column": 1,
+          "remove": 0,
+          "insert": [
+            "if (GameUi)",
+            "\t{",
+            "\t\tPassParameters->UIColorAndAlpha = RegisterExternalTexture(GraphBuilder, GameUi, TEXT(\"Streamline.GameUiTexture\"));",
+            "\t}",
+            "\telse "
+          ]
+        },
+        {
+          "line": 719,
+          "column": 0,
+          "remove": 0,
+          "insert": [
+            "\t\t\tif (SLConstants.mode != sl::DLSSGMode::eOff && GameUiTextureProvider.Load())",
+            "\t\t\t{",
+            "\t\t\t\tSLConstants.enableUserInterfaceRecomposition = sl::Boolean::eTrue;",
+            "\t\t\t}",
+            ""
+          ]
+        }
+      ]
+    }
+  ]
+}

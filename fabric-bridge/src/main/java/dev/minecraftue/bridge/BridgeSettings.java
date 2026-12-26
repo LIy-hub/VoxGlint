@@ -15,15 +15,16 @@ import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.Properties;
 
-record BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, TerrainReliefSettings relief,
+record BridgeSettings(Toggle debugPanel, Toggle gradientNormals, TerrainReliefSettings relief,
                       boolean connectedGlass, boolean cullInnerLeaves, boolean disableRayTracing,
                       TerrainFiltering terrainFiltering, int terrainAnisotropy) {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final String SETTINGS_FILE = "minecraftue-settings.properties";
     static final String QUALITY_FILE = "minecraftue-quality.txt";
+    private static final String RENDERER_ENABLED_FILE = "minecraftue-renderer-enabled.txt";
     static final TerrainFiltering DEFAULT_TERRAIN_FILTERING = TerrainFiltering.ANISOTROPIC;
     static final int DEFAULT_TERRAIN_ANISOTROPY = 8;
-    static final BridgeSettings DEFAULT = new BridgeSettings(0, Toggle.STARTUP, Toggle.STARTUP,
+    static final BridgeSettings DEFAULT = new BridgeSettings(Toggle.STARTUP, Toggle.STARTUP,
             TerrainReliefSettings.DEFAULT);
     private static volatile boolean cachedConnectedGlass = true;
     private static volatile boolean cachedCullInnerLeaves = false;
@@ -35,71 +36,54 @@ record BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, 
         terrainAnisotropy = sanitizeAnisotropy(terrainAnisotropy);
     }
 
-    BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, TerrainReliefSettings relief) {
-        this(hudMaxFps, debugPanel, gradientNormals, relief, true, false, false,
+    BridgeSettings(Toggle debugPanel, Toggle gradientNormals, TerrainReliefSettings relief) {
+        this(debugPanel, gradientNormals, relief, true, false, false,
                 DEFAULT_TERRAIN_FILTERING, DEFAULT_TERRAIN_ANISOTROPY);
     }
 
-    BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, TerrainReliefSettings relief,
-                   boolean connectedGlass) {
-        this(hudMaxFps, debugPanel, gradientNormals, relief, connectedGlass, false, false,
-                DEFAULT_TERRAIN_FILTERING, DEFAULT_TERRAIN_ANISOTROPY);
-    }
-
-    BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, TerrainReliefSettings relief,
-                   boolean connectedGlass, boolean cullInnerLeaves) {
-        this(hudMaxFps, debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves, false,
-                DEFAULT_TERRAIN_FILTERING, DEFAULT_TERRAIN_ANISOTROPY);
-    }
-
-    BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, TerrainReliefSettings relief,
+    BridgeSettings(Toggle debugPanel, Toggle gradientNormals, TerrainReliefSettings relief,
                    boolean connectedGlass, boolean cullInnerLeaves, boolean disableRayTracing) {
-        this(hudMaxFps, debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves, disableRayTracing,
+        this(debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves, disableRayTracing,
                 DEFAULT_TERRAIN_FILTERING, DEFAULT_TERRAIN_ANISOTROPY);
-    }
-
-    BridgeSettings withHudMaxFps(int value) {
-        return new BridgeSettings(value, debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves,
-                disableRayTracing, terrainFiltering, terrainAnisotropy);
     }
 
     BridgeSettings withDebugPanel(Toggle value) {
-        return new BridgeSettings(hudMaxFps, value, gradientNormals, relief, connectedGlass, cullInnerLeaves,
+        return new BridgeSettings(value, gradientNormals, relief, connectedGlass, cullInnerLeaves,
                 disableRayTracing, terrainFiltering, terrainAnisotropy);
     }
 
     BridgeSettings withGradientNormalsAndRelief(Toggle toggle, TerrainReliefSettings nextRelief) {
-        return new BridgeSettings(hudMaxFps, debugPanel, toggle, nextRelief, connectedGlass, cullInnerLeaves,
+        return new BridgeSettings(debugPanel, toggle, nextRelief, connectedGlass, cullInnerLeaves,
                 disableRayTracing, terrainFiltering, terrainAnisotropy);
     }
 
     BridgeSettings withRelief(TerrainReliefSettings nextRelief) {
-        return new BridgeSettings(hudMaxFps, debugPanel, gradientNormals, nextRelief, connectedGlass, cullInnerLeaves,
+        return new BridgeSettings(debugPanel, gradientNormals, nextRelief, connectedGlass, cullInnerLeaves,
                 disableRayTracing, terrainFiltering, terrainAnisotropy);
     }
 
     BridgeSettings withConnectedGlass(boolean value) {
-        return new BridgeSettings(hudMaxFps, debugPanel, gradientNormals, relief, value, cullInnerLeaves,
+        return new BridgeSettings(debugPanel, gradientNormals, relief, value, cullInnerLeaves,
                 disableRayTracing, terrainFiltering, terrainAnisotropy);
     }
 
     BridgeSettings withCullInnerLeaves(boolean value) {
-        return new BridgeSettings(hudMaxFps, debugPanel, gradientNormals, relief, connectedGlass, value,
+        return new BridgeSettings(debugPanel, gradientNormals, relief, connectedGlass, value,
                 disableRayTracing, terrainFiltering, terrainAnisotropy);
     }
 
     BridgeSettings withDisableRayTracing(boolean value) {
-        return new BridgeSettings(hudMaxFps, debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves,
+        return new BridgeSettings(debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves,
                 value, terrainFiltering, terrainAnisotropy);
     }
 
     BridgeSettings withTerrainFiltering(TerrainFiltering value) {
-        return new BridgeSettings(hudMaxFps, debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves,
+        return new BridgeSettings(debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves,
                 disableRayTracing, value, terrainAnisotropy);
     }
 
     BridgeSettings withTerrainAnisotropy(int value) {
-        return new BridgeSettings(hudMaxFps, debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves,
+        return new BridgeSettings(debugPanel, gradientNormals, relief, connectedGlass, cullInnerLeaves,
                 disableRayTracing, terrainFiltering, value);
     }
 
@@ -227,13 +211,6 @@ record BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, 
     }
 
     static BridgeSettings decode(Properties values, BridgeSettings fallback) {
-        int fps = fallback.hudMaxFps;
-        try {
-            int parsed = Integer.parseInt(values.getProperty("hudMaxFps", "").strip());
-            if (parsed == 0 || hudLimit(parsed) > 0) {
-                fps = parsed;
-            }
-        } catch (NumberFormatException ignored) {}
         var defaults = fallback.relief;
         var relief = new TerrainReliefSettings(
                 readBounded(values, "reliefStrengthPercent", 0, TerrainReliefSettings.MAX_STRENGTH_PERCENT,
@@ -248,7 +225,7 @@ record BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, 
         TerrainFiltering filtering = TerrainFiltering.parse(values.getProperty("terrainFiltering"),
                 fallback.terrainFiltering);
         int anisotropy = parseAnisotropy(values.getProperty("terrainAnisotropy"), fallback.terrainAnisotropy);
-        return new BridgeSettings(fps, Toggle.parse(values.getProperty("debugPanel", ""), fallback.debugPanel),
+        return new BridgeSettings(Toggle.parse(values.getProperty("debugPanel", ""), fallback.debugPanel),
                 Toggle.parse(values.getProperty("gradientNormals", ""), fallback.gradientNormals), relief,
                 glass, cullLeaves, disableRt,
                 filtering, anisotropy);
@@ -281,10 +258,6 @@ record BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, 
         return enabled && relief.strengthPercent() > 0 ? relief : TerrainReliefSettings.DISABLED;
     }
 
-    static int hudLimit(int value) {
-        return value >= 10 && value <= 250 ? value : 0;
-    }
-
     void save() throws IOException {
         save(instanceFile(SETTINGS_FILE));
         cachedConnectedGlass = connectedGlass;
@@ -298,8 +271,7 @@ record BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, 
     }
 
     String encode() {
-        return "hudMaxFps=" + hudMaxFps + "\n"
-                + "debugPanel=" + debugPanel.name().toLowerCase(Locale.ROOT) + "\n"
+        return "debugPanel=" + debugPanel.name().toLowerCase(Locale.ROOT) + "\n"
                 + "gradientNormals=" + gradientNormals.name().toLowerCase(Locale.ROOT) + "\n"
                 + "reliefStrengthPercent=" + relief.strengthPercent() + "\n"
                 + "reliefThresholdTenthsPercent=" + relief.thresholdTenthsPercent() + "\n"
@@ -313,6 +285,20 @@ record BridgeSettings(int hudMaxFps, Toggle debugPanel, Toggle gradientNormals, 
 
     static Path instanceFile(String name) {
         return FabricLoader.getInstance().getGameDir().resolve(name);
+    }
+
+    static boolean rendererEnabled() {
+        Path path = instanceFile(RENDERER_ENABLED_FILE);
+        try {
+            return !Files.isRegularFile(path) || !"false".equalsIgnoreCase(Files.readString(path).strip());
+        } catch (IOException e) {
+            LOGGER.warn("Could not read VoxGlint renderer preference", e);
+            return true;
+        }
+    }
+
+    static void saveRendererEnabled(boolean enabled) throws IOException {
+        write(instanceFile(RENDERER_ENABLED_FILE), Boolean.toString(enabled) + "\n");
     }
 
     static void write(Path path, String content) throws IOException {

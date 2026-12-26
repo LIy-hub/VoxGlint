@@ -28,6 +28,7 @@ public:
     void ReplaceChunk(FIntPoint Chunk, TArray<FBridgeBubbleColumn>&& Runs);
     void Tick(float DeltaSeconds, const FVector& Eye, bool bWet, int32 Tier,
         TFunctionRef<bool(const FVector&)> CanSpawnPlankton);
+    bool CanSpawnRainCrown() const;
     void TickSurfaceEffects(float DeltaSeconds, bool bEnabled, TConstArrayView<FBridgeWaterfallFX> Impacts);
     void SpawnSurfaceSplash(const FVector& Position, bool bRain, float Scale);
     void Reset();

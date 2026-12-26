@@ -1,8 +1,8 @@
 # VoxGlint 使用与渲染开发指南
 
-[项目首页](../README.md) · [贡献指南](../CONTRIBUTING.md) · [v28 桥接协议](../protocol/README.md)
+[项目首页](../README.md) · [贡献指南](../CONTRIBUTING.md) · [v30 桥接协议](../protocol/README.md)
 
-Windows 安装、窗口交接与画质设置以[项目首页](../README.md)的 0.30.0 说明为准。本指南保留 v0.28.2 的操作与调试记录，构建一节适用于本源码快照。PowerShell 示例从仓库根目录执行，`$ue` 表示 Unreal Engine 5.8 的安装根目录。
+Windows 安装、窗口交接与画质设置以[项目首页](../README.md)的 0.32.0 说明为准。本指南保留 v0.28.2 的操作与调试记录，当前构建命令与五版目标以首页和[版本说明](bridge-versions.zh-CN.md)为准。PowerShell 示例从仓库根目录执行，`$ue` 表示 Unreal Engine 5.8 的安装根目录。
 
 [安装并启动](#安装并启动-windows-版) · [构建与开发启动](#构建与开发启动) · [操作与摄影](#在-ue-里操作) · [验证](#验证)
 
