@@ -3,6 +3,7 @@ import { originals, widths } from "../src/photos.mjs";
 // Only allow production files into the public Pages folder.
 const allow = new Set([
   ".nojekyll",
+  "release.json",
   "interactions.js",
   "download.js",
   "github.js",

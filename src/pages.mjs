@@ -154,7 +154,14 @@ export function pages(zh, release) {
   const technology = `${intro("THE ENGINE / 01 — 04", t("The craft of light.", "光影背后。"), text, arrow("docs.html#settings", t("Choose a rendering mode", "选择渲染模式")))}
  <div class="tech shell">${techRows.map(([id, k, h, p, q, pic], i) => `<section class="chapter" id="${id}"><div class="chapter-copy"><p class="eyebrow">0${i + 1}　/　${k}</p><h2>${h}</h2><p>${p}</p><p>${q}</p></div>${pic ? img(pic, "(max-width:760px) 94vw, 50vw") : diagram}</section>`).join("")}</div>${action}`;
   const { docs, download } = guide({ t, intro, release, arrow, img });
-  const labels = { index: home, technology, gallery, docs, download };
+  const legal = `<section class="wide shell" id="legal" aria-labelledby="legal-title"><div class="section-head"><div><p class="eyebrow">${t("PROJECT STATUS", "项目性质")}</p><h2 id="legal-title">${t("Legal notice.", "法律声明。")}</h2></div><p><strong>${t("VoxGlint is not an official Minecraft product and is not approved by or associated with Mojang or Microsoft.", "VoxGlint 并非 Minecraft 官方产品，未经 Mojang 或 Microsoft 批准，且与两者均无关联。")}</strong></p></div><p>${t("VoxGlint is independently maintained. Minecraft and related assets belong to their respective rightsholders.", "VoxGlint 由独立开发者维护。Minecraft 及相关资产归各自权利人所有。")}</p></section>`;
+  const labels = {
+    index: home,
+    technology,
+    gallery,
+    docs: docs + legal,
+    download,
+  };
   return Object.entries(labels).map(([key, content]) => {
     const canonical =
       "https://liy-hub.github.io/VoxGlint/" +
@@ -189,9 +196,9 @@ export function pages(zh, release) {
       `<a href="${id}.html" ${id === key ? 'aria-current="page"' : ""} ${id === "download" ? 'class="button compact"' : ""}>${title[id]}</a>`;
     return [
       key,
-      `<!doctype html><html lang="${t("en", "zh-CN")}" class="no-js"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#1d1a16"><meta name="description" content="${description[key]}"><title>${pageTitle}</title><link rel="alternate" hreflang="${t("zh-CN", "en")}" href="${other}${key}.html"><link rel="canonical" href="${canonical}"><meta property="og:title" content="${pageTitle}"><meta property="og:description" content="${description[key]}"><meta property="og:type" content="website"><meta property="og:url" content="${canonical}"><meta property="og:image" content="https://liy-hub.github.io/VoxGlint/assets/bay-1120.webp"><link rel="icon" type="image/png" sizes="48x48" href="${root}assets/voxglint-48.png"><link rel="icon" type="image/svg+xml" href="${root}assets/voxglint.svg"><link rel="apple-touch-icon" href="${root}assets/voxglint-180.png"><link rel="stylesheet" href="${root}styles.css"><script defer src="${root}interactions.js"></script>${key === "download" ? `<script type="module" src="${root}download.js"></script>` : ""}</head><body>
+      `<!doctype html><html lang="${t("en", "zh-CN")}" class="no-js"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#1d1a16"><meta name="description" content="${description[key]}"><title>${pageTitle}</title><link rel="alternate" hreflang="${t("zh-CN", "en")}" href="${other}${key}.html"><link rel="canonical" href="${canonical}"><meta property="og:title" content="${pageTitle}"><meta property="og:description" content="${description[key]}"><meta property="og:type" content="website"><meta property="og:url" content="${canonical}"><meta property="og:image" content="https://liy-hub.github.io/VoxGlint/assets/bay-1120.webp"><link rel="icon" type="image/png" sizes="48x48" href="${root}assets/voxglint-48.png"><link rel="icon" type="image/svg+xml" href="${root}assets/voxglint.svg"><link rel="apple-touch-icon" href="${root}assets/voxglint-180.png"><link rel="stylesheet" href="${root}styles.css"><script defer src="${root}interactions.js"></script></head><body>
  <a class="skip" href="#main">${t("Skip to content", "跳至正文")}</a><header class="header shell">${brand}<button class="mobile-menu" id="menu-toggle" type="button" aria-expanded="false">${t("Menu", "菜单")}</button><nav id="nav-links" aria-label="${t("Main navigation", "主导航")}">${nav("technology")}${nav("gallery")}${nav("docs")}<a href="${repo}" target="_blank" rel="noopener">GitHub ↗</a><a class="language" href="${other}${key}.html" lang="${t("zh-CN", "en")}">${t("中文", "EN")}</a>${nav("download")}</nav></header>
- <main id="main">${content}</main><footer class="footer shell">${brand}<span>${t("Independent project. Unaffiliated with Mojang or Microsoft.", "独立项目，与 Mojang 及 Microsoft 无关联。")}</span><div>${link("docs")}<a href="${repo}/issues">${t("Issues", "反馈问题")} ↗</a></div></footer></body></html>`,
+ <main id="main">${content}</main><footer class="footer shell">${brand}<span>${t("Independent renderer project · Unofficial Minecraft project", "独立渲染器项目 · 非 Minecraft 官方项目")}</span><div>${link("docs")}<a href="docs.html#legal">${t("Legal", "法律声明")}</a><a href="${repo}/issues">${t("Issues", "反馈问题")} ↗</a></div></footer></body></html>`,
     ];
   });
 }

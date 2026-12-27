@@ -119,7 +119,7 @@ export function guide({ t, intro, release, arrow, img }) {
  <div class="download-intro"><p class="eyebrow">GET VOXGLINT</p><h1>${t("See your world<br>in a new light.", "让光照进<br>你的世界。")}</h1>
  <p>${t("Get the official files from GitHub Releases. Always pair the Fabric mod with the renderer from the same release.", "从 GitHub Releases 获取官方文件。请使用同一版本的 Fabric 模组和渲染器。")}</p>
  ${img("boat", "(max-width:760px) 95vw, 47vw", "download-image", true)}</div>
- <aside aria-label="${t("Release files", "发布文件")}"><div class="status-line"><span role="status" id="status">${t("Saved release", "已保存的版本")}</span><button hidden id="retry" type="button">${t("Refresh", "刷新")}</button></div>
+ <aside aria-label="${t("Release files", "发布文件")}"><div class="status-line"><span role="status" id="status">${t("Published release snapshot", "官网版本快照")}</span></div>
  <div class="download-meta"><strong id="tag">${release.tag_name}</strong><span id="date">${release.published_at.slice(0, 10)} UTC</span></div>
  <a class="button" id="main-download" href="${primary?.browser_download_url || release.html_url}">${primary ? t("Download for Windows", "下载 Windows 版") : t("Open release on GitHub", "前往 GitHub 发布页")}</a>
  <span id="package">${primary ? primary.name + " · " + size(primary.size) : ""}</span>
@@ -129,6 +129,6 @@ export function guide({ t, intro, release, arrow, img }) {
  <a href="${repo}/releases/latest">${t("Latest on GitHub", "前往 GitHub 查看最新版")} ↗</a>
  <p id="different" ${release.tag_name === guideTag ? "hidden" : ""}>${t("This release differs from the v0.32.0 guide below. Use its release notes for requirements and installation.", "当前发布版本与下方 v0.32.0 指南不同。请查阅当前版本说明中的要求与安装方法。")}</p></aside></section>
  <section class="quick shell"><div><p class="eyebrow">WINDOWS / v0.32.0</p><h2>${t("Before you install.", "安装之前。")}</h2><p>${requirements}</p>${arrow("docs.html", t("Read the installation guide", "查看安装指南"))}</div><div>${table}</div></section>
- <script type="application/json" id="snapshot" data-api="">${JSON.stringify(release).replaceAll("<", "\\u003c")}</script>`;
+ `;
   return { docs, download };
 }

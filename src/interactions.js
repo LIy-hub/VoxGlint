@@ -12,14 +12,97 @@
     if (document.querySelector(".hero") && Object.hasOwn(legacy, location.hash))
       location.replace(legacy[location.hash]);
     const language = document.querySelector(".language");
-    language.addEventListener("click", () => {
+    language?.addEventListener("click", () => {
       language.hash = location.hash;
     });
+
+    // Keep the viewport and first paint quiet. Motion is a short response to
+    // a deliberate scroll or gallery action; no idle animation, parallax, or
+    // initially hidden content. Cancel in-flight motion when preference changes.
+    const motionPreference = matchMedia("(prefers-reduced-motion: reduce)");
+    const activeMotion = new Map();
+    const motion = (target, frames, duration = 260, delay = 0) => {
+      if (
+        !target ||
+        motionPreference.matches ||
+        typeof target.animate !== "function"
+      )
+        return;
+      activeMotion.get(target)?.cancel();
+      const animation = target.animate(frames, {
+        duration,
+        delay,
+        easing: "cubic-bezier(.2,.65,.3,1)",
+      });
+      activeMotion.set(target, animation);
+      animation.finished
+        .catch(() => {})
+        .finally(() => {
+          if (activeMotion.get(target) === animation)
+            activeMotion.delete(target);
+        });
+    };
+    motionPreference.addEventListener("change", () => {
+      if (motionPreference.matches)
+        activeMotion.forEach((animation) => animation.cancel());
+    });
+
+    // The header remains in its existing document flow. The class is a
+    // paint-only hook for a subtle boundary tone once the page has scrolled.
+    const header = document.querySelector(".header");
+    let scrollFrame = 0;
+    let hasScrolled = false;
+    let previousY = window.scrollY;
+    const updateScroll = () => {
+      scrollFrame = 0;
+      const y = window.scrollY;
+      if (Math.abs(y - previousY) > 2) hasScrolled = true;
+      previousY = y;
+      header?.classList.toggle("has-scrolled", y > 16);
+    };
+    updateScroll();
+    addEventListener(
+      "scroll",
+      () => {
+        if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScroll);
+      },
+      { passive: true },
+    );
+
+    if (typeof IntersectionObserver === "function") {
+      const entered = new WeakSet();
+      const observer = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (!entry.isIntersecting || entered.has(entry.target)) return;
+            entered.add(entry.target);
+            observer.unobserve(entry.target);
+            if (!hasScrolled || motionPreference.matches) return;
+            motion(
+              entry.target,
+              [
+                { opacity: 0.86, transform: "translateY(7px)" },
+                { opacity: 1, transform: "translateY(0)" },
+              ],
+              300,
+            );
+          });
+        },
+        { threshold: 0.12 },
+      );
+      document
+        .querySelectorAll(".pipeline, .engine, .chapter, .wide, .cta")
+        .forEach((section) => {
+          const rect = section.getBoundingClientRect();
+          if (rect.top < innerHeight && rect.bottom > 0) entered.add(section);
+          else observer.observe(section);
+        });
+    }
 
     // A single glint on deliberate activation. No polling or idle animation.
     const activate = (event) => {
       const target = event.target.closest(
-        ".button,.mobile-menu,.dialog-controls button,[data-gallery-filter],#retry",
+        ".button,.mobile-menu,.dialog-controls button,[data-gallery-filter]",
       );
       if (
         !target ||
@@ -236,7 +319,7 @@
     const galleryCards = [
       ...document.querySelectorAll("[data-gallery-category]"),
     ];
-    const filterGallery = (filter) => {
+    const filterGallery = (filter, animate = false) => {
       filter = filter.trim().toLowerCase();
       filterButtons.forEach((button) => {
         const current = (button.dataset.galleryFilter || "all")
@@ -246,16 +329,30 @@
         button.classList.toggle("is-active", active);
         button.setAttribute("aria-pressed", String(active));
       });
+      let stagger = 0;
       galleryCards.forEach((card) => {
         const categories = (card.dataset.galleryCategory || "")
           .toLowerCase()
           .split(/[\s,|]+/);
+        const wasHidden = card.hidden;
         card.hidden = filter !== "all" && !categories.includes(filter);
+        if (card.hidden) activeMotion.get(card)?.cancel();
+        if (animate && wasHidden && !card.hidden) {
+          motion(
+            card,
+            [
+              { opacity: 0.72, transform: "translateY(5px)" },
+              { opacity: 1, transform: "translateY(0)" },
+            ],
+            230,
+            Math.min(stagger++ * 18, 72),
+          );
+        }
       });
     };
     filterButtons.forEach((button) => {
       button.addEventListener("click", () =>
-        filterGallery(button.dataset.galleryFilter || "all"),
+        filterGallery(button.dataset.galleryFilter || "all", true),
       );
     });
     if (filterButtons.length) {
@@ -282,6 +379,7 @@
         document.getElementById("open-frame").href = item.href;
         const detail =
           item.dataset.galleryCaption || item.getAttribute("aria-label") || "";
+        const switched = dialog.open && current && current !== item;
         current = item;
         document.getElementById("number").textContent =
           visibleItems().indexOf(item) + 1 + " / " + visibleItems().length;
@@ -290,6 +388,9 @@
         if (preview.tagName === "IMG")
           preview.alt = item.dataset.galleryAlt || detail;
         if (caption) caption.textContent = detail;
+        if (switched) {
+          motion(preview, [{ opacity: 0.78 }, { opacity: 1 }], 210);
+        }
         const disabled = visibleItems().length < 2;
         for (const control of [previous, next]) {
           if (control) {
@@ -315,6 +416,7 @@
           origin.focus({ preventScroll: true });
         origin = null;
         current = null;
+        activeMotion.get(preview)?.cancel();
       };
       const close = () => {
         if (typeof dialog.close === "function") dialog.close();

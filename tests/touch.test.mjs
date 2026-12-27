@@ -71,5 +71,5 @@ if ((process.env.BROWSERS || "chromium").includes("chromium"))
     await staticPage.goto(base + "zh/download.html");
     assert.ok(await staticPage.locator("#main-download").isVisible());
     assert.ok(await staticPage.locator(".header nav").isVisible());
-    assert.ok(await staticPage.locator("#retry").isHidden());
+    assert.equal(await staticPage.locator("#retry").count(), 0);
   });

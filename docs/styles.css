@@ -1831,3 +1831,287 @@ dialog {
     }
   }
 }
+
+/* Premium editorial refinement — gallery, supporting pages and footer.
+   Deliberately isolated from home hero / comparison controls. */
+.gallery-controls {
+  align-items: center;
+  column-gap: clamp(18px, 3.2vw, 42px);
+}
+.gallery-controls button {
+  min-block-size: 44px;
+  position: relative;
+  border-bottom-width: 1px;
+  padding-block: 12px;
+  color: #bbb4a9;
+  line-height: 1.45;
+}
+.gallery-controls button.is-active,
+.gallery-controls button[aria-pressed="true"] {
+  border-bottom-color: var(--fg);
+  color: var(--fg);
+}
+.gallery-grid {
+  gap: clamp(24px, 3.1vw, 58px) clamp(16px, 2.4vw, 38px);
+}
+.gallery-grid .gallery-card {
+  position: relative;
+  border-block-end: 1px solid var(--rule);
+}
+.gallery-grid .gallery-card img {
+  clip-path: inset(0);
+  filter: none;
+}
+.gallery-grid .gallery-card > span {
+  min-block-size: 48px;
+  align-items: center;
+  line-height: 1.35;
+  padding-block: 11px 13px;
+  overflow-wrap: anywhere;
+  letter-spacing: -0.012em;
+}
+.gallery-grid .gallery-card small {
+  white-space: nowrap;
+  margin-inline-start: auto;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+:is(.gallery-grid, .triptych) .gallery-card:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 4px;
+}
+.gallery-controls button:focus-visible,
+.dialog-controls button:focus-visible,
+#open-frame:focus-visible,
+.manual nav a:focus-visible,
+.manual summary:focus-visible,
+#hash summary:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 3px;
+}
+.gallery-controls button:focus-visible {
+  z-index: 1;
+}
+#gallery-dialog {
+  border-color: #736c61;
+  background: #1c1916;
+  box-shadow: 0 18px 50px #0005;
+}
+#gallery-dialog::backdrop {
+  background: rgba(8, 8, 7, 0.88);
+}
+.dialog-controls button {
+  min-block-size: 40px;
+}
+#gallery-caption {
+  color: var(--fg);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  letter-spacing: -0.01em;
+}
+#open-frame {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 36px;
+  padding-block: 6px;
+}
+.intro > div,
+.chapter-copy {
+  min-inline-size: 0;
+}
+.chapter h2,
+.quick h2,
+.manual h2 {
+  overflow-wrap: anywhere;
+}
+.chapter img,
+.download-image {
+  outline: 1px solid #ffffff13;
+  outline-offset: -1px;
+}
+.manual nav a {
+  padding-inline: 0 10px;
+  text-decoration: none;
+}
+.manual nav a:focus-visible {
+  text-decoration: none;
+}
+.manual section:target h2 {
+  color: var(--accent);
+}
+#files a,
+#package,
+#hash code {
+  overflow-wrap: anywhere;
+}
+#files a {
+  padding-block: 10px;
+  border-block-end: 1px solid #ffffff17;
+}
+.download-faq summary,
+#hash summary {
+  text-underline-offset: 4px;
+}
+.footer {
+  padding-block: clamp(26px, 3.5vw, 56px);
+  align-items: center;
+}
+.footer > .brand {
+  flex: none;
+}
+.footer > span {
+  max-inline-size: 46ch;
+  color: var(--muted);
+}
+.footer div {
+  justify-content: flex-start;
+  gap: clamp(18px, 2vw, 32px);
+}
+.footer div a {
+  min-block-size: 36px;
+  display: inline-flex;
+  align-items: center;
+}
+@media (hover: hover) {
+  .gallery-grid .gallery-card:hover img {
+    filter: brightness(1.055);
+    clip-path: inset(0);
+  }
+  .triptych .gallery-card:hover img {
+    filter: brightness(1.06);
+    clip-path: inset(0);
+  }
+  .gallery-grid .gallery-card:hover {
+    border-block-end-color: var(--fg);
+  }
+  .manual nav a:hover,
+  #files a:hover {
+    color: var(--fg);
+    border-block-end-color: var(--muted);
+    text-decoration: none;
+  }
+  .download-faq summary:hover,
+  #hash summary:hover {
+    text-decoration: underline;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .gallery-grid .gallery-card,
+  .manual nav a,
+  #files a {
+    transition:
+      border-color 0.24s ease,
+      color 0.24s ease;
+  }
+  .gallery-grid .gallery-card img,
+  .triptych .gallery-card img {
+    transition: filter 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #gallery-dialog[open] {
+    animation: editorial-dialog-in 0.3s cubic-bezier(0.2, 0.75, 0.3, 1) both;
+  }
+  #gallery-dialog[open]::backdrop {
+    animation: editorial-scrim-in 0.24s ease-out both;
+  }
+  @keyframes editorial-dialog-in {
+    from {
+      opacity: 0;
+      transform: translateY(9px) scale(0.995);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes editorial-scrim-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+}
+@media (max-width: 760px) {
+  .gallery-controls {
+    column-gap: clamp(14px, 4vw, 25px);
+  }
+  .gallery-controls button {
+    padding-block: 9px;
+  }
+  .gallery-grid {
+    gap: 26px;
+  }
+  .gallery-grid .gallery-card > span {
+    min-block-size: 44px;
+    font-size: 16px;
+  }
+  .gallery-grid .gallery-card small {
+    font-size: 12px;
+  }
+  .dialog-controls button {
+    min-block-size: 38px;
+  }
+  .footer {
+    row-gap: 8px;
+  }
+  .footer > span {
+    max-inline-size: none;
+    line-height: 1.5;
+  }
+}
+@media (max-height: 460px) and (orientation: landscape) {
+  .dialog-controls button,
+  #open-frame {
+    min-block-size: 32px;
+  }
+}
+/* Final home polish — restrained movement, stable comparison geometry. */
+.header.has-scrolled {
+  border-color: color-mix(in srgb, var(--rule) 75%, transparent);
+}
+.hero-copy .hero-description {
+  text-wrap: pretty;
+}
+.hero-actions .text-link {
+  border-bottom-color: #e4d8bd44;
+}
+.hero-actions .text-link:hover {
+  border-bottom-color: var(--accent);
+}
+@media (hover: hover) and (pointer: fine) {
+  .header nav > a:not(.button) {
+    position: relative;
+  }
+  .header nav > a:not(.button)::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -7px;
+    height: 1px;
+    background: currentColor;
+    transform: scaleX(0);
+    transform-origin: left;
+  }
+  .header nav > a:not(.button):is(:hover, :focus-visible)::after {
+    transform: scaleX(1);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .header {
+      transition: border-color 0.24s ease;
+    }
+    .header nav > a:not(.button)::after {
+      transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .header nav a::after,
+  .gallery-card img,
+  #gallery-dialog,
+  #gallery-dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+  }
+}

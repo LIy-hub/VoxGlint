@@ -80,16 +80,10 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
     p.on("response", (r) => {
       if (r.url().startsWith(base) && r.status() >= 400) errors.push(r.url());
     });
-    let body = release,
-      status = 200,
-      count = 0;
+    let count = 0;
     await p.route(endpoint, async (route) => {
       count++;
-      await route.fulfill({
-        status,
-        json: body,
-        headers: { "Access-Control-Allow-Origin": "*" },
-      });
+      await route.abort();
     });
     const visit = (path) => p.goto(base + path);
     const $ = (sel) => p.locator(sel);
@@ -225,67 +219,21 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
       },
     );
     await t.test(
-      "Rate limit, recovery, cache, version changes and missing files",
+      "Static release snapshot, no visitor API requests",
       async () => {
         await width(375);
-        await p.evaluate(() => localStorage.clear());
-        status = 403;
-        await visit("download.html");
-        const wait = () =>
-          p.waitForFunction(() => !document.querySelector("#retry").disabled);
-        await wait();
-        assert.match(await $("#status").innerText(), /limited/);
-        const initial = describe(release).primary;
-        assert.equal(
-          await $("#main-download").getAttribute("href"),
-          initial?.browser_download_url || release.html_url,
-        );
-        status = 200;
-        await $("#retry").click();
-        await wait();
-        assert.match(await $("#status").innerText(), /Latest/);
-        const n = count;
+        for (const lang of ["", "zh/"]) {
+          await visit(lang + "download.html");
+          assert.equal(await $("#tag").innerText(), release.tag_name);
+          assert.equal(
+            await $("#main-download").getAttribute("href"),
+            describe(release).primary?.browser_download_url || release.html_url,
+          );
+          assert.equal(await $("#retry").count(), 0);
+          assert.ok(await $("#status").isVisible());
+        }
         await p.reload();
-        await wait();
-        assert.equal(count, n);
-        const tag = "v999.0.0";
-        const assetName = "VoxGlint-" + tag + "-Windows-x64.zip";
-        body = {
-          ...release,
-          tag_name: tag,
-          html_url: repo + "/releases/tag/" + tag,
-          assets: [
-            {
-              name: assetName,
-              state: "uploaded",
-              size: 1000,
-              browser_download_url:
-                repo + "/releases/download/" + tag + "/" + assetName,
-            },
-          ],
-        };
-        await $("#retry").click();
-        await wait();
-        assert.equal(await $("#tag").innerText(), tag);
-        assert.ok(await $("#different").isVisible());
-        assert.equal(
-          await $("#main-download").getAttribute("href"),
-          body.assets[0].browser_download_url,
-        );
-        assert.ok(await $("#hash").isHidden());
-        body.assets = [];
-        await $("#retry").click();
-        await wait();
-        assert.equal(
-          await $("#main-download").getAttribute("href"),
-          body.html_url,
-        );
-        assert.equal(await $("#files a").count(), 0);
-        status = 500;
-        await $("#retry").click();
-        await wait();
-        assert.match(await $("#status").innerText(), /unavailable/);
-        assert.equal(await $("#tag").innerText(), tag);
+        assert.equal(count, 0);
       },
     );
     assert.deepEqual(errors, []);
