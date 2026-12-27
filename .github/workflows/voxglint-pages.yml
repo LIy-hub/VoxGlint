@@ -1,0 +1,50 @@
+name: VoxGlint website
+on:
+  release:
+    types: [published, edited, unpublished, deleted]
+  workflow_dispatch:
+  repository_dispatch:
+    types: [voxglint-release-published]
+permissions:
+  contents: read
+concurrency:
+  group: voxglint-pages-production
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out website source (not release tag)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/website
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Sync current stable release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npm run sync
+      - name: Build static pages and validate release snapshot
+        run: |
+          npm run build
+          node --test tests/static-release.test.mjs
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy validated artifact
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
