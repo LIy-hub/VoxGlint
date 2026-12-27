@@ -1,0 +1,24 @@
+{
+  "name": "voxglint-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "dev": "npm run build && node server.mjs",
+    "build": "node scripts/build.mjs",
+    "pages": "npm run build && node scripts/pages.mjs",
+    "finish": "node scripts/finish.mjs",
+    "sync": "node scripts/sync.mjs",
+    "images": "node scripts/images.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "playwright": "1.61.1",
+    "prettier": "3.10.3",
+    "sharp": "0.35.6"
+  }
+}

@@ -1,0 +1,8 @@
+node_modules/
+.qa-engines/
+dist/
+*.zip
+release.json.tmp
+evidence/
+review.mjs
+design-qa.md

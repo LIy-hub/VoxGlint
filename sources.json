@@ -1,0 +1,106 @@
+[
+  {
+    "id": "portal",
+    "folder": "Shot 1227",
+    "filename": "ScreenShot00007.png",
+    "width": 2560,
+    "height": 1369,
+    "sha256": "efe88c423069cdd7b9352eea38b5b1fbb666f1d8893cccf5dfff2ec89eee5c07"
+  },
+  {
+    "id": "boat",
+    "folder": "promo/assets",
+    "filename": "sky_sunset_boat.jpg",
+    "width": 1600,
+    "height": 900,
+    "sha256": "d58e1e732d81779a3306021881f95e67c66d91de4905874efb0b9f838a1ca31e"
+  },
+  {
+    "id": "vault",
+    "folder": "Shot 1227",
+    "filename": "ScreenShot00004.png",
+    "width": 2560,
+    "height": 1369,
+    "sha256": "08ce9751d80710812f5aca8d7371ab6ad4c5a70631cd81cd3e339eed85a07d81"
+  },
+  {
+    "id": "colonnade",
+    "folder": "promo/assets",
+    "filename": "water_colonnade.jpg",
+    "width": 1600,
+    "height": 900,
+    "sha256": "39da0989edb845722174e0fbf32584a23674decf9b15e3f4ea761f01853d51c5"
+  },
+  {
+    "id": "depths",
+    "folder": "Shot 1227",
+    "filename": "ScreenShot00011.png",
+    "width": 2560,
+    "height": 1369,
+    "sha256": "5c0a616c1295ded87b5ffc82aa2cf3a7336f092895d5ede22b5fed4a59f53b72"
+  },
+  {
+    "id": "rain",
+    "folder": "promo/assets",
+    "filename": "puddle_wet.jpg",
+    "width": 1600,
+    "height": 900,
+    "sha256": "07948e5fffbca16a9a2d4e5be4d158fc61cc635067fedeb4c927622eb8646a88"
+  },
+  {
+    "id": "soul",
+    "folder": "Shot 1227",
+    "filename": "ScreenShot00012.png",
+    "width": 2560,
+    "height": 1369,
+    "sha256": "0667f2ac5f4fc47edc73b2fb2886ad2e3b0e8c5fe08a46581e19bc1a0cd94f50"
+  },
+  {
+    "id": "bay",
+    "folder": "promo/assets",
+    "filename": "wb_rt_1080p.jpg",
+    "width": 1920,
+    "height": 1080,
+    "sha256": "dd3bc9707e791bb3f6bdd426931753365c1eb69a5b15d66462f1ceb31ce233bd"
+  },
+  {
+    "id": "pool",
+    "folder": "Shot 1227",
+    "filename": "ScreenShot00006.png",
+    "width": 2560,
+    "height": 1369,
+    "sha256": "7ee7c6a762dad2dc3c79d039018da5183025d94d2f253268a04a4e02631b7424"
+  },
+  {
+    "id": "island",
+    "folder": "promo/assets",
+    "filename": "sky_island.jpg",
+    "width": 1600,
+    "height": 900,
+    "sha256": "f80461233db20312a527d82333765dfd199b3af48eafa53cff47f9cccaceef96"
+  },
+  {
+    "id": "lantern",
+    "folder": "Shot 1227",
+    "filename": "ScreenShot00016.png",
+    "width": 2560,
+    "height": 1369,
+    "sha256": "44dd47de363d4d93e94e344ca90a46dfacdc3963335ac6851ef0002bbdc5ac74"
+  },
+  {
+    "id": "horizon",
+    "folder": "Shot 1227",
+    "filename": "ScreenShot00020.png",
+    "width": 2560,
+    "height": 1369,
+    "sha256": "fdf6624654ef9d818c743b2207e5cf9642ceb229f63811527a7a08777ca3052b"
+  },
+  {
+    "id": "vanilla",
+    "folder": "promo/assets",
+    "filename": "wb_vanilla_1080p.jpg",
+    "width": 1920,
+    "height": 1080,
+    "sha256": "f903b0f5174621c4d6609dd9889b2914168a4e819917e70506cf7a5b15a99864"
+  }
+]

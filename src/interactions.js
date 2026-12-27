@@ -1,0 +1,407 @@
+(() => {
+  "use strict";
+
+  document.documentElement.classList.remove("no-js");
+  const zh = document.documentElement.lang === "zh-CN";
+  const init = () => {
+    const legacy = {
+      "#download": "download.html",
+      "#install-guide": "docs.html#install",
+      "#technology": "technology.html",
+    };
+    if (document.querySelector(".hero") && Object.hasOwn(legacy, location.hash))
+      location.replace(legacy[location.hash]);
+    const language = document.querySelector(".language");
+    language.addEventListener("click", () => {
+      language.hash = location.hash;
+    });
+
+    // A single glint on deliberate activation. No polling or idle animation.
+    const activate = (event) => {
+      const target = event.target.closest(
+        ".button,.mobile-menu,.dialog-controls button,[data-gallery-filter],#retry",
+      );
+      if (
+        !target ||
+        target.disabled ||
+        matchMedia("(prefers-reduced-motion: reduce)").matches
+      )
+        return;
+      if (
+        event.type === "keydown" &&
+        (!["Enter", " "].includes(event.key) || event.repeat)
+      )
+        return;
+      if (event.type === "pointerdown" && event.button !== 0) return;
+      target.classList.add("glint");
+    };
+    document.addEventListener("pointerdown", activate);
+    document.addEventListener("keydown", activate);
+    const settle = (event) => {
+      if (event.animationName === "glint")
+        event.target.classList.remove("glint");
+    };
+    document.addEventListener("animationend", settle);
+    document.addEventListener("animationcancel", settle);
+    const compare = document.getElementById("compare");
+    const range = document.getElementById("compare-range");
+
+    // The native range stays operable by keyboard, screen readers and touch.
+    if (compare && range) {
+      range.addEventListener("keydown", () =>
+        compare.classList.add("key-focus"),
+      );
+      range.addEventListener("blur", () =>
+        compare.classList.remove("key-focus", "pointer-focus"),
+      );
+      const left = compare.querySelector(".before-label");
+      const right = compare.querySelector(".after-label");
+      let width, minLeft, minRight;
+      const measure = () => {
+        width = compare.clientWidth;
+        minLeft = left.offsetLeft + left.offsetWidth + 6;
+        minRight = right.offsetLeft - 6;
+        sync();
+      };
+      const sync = () => {
+        const min = Number(range.min) || 0;
+        const max = Number(range.max) || 100;
+        const value = Number(range.value);
+        const fraction = Math.max(
+          0,
+          Math.min(1, (value - min) / (max - min || 1)),
+        );
+        const percent = Math.round(fraction * 100);
+        compare.style.setProperty("--split", `${fraction * 100}%`);
+        const x = width * fraction;
+        left.style.visibility = x >= minLeft ? "visible" : "hidden";
+        right.style.visibility = x <= minRight ? "visible" : "hidden";
+        compare.style.setProperty(
+          "--offset",
+          Math.min(width - 22, Math.max(22, x)) - x + "px",
+        );
+        range.setAttribute(
+          "aria-valuetext",
+          `${percent}% ${zh ? "原版" : "Vanilla"}, ${100 - percent}% VoxGlint`,
+        );
+      };
+      if (
+        !range.hasAttribute("aria-label") &&
+        !range.labels?.length &&
+        !range.hasAttribute("aria-labelledby")
+      ) {
+        range.setAttribute("aria-label", "Compare Minecraft and VoxGlint");
+      }
+      // Follow actual motion. A stationary handle should settle even with the pointer held.
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+      let fade,
+        previous = range.valueAsNumber;
+      range.addEventListener("input", () => {
+        sync();
+        const next = range.valueAsNumber;
+        if (next === previous) return;
+        if (!reduced.matches) {
+          compare.dataset.direction = next > previous ? "right" : "left";
+          clearTimeout(fade);
+          fade = setTimeout(() => delete compare.dataset.direction, 400);
+        }
+        previous = next;
+      });
+      range.addEventListener("change", sync);
+      measure();
+      new ResizeObserver(measure).observe(compare);
+
+      // Clicking the rendered scene also moves the divider. Do not supplant
+      // interactions on the native range or any other interactive descendants.
+      let activePointer = null,
+        touch = null;
+      const move = (event) => {
+        const rect = compare.getBoundingClientRect();
+        if (!rect.width) return;
+        const fraction = Math.max(
+          0,
+          Math.min(1, (event.clientX - rect.left) / rect.width),
+        );
+        const min = Number(range.min) || 0;
+        const max = Number(range.max) || 100;
+        range.value = String(min + fraction * (max - min));
+        range.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      compare.addEventListener("pointerdown", (event) => {
+        if (
+          !event.isPrimary ||
+          (event.button !== 0 && event.pointerType !== "touch") ||
+          event.target.closest("a, button, select, textarea, [contenteditable]")
+        )
+          return;
+        compare.classList.remove("key-focus");
+        compare.classList.add("pointer-focus");
+        activePointer = event.pointerId;
+        compare.setPointerCapture?.(activePointer);
+        if (event.pointerType === "touch") {
+          touch = event;
+          return;
+        }
+        move(event);
+        range.focus({ preventScroll: true });
+        // Preserve ordinary vertical touch scrolling.
+        if (event.pointerType !== "touch") event.preventDefault();
+      });
+      compare.addEventListener("pointermove", (event) => {
+        if (event.pointerId !== activePointer) return;
+        if (touch) {
+          const dx = Math.abs(event.clientX - touch.clientX),
+            dy = Math.abs(event.clientY - touch.clientY);
+          if (Math.max(dx, dy) < 7) return;
+          touch = null;
+          if (dy > dx) {
+            activePointer = null;
+            return;
+          }
+        }
+        move(event);
+      });
+      const stop = (event) => {
+        if (event.pointerId !== activePointer) return;
+        if (event.type === "pointerup") move(event);
+        touch = null;
+        activePointer = null;
+        range.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      compare.addEventListener("pointerup", stop);
+      compare.addEventListener("pointercancel", stop);
+      compare.addEventListener("lostpointercapture", stop);
+    }
+
+    // A modest menu rather than a modal: aria-expanded and the .is-open class
+    // are the CSS hooks. aria-controls ties the button to the navigation list.
+    const toggle = document.getElementById("menu-toggle");
+    const nav = document.getElementById("nav-links");
+    if (toggle && nav) {
+      const setMenu = (open) => {
+        toggle.setAttribute("aria-expanded", String(open));
+        toggle.classList.toggle("is-open", open);
+        nav.classList.toggle("is-open", open);
+        nav.classList.toggle("open", open);
+        nav.dataset.open = String(open);
+      };
+      const opened = () => toggle.getAttribute("aria-expanded") === "true";
+      toggle.setAttribute("aria-controls", nav.id);
+      setMenu(false);
+      matchMedia("(max-width: 760px)").addEventListener("change", () =>
+        setMenu(false),
+      );
+      document.addEventListener("focusin", (event) => {
+        if (opened() && !event.target.closest(".header")) setMenu(false);
+      });
+      toggle.addEventListener("click", () => setMenu(!opened()));
+      nav.addEventListener("click", (event) => {
+        const anchor = event.target.closest("a");
+        if (!anchor && !event.target.closest("button")) return;
+        const wasOpen = opened();
+        setMenu(false);
+        if (wasOpen && anchor?.getAttribute("href")?.startsWith("#")) {
+          const destination = document.getElementById(
+            anchor.getAttribute("href").slice(1),
+          );
+          if (destination) {
+            const heading =
+              destination.querySelector("h1, h2, h3") || destination;
+            heading.setAttribute("tabindex", "-1");
+            heading.focus({ preventScroll: true });
+          }
+        }
+      });
+      document.addEventListener("click", (event) => {
+        if (
+          opened() &&
+          !nav.contains(event.target) &&
+          !toggle.contains(event.target)
+        )
+          setMenu(false);
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && opened()) {
+          setMenu(false);
+          toggle.focus({ preventScroll: true });
+        }
+      });
+    }
+
+    // Filtering hides entire gallery cards (not just the thumbnail), so
+    // keyboard navigation and the accessibility tree match the visible grid.
+    const filterButtons = [
+      ...document.querySelectorAll("[data-gallery-filter]"),
+    ];
+    const galleryCards = [
+      ...document.querySelectorAll("[data-gallery-category]"),
+    ];
+    const filterGallery = (filter) => {
+      filter = filter.trim().toLowerCase();
+      filterButtons.forEach((button) => {
+        const current = (button.dataset.galleryFilter || "all")
+          .trim()
+          .toLowerCase();
+        const active = filter === current;
+        button.classList.toggle("is-active", active);
+        button.setAttribute("aria-pressed", String(active));
+      });
+      galleryCards.forEach((card) => {
+        const categories = (card.dataset.galleryCategory || "")
+          .toLowerCase()
+          .split(/[\s,|]+/);
+        card.hidden = filter !== "all" && !categories.includes(filter);
+      });
+    };
+    filterButtons.forEach((button) => {
+      button.addEventListener("click", () =>
+        filterGallery(button.dataset.galleryFilter || "all"),
+      );
+    });
+    if (filterButtons.length) {
+      const initial = filterButtons.find(
+        (button) => button.getAttribute("aria-pressed") === "true",
+      );
+      filterGallery(initial?.dataset.galleryFilter || "all");
+    }
+
+    const dialog = document.getElementById("gallery-dialog");
+    const preview = document.getElementById("gallery-preview");
+    const caption = document.getElementById("gallery-caption");
+    if (dialog && preview) {
+      let origin = null;
+      let current = null;
+      const previous = document.getElementById("gallery-prev");
+      const next = document.getElementById("gallery-next");
+      const visibleItems = () =>
+        [...document.querySelectorAll("[data-gallery-src]")].filter(
+          (item) => item.dataset.gallerySrc && !item.closest("[hidden]"),
+        );
+      const show = (item) => {
+        if (!item?.dataset.gallerySrc) return;
+        document.getElementById("open-frame").href = item.href;
+        const detail =
+          item.dataset.galleryCaption || item.getAttribute("aria-label") || "";
+        current = item;
+        document.getElementById("number").textContent =
+          visibleItems().indexOf(item) + 1 + " / " + visibleItems().length;
+
+        preview.src = item.dataset.gallerySrc;
+        if (preview.tagName === "IMG")
+          preview.alt = item.dataset.galleryAlt || detail;
+        if (caption) caption.textContent = detail;
+        const disabled = visibleItems().length < 2;
+        for (const control of [previous, next]) {
+          if (control) {
+            control.disabled = disabled;
+            control.setAttribute("aria-disabled", String(disabled));
+          }
+        }
+      };
+      const step = (direction) => {
+        const items = visibleItems();
+        if (items.length < 2) return;
+        const index = items.indexOf(current);
+        const nextIndex =
+          index < 0
+            ? direction < 0
+              ? items.length - 1
+              : 0
+            : (index + direction + items.length) % items.length;
+        show(items[nextIndex]);
+      };
+      const restore = () => {
+        if (origin && !origin.closest("[hidden]"))
+          origin.focus({ preventScroll: true });
+        origin = null;
+        current = null;
+      };
+      const close = () => {
+        if (typeof dialog.close === "function") dialog.close();
+        else {
+          dialog.removeAttribute("open");
+          restore();
+        }
+      };
+      document.querySelectorAll("[data-gallery-src]").forEach((button) => {
+        button.addEventListener("click", (event) => {
+          if (
+            !button.dataset.gallerySrc ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.shiftKey ||
+            event.altKey
+          )
+            return;
+          event.preventDefault();
+          origin = button;
+          show(button);
+          if (dialog.open) return;
+          if (typeof dialog.showModal === "function") dialog.showModal();
+          else dialog.setAttribute("open", "");
+          dialog
+            .querySelector("[data-close-dialog]")
+            ?.focus({ preventScroll: true });
+        });
+      });
+      previous?.addEventListener("click", () => step(-1));
+      next?.addEventListener("click", () => step(1));
+      dialog.querySelectorAll("[data-close-dialog]").forEach((button) => {
+        button.addEventListener("click", close);
+      });
+      dialog.addEventListener("click", (event) => {
+        // Only a hit on the backdrop, not dialog padding or content, closes.
+        if (event.target !== dialog) return;
+        const r = dialog.getBoundingClientRect();
+        if (
+          event.clientX < r.left ||
+          event.clientX > r.right ||
+          event.clientY < r.top ||
+          event.clientY > r.bottom
+        )
+          close();
+      });
+      let start;
+      preview.addEventListener(
+        "touchstart",
+        (e) => {
+          start = e.touches.length === 1 ? e.touches[0] : null;
+        },
+        { passive: true },
+      );
+      preview.addEventListener("touchend", (e) => {
+        if (!start) return;
+        const end = e.changedTouches[0],
+          x = end.clientX - start.clientX;
+        if (
+          Math.abs(x) > 55 &&
+          Math.abs(x) > Math.abs(end.clientY - start.clientY) * 1.5
+        )
+          step(x < 0 ? 1 : -1);
+        start = null;
+      });
+      dialog.addEventListener("close", restore);
+      dialog.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && typeof dialog.close !== "function")
+          close();
+        if (
+          !dialog.open ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey ||
+          event.target.matches("input, textarea, select, [contenteditable]")
+        )
+          return;
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          step(event.key === "ArrowLeft" ? -1 : 1);
+        }
+      });
+    }
+  };
+
+  if (document.readyState === "loading")
+    document.addEventListener("DOMContentLoaded", init, { once: true });
+  else init();
+})();

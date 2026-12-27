@@ -1,0 +1,21 @@
+{
+  "tag_name": "v0.32.0",
+  "html_url": "https://github.com/LIy-hub/VoxGlint/releases/tag/v0.32.0",
+  "published_at": "2026-12-26T14:04:19Z",
+  "assets": [
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 100,
+      "digest": "sha256:69a941b55fc5bd2bb45bee679b3f80945e64975e9853978ee001397d5644a19a",
+      "browser_download_url": "https://github.com/LIy-hub/VoxGlint/releases/download/v0.32.0/SHA256SUMS.txt",
+      "state": "uploaded"
+    },
+    {
+      "name": "VoxGlint-v0.32.0-Windows-x64.zip",
+      "size": 710805323,
+      "digest": "sha256:06f36b88cac21a954d6725b2c84d6e6fe0e27a71c75f5a3d338aa0ece2b89f68",
+      "browser_download_url": "https://github.com/LIy-hub/VoxGlint/releases/download/v0.32.0/VoxGlint-v0.32.0-Windows-x64.zip",
+      "state": "uploaded"
+    }
+  ]
+}

@@ -1,0 +1,118 @@
+// [file stem, source in Shot 1227 or promo/assets, subjects, EN & ZH title and alt text]
+export const photos = [
+  [
+    "portal",
+    7,
+    "light nether",
+    "Threshold",
+    "门槛",
+    "Violet portal light spills over lava and diamond ore.",
+    "紫色传送门的光落在熔岩与钻石矿石上。",
+  ],
+  [
+    "boat",
+    "sky_sunset_boat",
+    "water sky",
+    "Last crossing",
+    "日落之前",
+    "A boat floats in the reflection of the setting sun.",
+    "夕阳在水面上投下倒影，木船停在岸边。",
+  ],
+  [
+    "vault",
+    4,
+    "light",
+    "The inner chamber",
+    "石室深处",
+    "A square lamp and candles light a narrow stone room.",
+    "方灯与烛火照亮狭窄的石室。",
+  ],
+  [
+    "colonnade",
+    "water_colonnade",
+    "water light",
+    "Beneath the colonnade",
+    "水下柱廊",
+    "Sunlight falls in bands between submerged columns.",
+    "成排水下立柱之间洒落条状的日光。",
+  ],
+  [
+    "depths",
+    11,
+    "nether",
+    "Blue distance",
+    "幽蓝深处",
+    "Lava streams hang above a blue valley in the Nether.",
+    "熔岩从下界穹顶垂落，远处山谷泛着蓝光。",
+  ],
+  [
+    "rain",
+    "puddle_wet",
+    "water light",
+    "After rain",
+    "雨后",
+    "A lantern reflects in wet paving between stone pillars.",
+    "石柱间的湿地面映出灯笼的光。",
+  ],
+  [
+    "soul",
+    12,
+    "nether light",
+    "Soul fire",
+    "灵魂火",
+    "Pale flames trace the steps of a dark cliff.",
+    "苍白的火焰沿幽暗的崖壁逐级延伸。",
+  ],
+  [
+    "bay",
+    "wb_rt_1080p",
+    "sky water",
+    "West Bay",
+    "西湾",
+    "The copper ring and domed roof at West Bay in evening light.",
+    "傍晚的阳光落在西湾的铜环和穹顶上。",
+  ],
+  [
+    "pool",
+    6,
+    "light nether",
+    "Before ignition",
+    "点燃之前",
+    "Lava lights the floor of a cave beside a seam of ore.",
+    "岩浆照亮矿脉旁的洞穴地面。",
+  ],
+  [
+    "island",
+    "sky_island",
+    "sky water",
+    "Sea stacks",
+    "海上孤峰",
+    "Tree-topped rock spires rise out of a sunlit sea.",
+    "日光下，长满树木的石峰从海上升起。",
+  ],
+  [
+    "lantern",
+    16,
+    "nether light",
+    "A light in hand",
+    "微光",
+    "First-person view of a soul lantern and a glowing lava flow, with the hotbar visible.",
+    "第一人称视角下的灵魂灯笼与熔岩流，底部可见快捷栏。",
+  ],
+  [
+    "horizon",
+    20,
+    "sky nether",
+    "The far shore",
+    "彼岸",
+    "The player looks out over a lava sea with the Minecraft HUD visible.",
+    "玩家眺望下界熔岩海，画面保留了游戏界面。",
+  ],
+];
+export const originals = [...photos, ["vanilla", "wb_vanilla_1080p"]];
+export const widths = (source) =>
+  typeof source === "number"
+    ? [640, 1120, 1920, 2560]
+    : source.startsWith("wb_")
+      ? [640, 1120, 1440, 1920]
+      : [640, 1120, 1600];
