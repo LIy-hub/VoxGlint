@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chromium } from "playwright";
+import { chromium, webkit } from "playwright";
 import { server } from "../server.mjs";
 
 if ((process.env.BROWSERS || "chromium").includes("chromium"))
@@ -156,3 +156,140 @@ if ((process.env.BROWSERS || "chromium").includes("chromium"))
       assert.ok(await chapter.locator("h2").isVisible());
     }
   });
+
+for (const engine of ["chromium", "webkit"]) {
+  if (!(process.env.BROWSERS || "chromium").split(",").includes(engine))
+    continue;
+  test(
+    engine + " reveals once, keeps scenes during loading and tracks the guide",
+    async (t) => {
+      const service = server();
+      await new Promise((resolve) => service.listen(0, "127.0.0.1", resolve));
+      t.after(() => service.close());
+      const base = "http://127.0.0.1:" + service.address().port + "/zh/";
+      const browser = await (
+        engine === "chromium" ? chromium : webkit
+      ).launch();
+      t.after(() => browser.close());
+      const p = await browser.newPage({
+        isMobile: true,
+        hasTouch: true,
+        viewport: { width: 390, height: 844 },
+        reducedMotion: "no-preference",
+      });
+      p.setDefaultTimeout(9000);
+      const errors = [];
+      p.on("pageerror", (e) => errors.push(e.message));
+      await p.addInitScript(() => {
+        const native = Element.prototype.animate;
+        window.entrances = [];
+        Element.prototype.animate = function (frames, options) {
+          if (this.matches(".section-head > div, .compare")) {
+            window.entrances.push({
+              photo: this.matches(".compare"),
+              frames,
+              options,
+            });
+          }
+          return native.call(this, frames, options);
+        };
+      });
+      let release;
+      const held = new Promise((resolve) => {
+        release = resolve;
+      });
+      t.after(() => release());
+      await p.route("**/cove-*.webp", async (route) => {
+        await held;
+        await route.continue();
+      });
+      await p.goto(base);
+      await p.locator(".playback").evaluate((btn) => {
+        if (!btn.classList.contains("stopped")) btn.click();
+      });
+      const scroll = async (sel, fraction) =>
+        p.locator(sel).evaluate((node, f) => {
+          scrollTo({
+            top: scrollY + node.getBoundingClientRect().top - innerHeight * f,
+            behavior: "instant",
+          });
+        }, fraction);
+      assert.deepEqual(await p.evaluate(() => window.entrances), []);
+      await scroll(".section-head", 0.84);
+      await p.waitForFunction(() => window.entrances.some((e) => !e.photo));
+      const opening = await p.evaluate(() =>
+        window.entrances.find((e) => !e.photo),
+      );
+      assert.ok(
+        opening.frames[0].opacity > 0 && opening.frames[0].opacity < 0.5,
+      );
+      assert.equal(opening.frames.at(-1).opacity, 1);
+      assert.ok(opening.options.duration <= 650);
+      assert.equal(
+        await p
+          .locator(".transport")
+          .evaluate((e) => getComputedStyle(e).opacity),
+        "1",
+      );
+      if (
+        engine === "chromium" &&
+        (await p.evaluate(() =>
+          CSS.supports("animation-timeline: scroll(root)"),
+        ))
+      ) {
+        await p.waitForFunction(
+          () =>
+            new DOMMatrix(
+              getComputedStyle(document.querySelector(".poster")).transform,
+            ).m42 > 5,
+        );
+      }
+      await scroll(".compare", 0.79);
+      await p.waitForFunction(() => window.entrances.some((e) => e.photo));
+      await p.emulateMedia({ reducedMotion: "reduce" });
+      await p.waitForFunction(
+        () => !document.getAnimations().some((a) => a.playState === "running"),
+      );
+      await p.emulateMedia({ reducedMotion: "no-preference" });
+      await scroll(".hero", 0);
+      await p.waitForFunction(() => window.scrollY === 0);
+      await scroll(".exhibit", 0.1);
+      await p.locator("#view-beneath img").evaluate((el) => el.decode());
+      const tabs = p.locator(".scene-tabs button");
+      await tabs.nth(1).tap();
+      assert.match(
+        await p.locator(".exhibit").evaluate((e) => e.style.backgroundImage),
+        /beneath-/,
+      );
+      await tabs.nth(2).tap();
+      release();
+      await p.locator("#view-sand img").evaluate((el) => el.decode());
+      await p.waitForFunction(
+        () => document.querySelector(".exhibit").style.backgroundImage === "",
+      );
+      assert.equal(
+        await p.locator(".exhibit article:visible").getAttribute("id"),
+        "view-sand",
+      );
+      await scroll(".section-head", 0.2);
+      await p.waitForFunction(
+        () =>
+          document.querySelector(".section-head").getBoundingClientRect().top <
+          innerHeight / 2,
+      );
+      assert.equal(await p.evaluate(() => window.entrances.length), 2);
+      await p.goto(base + "docs.html");
+      for (const id of ["settings", "verify", "install"]) {
+        await scroll("#" + id, 0.18);
+        await p.waitForFunction(
+          (hash) =>
+            document.querySelector('.manual nav a[aria-current="location"]')
+              ?.hash === hash,
+          "#" + id,
+        );
+        assert.equal(await p.locator(".manual nav [aria-current]").count(), 1);
+      }
+      assert.deepEqual(errors, []);
+    },
+  );
+}

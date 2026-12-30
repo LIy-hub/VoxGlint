@@ -120,28 +120,41 @@
     automatic = !automatic;
     sync();
   };
-  let start;
-  hero.addEventListener(
-    "touchstart",
-    (e) => {
-      start =
-        e.touches.length === 1 && !e.target.closest("button,a")
-          ? e.touches[0]
-          : null;
-    },
-    { passive: true },
-  );
-  hero.addEventListener("touchend", (e) => {
-    if (!start) return;
-    const dx = e.changedTouches[0].clientX - start.clientX;
-    if (
-      Math.abs(dx) > 55 &&
-      Math.abs(dx) >
-        Math.abs(e.changedTouches[0].clientY - start.clientY) * 1.55
-    )
-      select(active + (dx > 0 ? -1 : 1));
-    start = null;
-  });
+  // Follow horizontal intent only. Leave native scrolling and zoom intact.
+  function swipe(region, move) {
+    let start;
+    region.addEventListener(
+      "touchstart",
+      (event) => {
+        start =
+          event.touches.length === 1 && !event.target.closest("button,a")
+            ? event.touches[0]
+            : null;
+      },
+      { passive: true },
+    );
+    region.addEventListener(
+      "touchcancel",
+      () => {
+        start = null;
+      },
+      { passive: true },
+    );
+    region.addEventListener(
+      "touchend",
+      (event) => {
+        if (!start) return;
+        const end = event.changedTouches[0];
+        const dx = end.clientX - start.clientX,
+          dy = end.clientY - start.clientY;
+        start = null;
+        if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.55)
+          move(dx < 0 ? 1 : -1);
+      },
+      { passive: true },
+    );
+  }
+  swipe(hero, (step) => select(active + step));
   reduced.onchange = () => {
     if (reduced.matches) {
       automatic = false;
@@ -360,15 +373,61 @@
     clearTimeout(idle);
     sync();
   };
+  const exhibit = $(".exhibit");
   const tabs = [...document.querySelectorAll(".scene-tabs button")];
-  tabs.forEach(
-    (btn) =>
-      (btn.onclick = () => {
-        tabs.forEach((tab) => {
-          tab.setAttribute("aria-pressed", tab === btn);
-          document.getElementById(tab.getAttribute("aria-controls")).hidden =
-            tab !== btn;
-        });
-      }),
+  const panels = tabs.map((btn) =>
+    document.getElementById(btn.getAttribute("aria-controls")),
+  );
+  let panel = 0;
+  function releaseFrame(image) {
+    image.onload = image.onerror = null;
+    image.onanimationend = image.onanimationcancel = null;
+    image.classList.remove("arriving");
+  }
+  function showPanel(index) {
+    if (panel === index) return;
+    // Keep the last decoded frame underneath the new scene on slow connections.
+    const previous = panels[panel].querySelector("img");
+    if (previous.complete && previous.naturalWidth && previous.currentSrc) {
+      exhibit.style.backgroundImage =
+        "url(" + JSON.stringify(previous.currentSrc) + ")";
+      exhibit.style.backgroundPosition =
+        getComputedStyle(previous).objectPosition;
+    }
+    releaseFrame(previous);
+    panels[panel].hidden = true;
+    panels[panel].classList.remove("selected");
+    tabs[panel].setAttribute("aria-pressed", "false");
+    panel = index;
+    const article = panels[index],
+      image = article.querySelector("img");
+    tabs[index].setAttribute("aria-pressed", "true");
+    article.hidden = false;
+    article.classList.add("selected");
+    function clearPrevious() {
+      if (panel !== index) return;
+      exhibit.style.backgroundImage = "";
+      exhibit.style.backgroundPosition = "";
+      releaseFrame(image);
+    }
+    function reveal() {
+      image.onload = image.onerror = null;
+      if (panel !== index) return;
+      if (!image.naturalWidth || reduced.matches) return clearPrevious();
+      image.onanimationend = image.onanimationcancel = clearPrevious;
+      image.classList.add("arriving");
+    }
+    if (image.complete) reveal();
+    else {
+      image.onload = reveal;
+      image.onerror = clearPrevious;
+      image.loading = "eager";
+    }
+  }
+  tabs.forEach((btn, index) => {
+    btn.onclick = () => showPanel(index);
+  });
+  swipe(exhibit, (step) =>
+    showPanel((panel + step + tabs.length) % tabs.length),
   );
 })();

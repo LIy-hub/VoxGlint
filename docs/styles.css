@@ -680,7 +680,12 @@ body:has(dialog[open]) {
 .visual-note svg {
   width: 15px;
 }
+.hero,
 .exhibit {
+  touch-action: pan-y pinch-zoom;
+}
+.exhibit {
+  background-size: cover;
   min-height: clamp(660px, 90vh, 1080px);
   min-height: clamp(660px, 90svh, 1080px);
 }
@@ -1166,13 +1171,13 @@ details[open] {
   html {
     scroll-behavior: smooth;
   }
-  .exhibit article:not([hidden]) img {
-    animation: expose 0.7s ease-out;
+  .exhibit article:not([hidden]) img.arriving {
+    animation: expose 640ms cubic-bezier(0.2, 0.7, 0.25, 1);
   }
   @keyframes expose {
     from {
-      opacity: 0.48;
-      transform: scale(1.025);
+      opacity: 0;
+      transform: scale(1.028);
     }
     to {
       opacity: 1;
@@ -1634,6 +1639,18 @@ details[open] {
     gap: 10px;
   }
 }
+@media (max-width: 375px) and (max-height: 690px) and (orientation: portrait) {
+  .hero:after {
+    background: linear-gradient(
+      180deg,
+      #02090fb8,
+      #03091110 21%,
+      #03091150 37%,
+      #030911a6 71%,
+      #02080de6
+    );
+  }
+}
 @media (max-height: 530px) and (orientation: landscape) {
   :root {
     --height: 58px;
@@ -1814,7 +1831,7 @@ body:has(.film[open]) .header {
       transform: scaleX(0);
     }
   }
-  .exhibit article:not([hidden]) .exhibit-copy {
+  .exhibit article.selected .exhibit-copy {
     animation: settle-panel 420ms cubic-bezier(0.22, 0.72, 0.22, 1);
   }
   .manual nav a {

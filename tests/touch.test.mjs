@@ -60,6 +60,22 @@ if ((process.env.BROWSERS || "chromium").includes("chromium"))
     const box = await p.locator("#compare").boundingBox();
     await swipe(box.x + 110, box.y + 130, 160, 0);
     assert.ok(Number(await r.inputValue()) > 70);
+    const feature = p.locator(".exhibit");
+    await feature.evaluate((el) =>
+      el.scrollIntoView({ block: "center", behavior: "instant" }),
+    );
+    const featureBox = await feature.boundingBox();
+    const activeTab = p.locator('.scene-tabs button[aria-pressed="true"]');
+    const items = await p.locator(".scene-tabs button").allTextContents();
+    assert.equal(await activeTab.textContent(), items[0]);
+    await swipe(260, featureBox.y + 145, -170, 2);
+    assert.equal(await activeTab.textContent(), items[1]);
+    await swipe(90, featureBox.y + 145, 190, -8);
+    assert.equal(await activeTab.textContent(), items[0]);
+    const before = await p.evaluate(() => scrollY);
+    await swipe(90, featureBox.y + 165, 1, -134);
+    await p.waitForFunction((y) => scrollY > y, before);
+    assert.equal(await activeTab.textContent(), items[0]);
     await p.goto(base + "gallery.html");
     await p.locator(".gallery-card").first().tap();
     await p.waitForFunction(

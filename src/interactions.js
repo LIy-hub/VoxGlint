@@ -162,13 +162,16 @@
             el,
             [
               {
-                opacity: arrived ? 0.7 : photo ? 0.36 : 0.12,
+                opacity: arrived ? 0.76 : photo ? 0.36 : 0.24,
                 transform:
                   "translateY(" +
                   rise +
                   "px)" +
-                  (photo && !arrived ? " scale(.985)" : ""),
+                  (photo && !arrived && el.id !== "compare"
+                    ? " scale(.985)"
+                    : ""),
               },
+              { opacity: 1, offset: photo ? 0.88 : 0.68 },
               { opacity: 1, transform: "translateY(0)" },
             ],
             chapter ? Math.min(duration, 450) : duration,
