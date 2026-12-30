@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { chromium } from "playwright";
+import { photos } from "../src/photos.mjs";
 import { server } from "../server.mjs";
 if ((process.env.BROWSERS || "chromium").includes("chromium"))
   test("Mobile gestures, gallery swipe, offline HTML and loading budgets", async (t) => {
@@ -57,7 +58,7 @@ if ((process.env.BROWSERS || "chromium").includes("chromium"))
     );
     const rect = await p.locator("#gallery-preview").boundingBox();
     await swipe(rect.x + 230, rect.y + 50, -143, 2);
-    assert.equal(await p.locator("#number").innerText(), "2 / 12");
+    assert.equal(await p.locator("#number").innerText(), "2 / " + photos.length);
     await p.locator(".close-dialog").tap();
     await p.goto(base + "zh/");
     const previous = await r.inputValue();

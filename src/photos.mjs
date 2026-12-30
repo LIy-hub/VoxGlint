@@ -1,5 +1,23 @@
-// [file stem, source in Shot 1227 or promo/assets, subjects, EN & ZH title and alt text]
+// [file stem, source in Shot 1227, VoxGlint 0.33.0 or promo/assets, subjects, EN & ZH title and alt text]
 export const photos = [
+  [
+    "falls",
+    "v033/Pool",
+    "water light",
+    "The falls",
+    "林间飞瀑",
+    "A waterfall spills between two lanterns into a sunlit pool beneath cherry trees.",
+    "樱花树下，瀑布从两盏灯之间落入阳光照亮的水潭。",
+  ],
+  [
+    "beneath",
+    "v033/Sea",
+    "water",
+    "Below the surface",
+    "潜入水下",
+    "Bubbles rise through blue water beneath the white foam of the falls.",
+    "从潭底抬头，气泡穿过蓝色的水，向瀑布下方的白色泡沫升去。",
+  ],
   [
     "portal",
     7,
@@ -111,8 +129,10 @@ export const photos = [
 ];
 export const originals = [...photos, ["vanilla", "wb_vanilla_1080p"]];
 export const widths = (source) =>
-  typeof source === "number"
+  typeof source === "number" || source.startsWith("v033/")
     ? [640, 1120, 1920, 2560]
     : source.startsWith("wb_")
       ? [640, 1120, 1440, 1920]
       : [640, 1120, 1600];
+export const heightOf = (source) =>
+  typeof source === "number" ? 1369 : (widths(source).at(-1) * 9) / 16;

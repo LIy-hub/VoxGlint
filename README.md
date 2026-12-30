@@ -31,14 +31,14 @@ npm run dev
 
 下载页直接读取构建时嵌入的静态正式版本数据；`release.json` 同步输出到站点根目录，浏览器无需调用 GitHub API，也无本地版本缓存与访客限流提示。版本快照带正式发布日、实际附件名称、大小和校验值。符合 VoxGlint-版本-Windows-x64.zip 命名的整合包优先展示；未匹配则链接正式发布页并列出实际附件。仍保留最新版 GitHub 链接，以便用户在部署延时期间核对。
 
-文档对应 v0.32.0 的已验证版本矩阵。新版本发布后，下载页会提示以新版说明为准。升级指南时需要人工核对 Java、Fabric、文件路径与设置，更新 src/guide.mjs 及技术页相关表述。
+玩家指南对应 v0.33.0 的 Windows 整合包。下载页会在发布快照与指南版本不一致时提示用户查阅对应发布说明。更新指南时先核对各版 JAR 中的 Java 和 Fabric Loader 要求、整合包内的路径和游戏菜单，再更新 `src/guide.mjs` 的 `guideVersion`、版本表及 `src/pages.mjs` 中的技术说明。
 
 ## 文件与素材
 
 - `src/pages.mjs`、`src/guide.mjs` 管理双语内容。`src/styles.css` 和 `src/interactions.js` 管理样式和交互。
 - `src/github.js` 负责 Release 数据校验；`src/download.js` 是兼容旧缓存的空脚本。`release.json` 是公开字段快照。
 - `src/photos.mjs` 管理实机截图、分类和图注。`sources.json` 记录原图文件名、尺寸与 SHA-256。`media/` 是可直接重建站点的 WebP 文件。勿直接修改生成目录。
-- 若要从原始文件重新编码，先运行 `npm ci`，设置环境变量 SHOTS 与 PROMO 指向 Shot 1227 和项目 promo/assets，运行 `npm run images` 再构建。仅缩放、转码，不对比调色。原始照片不随部署包分发。
+- 若要从原始文件重新编码，先运行 `npm ci`，将环境变量 SHOTS、PROMO、V033_SHOTS 分别设为 Shot 1227、项目 promo/assets 和含 Pool.png、Sea.png 的 0.33.0 实机截图目录。运行 `npm run images` 再构建。仅转换瀑布的水上与水下两张截图时，只需设置 V033_SHOTS 并运行 `npm run images -- --v033-only`。仅缩放、转码，不对比调色。原始照片不随部署包分发。
 - 西湾使用项目 `wb_vanilla_1080p.jpg` 和 `wb_rt_1080p.jpg`，同机位来源见原项目 `promo/curseforge/plates.html` 的 plate-compare。原版图左下有原素材自带的淡字。首页有文字可读性渐变和自适应裁切，画廊底部提供完整画幅。两图的天空条件和光照不同，不可据此量化某一项效果。没有把 Shot 1227 的 06 和 07 当成原版与渲染器对照。
 
 ## 自动化测试

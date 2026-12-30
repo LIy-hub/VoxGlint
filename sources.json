@@ -1,5 +1,21 @@
 [
   {
+    "id": "falls",
+    "folder": "VoxGlint 0.33.0",
+    "filename": "Pool.png",
+    "width": 2560,
+    "height": 1440,
+    "sha256": "3e3593b4e3cf21263d8accc2f81a8b1f202ea63839bf53e9d07deabc11b06acf"
+  },
+  {
+    "id": "beneath",
+    "folder": "VoxGlint 0.33.0",
+    "filename": "Sea.png",
+    "width": 2560,
+    "height": 1440,
+    "sha256": "921bc8eb6f0dc88a59674fd74602f00bddfa036b14eb242ddfc1f00fe107969f"
+  },
+  {
     "id": "portal",
     "folder": "Shot 1227",
     "filename": "ScreenShot00007.png",

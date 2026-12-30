@@ -12,9 +12,12 @@ const html = (s) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
-const guideTag = "v0.32.0";
+const guideVersion = "0.33.0";
+const guideTag = `v${guideVersion}`;
+const bundle = `VoxGlint-${guideTag}-Windows-x64.zip`;
+const renderer = `VoxGlint-Renderer-${guideTag}-Windows-x64.zip`;
 export function guide({ t, intro, release, arrow, img }) {
-  const table = `<table><caption>${t("v0.32.0 · Select one JAR per instance", "v0.32.0 · 每个实例只选一个 JAR")}</caption><thead><tr><th scope="col">Minecraft</th><th scope="col">Java</th><th scope="col">Fabric Loader</th><th scope="col">JAR</th></tr></thead><tbody>${versions.map(([mc, java, loader]) => `<tr><th scope="row">${mc}</th><td>${java}</td><td>${loader}+</td><td><code>Fabric/${mc}/voxglint-${mc === "26.2" ? "" : "mc" + mc + "-"}0.32.0.jar</code></td></tr>`).join("")}</tbody></table>`;
+  const table = `<table><caption>${guideTag} · ${t("Select one JAR per instance", "每个实例只选一个 JAR")}</caption><thead><tr><th scope="col">Minecraft</th><th scope="col">Java</th><th scope="col">Fabric Loader</th><th scope="col">JAR</th></tr></thead><tbody>${versions.map(([mc, java, loader]) => `<tr><th scope="row">${mc}</th><td>${java}</td><td>${loader}+</td><td><code>Fabric/${mc}/voxglint-${mc === "26.2" ? "" : "mc" + mc + "-"}${guideVersion}.jar</code></td></tr>`).join("")}</tbody></table>`;
   const requirements = t(
     "Windows x64 with DirectX 12 and Shader Model 6. The Unreal Engine runtime is included. No editor installation is required.",
     "Windows x64，显卡和驱动需支持 DirectX 12 与 Shader Model 6。渲染器已包含虚幻引擎运行库，无需安装编辑器。",
@@ -30,22 +33,22 @@ export function guide({ t, intro, release, arrow, img }) {
     [
       t("Extract the outer ZIP", "解压外层整合包"),
       t(
-        "Verify the download first. Extract <code>VoxGlint-v0.32.0-Windows-x64.zip</code>. Keep the renderer ZIP inside it intact. The GitHub source archives do not contain the packaged renderer.",
-        "先校验下载文件，再解压 <code>VoxGlint-v0.32.0-Windows-x64.zip</code>。保留里面的渲染器 ZIP，不要再解压。GitHub 自动生成的源码压缩包不含成品渲染器。",
+        `Check the download against SHA256SUMS.txt, then extract <code>${bundle}</code>. Leave the renderer ZIP inside it intact. The GitHub source archives do not include the Windows renderer.`,
+        `按 SHA256SUMS.txt 校验下载文件，再解压 <code>${bundle}</code>。保留内层渲染器 ZIP，稍后在游戏里导入。GitHub 的源码压缩包不含 Windows 渲染器。`,
       ),
     ],
     [
       t("Install one Fabric mod", "安装一个 Fabric 模组"),
       t(
-        "Move older VoxGlint JARs out of <code>mods/</code>. Copy only the JAR matching your Minecraft version from <code>Fabric/</code> into <code>mods/</code>.",
-        "移出 <code>mods/</code> 内的旧 VoxGlint。在 <code>Fabric/</code> 下找到对应 Minecraft 版本，仅复制该版本的主 JAR 到 <code>mods/</code>。",
+        "Move older VoxGlint JARs out of <code>mods/</code>. In <code>Fabric/</code>, open the folder for your Minecraft version and copy its JAR into <code>mods/</code>. Only the 26.2 JAR omits the Minecraft version from its name.",
+        "移出 <code>mods/</code> 里的旧版 VoxGlint。在 <code>Fabric/</code> 下打开对应 Minecraft 版本的文件夹，将其中的主 JAR 复制到 <code>mods/</code>。只有 26.2 的 JAR 文件名省略了游戏版本。",
       ),
     ],
     [
       t("Import the inner ZIP", "导入内层渲染器"),
       t(
-        "Launch Fabric. On the title screen, open VoxGlint Renderer → Import offline ZIP. Select <code>VoxGlint-Renderer-v0.32.0-Windows-x64.zip</code>. Restart after installation. Keep Minecraft in the foreground as the renderer connects.",
-        "启动 Fabric。在标题页打开「VoxGlint 渲染器… → 导入离线 ZIP」，选择 <code>VoxGlint-Renderer-v0.32.0-Windows-x64.zip</code>。安装后重启，连接时让 Minecraft 窗口保持在前台。",
+        `Launch Fabric and choose VoxGlint Renderer → Import offline ZIP on the title screen. Select <code>${renderer}</code>. Restart Minecraft after installation and keep its window in the foreground while the renderer connects.`,
+        `启动 Fabric，在标题页打开「VoxGlint 渲染器… → 导入离线 ZIP」，选择 <code>${renderer}</code>。安装完成后重启 Minecraft，连接时让游戏窗口保持在前台。`,
       ),
     ],
   ];
@@ -61,8 +64,29 @@ export function guide({ t, intro, release, arrow, img }) {
     [
       t("Which ZIP should I import?", "导入 ZIP 时提示版本不匹配怎么办？"),
       t(
-        "Choose the inner archive whose name starts with VoxGlint-Renderer. Update the mod and renderer together, even if you previously installed a development build labeled 0.32.0.",
-        "选择文件名以 VoxGlint-Renderer 开头的内层 ZIP。同时更新模组和渲染器，即使用过同名的 0.32.0 开发版也要重新导入。",
+        `Use the inner ZIP named <code>${renderer}</code>. Update the JAR and renderer together, even if you tried a development build of the same version. If the title screen has no installer button, open VoxGlint Settings → General &amp; Display → Manage Windows Renderer.`,
+        `选择内层的 <code>${renderer}</code>。用过同版本开发版也请同时更换 JAR 和渲染器。标题页没有安装入口时，可打开「VoxGlint 渲染设置 → 概览与显示 → 管理 Windows 渲染器」。`,
+      ),
+    ],
+    [
+      t("Why are there no splashes?", "为什么看不到入水水花？"),
+      t(
+        "In Water, enable Interactive Water Ripples (P3) and Waterfall Mist &amp; Splashes. If you changed Natural Water, turn VoxGlint off and back on to restart the renderer.",
+        "在「水体」中开启「水面交互涟漪 (P3)」和「瀑布雾气与水花」。如果改过「自然水体」，请关闭再开启 VoxGlint，让渲染器重新加载。",
+      ),
+    ],
+    [
+      t("Why does HDR Output still show SDR?", "为什么 HDR 输出仍显示 SDR？"),
+      t(
+        "Check that Windows HDR is on for the display that contains most of the game window. If that display does not report peak brightness, choose On and set the peak manually. The settings panel shows the active format and the reason for any fallback.",
+        "多屏时以游戏窗口覆盖面积最大的屏幕为准，先在 Windows 中为它开启 HDR。如果屏幕没有报告峰值亮度，可将「自动」改为「开启」，再手动设定峰值。设置页会显示实际输出格式和回退原因。",
+      ),
+    ],
+    [
+      t("Does built-in PBR work with resource packs?", "内置 PBR 会影响资源包吗？"),
+      t(
+        "Resource packs take priority for normal and specular maps. VoxGlint checks the base texture before adding surface details. If a pack changes the pattern, the original block’s relief will not carry over.",
+        "资源包提供的法线和高光贴图优先。VoxGlint 会先比对底图，再补充材质细节。如果资源包替换了图案，就不会套用原版方块的凹凸纹理。",
       ),
     ],
     [
@@ -82,8 +106,8 @@ export function guide({ t, intro, release, arrow, img }) {
     [
       t("Is there a Mac download?", "有 Mac 版下载吗？"),
       t(
-        "The v0.32.0 player bundle targets Windows x64. The repository describes a separate developer build for Apple Silicon.",
-        "v0.32.0 玩家整合包面向 Windows x64。代码仓库另有 Apple Silicon 开发构建说明。",
+        `The ${guideTag} player bundle targets Windows x64. The repository describes a separate developer build for Apple Silicon.`,
+        `${guideTag} 玩家整合包面向 Windows x64。代码仓库另有 Apple Silicon 开发构建说明。`,
       ),
     ],
   ];
@@ -97,14 +121,17 @@ export function guide({ t, intro, release, arrow, img }) {
     [
       "verify",
       t("Verify the archive", "校验下载文件"),
-      `<p>${t("Open PowerShell in the download folder and run the following command. Compare every digit of the hash with SHA256SUMS.txt from the same GitHub release. If they differ, discard the ZIP and download it again.", "在下载目录中打开 PowerShell 并执行下方命令。将结果与同一发布页的 SHA256SUMS.txt 逐位比对。如果不一致，请弃用该 ZIP 并重新下载。")}</p><pre><code>Get-FileHash .\VoxGlint-v0.32.0-Windows-x64.zip -Algorithm SHA256</code></pre>${arrow(repo + "/releases/tag/" + guideTag, t("v0.32.0 files and checksums", "v0.32.0 文件与校验值"))}`,
+      `<p>${t("Open PowerShell in the download folder and run the following command. Compare every digit of the hash with SHA256SUMS.txt from the same GitHub release. If they differ, discard the ZIP and download it again.", "在下载目录中打开 PowerShell 并执行下方命令。将结果与同一发布页的 SHA256SUMS.txt 逐位比对。如果不一致，请弃用该 ZIP 并重新下载。")}</p><pre><code>Get-FileHash -LiteralPath "${bundle}" -Algorithm SHA256</code></pre>${arrow(repo + "/releases/tag/" + guideTag, t(`${guideTag} files and checksums`, `${guideTag} 文件与校验值`))}`,
     ],
     [
       "settings",
       t("Rendering settings", "渲染设置"),
-      `<p>${t("Open Options → Video Settings → VoxGlint Render Settings. With Sodium, look in the upper right of Video Settings.", "打开「选项 → 视频设置 → VoxGlint 渲染设置…」。安装 Sodium 时，入口位于视频设置右上角。")}</p>
- <p>${t("Select Software Ray Tracing under Overview &amp; Display. Keep global illumination on. Under Lighting &amp; Shadows, switch the software method from Lumen to Voxel DDA. Right-click the option to restore Lumen.", "在「概览与显示 → 渲染模式」选择「软件光追」，保持全局光照开启。在「光照与阴影 → 软件光追方式」从 Lumen 切换至体素 DDA。右键该项即可恢复软件 Lumen。")}</p>
- <p>${t("For a lighter starting point, try High Raster. For distant terrain, both unexplored chunk generation and multiplayer recording start disabled. Enabling generation writes chunks to the single-player Overworld save and may increase its size.", "想降低负载，可以先试「纯光栅高」。远景的「生成未探索地形」与「记录联机地形」默认关闭。开启生成后，单人主世界会将新区块写入存档，可能增加存档体积。")}</p>${arrow("technology.html", t("Inside the renderer", "查看渲染原理"))}`,
+      `<p>${t("Open Options → Video Settings → VoxGlint Settings. With Sodium, look in the upper right of Video Settings.", "打开「选项 → 视频设置 → VoxGlint 渲染设置…」。安装 Sodium 时，入口位于视频设置右上角。")}</p>
+ <p>${t("Natural Water follows your quality preset. High, Raster High, Ultra and Cinematic enable it. Balanced and Performance use basic water. To override it, change Water → Natural Water, then turn VoxGlint off and back on.", "「水体 → 自然水体」默认跟随画质。高、纯光栅高、极高和电影级启用自然水体，均衡和性能使用基础水体。也可以手动开关，改动后关闭再开启 VoxGlint 即可生效。")}</p>
+ <p>${t("In Sky &amp; Weather, choose Restore Preset Cloud Sampling to let Balanced, High, Raster High and Ultra adapt to GPU load. Setting a sampling scale manually locks it. Low clouds need both volumetric fog and Local Low Clouds.", "在「天空与天气」点击「恢复预设云采样」，均衡、高、纯光栅高和极高会根据显卡负载自动调整采样。手动指定采样比例会停用自动调节。想看到低云，还需同时打开体积雾和「局部低云」。")}</p>
+ <p>${t("To use HDR, first enable it in Windows. Under General &amp; Display → Native HDR, set HDR Output to Auto. Enter a world and select Calibrate HDR to adjust scene and menu brightness separately. HDR disables XeSS frame generation.", "要使用 HDR，先在 Windows 中开启 HDR，再到「概览与显示 → 原生 HDR」将「HDR 输出」设为「自动」。进入世界后点「HDR 亮度校准」，可分别调整场景和界面亮度。开启 HDR 后无法使用 XeSS 帧生成。")}</p>
+ <p>${t("To try voxel lighting, select Software RT under General &amp; Display → Rendering Path. Keep global illumination on. In Lighting &amp; Shadows, set Software Tracing Method to Voxel DDA. Right-click to restore Software Lumen.", "要试用体素光照，在「概览与显示 → 渲染模式」选择「软件光追」，保持全局光照开启。在「光照与阴影 → 软件光追方式」选择「体素 DDA」。右键该项即可恢复软件 Lumen。")}</p>
+ <p>${t("For distant terrain, both unexplored chunk generation and multiplayer recording start disabled. Enabling generation writes chunks to the single-player Overworld save and may increase its size.", "远景的「生成未探索地形」与「记录联机地形」默认关闭。开启生成后，单人主世界会将新区块写入存档，可能增加存档体积。")}</p>${arrow("technology.html", t("Inside the renderer", "查看渲染原理"))}`,
     ],
     [
       "help",
@@ -112,14 +139,14 @@ export function guide({ t, intro, release, arrow, img }) {
       `<div class="download-faq">${faq.map(([q, a]) => `<details><summary>${q}</summary><p>${a}</p></details>`).join("")}</div><p>${t("When reporting an issue, include the mod and game versions, GPU, driver, steps to reproduce and the relevant log excerpt. Remove personal information before posting.", "反馈时请提供模组与游戏版本、显卡、驱动、复现步骤及相关日志片段。公开前请移除个人信息。")}</p>${arrow(repo + "/issues", t("Report an issue", "反馈问题"))}`,
     ],
   ];
-  const docs = `${intro("DOCUMENTATION / v0.32.0", t("Player guide.", "玩家指南。"), t("These instructions cover the v0.32.0 Windows bundle. For a different build, follow its own release notes.", "本文适用于 v0.32.0 Windows 整合包。安装其他版本请以对应版本的发布说明为准。"), arrow(repo + "/releases", t("All releases", "全部版本")))}
+  const docs = `${intro(`DOCUMENTATION / ${guideTag}`, t("Player guide.", "玩家指南。"), t(`This guide covers the ${guideTag} Windows bundle. If you have a different version, check its release notes.`, `本指南适用于 ${guideTag} Windows 整合包。安装其他版本时，请查阅对应的发布说明。`), arrow(repo + "/releases", t("All releases", "全部版本")))}
  <div class="manual shell"><nav aria-label="${t("On this page", "页内导航")}">${parts.map(([id, k], i) => `<a href="#${id}">0${i + 1}　${k}</a>`).join("")}${arrow(repo + "#readme", t("Project README", "项目说明"))}</nav><div>${parts.map(([id, k, v]) => `<section id="${id}"><h2>${k}</h2>${v}</section>`).join("")}</div></div>`;
   const { primary, others } = describe(release);
   const download = `<section class="download shell">
  <div class="download-intro"><p class="eyebrow">GET VOXGLINT</p><h1>${t("See your world<br>in a new light.", "让光照进<br>你的世界。")}</h1>
- <p>${t("Get the official files from GitHub Releases. Always pair the Fabric mod with the renderer from the same release.", "从 GitHub Releases 获取官方文件。请使用同一版本的 Fabric 模组和渲染器。")}</p>
- ${img("boat", "(max-width:760px) 95vw, 47vw", "download-image", true)}</div>
- <aside aria-label="${t("Release files", "发布文件")}"><div class="status-line"><span role="status" id="status">${t("Published release snapshot", "官网版本快照")}</span></div>
+ <p>${t("Download one Windows bundle for all five Minecraft versions. When upgrading, replace your Fabric JAR and import the new renderer ZIP in game.", "五个 Minecraft 版本共用一份 Windows 整合包。升级时请更换对应版本的 Fabric 模组，并在游戏内导入同一包里的渲染器 ZIP。")}</p>
+ ${img("falls", "(max-width:760px) 95vw, 47vw", "download-image", true)}</div>
+ <aside aria-label="${t("Release files", "发布文件")}"><div class="status-line"><span role="status" id="status">${t("Stable release", "正式版")}</span></div>
  <div class="download-meta"><strong id="tag">${release.tag_name}</strong><span id="date">${release.published_at.slice(0, 10)} UTC</span></div>
  <a class="button" id="main-download" href="${primary?.browser_download_url || release.html_url}">${primary ? t("Download for Windows", "下载 Windows 版") : t("Open release on GitHub", "前往 GitHub 发布页")}</a>
  <span id="package">${primary ? primary.name + " · " + size(primary.size) : ""}</span>
@@ -127,8 +154,8 @@ export function guide({ t, intro, release, arrow, img }) {
  <details id="hash" ${primary?.digest ? "" : "hidden"}><summary>${t("Verify SHA-256", "核对 SHA-256")}</summary><code id="hash-value">${primary?.digest?.slice(7) || ""}</code>${arrow("docs.html#verify", t("How to verify", "校验方法"))}</details>
  <a id="notes" href="${release.html_url}">${t("Release notes", "版本说明")} ↗</a>
  <a href="${repo}/releases/latest">${t("Latest on GitHub", "前往 GitHub 查看最新版")} ↗</a>
- <p id="different" ${release.tag_name === guideTag ? "hidden" : ""}>${t("This release differs from the v0.32.0 guide below. Use its release notes for requirements and installation.", "当前发布版本与下方 v0.32.0 指南不同。请查阅当前版本说明中的要求与安装方法。")}</p></aside></section>
- <section class="quick shell"><div><p class="eyebrow">WINDOWS / v0.32.0</p><h2>${t("Before you install.", "安装之前。")}</h2><p>${requirements}</p>${arrow("docs.html", t("Read the installation guide", "查看安装指南"))}</div><div>${table}</div></section>
+ <p id="different" ${release.tag_name === guideTag ? "hidden" : ""}>${t(`This download differs from the ${guideTag} guide below. Check its release notes before installing.`, `本次下载与下方 ${guideTag} 指南对应的版本不同。请按下载版本的发布说明安装。`)}</p></aside></section>
+ <section class="quick shell"><div><p class="eyebrow">WINDOWS / ${guideTag}</p><h2>${t("Before you install.", "安装之前。")}</h2><p>${requirements}</p>${arrow("docs.html", t("Read the installation guide", "查看安装指南"))}</div><div>${table}</div></section>
  `;
   return { docs, download };
 }

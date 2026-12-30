@@ -3,24 +3,39 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { originals, widths } from "../src/photos.mjs";
-const { SHOTS: shots, PROMO: promo } = process.env;
-if (!shots || !promo)
-  throw Error("Set SHOTS and PROMO to the capture directories");
+import { originals, widths, heightOf } from "../src/photos.mjs";
+const { SHOTS: shots, PROMO: promo, V033_SHOTS: falls } = process.env;
+const onlyNew = process.argv.includes("--v033-only");
+if (!falls || (!onlyNew && (!shots || !promo)))
+  throw Error("Set V033_SHOTS and, for a full rebuild, SHOTS and PROMO");
+const existing = onlyNew
+  ? JSON.parse(await readFile("sources.json", "utf8"))
+  : [];
 await mkdir("media", { recursive: true });
 const catalog = [];
 for (const [id, source] of originals) {
   const recent = typeof source === "number";
+  const v033 = !recent && source.startsWith("v033/");
+  if (onlyNew && !v033) {
+    const previous = existing.find((entry) => entry.id === id);
+    if (!previous) throw Error("Missing source record for " + id);
+    catalog.push(previous);
+    continue;
+  }
   const filename = recent
     ? `ScreenShot${String(source).padStart(5, "0")}.png`
-    : source + ".jpg";
-  const buffer = await readFile(join(recent ? shots : promo, filename));
+    : v033
+      ? source.slice(5) + ".png"
+      : source + ".jpg";
+  const buffer = await readFile(
+    join(recent ? shots : v033 ? falls : promo, filename),
+  );
   const { width, height } = await sharp(buffer).metadata();
-  if (width !== widths(source).at(-1))
+  if (width !== widths(source).at(-1) || height !== heightOf(source))
     throw Error("Unexpected resolution: " + filename);
   catalog.push({
     id,
-    folder: recent ? "Shot 1227" : "promo/assets",
+    folder: recent ? "Shot 1227" : v033 ? "VoxGlint 0.33.0" : "promo/assets",
     filename,
     width,
     height,

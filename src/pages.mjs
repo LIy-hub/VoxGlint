@@ -1,4 +1,4 @@
-import { photos, originals, widths } from "./photos.mjs";
+import { photos, originals, widths, heightOf } from "./photos.mjs";
 import { repo } from "./github.js";
 import { guide } from "./guide.mjs";
 export function pages(zh, release) {
@@ -12,8 +12,8 @@ export function pages(zh, release) {
     download: t("Download", "下载"),
   };
   const text = t(
-    "VoxGlint brings Unreal Engine lighting, water and skies to Minecraft Java Edition.",
-    "VoxGlint 用虚幻引擎重新绘制 Minecraft Java 版的光影、水面与天空。",
+    "VoxGlint uses Unreal Engine to render flowing water, regional weather and lighting in Minecraft Java Edition.",
+    "VoxGlint 用虚幻引擎绘制 Minecraft Java 版的水流、区域天气和光影。",
   );
   const arrow = (url, label) =>
     `<a class="text-link" href="${url}">${label} <span aria-hidden="true">→</span></a>`;
@@ -24,7 +24,7 @@ export function pages(zh, release) {
     const [, source, , , , alt, cn] = photo(id);
     const set = widths(source);
     const w = set.at(-1);
-    return `<img class="${cls}" src="${asset(id, 1120)}" srcset="${set.map((n) => asset(id, n) + " " + n + "w").join(", ")}" sizes="${sizes}" width="${w}" height="${w === 2560 ? 1369 : (w * 9) / 16}" alt="${t(alt, cn) || t("West Bay in vanilla Minecraft.", "原版 Minecraft 中的西湾。")}" ${priority ? 'fetchpriority="high"' : 'loading="lazy" decoding="async"'}>`;
+    return `<img class="${cls}" src="${asset(id, 1120)}" srcset="${set.map((n) => asset(id, n) + " " + n + "w").join(", ")}" sizes="${sizes}" width="${w}" height="${heightOf(source)}" alt="${t(alt, cn) || t("West Bay in vanilla Minecraft.", "原版 Minecraft 中的西湾。")}" ${priority ? 'fetchpriority="high"' : 'loading="lazy" decoding="async"'}>`;
   }
   function compare(home = false) {
     const sizes = home
@@ -42,7 +42,7 @@ export function pages(zh, release) {
   function card(id, strip = false, priority = false) {
     const [, source, subjects, en, cn, alt, cnAlt] = photo(id);
     const w = widths(source).at(-1),
-      dim = w + " × " + (w === 2560 ? 1369 : (w * 9) / 16);
+      dim = w + " × " + heightOf(source);
     const name = t(en, cn);
     return `<a class="gallery-card" data-gallery-category="${subjects}" href="${asset(id, w)}" data-gallery-src="${asset(id, w)}" data-gallery-caption="${name}   /   ${dim}" data-gallery-alt="${t(alt, cnAlt)}">
   ${img(id, strip ? "(max-width:760px) 34vw, 21vw" : "(max-width: 760px) 95vw, (max-width:1900px) 47vw, 880px", "", priority)}
@@ -67,13 +67,13 @@ export function pages(zh, release) {
   const intro = (k, h, p, extra = "") =>
     `<header class="intro shell"><div><p class="eyebrow">${k}</p><h1>${h}</h1></div><div><p>${p}</p>${extra}</div></header>`;
   const home = `<section class="hero shell" id="top" aria-labelledby="hero-title">
- <div class="hero-copy"><p class="eyebrow">REAL-TIME RENDERING / MINECRAFT</p>
+ <div class="hero-copy"><p class="eyebrow">VOXGLINT ${release.tag_name} / MINECRAFT</p>
  <h1 id="hero-title">${t("Light shapes<br>the world.", "光，塑造<br>世界。")}</h1>
- <p class="hero-description">${t("A real-time renderer for Minecraft Java Edition, powered by Unreal Engine.", "为 Minecraft Java 版打造的实时渲染器，基于虚幻引擎。")}</p>
+ <p class="hero-description">${t("Unreal Engine brings flowing water and shifting skies to Minecraft Java Edition.", "用虚幻引擎为 Minecraft Java 版实时绘制流动的水面和变幻的天空。")}</p>
  <div class="hero-actions"><a class="button" href="download.html">${title.download}</a>${arrow("technology.html", t("Explore the technology", "探索技术"))}</div></div>
  <div class="hero-visual">${compare(true)}</div></section>
- <section class="pipeline shell" id="gallery"><div class="pipeline-copy"><h2>${t("The craft of light.", "方块里的光。")}</h2><p>${t("Candlelight, lava and a portal in the dark.", "烛火、熔岩，和暗处的传送门。")}</p>${arrow("gallery.html", t("View the gallery", "浏览实机画廊"))}</div>
- <div class="triptych">${["vault", "portal", "depths"].map((id) => card(id, true)).join("")}</div></section>
+ <section class="pipeline shell" id="gallery"><div class="pipeline-copy"><h2>${t("Water and light.", "水与光。")}</h2><p>${t("Sunlight on the falls, blue shadows underwater and the violet glow of a portal.", "瀑布上的日光，水下的蓝影，传送门边的微光。")}</p>${arrow("gallery.html", t("View the gallery", "浏览实机画廊"))}</div>
+ <div class="triptych">${["falls", "beneath", "portal"].map((id) => card(id, true)).join("")}</div></section>
  <section class="engine shell" id="architecture"><div class="section-marker">THE ENGINE</div><div class="engine-description"><h2>${t("A familiar world.<br>A different renderer.", "熟悉的世界，<br>全新的渲染方式。")}</h2><p>${t("Minecraft runs the game. A Fabric mod passes the scene to Unreal Engine, which draws everything from distant terrain to the tool in your hand. Your inventory, chat and menus stay in Minecraft.", "Minecraft 负责游戏逻辑。Fabric 模组将场景交给虚幻引擎，绘制远处的地形和手中的工具。背包、聊天和菜单依然由 Minecraft 绘制。")}</p>${arrow("technology.html#bridge", t("Explore the architecture", "了解桥接架构"))}</div>${diagram}</section>${action}${dialog}`;
   const filters = {
     all: t("All", "全部"),
@@ -82,7 +82,7 @@ export function pages(zh, release) {
     sky: t("Horizons", "远景"),
     nether: t("Nether", "下界"),
   };
-  const gallery = `${intro("IN GAME / 01 — 12", t("In the world.", "置身其中。"), t("Twelve in-game captures. Select a frame to see it at its original dimensions.", "十二张实机截图。点开画面，可左右滑动浏览，或按原始尺寸查看。"), arrow("#west-bay", t("Compare West Bay", "对比西湾画面")))}
+  const gallery = `${intro("IN GAME / 01 — " + photos.length, t("In the world.", "置身其中。"), t("See the waterfall from above and below the surface in 0.33.0. Open any capture at full size.", "前两张是 0.33.0 同一处瀑布的水上与水下视角。点开可左右滑动，或按原始尺寸查看。"), arrow("#west-bay", t("Compare West Bay", "对比西湾画面")))}
  <section class="gallery shell" aria-label="${title.gallery}"><div class="gallery-controls" role="group" aria-label="${t("Filter screenshots", "筛选截图")}">${Object.entries(
    filters,
  )
@@ -113,12 +113,12 @@ export function pages(zh, release) {
       "LIGHT &amp; SHADOW",
       t("Where the light lands.", "光落在何处。"),
       t(
-        "In v0.32.0, software Lumen is the default. The optional voxel DDA path steps through the block grid and tests nearby shapes such as fences and stairs for indirect light and reflections.",
-        "v0.32.0 默认使用软件 Lumen。可选的体素 DDA 沿方块网格逐格追踪，计算间接光与反射时会检测附近楼梯、栅栏等方块的实际形状。",
+        "Sunlight through stained glass casts a pattern on the floor. A brick joint catches a thin line of shadow. Built-in PBR maps give 1,229 block textures in Minecraft 26.3 distinct surfaces while keeping their original colors.",
+        "阳光透过彩窗，在地板上投出图案。砖缝里留下一道细细的阴影。以 Minecraft 26.3 为基准，内置 PBR 材质保留了 1,229 张方块贴图的原色，让不同表面各有光泽和纹理。",
       ),
       t(
-        "Hardware ray tracing depends on your GPU and driver. High Raster uses virtual shadow maps and screen-space reflections, so objects outside the view can disappear from reflections.",
-        "硬件光追取决于显卡与驱动。纯光栅高使用虚拟阴影贴图和屏幕空间反射，移出屏幕的物体可能从倒影中消失。",
+        "Software ray tracing defaults to Lumen. Voxel DDA traces the shapes of nearby stairs, fences and other blocks. Raster High uses screen-space reflections, so objects can disappear from reflections when they leave the frame.",
+        "软件光追默认使用 Lumen。选用体素 DDA 时，光线会沿方块网格检测楼梯、栅栏等近处物体的形状。纯光栅高使用屏幕空间反射，移出画面的物体可能从倒影中消失。",
       ),
       "portal",
     ],
@@ -127,14 +127,14 @@ export function pages(zh, release) {
       "WATER &amp; WEATHER",
       t("Above and below water.", "水面上下。"),
       t(
-        "Water follows the surface of the blocks in the world. Beneath it, absorption and scattering change how far you can see. Above it, boats disturb reflections as they pass.",
-        "水面沿用世界中的方块几何。水下，光的吸收和散射改变了视野的深度。水面上，木船驶过时的涟漪打散了倒影。",
+        "With Natural Water enabled, a stream bends over a ledge and spreads into a curtain. Foam drifts downstream. Dive beneath the falls to see bubbles rise and the riverbed reflected in the surface above.",
+        "开启自然水体后，溪水越过崖口，弯成一道水帘，泡沫从落点顺流漂走。潜入瀑布下方，能看见气泡升起。斜向上看，水面还会映出河床。",
       ),
       t(
-        "Adjust clarity, caustics and shafts of sunlight separately. Weather controls cover volumetric clouds, fog and the reflections left on wet ground.",
-        "可以分别调节清澈度、焦散和水下光柱。天气设置还能控制体积云、雾与雨后积水的反光。",
+        "Regional weather blends seven cloud types, from wisps of cirrus to towering storm clouds. In damp valleys you can fly through low clouds. Minecraft still decides where rain and snow fall and where lightning strikes.",
+        "从高空丝缕状的卷云到雷雨时高耸的积雨云，区域天气能混合呈现七种云型。在潮湿的山谷里，还能飞进局部低云。雨雪落在哪里、雷电击中何处，仍由 Minecraft 决定。",
       ),
-      "colonnade",
+      "beneath",
     ],
     [
       "performance",
@@ -145,8 +145,8 @@ export function pages(zh, release) {
         "TSR 利用连续帧重建画面。兼容设备可切换至 DLSS、FSR 或 XeSS。设备不支持所选超分算法时，渲染器回退至 TSR。",
       ),
       t(
-        "Watch the internal resolution and UE frame rate in settings. Try the same route through your world after changing just one setting. Reflections, volumetric clouds and distant terrain are useful places to start.",
-        "在设置中查看内部渲染分辨率与 UE 帧率。每次只改一项，沿相同路线复测。可以先试反射、体积云和远景距离。",
+        "Windows players can switch from SDR to native HDR10 on a compatible display. Calibrate the peak for bright reflections, then adjust the brightness of menus and inventory text independently of the scene.",
+        "Windows 版默认使用 SDR。在支持 HDR 的屏幕上可以启用原生 HDR10，按显示器能力设置峰值亮度，为高光保留细节。菜单和物品栏的亮度可以单独调整。",
       ),
       "island",
     ],
@@ -176,16 +176,16 @@ export function pages(zh, release) {
     const description = {
       index: text,
       technology: t(
-        "How the Fabric bridge, Lumen, voxel lighting and water work in VoxGlint.",
-        "详解 VoxGlint 的 Fabric 桥接、Lumen、体素光照和水体。",
+        "Explore how VoxGlint renders Minecraft with built-in PBR materials, natural water, regional weather and native HDR on Windows.",
+        "了解 VoxGlint 如何为 Minecraft 绘制原版 PBR 材质、自然水体和区域天气，以及 Windows 原生 HDR 的显示效果。",
       ),
       gallery: t(
         "Explore VoxGlint screenshots and compare West Bay with vanilla Minecraft.",
         "浏览 VoxGlint 实机截图，对比西湾的原版与渲染器画面。",
       ),
       docs: t(
-        "Install VoxGlint, select a Fabric mod and troubleshoot rendering issues.",
-        "安装 VoxGlint，选择匹配的 Fabric 模组并排查渲染故障。",
+        "Install the VoxGlint Windows bundle, choose a Fabric JAR, and set up water, weather, ray tracing and HDR.",
+        "安装 VoxGlint Windows 整合包，选择匹配的 Fabric 模组，设置水体、天气、光追和 HDR。",
       ),
       download: t(
         "Download VoxGlint releases and verify checksums from GitHub.",
@@ -196,7 +196,7 @@ export function pages(zh, release) {
       `<a href="${id}.html" ${id === key ? 'aria-current="page"' : ""} ${id === "download" ? 'class="button compact"' : ""}>${title[id]}</a>`;
     return [
       key,
-      `<!doctype html><html lang="${t("en", "zh-CN")}" class="no-js"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#1d1a16"><meta name="description" content="${description[key]}"><title>${pageTitle}</title><link rel="alternate" hreflang="${t("zh-CN", "en")}" href="${other}${key}.html"><link rel="canonical" href="${canonical}"><meta property="og:title" content="${pageTitle}"><meta property="og:description" content="${description[key]}"><meta property="og:type" content="website"><meta property="og:url" content="${canonical}"><meta property="og:image" content="https://liy-hub.github.io/VoxGlint/assets/bay-1120.webp"><link rel="icon" type="image/png" sizes="48x48" href="${root}assets/voxglint-48.png"><link rel="icon" type="image/svg+xml" href="${root}assets/voxglint.svg"><link rel="apple-touch-icon" href="${root}assets/voxglint-180.png"><link rel="stylesheet" href="${root}styles.css"><script defer src="${root}interactions.js"></script></head><body>
+      `<!doctype html><html lang="${t("en", "zh-CN")}" class="no-js"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#1d1a16"><meta name="description" content="${description[key]}"><title>${pageTitle}</title><link rel="alternate" hreflang="${t("zh-CN", "en")}" href="${other}${key}.html"><link rel="canonical" href="${canonical}"><meta property="og:title" content="${pageTitle}"><meta property="og:description" content="${description[key]}"><meta property="og:type" content="website"><meta property="og:url" content="${canonical}"><meta property="og:image" content="https://liy-hub.github.io/VoxGlint/assets/falls-1120.webp"><link rel="icon" type="image/png" sizes="48x48" href="${root}assets/voxglint-48.png"><link rel="icon" type="image/svg+xml" href="${root}assets/voxglint.svg"><link rel="apple-touch-icon" href="${root}assets/voxglint-180.png"><link rel="stylesheet" href="${root}styles.css"><script defer src="${root}interactions.js"></script></head><body>
  <a class="skip" href="#main">${t("Skip to content", "跳至正文")}</a><header class="header shell">${brand}<button class="mobile-menu" id="menu-toggle" type="button" aria-expanded="false">${t("Menu", "菜单")}</button><nav id="nav-links" aria-label="${t("Main navigation", "主导航")}">${nav("technology")}${nav("gallery")}${nav("docs")}<a href="${repo}" target="_blank" rel="noopener">GitHub ↗</a><a class="language" href="${other}${key}.html" lang="${t("zh-CN", "en")}">${t("中文", "EN")}</a>${nav("download")}</nav></header>
  <main id="main">${content}</main><footer class="footer shell">${brand}<span>${t("Independent renderer project · Unofficial Minecraft project", "独立渲染器项目 · 非 Minecraft 官方项目")}</span><div>${link("docs")}<a href="docs.html#legal">${t("Legal", "法律声明")}</a><a href="${repo}/issues">${t("Issues", "反馈问题")} ↗</a></div></footer></body></html>`,
     ];
