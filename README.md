@@ -37,9 +37,9 @@ npm run dev
 
 - `src/pages.mjs`、`src/guide.mjs` 管理双语内容。`src/styles.css` 和 `src/interactions.js` 管理样式和交互。
 - `src/github.js` 负责 Release 数据校验；`src/download.js` 是兼容旧缓存的空脚本。`release.json` 是公开字段快照。
-- `src/photos.mjs` 管理实机截图、分类和图注。`sources.json` 记录原图文件名、尺寸与 SHA-256。`media/` 是可直接重建站点的 WebP 文件。勿直接修改生成目录。
-- 若要从原始文件重新编码，先运行 `npm ci`，将环境变量 SHOTS、PROMO、V033_SHOTS 分别设为 Shot 1227、项目 promo/assets 和含 Pool.png、Sea.png 的 0.33.0 实机截图目录。运行 `npm run images` 再构建。仅转换瀑布的水上与水下两张截图时，只需设置 V033_SHOTS 并运行 `npm run images -- --v033-only`。仅缩放、转码，不对比调色。原始照片不随部署包分发。
-- 西湾使用项目 `wb_vanilla_1080p.jpg` 和 `wb_rt_1080p.jpg`，同机位来源见原项目 `promo/curseforge/plates.html` 的 plate-compare。原版图左下有原素材自带的淡字。首页有文字可读性渐变和自适应裁切，画廊底部提供完整画幅。两图的天空条件和光照不同，不可据此量化某一项效果。没有把 Shot 1227 的 06 和 07 当成原版与渲染器对照。
+- 官网镜头、画廊与对比图由 `src/cinema.mjs`、`src/photos.mjs` 管理。构建直接使用 `media/cinema` 和 0.33.0 的 Pool、Sea 两组 WebP。旧图仅作历史源文件保留。
+- 基于 0.33.0 开发构建、Minecraft 26.4.1 与 UE 5.8.4 录制，采用固定时间步和硬件光追，视频播放帧率不代表实测性能。主页用 OnBay 第 84 帧与原版渲染同机位对比，原版通过 Fabric 辅助模组控制相机，未装画质模组。画廊将 OnBay 与 OnDawn 的同轨迹画面对比。
+- 原始录制不随仓库分发。重制时安装 FFmpeg，配置 CAPTURES 指向相机轨迹实拍目录，运行 `node scripts/captures.mjs`。短片为独立剪辑。
 
 ## 自动化测试
 

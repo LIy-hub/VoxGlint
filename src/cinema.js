@@ -1,0 +1,298 @@
+(() => {
+  const $ = (q) => document.querySelector(q);
+  const zh = document.documentElement.lang === "zh-CN";
+  const hero = $(".hero"),
+    film = $(".film"),
+    player = film.querySelector("video");
+  const keys = [...document.querySelectorAll("[data-scene]")],
+    toggle = $(".playback");
+  const portrait = matchMedia("(orientation:portrait)"),
+    reduced = matchMedia("(prefers-reduced-motion:reduce)");
+  const sources = hero.dataset.assets;
+  let automatic = !reduced.matches && !navigator.connection?.saveData;
+  let active = 0,
+    visible = false,
+    reel = $(".reel"),
+    queued;
+  const runnable = () => automatic && visible && !document.hidden && !film.open;
+  function paint() {
+    toggle.setAttribute(
+      "aria-label",
+      automatic
+        ? zh
+          ? "暂停场景播放"
+          : "Pause scenes"
+        : zh
+          ? "播放场景"
+          : "Play scenes",
+    );
+    toggle.classList.toggle("stopped", !automatic);
+  }
+  function stage(i, preload) {
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute("aria-hidden", "true");
+    v.preload = preload;
+    v.className = "reel";
+    const path =
+      sources +
+      keys[i].dataset.scene +
+      "-" +
+      (portrait.matches ? "tall" : "wide");
+    v.poster = path + ".webp";
+    v.src = path + ".mp4";
+    return v;
+  }
+  function sync() {
+    paint();
+    if (!runnable()) {
+      reel.pause();
+      return;
+    }
+    if (!reel.hasAttribute("src")) {
+      select(active);
+      return;
+    }
+    const playing = reel;
+    playing.play().catch((e) => {
+      if (playing !== reel || e.name === "AbortError") return;
+      automatic = false;
+      paint();
+    });
+  }
+  function select(index) {
+    active = (index + keys.length) % keys.length;
+    const old = reel;
+    old.pause();
+    const v = queued?.index === active ? queued.video : stage(active, "none");
+    queued = null;
+    reel = v;
+    keys.forEach((el, i) => {
+      el.setAttribute("aria-pressed", i === active);
+      el.style.setProperty("--progress", i < active ? 1 : 0);
+    });
+    $("#counter").textContent = String(active + 1).padStart(2, "0");
+    $("#shot").textContent = keys[active].getAttribute("aria-label");
+    old.after(v);
+    const reveal = () => {
+      if (v !== reel) return;
+      v.classList.add("playing");
+      setTimeout(
+        () => {
+          for (const item of hero.querySelectorAll(".reel")) {
+            if (item === v) break;
+            item.remove();
+          }
+        },
+        reduced.matches ? 0 : 920,
+      );
+    };
+    const frame = new Image();
+    frame.onload = reveal;
+    frame.src = v.poster;
+    v.onplaying = reveal;
+    v.onerror = () => {
+      if (v === reel) {
+        automatic = false;
+        paint();
+        toggle.hidden = true;
+      }
+    };
+    toggle.hidden = false;
+    v.onended = () => {
+      if (v === reel && automatic) select(active + 1);
+    };
+    v.ontimeupdate = () => {
+      if (v !== reel || !v.duration) return;
+      keys[active].style.setProperty("--progress", v.currentTime / v.duration);
+      if (runnable() && v.duration - v.currentTime < 1.8 && !queued) {
+        const index = (active + 1) % keys.length;
+        queued = { index, video: stage(index, "auto") };
+      }
+    };
+    sync();
+  }
+  keys.forEach((btn, i) => (btn.onclick = () => select(i)));
+  $(".next").onclick = () => select(active + 1);
+  $(".prev").onclick = () => select(active - 1);
+  toggle.onclick = () => {
+    automatic = !automatic;
+    sync();
+  };
+  let start;
+  hero.addEventListener(
+    "touchstart",
+    (e) => {
+      start =
+        e.touches.length === 1 && !e.target.closest("button,a")
+          ? e.touches[0]
+          : null;
+    },
+    { passive: true },
+  );
+  hero.addEventListener("touchend", (e) => {
+    if (!start) return;
+    const dx = e.changedTouches[0].clientX - start.clientX;
+    if (
+      Math.abs(dx) > 55 &&
+      Math.abs(dx) >
+        Math.abs(e.changedTouches[0].clientY - start.clientY) * 1.55
+    )
+      select(active + (dx > 0 ? -1 : 1));
+    start = null;
+  });
+  reduced.onchange = () => {
+    if (reduced.matches) {
+      automatic = false;
+      sync();
+    }
+  };
+  portrait.onchange = () => {
+    queued = null;
+    if (reel.hasAttribute("src")) select(active);
+  };
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    sync();
+  }).observe(hero);
+  document.addEventListener("visibilitychange", sync);
+  paint();
+  const screen = $(".screen"),
+    run = $(".run-film"),
+    seek = $("#seek"),
+    volume = $(".volume"),
+    expand = $(".fullscreen");
+  const label = (btn, en, cn) => btn.setAttribute("aria-label", zh ? cn : en);
+  const clock = (n) =>
+    Math.floor(n / 60) + ":" + String(Math.floor(n % 60)).padStart(2, "0");
+  let idle;
+  function wake() {
+    clearTimeout(idle);
+    screen.classList.remove("quiet");
+    if (!player.paused)
+      idle = setTimeout(() => screen.classList.add("quiet"), 2400);
+  }
+  function drawPlayer() {
+    const paused = player.paused;
+    screen.classList.toggle("running", !paused);
+    if (paused) label(run, "Play", "播放");
+    else label(run, "Pause", "暂停");
+    volume.classList.toggle("muted", player.muted);
+    if (player.muted) label(volume, "Unmute", "取消静音");
+    else label(volume, "Mute", "静音");
+    wake();
+  }
+  function showTime(n) {
+    $(".runtime").textContent = clock(n);
+    seek.value = String(n);
+    seek.setAttribute("aria-valuetext", clock(n) + " / " + clock(+seek.max));
+    seek.style.setProperty("--played", (n / Number(seek.max)) * 100 + "%");
+  }
+  function play() {
+    player.play().catch((e) => {
+      drawPlayer();
+      if (e.name !== "AbortError" && e.name !== "NotAllowedError")
+        $(".film-error").hidden = false;
+    });
+  }
+  for (const event of ["play", "pause", "volumechange", "ended"])
+    player.addEventListener(event, drawPlayer);
+  player.onloadedmetadata = () => {
+    seek.max = String(player.duration);
+    $(".length").textContent = clock(player.duration);
+    showTime(0);
+  };
+  player.ontimeupdate = () => showTime(player.currentTime);
+  seek.oninput = () => {
+    player.currentTime = Number(seek.value);
+    showTime(player.currentTime);
+    wake();
+  };
+  run.onclick = () => (player.paused ? play() : player.pause());
+  player.onclick = () => {
+    if (
+      screen.classList.contains("quiet") &&
+      matchMedia("(pointer: coarse)").matches
+    )
+      wake();
+    else run.click();
+  };
+  volume.onclick = () => {
+    player.muted = !player.muted;
+  };
+  screen.onpointermove = wake;
+  screen.onfocusin = wake;
+  const nativeFull = () => player.webkitEnterFullscreen?.();
+  if (!document.fullscreenEnabled && !player.webkitEnterFullscreen)
+    expand.hidden = true;
+  expand.onclick = async () => {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else if (document.fullscreenEnabled) {
+      try {
+        await screen.requestFullscreen();
+      } catch {
+        if (player.webkitEnterFullscreen) nativeFull();
+        else expand.hidden = true;
+      }
+    } else nativeFull();
+  };
+  document.addEventListener("fullscreenchange", () => {
+    const full = document.fullscreenElement === screen;
+    expand.classList.toggle("expanded", full);
+    if (full) label(expand, "Exit full screen", "退出全屏");
+    else label(expand, "Full screen", "全屏");
+    wake();
+  });
+  film.onkeydown = (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.target === seek) return;
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      player.currentTime = Math.max(
+        0,
+        Math.min(
+          player.duration,
+          player.currentTime + (e.key === "ArrowRight" ? 5 : -5),
+        ),
+      );
+    } else if (e.key === " " && !e.target.matches(".screen-tools button"))
+      run.click();
+    else if (e.key.toLowerCase() === "m") volume.click();
+    else if (e.key.toLowerCase() === "f") expand.click();
+    else return;
+    wake();
+    e.preventDefault();
+  };
+
+  const watch = $(".watch");
+  watch.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || !film.showModal) return;
+    e.preventDefault();
+    film.showModal();
+    sync();
+    if (!player.src) player.src = watch.href;
+    play();
+  });
+  player.addEventListener("error", () => {
+    film.querySelector(".film-error").hidden = false;
+  });
+  film.querySelector("button").onclick = () => film.close();
+  film.onclick = (e) => {
+    if (e.target === film) film.close();
+  };
+  film.onclose = () => {
+    player.pause();
+    clearTimeout(idle);
+    sync();
+  };
+  const tabs = [...document.querySelectorAll(".scene-tabs button")];
+  tabs.forEach(
+    (btn) =>
+      (btn.onclick = () => {
+        tabs.forEach((tab) => {
+          tab.setAttribute("aria-pressed", tab === btn);
+          document.getElementById(tab.getAttribute("aria-controls")).hidden =
+            tab !== btn;
+        });
+      }),
+  );
+})();

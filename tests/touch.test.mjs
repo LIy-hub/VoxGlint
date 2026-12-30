@@ -35,7 +35,7 @@ if ((process.env.BROWSERS || "chromium").includes("chromium"))
     const bytes = await p.evaluate(async () => {
       await Promise.all(
         Array.from(document.images)
-          .filter((i) => i.src)
+          .filter((i) => i.src && i.loading !== "lazy")
           .map((i) => i.decode()),
       );
       return performance
@@ -45,9 +45,18 @@ if ((process.env.BROWSERS || "chromium").includes("chromium"))
           performance.getEntriesByType("navigation")[0].transferSize,
         );
     });
-    t.diagnostic("Mobile 390px @2x bytes including triptych " + bytes);
+    t.diagnostic(
+      "Mobile 390px @2x bytes with portrait poster, reduced motion " + bytes,
+    );
     assert.ok(bytes < 600000);
     const r = p.locator("#compare-range");
+    const scrollCompare = () =>
+      p
+        .locator("#compare")
+        .evaluate((el) =>
+          el.scrollIntoView({ block: "center", behavior: "instant" }),
+        );
+    await scrollCompare();
     const box = await p.locator("#compare").boundingBox();
     await swipe(box.x + 110, box.y + 130, 160, 0);
     assert.ok(Number(await r.inputValue()) > 70);
@@ -58,12 +67,17 @@ if ((process.env.BROWSERS || "chromium").includes("chromium"))
     );
     const rect = await p.locator("#gallery-preview").boundingBox();
     await swipe(rect.x + 230, rect.y + 50, -143, 2);
-    assert.equal(await p.locator("#number").innerText(), "2 / " + photos.length);
+    assert.equal(
+      await p.locator("#number").innerText(),
+      "2 / " + photos.length,
+    );
     await p.locator(".close-dialog").tap();
     await p.goto(base + "zh/");
+    await scrollCompare();
+    const initialY = await p.evaluate(() => scrollY);
     const previous = await r.inputValue();
     await swipe(box.x + 40, box.y + 140, 2, -107);
-    await p.waitForFunction(() => scrollY > 0);
+    await p.waitForFunction((y) => scrollY > y, initialY);
     assert.equal(await r.inputValue(), previous);
     const staticPage = await browser.newPage({
       javaScriptEnabled: false,

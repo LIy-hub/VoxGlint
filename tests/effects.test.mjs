@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { server } from "../server.mjs";
 if ((process.env.BROWSERS || "chromium").includes("chromium"))
-  test("Official mark, paper, motion on activation, quiet idle and reduced motion", async (t) => {
+  test("Official mark, motion on activation, off-screen pause and reduced motion", async (t) => {
     const s = server();
     await new Promise((r) => s.listen(0, "127.0.0.1", r));
     t.after(() => s.close());
@@ -23,12 +23,15 @@ if ((process.env.BROWSERS || "chromium").includes("chromium"))
       [base + "assets/voxglint.svg", 128],
       [base + "assets/voxglint.svg", 128],
     ]);
-    assert.ok(
-      await page.evaluate(() =>
-        getComputedStyle(document.body).backgroundImage.includes("paper.webp"),
-      ),
+    await page.waitForFunction(
+      () => document.querySelector(".reel")?.currentTime > 0,
     );
-    assert.equal(await page.evaluate(() => document.getAnimations().length), 0);
+    await page
+      .locator("#compare")
+      .evaluate((el) =>
+        el.scrollIntoView({ behavior: "instant", block: "center" }),
+      );
+    await page.waitForFunction(() => document.querySelector(".reel").paused);
     const dir = () => page.locator(".compare").getAttribute("data-direction");
     const sweep = () =>
       page

@@ -16,9 +16,18 @@
       language.hash = location.hash;
     });
 
-    // Keep the viewport and first paint quiet. Motion is a short response to
-    // a deliberate scroll or gallery action; no idle animation, parallax, or
-    // initially hidden content. Cancel in-flight motion when preference changes.
+    const bridge = document.querySelector(".vb-sequence");
+    if (bridge)
+      new IntersectionObserver(
+        ([entry], observer) => {
+          if (entry.isIntersecting) {
+            bridge.classList.add("in-view");
+            observer.disconnect();
+          }
+        },
+        { threshold: 0.2 },
+      ).observe(bridge);
+    // Cancel in-flight section animations when the preference changes.
     const motionPreference = matchMedia("(prefers-reduced-motion: reduce)");
     const activeMotion = new Map();
     const motion = (target, frames, duration = 260, delay = 0) => {
@@ -47,8 +56,7 @@
         activeMotion.forEach((animation) => animation.cancel());
     });
 
-    // The header remains in its existing document flow. The class is a
-    // paint-only hook for a subtle boundary tone once the page has scrolled.
+    // Switch the transparent cover navigation to a light toolbar on scroll.
     const header = document.querySelector(".header");
     let scrollFrame = 0;
     let hasScrolled = false;
@@ -91,7 +99,7 @@
         { threshold: 0.12 },
       );
       document
-        .querySelectorAll(".pipeline, .engine, .chapter, .wide, .cta")
+        .querySelectorAll(".engine, .chapter, .wide, .cta")
         .forEach((section) => {
           const rect = section.getBoundingClientRect();
           if (rect.top < innerHeight && rect.bottom > 0) entered.add(section);
@@ -165,7 +173,7 @@
         );
         range.setAttribute(
           "aria-valuetext",
-          `${percent}% ${zh ? "原版" : "Vanilla"}, ${100 - percent}% VoxGlint`,
+          `${percent}% ${left.textContent}, ${100 - percent}% ${right.textContent}`,
         );
       };
       if (

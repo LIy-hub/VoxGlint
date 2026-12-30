@@ -157,6 +157,9 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
         await r.press("Home");
         await r.press("ArrowRight");
         assert.equal(await r.inputValue(), "1");
+        await $("#compare").evaluate((el) =>
+          el.scrollIntoView({ behavior: "instant", block: "center" }),
+        );
         const b = await $("#compare").boundingBox();
         await p.mouse.move(b.x + b.width * 0.4, b.y + 145);
         await p.mouse.down();
@@ -183,7 +186,7 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
       async () => {
         await width(1280);
         await visit("gallery.html");
-        for (const category of ["sky", "light", "nether", "all", "water"]) {
+        for (const category of ["sky", "light", "all", "water"]) {
           await $('[data-gallery-filter="' + category + '"]').click();
           const shots = await $(".gallery-card:visible").evaluateAll((nodes) =>
             nodes.map((n) => n.dataset.galleryCategory),

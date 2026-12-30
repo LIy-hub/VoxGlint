@@ -83,7 +83,10 @@ export function guide({ t, intro, release, arrow, img }) {
       ),
     ],
     [
-      t("Does built-in PBR work with resource packs?", "内置 PBR 会影响资源包吗？"),
+      t(
+        "Does built-in PBR work with resource packs?",
+        "内置 PBR 会影响资源包吗？",
+      ),
       t(
         "Resource packs take priority for normal and specular maps. VoxGlint checks the base texture before adding surface details. If a pack changes the pattern, the original block’s relief will not carry over.",
         "资源包提供的法线和高光贴图优先。VoxGlint 会先比对底图，再补充材质细节。如果资源包替换了图案，就不会套用原版方块的凹凸纹理。",
@@ -139,11 +142,11 @@ export function guide({ t, intro, release, arrow, img }) {
       `<div class="download-faq">${faq.map(([q, a]) => `<details><summary>${q}</summary><p>${a}</p></details>`).join("")}</div><p>${t("When reporting an issue, include the mod and game versions, GPU, driver, steps to reproduce and the relevant log excerpt. Remove personal information before posting.", "反馈时请提供模组与游戏版本、显卡、驱动、复现步骤及相关日志片段。公开前请移除个人信息。")}</p>${arrow(repo + "/issues", t("Report an issue", "反馈问题"))}`,
     ],
   ];
-  const docs = `${intro(`DOCUMENTATION / ${guideTag}`, t("Player guide.", "玩家指南。"), t(`This guide covers the ${guideTag} Windows bundle. If you have a different version, check its release notes.`, `本指南适用于 ${guideTag} Windows 整合包。安装其他版本时，请查阅对应的发布说明。`), arrow(repo + "/releases", t("All releases", "全部版本")))}
+  const docs = `${intro(`DOCUMENTATION / ${guideTag}`, t("Player guide", "玩家指南"), t(`This guide covers the ${guideTag} Windows bundle. If you have a different version, check its release notes.`, `本指南适用于 ${guideTag} Windows 整合包。安装其他版本时，请查阅对应的发布说明。`), arrow(repo + "/releases", t("All releases", "全部版本")))}
  <div class="manual shell"><nav aria-label="${t("On this page", "页内导航")}">${parts.map(([id, k], i) => `<a href="#${id}">0${i + 1}　${k}</a>`).join("")}${arrow(repo + "#readme", t("Project README", "项目说明"))}</nav><div>${parts.map(([id, k, v]) => `<section id="${id}"><h2>${k}</h2>${v}</section>`).join("")}</div></div>`;
   const { primary, others } = describe(release);
   const download = `<section class="download shell">
- <div class="download-intro"><p class="eyebrow">GET VOXGLINT</p><h1>${t("See your world<br>in a new light.", "让光照进<br>你的世界。")}</h1>
+ <div class="download-intro"><p class="eyebrow">GET VOXGLINT</p><h1>${t("Get VoxGlint", "下载 VoxGlint")}</h1>
  <p>${t("Download one Windows bundle for all five Minecraft versions. When upgrading, replace your Fabric JAR and import the new renderer ZIP in game.", "五个 Minecraft 版本共用一份 Windows 整合包。升级时请更换对应版本的 Fabric 模组，并在游戏内导入同一包里的渲染器 ZIP。")}</p>
  ${img("falls", "(max-width:760px) 95vw, 47vw", "download-image", true)}</div>
  <aside aria-label="${t("Release files", "发布文件")}"><div class="status-line"><span role="status" id="status">${t("Stable release", "正式版")}</span></div>
@@ -155,7 +158,7 @@ export function guide({ t, intro, release, arrow, img }) {
  <a id="notes" href="${release.html_url}">${t("Release notes", "版本说明")} ↗</a>
  <a href="${repo}/releases/latest">${t("Latest on GitHub", "前往 GitHub 查看最新版")} ↗</a>
  <p id="different" ${release.tag_name === guideTag ? "hidden" : ""}>${t(`This download differs from the ${guideTag} guide below. Check its release notes before installing.`, `本次下载与下方 ${guideTag} 指南对应的版本不同。请按下载版本的发布说明安装。`)}</p></aside></section>
- <section class="quick shell"><div><p class="eyebrow">WINDOWS / ${guideTag}</p><h2>${t("Before you install.", "安装之前。")}</h2><p>${requirements}</p>${arrow("docs.html", t("Read the installation guide", "查看安装指南"))}</div><div>${table}</div></section>
+ <section class="quick shell"><div><p class="eyebrow">WINDOWS / ${guideTag}</p><h2>${t("Before you install", "安装之前")}</h2><p>${requirements}</p>${arrow("docs.html", t("Read the installation guide", "查看安装指南"))}</div><div>${table}</div></section>
  `;
   return { docs, download };
 }

@@ -8,13 +8,22 @@ const allow = new Set([
   "download.js",
   "github.js",
   "styles.css",
-  "assets/paper.webp",
+  "bridge.css",
+  "cinema.js",
+  "assets/cinema/voxglint-film.mp4",
   "assets/voxglint.svg",
   "assets/voxglint-48.png",
   "assets/voxglint-180.png",
 ]);
+for (const scene of ["inlet", "coast", "grove"])
+  for (const ratio of ["wide", "tall"])
+    for (const ext of ["webp", "mp4"])
+      allow.add("assets/cinema/" + scene + "-" + ratio + "." + ext);
 for (const [id, source] of originals)
-  for (const w of widths(source)) allow.add(`assets/${id}-${w}.webp`);
+  for (const w of widths(source))
+    allow.add(
+      `assets/${source.startsWith("v033/") ? "" : "cinema/"}${id}-${w}.webp`,
+    );
 for (const prefix of ["", "zh/"])
   for (const p of ["index", "download", "docs", "technology", "gallery"])
     allow.add(prefix + p + ".html");
