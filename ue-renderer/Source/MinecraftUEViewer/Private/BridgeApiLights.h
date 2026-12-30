@@ -17,9 +17,16 @@ public:
     };
 
     static bool Validate(const BridgeWire::FApiLights& Frame);
-    static TArray<FSelection> Select(const TArray<BridgeWire::FApiLightRecord>& Lights, const FVector& Eye, bool bMegaLights);
+    static TArray<FSelection> Select(const TArray<BridgeWire::FApiLightRecord>& Lights, const FVector& Eye,
+        bool bMegaLights, bool bAutomaticLights);
     void Receive(BridgeWire::FApiLights&& Frame, double Now);
     void Present(AActor& Owner, const FVector& Eye, float DeltaSeconds);
+    // Active point components in ascending light ID, in UE world centimeters.
+    // Returns the number of shadow-casting API emitters using conventional shadow maps.
+    int32 AppendGlassOrigins(TArray<FVector>& Out, TArray<float>* Radii = nullptr, TArray<FSphere>* Projected = nullptr) const;
+    TConstArrayView<FSphere> MovingLights() const { return Motion; }
+    int32 ActiveCount() const { return Active.Num(); }
+    bool HasActive() const { return !Active.IsEmpty(); }
     void Reset();
 
 private:
@@ -51,6 +58,7 @@ private:
     TArray<TStrongObjectPtr<UPointLightComponent>> PointPool;
     TArray<TStrongObjectPtr<USpotLightComponent>> SpotPool;
     TArray<int32> PointFreeList, SpotFreeList;
+    TArray<FSphere> Motion;
     TMap<uint32, FSlot> Active;
     TMap<uint32, FTrack> Tracks;
     TArray<BridgeWire::FApiLightRecord> Targets;

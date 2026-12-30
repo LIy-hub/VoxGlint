@@ -2,9 +2,12 @@
 
 #include "BridgeWire.h"
 #include "Containers/StaticArray.h"
+#include "Templates/Function.h"
 #include "UObject/StrongObjectPtr.h"
 
-class ABridgeViewer;
+class AActor;
+class USceneComponent;
+class UWorld;
 class UMaterialParameterCollection;
 class UPointLightComponent;
 class UVolumeTexture;
@@ -22,15 +25,46 @@ public:
     void CommitSection(const FIntVector& Section, const McTerrain::FBlockLightingGeometry* Geometry,
         TConstArrayView<BridgeWire::FSectionLight> Lights, bool bClipTintUpdates = false);
     void RoofChanged() { bCheckSafety = true; }
-    void BeginFrame(ABridgeViewer& Viewer, float DeltaSeconds);
-    void FinishFrame(ABridgeViewer& Viewer, float DeltaSeconds);
-    void BindTerrainMaterials(ABridgeViewer& Viewer) const;
-    void Reset(ABridgeViewer& Viewer);
+    // Only immutable, synchronous frame data crosses from the near-light owner.
+    struct FNearLightSample
+    {
+        FIntVector Block;
+        uint8 MergedWidthX;
+        uint8 MergedWidthZ;
+        float Intensity;
+    };
+
+    using FSampleRoof = TFunctionRef<bool(int32, int32, int32&)>;
+    using FNearVisitor = TFunctionRef<void(const FNearLightSample&)>;
+    using FVisitNear = TFunctionRef<void(FNearVisitor)>;
+    using FBindVolume = TFunctionRef<void(UVolumeTexture&)>;
+
+    struct FFrameInput
+    {
+        // Borrowed only during FinishFrame; never stored or used from async work.
+        AActor& ResourceOwner;
+        FVector EyeMC;
+        TOptional<BridgeWire::EDimension> Dimension;
+        int32 NearCount;
+        int32 NearShadowBlends;
+        bool bHasCamera;
+        bool bOptimizeNearBridge;
+        FSampleRoof SampleRoof;
+        FVisitNear VisitNear;
+        FBindVolume BindVolume;
+    };
+
+    // True requests immediate near-light reselection at the original call site.
+    bool BeginFrame(bool bHasEnvironment, bool bHasCamera, float DeltaSeconds);
+    void FinishFrame(const FFrameInput& Frame, float DeltaSeconds);
+    void BindTerrainMaterials(FBindVolume Bind) const;
+    void Reset(UWorld* World);
 
     bool IntersectsBarrier(const FBox& Bounds) const;
     bool IsEnabled() const { return bEnabled; }
     float NearDistance() const { return Distances.X; }
     int32 ActiveClusterCount() const { return ActiveClusters.Num(); }
+    void VisitClusterShadowMaps(TFunctionRef<void(const UPointLightComponent&)> Visit) const;
     void SetNearDemand(int32 Budget, int32 Candidates) { TotalBudget = Budget; NearDemand = Candidates; }
 
 private:
@@ -117,14 +151,15 @@ private:
     void UpdateTint(bool bIndexedWindow);
     bool IsTintOccluded(const FVector& Start, const FVector& End) const;
     void RebuildCluster(const FIntVector& ClusterKey);
-    float SafeRadius(const ABridgeViewer& Viewer, const FCluster& Cluster) const;
+    float SafeRadius(const FFrameInput& Frame, const FCluster& Cluster) const;
     void ConfigureClusterLight(UPointLightComponent& Light, bool bClusterMega) const;
-    void UpdateClusters(ABridgeViewer& Viewer, float DeltaSeconds);
+    void UpdateClusters(const FFrameInput& Frame, float DeltaSeconds);
     void RecycleCluster(FActiveCluster& Cluster);
-    void UpdateCoverage(const ABridgeViewer& Viewer, float DeltaSeconds);
+    static void AccumulateNearPower(TMap<FIntVector, float>& NearPower, const FNearLightSample& Near, float FullPower);
+    void UpdateCoverage(FVisitNear VisitNear, float DeltaSeconds);
     void WriteCell(const FIntVector& Cell, FColor Value);
     void UploadVolume();
-    void PublishParameters(ABridgeViewer& Viewer) const;
+    void PublishParameters(UWorld* World, const FVector& Eye) const;
 
     TMap<FIntVector, FSourceBin> Sources;
     TMap<FIntVector, FBox> Barriers;
@@ -164,6 +199,7 @@ private:
     bool bEnabled = false;
     bool bCheckSafety = false;
     bool bLastClusterMegaLights = false;
+    bool bAllowClusterLights = false;
 
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FNearBridgeLightingWindowTest;

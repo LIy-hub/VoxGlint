@@ -1,6 +1,12 @@
 #!/bin/bash
 # Run after building the Mac Editor target and generating PrismFoundry.
 # bash tools/run_voxel_gi_metal.sh timing [native,lumen] [High]
+# bash tools/run_voxel_gi_metal.sh weather [default|default-valley|physical|valley|valley-off] [RasterHigh]
+# bash tools/run_voxel_gi_metal.sh weather [pair-saved|pair-real|pair-real-fixed|pair-real-ice|pair-real-async|pair-real-rhi] [RasterHigh]
+# bash tools/run_voxel_gi_metal.sh weather [pair-light|pair-local|pair-map] [RasterHigh]
+# bash tools/run_voxel_gi_metal.sh weather flight-local [RasterHigh]  # continuous PNGs, no timings
+# Regression studies at 1:8 only
+# bash tools/run_voxel_gi_metal.sh weather [compressed|manual|off|trace|fixed|pair|pair-ice|pair-async|pair-fixed] [RasterHigh]
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -12,6 +18,7 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 export JAVA_HOME="${JAVA_HOME:-$HOME/.local/share/voxglint/jdk-25-arm64/Contents/Home}"
 suite="${1:-timing}"
 tier="${3:-High}"
+if [[ "$suite" == weather && -z "${3:-}" ]]; then tier=RasterHigh; fi
 if [[ ( "$suite" == noise || "$suite" == poses || "$suite" == optics ) && -z "${3:-}" ]]; then tier=Cinematic; fi
 noise_ref="${VG_BENCH_NOISE_REFERENCE:-}"
 if [[ "$suite" == noise && -n "$noise_ref" ]]; then
@@ -54,7 +61,15 @@ fi
 if [[ -n "${VG_BENCH_CLOUDS:-}" ]]; then
     profile_args+=(--clouds "$VG_BENCH_CLOUDS")
 fi
-python3 "$root/tools/voxel_gi_profile.py" prepare "$out" "${profile_args[@]}"
+if [[ "$suite" == weather ]]; then
+    python3 -B "$project/Scripts/profile_prism_weather.py" prepare "$out" "${2:-physical}" \
+        --graphics "$run/minecraftue-graphics.txt"
+    VG_BENCH_CVARS="$(cat "$out/weather-cvars.txt")${VG_BENCH_CVARS:+,$VG_BENCH_CVARS}"
+    weather_user_dir="-UserDir=$out/profile"
+    export VG_WEATHER_PROFILE=1
+else
+    python3 "$root/tools/voxel_gi_profile.py" prepare "$out" "${profile_args[@]}"
+fi
 # Resetting EnvClock alone does not reset every stock material's animation.
 # Freeze only the material comparison captures, never the main timing or motion pass.
 if [[ "$suite" == sky || "$suite" == filter || "$suite" == bounce || "$suite" == visual || "$suite" == settle || "$suite" == tunnel || "$suite" == noise || "$suite" == poses || "$suite" == optics || "$suite" == shore ]]; then
@@ -161,7 +176,9 @@ schedule function prism:qa_dim 100t
 EOF
 fi
 echo "$tier" > "$game/minecraftue-quality.txt"
-if [[ "${2:-}" == preset || "$suite" == noise || "$suite" == poses ]]; then
+if [[ "$suite" == weather ]]; then
+    cp "$out/weather-graphics.txt" "$game/minecraftue-graphics.txt"
+elif [[ "${2:-}" == preset || "$suite" == noise || "$suite" == poses ]]; then
     # A preset run keeps the user's overrides, including an explicit voxelGi=1.
     # Named A/B passes instead select their backend through VoxelModes in shot.ini.
     if [[ -s "$run/minecraftue-graphics.txt" ]]; then
@@ -212,6 +229,9 @@ allprojects {
             }
         }
         tasks.matching { it.name == 'runClient' }.configureEach {
+            if (System.getenv('VG_WEATHER_PROFILE') == '1') {
+                maxHeapSize = '2250m'
+            }
             systemProperty 'minecraftue.profileVoxels', 'true'
             args '--gameDir', System.getenv('VG_BENCH_DIR'), '--quickPlaySingleplayer', 'PrismBench'
         }
@@ -230,14 +250,17 @@ probes="$(bash "$project/EnginePatches/PrepareMetalProbes.sh" "$engine" "$projec
 MCUE_METAL_PROBE_DIR="$probes" "$editor" "$project/MinecraftUEViewer.uproject" -game -RenderOffscreen \
     -unattended -nosound -NoCrashDialog -noraytracing -windowed -ForceRes -ResX=1280 -ResY=720 \
     -NoSplash -NoLiveCoding -NoEnginePlugins -EnablePlugins=ProceduralMeshComponent,Niagara,EnhancedInput,MinecraftAnvil,MinecraftVoxelClipmap \
-    "-BridgeShotConfig=$out/shot.ini" "-BridgePort=$port" "-ABSLOG=$out/ue.log" \
+    ${weather_user_dir:+"$weather_user_dir"} "-BridgeShotConfig=$out/shot.ini" "-BridgePort=$port" "-ABSLOG=$out/ue.log" \
     "-BridgeQualityFile=$game/minecraftue-quality.txt" "-BridgeAtlasCacheRoot=$game/minecraftue-atlas-cache" \
     "-BridgeRegionStatsFile=$out/region.txt" -csvCategories=RHI \
     -ExecCmds="r.GPUCsvStatsEnabled 1,t.MaxFPS 0,r.VSync 0,r.DynamicRes.OperationMode 0,r.OneFrameThreadLag 0${VG_BENCH_CVARS:+,$VG_BENCH_CVARS}" \
     > "$out/viewer.log" 2>&1 &
 viewer=$!
 trap 'kill "$viewer" 2>/dev/null || true' EXIT
-deadline=$((SECONDS + 600))
+# Match the weather preview deadline while Metal builds both cloud variants.
+startup_seconds=600
+if [[ "$suite" == weather ]]; then startup_seconds=1800; fi
+deadline=$((SECONDS + startup_seconds))
 # Connecting a test socket would consume the only Fabric bridge connection.
 until lsof -nP -a -p "$viewer" -iTCP:"$port" -sTCP:LISTEN >/dev/null; do
     kill -0 "$viewer"
@@ -246,7 +269,7 @@ until lsof -nP -a -p "$viewer" -iTCP:"$port" -sTCP:LISTEN >/dev/null; do
 done
 
 cd "$root/fabric-bridge"
-./gradlew --offline -I "$out/init.gradle" runClient -Pminecraft_version=26.2 -PclipmapRequestedNearRd=12 "-PbridgePort=$port" \
+./gradlew --offline ${weather_user_dir:+--max-workers=1} -I "$out/init.gradle" runClient -Pminecraft_version=26.2 -PclipmapRequestedNearRd=12 "-PbridgePort=$port" \
     -PexternalRenderer -PsingleWindow "-PbridgeViewerPid=$viewer" > "$out/mc.log" 2>&1 &
 client=$!
 deadline=$((SECONDS + 1800))
@@ -263,6 +286,11 @@ while kill -0 "$viewer" 2>/dev/null; do
         exit 1
     fi
     if ! kill -0 "$client" 2>/dev/null && [[ ! -s "$out/DONE.txt" ]]; then
+        # UE may still be flushing a long CSV after closing the bridge.
+        if [[ "$suite" == weather && -s "$out/frames.csv" ]]; then
+            sleep 1
+            continue
+        fi
         tail -15 "$out/mc.log"
         exit 1
     fi
@@ -274,6 +302,10 @@ wait "$viewer"
 wait "$client"
 record_power >> "$out/power.txt"
 cp "$game/minecraftue-quality.txt.effective" "$out/effective.txt"
+if [[ "$suite" == weather ]]; then
+    python3 -B "$project/Scripts/profile_prism_weather.py" report "$out" "${2:-physical}"
+    exit
+fi
 measure_noise=0
 if [[ "$suite" == noise ]] && { [[ -n "$noise_ref" ]] || grep -q '"glossy16"' "$out/benchmark.json"; }; then
     measure_noise=1

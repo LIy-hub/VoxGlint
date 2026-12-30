@@ -58,7 +58,7 @@ float McVentHeat(float3 P, float4 Site)
 
 float3 McLavaSurface(FMaterialPixelParameters Parameters, Texture2D Field, SamplerState S,
     float4 Motion, float3 N, float Clock, float Gain, float Day, float Sky,
-    float3 Pigment, float Mask, float4 VentA, float4 VentB)
+    float3 Pigment, float Mask, float4 VentA, float4 VentB, uint Options = 0)
 {
     // Every transport period divides 512 s. Bound the offsets before adding them
     // to the spatial coordinates even in old saves with large world time.
@@ -81,6 +81,18 @@ float3 McLavaSurface(FMaterialPixelParameters Parameters, Texture2D Field, Sampl
     bool Sheet = abs(N.z) < .12;
     float Impact = Sheet ? 0.0 : Motion.a;
     float Jet = Sheet ? 1.0 : smoothstep(0, 1.25, Depth);
+    // Bit 11 is never set by the terrain light encoder. Profile fields are constant per face.
+    bool Custom = (Options & 2048u) != 0;
+    float3 Alloy = float3(Options & 7, (Options >> 3) & 7, (Options >> 6) & 7) / 7.0;
+    float Reflection = ((Options >> 12) & 7) / 7.0;
+    if (Custom) Gain *= ((Options >> 9) & 3) * 0.5;
+    [branch] if (Custom && (Options & 32768u) != 0)
+    {
+        float2 Shift = Flow * Clock * (1.0 / 32.0);
+        float4 Cell = Texture2DSampleLevel(Field, S, frac(P * 0.16 - Shift), 1);
+        float HeatLow = smoothstep(0.18, 0.82, Cell.r + (Cell.g - 0.5) * 0.28);
+        return Gain * (Alloy * Alloy * (0.09 + 0.78 * HeatLow) + Reflection * Sky * 0.018);
+    }
     float2 Cells = McLavaConvection(Field, S, P, Clock);
     float Thermal = dot(Cells, float2(.74, -.56));
 
@@ -244,5 +256,10 @@ float3 McLavaSurface(FMaterialPixelParameters Parameters, Texture2D Field, Sampl
     float3 SkyResponse = min(Ambient, 1.6 * Gain) * (Sky * Sky) * (Rock * .42 + .17 * F);
     float Rim = saturate(.36 + .55 * dot(NormalWS, normalize(float3(.55,-.63,.47))) + .4 * Transmit);
     float3 Local = Gain * float3(.78,.21,.065) * (Rock * (.034 + .51 * Rim) + F * (.036 + .11 * Rim));
+    if (Custom)
+    {
+        float3 Metal = lerp(Alloy * Alloy, Alloy, smoothstep(0.35, 1.0, Heat));
+        return Metal * (Tint * Radiance + Local.r) + SkyResponse * Reflection;
+    }
     return McLavaSpectrum(Heat) * Tint * Radiance + SkyResponse + Local;
 }

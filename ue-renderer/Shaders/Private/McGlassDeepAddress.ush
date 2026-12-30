@@ -1,0 +1,30 @@
+#pragma once
+// Each face advances along one signed axis. Coordinates on the two remaining
+// axes are the corresponding slopes. Adjacent texels hold a depth pair.
+uint3 McGlassDirection(float3 Delta, uint Resolution, out float Axial)
+{
+    float3 Size = abs(Delta);
+    uint Axis = Size.x >= max(Size.y, Size.z) ? 0 : Size.y >= Size.z ? 1 : 2;
+    uint Face = Axis * 2 + (Delta[Axis] < 0 ? 1 : 0);
+    Axial = Size[Axis];
+    float2 D = float2(Delta[(Axis+1)%3], Delta[(Axis+2)%3]) / max(Axial,1.e-12f);
+    uint2 XY = uint2(clamp((D+1)*(.5f*Resolution), 0.f, float(Resolution-1)));
+    return uint3(XY,Face);
+}
+
+uint2 McGlassDeepAddress(uint3 Cell, uint LightIndex, uint Resolution, uint Width)
+{
+    uint2 XY = Cell.xy;
+    uint Face = Cell.z;
+    uint Offset = 2 * (XY.x + Resolution * (XY.y + Resolution * (Face + 6 * LightIndex)));
+    return uint2(Offset % Width, 1025 + Offset / Width);
+}
+
+bool McGlassSparseAddress(uint2 XY, uint4 Rect, out uint2 Addr)
+{
+    uint2 Size = uint2(Rect.z & 255, Rect.z >> 8);
+    uint2 Local = XY - Rect.xy;
+    uint Offset = Rect.w + 2 * (Local.x + Size.x * Local.y);
+    Addr = uint2(Offset % 512, 1026 + Offset / 512);
+    return all(Local < Size);
+}

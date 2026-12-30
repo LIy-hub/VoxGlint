@@ -71,6 +71,20 @@ namespace BridgeShm
     constexpr uint64 CapAtlasSpriteBounds = 1ull << 33;
     constexpr uint64 CapVoxelLighting = 1ull << 34;
     constexpr uint64 CapLava = 1ull << 35;
+    constexpr uint64 CapFluidProfiles = 1ull << 38;
+    constexpr uint64 CapFluidAppearance = 1ull << 39;
+    constexpr uint64 CapFluidTopology = 1ull << 40;
+    constexpr uint64 CapFluidRevisions = 1ull << 41;
+    // Bit 42 retired: experimental clients sent habitat on POM's message 59.
+    constexpr uint64 CapFluidHabitat = 1ull << 44;
+    constexpr uint64 CapGlassFaces = 1ull << 43;
+    constexpr uint64 CapAnimatedPbr = 1ull << 45;
+    constexpr uint64 CapWaterParticleKinds = 1ull << 46;
+    // Offset 28 only on explicitly tagged particle quads. Legacy mesh
+    // headers and all other spaces retain the original overlay semantics.
+    constexpr uint8 ParticleKindQuads = 0x84;
+    constexpr uint8 SplashParticle = 0xb1;
+    constexpr uint8 BubbleParticle = 0xb2;
     constexpr uint64 CapLavaFlow = 1ull << 36;
 
     constexpr uint32 VfxFlagForceAuthoritative = 1u << 0;
@@ -105,7 +119,8 @@ namespace BridgeShm
         uint64 UeCapabilities;
         uint64 MappingBytes;
         uint64 UeOutputFps; // High 32 bits: world serial. Low 32 bits: float FPS. Zero hides the counter.
-        uint64 Reserved[3];
+        uint64 UeAutomaticLights; // High 32 bits: world serial. Bit 0: collect entity and particle lights.
+        uint64 Reserved[2];
     };
 
     struct FMcToUeState
@@ -235,6 +250,7 @@ namespace BridgeShm
 #endif
     static_assert(sizeof(FShmHeader) == 64);
     static_assert(offsetof(FShmHeader, UeOutputFps) == 32);
+    static_assert(offsetof(FShmHeader, UeAutomaticLights) == 40);
     static_assert(sizeof(FMcToUeState) == 192);
     static_assert(sizeof(FUeToMcLook) == 40);
     static_assert(sizeof(FControlSharedMemory) == 640);
@@ -590,6 +606,15 @@ namespace BridgeShm
             {
                 FSharedWordRef(Memory->Header.UeCapabilities).store(Capabilities, std::memory_order_release);
             }
+        }
+
+        void WriteAutomaticLights(uint32 WorldSerial, bool bEnabled)
+        {
+            if (!Memory) return;
+            const uint64 Value = WorldSerial ? (uint64(WorldSerial) << 32) | uint64(bEnabled) : 0;
+            FSharedWordRef Word(Memory->Header.UeAutomaticLights);
+            if (Word.load(std::memory_order_relaxed) != Value)
+                Word.store(Value, std::memory_order_release);
         }
 
         void WriteOutputFps(uint32 WorldSerial, float Fps)

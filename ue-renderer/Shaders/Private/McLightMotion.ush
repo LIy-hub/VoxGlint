@@ -1,0 +1,23 @@
+#pragma once
+
+// TSR's anti-moire heuristic mistakes alternating light and shadow for
+// subpixel geometry. Keep normal TSR and history rejection. Mask just the
+// anti-moire term on receivers inside interpolated local-light volumes.
+bool McAnimatedLighting(float3 TranslatedPosition)
+{
+    uint W,H;
+    View.AtmosphereIrradianceTexture.GetDimensions(W,H);
+    [branch] if (!((W >= 512 && H >= 1026) || (W == 66 && (H == 1 || H == 2 || H == 36)))) return false;
+    const int Row = int(H) - 1;
+    float4 Lo = View.AtmosphereIrradianceTexture.Load(int3(0,Row,0));
+    [branch] if (Lo.w <= 0 || Lo.w > 64) return false;
+    float4 Hi = View.AtmosphereIrradianceTexture.Load(int3(1,Row,0));
+    [branch] if ((abs(Hi.w) != 73522.f && abs(Hi.w) != 73523.f) || any(TranslatedPosition < Lo.xyz) || any(TranslatedPosition > Hi.xyz)) return false;
+    [loop] for (uint I=0; I<uint(Lo.w); ++I)
+    {
+        float4 S = View.AtmosphereIrradianceTexture.Load(int3(I+2,Row,0));
+        float3 D = S.xyz - TranslatedPosition;
+        if (dot(D,D) < S.w) return true;
+    }
+    return false;
+}

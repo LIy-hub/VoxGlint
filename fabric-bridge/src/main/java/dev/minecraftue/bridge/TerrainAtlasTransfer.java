@@ -35,6 +35,8 @@ final class TerrainAtlasTransfer implements AutoCloseable {
     private long offeredAt;
     private boolean boundsHandled;
     private boolean rowTransfer;
+    private boolean cacheAccepted;
+    private boolean boundsSent;
     private volatile boolean closed;
     private volatile boolean rowsRead;
     private volatile IOException readFailure;
@@ -109,6 +111,7 @@ final class TerrainAtlasTransfer implements AutoCloseable {
                 if (bounds != null) {
                     int bytes = bounds.remaining();
                     if (!send.test(bounds)) return false;
+                    boundsSent = true;
                     LOGGER.info("Minecraft UE atlas sprite bounds sent scene={} ({}x{}, mips={}, bytes={})",
                             scene, exportLayout.width(), exportLayout.height(), exportLayout.mips(), bytes);
                 }
@@ -131,7 +134,8 @@ final class TerrainAtlasTransfer implements AutoCloseable {
                 int status = (int) (reply & 255);
                 boolean matchingScene = (int) (reply >>> 8) == scene;
                 if (matchingScene && status == BridgeWire.ATLAS_CACHE_READY) {
-                    return send.test(BridgeWire.frame(BridgeWire.ATLAS_USE, 4).putInt(scene).flip());
+                    cacheAccepted = send.test(BridgeWire.frame(BridgeWire.ATLAS_USE, 4).putInt(scene).flip());
+                    return cacheAccepted;
                 }
                 long timeout = matchingScene && status == BridgeWire.ATLAS_CACHE_PREPARING
                         ? CACHE_PREPARE_TIMEOUT_NS : CACHE_REPLY_TIMEOUT_NS;
@@ -155,6 +159,17 @@ final class TerrainAtlasTransfer implements AutoCloseable {
             pendingRows.remove();
         }
         return rowsRead && pendingRows.isEmpty();
+    }
+
+    HeightTransfer takeHeightTransfer(int scene, long capabilities) {
+        if (!cacheAccepted || !boundsSent || !HeightTransfer.allowed(capabilities) || legacyDownscaleShift != 0
+                || exportLayout.mips() != entry.size.mips() || entry.height == null) return null;
+        try {
+            return HeightTransfer.create(scene, entry.key, entry.height);
+        } catch (RuntimeException failure) {
+            LOGGER.warn("Ignoring optional terrain height transfer", failure);
+            return null;
+        }
     }
 
     static ByteBuffer spriteBounds(int scene, TerrainAtlasCache.Layout layout, List<TerrainAtlas.SpriteBounds> sprites) {

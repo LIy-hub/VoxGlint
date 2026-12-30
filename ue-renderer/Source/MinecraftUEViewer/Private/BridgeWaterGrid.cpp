@@ -1,13 +1,42 @@
 #include "BridgeWaterGrid.h"
 
-#include "BridgeViewer.h"
+#include "BridgeWaterGridOwner.h"
+#include "BridgeFluidLeaseMonitor.h"
+#include "BridgeQuality.h"
+#include "BridgeWaterSun.h"
+#include "BridgeWaterSim.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Engine/Texture2D.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
 #endif
 
 namespace
 {
+#if !UE_BUILD_SHIPPING
+    void AuditLeaseGrid(const BridgeFluid::FTopology& Grid, bool bFlow, const FVector& Eye, uint32 Scene, bool bReset)
+    {
+        const auto& Flow = Grid.Flow;
+        const uint64 FlowBytes = Flow.Packed.GetAllocatedSize() + Flow.Connectivity.GetAllocatedSize() +
+            Flow.Active.GetAllocatedSize();
+        const uint64 Reserved = Grid.Chunks.GetAllocatedSize() + Grid.Committed.GetAllocatedSize() +
+            Grid.Falls.GetAllocatedSize() + Grid.Faces.GetAllocatedSize();
+        int32 AtOrigin = 0;
+        for (int32 X=-1; X<=0; ++X)
+        for (int32 Z=-1; Z<=0; ++Z)
+            AtOrigin += Grid.Chunks.Contains(FIntPoint(X,Z)) ? 1 : 0;
+        UE_LOG(LogTemp, Display,
+            TEXT("FluidLeaseGrid scene=%u reset=%d x=%d y=%d z=%d chunks=%d origin=%d faces=%d falls=%d ")
+            TEXT("flow=%d cells=%d cpu=%llu reserved=%llu frame=%llu"),
+            Scene, bReset, FMath::FloorToInt32(Eye.X), FMath::FloorToInt32(Eye.Y), FMath::FloorToInt32(Eye.Z),
+            Grid.Chunks.Num(), AtOrigin, Grid.Faces.Num(), Grid.Falls.Num(), bFlow, Flow.Active.Num(),
+            FlowBytes, Reserved, uint64(GFrameCounter));
+    }
+#endif
     constexpr int32 WaterGridSize = 256;
     constexpr int32 ShoreLimit = 15;
     constexpr int32 FetchLimit = 32;
@@ -437,7 +466,7 @@ void BridgeWaterGrid::MoveWindow(const TMap<FIntPoint, TArray<uint32>>& Chunks, 
     BuildWaterFields(Chunks, Window, Window, Cache.Work, Next, &Window);
 }
 
-void ABridgeViewer::InitializeWaterGrid()
+void FBridgeWaterGridOwner::Initialize()
 {
     for (auto* Target : {&WaterGridTexture, &WaterFieldTexture, &WaterSurfaceTexture})
     {
@@ -454,9 +483,24 @@ void ABridgeViewer::InitializeWaterGrid()
     }
 }
 
-void ABridgeViewer::ResetWaterGrid()
+void FBridgeWaterGridOwner::Reset(UMaterialInstanceDynamic* WaterMaterial, uint32 SceneSerial, const FVector& Eye)
 {
     ChunkWaterData.Reset();
+    FluidTopology.Chunks.Reset();
+    FluidTopology.Committed.Reset();
+    FluidTopology.Falls.Empty();
+    FluidTopology.ProfileMode = 0;
+    FluidTopology.ProfileArea = FIntRect(0,0,0,0);
+    bFallsRequested = bHabitatRequested = false;
+    ReleaseWaterFlow(WaterMaterial);
+#if !UE_BUILD_SHIPPING
+    if (BridgeFluid::Lease::Audit()) AuditLeaseGrid(FluidTopology, false, Eye, SceneSerial, true);
+#endif
+    FluidTopology.bLinked = false;
+    FluidTopology.FirstSection = 0;
+    FluidTopology.HistorySerial = 0;
+    FluidTopology.bClearHistory = false;
+    bSceneFluidTopology = false;
     DirtyWaterChunks.Reset();
     bWaterGridReady = false;
     WaterGridCache = {};
@@ -465,10 +509,11 @@ void ABridgeViewer::ResetWaterGrid()
     WaterGridOrigin = FIntPoint::ZeroValue;
 }
 
-bool ABridgeViewer::ApplyChunkWaterGrid(BridgeWire::FReader Reader, int32 Size)
+bool FBridgeWaterGridOwner::ReceiveChunk(BridgeWire::FReader Reader, int32 Size, uint32 SceneSerial, int32 Height, FIntPoint* Updated)
 {
     using namespace BridgeWire;
-    if (Size != ChunkWaterGridBytes) return false;
+    if (Size < ChunkWaterGridBytes || Size > ChunkWaterGridBytes + 4 + 256 * 12 + 520 ||
+        (!bSceneFluidTopology && Size != ChunkWaterGridBytes)) return false;
     const uint32 Scene = Reader.U32();
     const int32 X = Reader.I32();
     const int32 Z = Reader.I32();
@@ -489,7 +534,25 @@ bool ABridgeViewer::ApplyChunkWaterGrid(BridgeWire::FReader Reader, int32 Size)
     const FIntPoint Chunk(X, Z);
     const TArray<uint32>* Previous = ChunkWaterData.Find(Chunk);
     if (!Previous && ChunkWaterData.Num() >= MaxChunks) return false;
-    if (Previous && *Previous == Cells) return true;
+    BridgeFluid::FChunk Snapshot;
+    if (bSceneFluidTopology && !Snapshot.Decode(Reader, Size - ChunkWaterGridBytes, Cells, Height, FluidTopology.bLinked)) return false;
+#if !UE_BUILD_SHIPPING
+    static const bool bAudit = FParse::Param(FCommandLine::Get(), TEXT("BridgeFlowAudit"));
+    const int32 AuditIndex = 9 - FluidTopology.FirstSection;
+    if (bAudit && X==0 && Z==0 && Snapshot.Tokens.IsValidIndex(AuditIndex))
+        UE_LOG(LogTemp, Display, TEXT("FlowGrid %u %llu %llu %d"), Scene, Snapshot.Tokens[AuditIndex],
+            FluidTopology.Committed.FindRef(FIntVector(X,9,Z)), Snapshot.Top[0].Group);
+#endif
+    if (Updated) *Updated = Chunk;
+    const auto* Old = FluidTopology.Chunks.Find(Chunk);
+    if (Previous && *Previous == Cells && (Old ? *Old == Snapshot : Snapshot.Top.IsEmpty())) return true;
+    if (!Snapshot.Top.IsEmpty())
+    {
+        FluidTopology.AdvanceHistory(DirtyWaterChunks);
+        Snapshot.MatchHistory(Old,FluidTopology.HistorySerial);
+    }
+    if (Snapshot.Top.IsEmpty()) FluidTopology.Chunks.Remove(Chunk);
+    else FluidTopology.Chunks.Add(Chunk, MoveTemp(Snapshot));
     if (!Cells.ContainsByPredicate([](uint32 Cell) { return Cell != 0; }))
     {
         if (ChunkWaterData.Remove(Chunk)) DirtyWaterChunks.Add(Chunk);
@@ -500,17 +563,126 @@ bool ABridgeViewer::ApplyChunkWaterGrid(BridgeWire::FReader Reader, int32 Size)
     return true;
 }
 
-uint32 ABridgeViewer::WaterColumn(FIntPoint Block) const
+uint32 FBridgeWaterGridOwner::TopWaterColumn(FIntPoint Block) const
+{
+    if (!HasTopology()) return Column(Block);
+    const auto Top = FluidTopology.Get(Block, 0);
+    return FluidTopology.AcceptsWaves(Top) ? Top.Cell : 0u;
+}
+
+uint32 FBridgeWaterGridOwner::RippleColumn(FIntPoint Block, double Y, int32 MinY, bool bConfigured) const
+{
+    if (!bSceneFluidTopology) return Column(Block);
+    const auto Top = FluidTopology.Get(Block, 0);
+    const auto Lower = FluidTopology.Get(Block, 1);
+    const double Height64 = (Y - MinY) * 64.0;
+    const auto& Surface = Lower.Group && (!Top.Group ||
+        FMath::Abs(Height64 - Lower.Height64()) < FMath::Abs(Height64 - Top.Height64())) ? Lower : Top;
+    return (Surface.Group == BridgeFluid::FTopology::WaterGroup ||
+        (bConfigured && FluidTopology.AcceptsWaves(Surface))) ? Surface.Cell : 0u;
+}
+
+uint32 FBridgeWaterGridOwner::Column(FIntPoint Block) const
 {
     const auto* Cells = ChunkWaterData.Find(FIntPoint(Block.X >> 4, Block.Y >> 4));
     return Cells ? (*Cells)[(Block.Y & 15) * 16 + (Block.X & 15)] : 0;
 }
 
-void ABridgeViewer::UpdateWaterGrid()
+static TAutoConsoleVariable<int32> CVarFluidProfileWaves(TEXT("mc.Fluid.ProfileWaves"),0,
+    TEXT("1: Create honey has slow, damped local waves without water foam. Development comparisons: 2 speed, 3 damping, 4 unmodified."));
+
+void FBridgeWaterGridOwner::Update(const FVector& CameraPositionMC, int32 CameraFrames, bool bOptimizeNearBridge,
+    uint32 SceneSerial, bool bTrace, const FBridgeTerrainRegions& Regions, UMaterialInstanceDynamic* WaterMaterial,
+    const FBridgeWaterGridInputs& Inputs)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftWaterGridUpdate);
+#if !UE_BUILD_SHIPPING
+    if (CameraFrames > 0 && BridgeFluid::Lease::Audit() && GFrameCounter % 12 == 0)
+        AuditLeaseGrid(FluidTopology, WaterFlowTexture != nullptr, CameraPositionMC, SceneSerial, false);
+#endif
+    const bool bWantFlow=FluidTopology.bLinked && FlowMode()>0 && !FluidTopology.Chunks.IsEmpty();
+    const uint8 OldMode=FluidTopology.ProfileMode;
+    const int32 Variant=CVarFluidProfileWaves.GetValueOnGameThread();
+    static const auto* P3=IConsoleManager::Get().FindConsoleVariable(TEXT("mc.Water.P3"));
+    FluidTopology.ProfileMode=FluidTopology.bLinked && Variant>=1 && Variant<=(UE_BUILD_SHIPPING ? 1 : 4) &&
+        !FluidTopology.Chunks.IsEmpty() && P3 && P3->GetInt()!=0 &&
+        BridgeQuality::WaterP3Enabled(Inputs.QualityTier) ? uint8(Variant) : 0;
+    const bool bProfileChange=OldMode!=FluidTopology.ProfileMode;
+    const bool bWasHabitat=bHabitatRequested;
+    bHabitatRequested=Inputs.bHabitat;
+    const bool bWasFalls=bFallsRequested;
+    bFallsRequested=Inputs.bFalls;
+    if (!bFallsRequested && bWasFalls)
+    {
+        FluidTopology.Falls.Empty();
+        if (!bWantFlow && !bHabitatRequested && !FluidTopology.ProfileMode) FluidTopology.Faces.Empty();
+        ++WaterGridRevision;
+    }
+    if (!bWantFlow && bFlowRequested) ReleaseWaterFlow(WaterMaterial);
     if (!WaterGridTexture || !WaterFieldTexture || !WaterSurfaceTexture || CameraFrames == 0) return;
-    if (!WaterGridTexture->GetResource() || !WaterFieldTexture->GetResource() || !WaterSurfaceTexture->GetResource())
+    const FIntPoint Center(FMath::FloorToInt(CameraPositionMC.X / 16.0), FMath::FloorToInt(CameraPositionMC.Z / 16.0));
+    const FIntPoint Origin = (Center - FIntPoint(8, 8)) * 16;
+    if ((bWasHabitat || OldMode) && !bHabitatRequested && !bWantFlow && !bFallsRequested &&
+        !FluidTopology.ProfileMode) FluidTopology.Faces.Empty();
+    if (bWantFlow || bFallsRequested || bHabitatRequested || FluidTopology.ProfileMode)
+    {
+        const bool bFull=bProfileChange || bWasHabitat!=bHabitatRequested || (bWantFlow!=bFlowRequested) || bWasFalls!=bFallsRequested || !bWaterGridReady || Origin!=WaterGridOrigin;
+        if (bFull || !DirtyWaterChunks.IsEmpty())
+        {
+            RefreshFlowFaces(Origin, bFull, Regions, Inputs.Height);
+            // F4.7 may keep profile-only faces for non-water waves, and falls
+            // can retain faces outside the 96x96 window. Neither requests a
+            // water flow field. Cache this check until the next change.
+            bWaterFlowInput=bWantFlow && FluidTopology.HasWaterInput(Origin);
+            if (FluidTopology.ProfileMode)
+            {
+                if (bFull)
+                {
+                    // Revoke annotations outside the same bounded window as the
+                    // two velocity pages, including after a teleport.
+                    const FIntPoint Low=Origin+FIntPoint(88,88);
+                    const FIntPoint High=Low+FIntPoint(96,96);
+                    FluidTopology.ProfileArea=FIntRect(Low,High);
+                    for (int32 Z=Low.Y>>4; Z<=(High.Y-1)>>4; ++Z)
+                    for (int32 X=Low.X>>4; X<=(High.X-1)>>4; ++X)
+                        FluidTopology.MatchProfiles({X,Z});
+                }
+                else for (const auto& P:DirtyWaterChunks)
+                {
+                    const FIntPoint Low(P.X*16,P.Y*16);
+                    if (FluidTopology.ProfileArea.Intersect(FIntRect(Low,Low+FIntPoint(16,16))))
+                        FluidTopology.MatchProfiles(P);
+                }
+            }
+        }
+        bFlowRequested=bWantFlow;
+    }
+    const bool bUseFlow=bWantFlow && bWaterFlowInput;
+    if (!bUseFlow && WaterFlowTexture) ReleaseWaterFlow(WaterMaterial);
+    const bool bInitFlow = bUseFlow && (!WaterFlowTexture || FluidTopology.Flow.Packed.IsEmpty());
+    if (bUseFlow && !WaterFlowTexture)
+    {
+        WaterFlowTexture = UTexture2D::CreateTransient(96,192,PF_A32B32G32R32F);
+        if (!ensure(WaterFlowTexture)) return;
+        WaterFlowTexture->SRGB = false;
+        WaterFlowTexture->Filter = TF_Nearest;
+        WaterFlowTexture->AddressX = WaterFlowTexture->AddressY = TA_Clamp;
+        WaterFlowTexture->NeverStream = true;
+        WaterFlowTexture->UpdateResource();
+    }
+    if (bUseFlow && !WaterFlowTexture->GetResource()) return;
+    if (bSceneFluidTopology && !RippleTopologyTexture)
+    {
+        RippleTopologyTexture = UTexture2D::CreateTransient(256, 512, PF_A32B32G32R32F);
+        if (!ensure(RippleTopologyTexture)) return;
+        RippleTopologyTexture->SRGB = false;
+        RippleTopologyTexture->Filter = TF_Nearest;
+        RippleTopologyTexture->AddressX = RippleTopologyTexture->AddressY = TA_Clamp;
+        RippleTopologyTexture->NeverStream = true;
+        RippleTopologyTexture->UpdateResource();
+    }
+    if ((bSceneFluidTopology && !RippleTopologyTexture->GetResource()) ||
+        !WaterGridTexture->GetResource() || !WaterFieldTexture->GetResource() || !WaterSurfaceTexture->GetResource())
     {
         // UpdateTextureRegions cannot enqueue without a resource. Do not
         // advance the CPU baseline before all three textures can be updated.
@@ -518,12 +690,27 @@ void ABridgeViewer::UpdateWaterGrid()
         WaterGridCache.Reset();
         return;
     }
-    const FIntPoint Center(FMath::FloorToInt(CameraPositionMC.X / 16.0), FMath::FloorToInt(CameraPositionMC.Z / 16.0));
-    const FIntPoint Origin = (Center - FIntPoint(8, 8)) * 16;
     const FIntRect Window(Origin, Origin + FIntPoint(WaterGridSize, WaterGridSize));
     const bool bMoved = !bWaterGridReady || Origin != WaterGridOrigin;
     const FIntRect OldWindow(WaterGridOrigin, WaterGridOrigin + FIntPoint(WaterGridSize, WaterGridSize));
-    if (!bMoved && DirtyWaterChunks.IsEmpty()) return;
+    bool bAutoFlow=bUseFlow;
+#if !UE_BUILD_SHIPPING
+    // The isolated replay owns its field. Do not upload a second M0 pass.
+    static const bool bLab=FParse::Param(FCommandLine::Get(),TEXT("RenderOffscreen")) &&
+        FCString::Stristr(FCommandLine::Get(),TEXT("-BridgeFlowLab="))!=nullptr;
+    if (bLab) bAutoFlow=false;
+#endif
+    const FIntRect Near(Origin+FIntPoint(87,87),Origin+FIntPoint(185,185));
+    if (bProfileChange && !bMoved && bSceneFluidTopology)
+    {
+        FluidTopology.Upload(*RippleTopologyTexture, Origin, Window);
+        ++WaterGridRevision;
+    }
+    if (!bMoved && DirtyWaterChunks.IsEmpty())
+    {
+        if (bAutoFlow && bInitFlow) FluidTopology.BuildFlow(*WaterFlowTexture,Origin);
+        return;
+    }
     if (bMoved && ChunkWaterData.IsEmpty())
     {
         bWaterGridReady = false;
@@ -536,6 +723,7 @@ void ABridgeViewer::UpdateWaterGrid()
     const TOptional<FIntRect> Dirty = DirtyWaterBounds(DirtyWaterChunks, bOptimizeNearBridge ? &Influence : nullptr);
     if (!bMoved && !Dirty)
     {
+        if (bAutoFlow && bInitFlow) FluidTopology.BuildFlow(*WaterFlowTexture,Origin);
         DirtyWaterChunks.Reset();
         return;
     }
@@ -544,7 +732,12 @@ void ABridgeViewer::UpdateWaterGrid()
         for (auto It = ChunkWaterData.CreateIterator(); It; ++It)
         {
             const FIntPoint Delta = It.Key() - Center;
-            if (FMath::Max(FMath::Abs(Delta.X), FMath::Abs(Delta.Y)) > 12) It.RemoveCurrent();
+            if (FMath::Max(FMath::Abs(Delta.X), FMath::Abs(Delta.Y)) > 12)
+            {
+                FluidTopology.Chunks.Remove(It.Key());
+                Inputs.OnEvicted(It.Key());
+                It.RemoveCurrent();
+            }
         }
     }
     DirtyWaterChunks.Reset();
@@ -553,6 +746,9 @@ void ABridgeViewer::UpdateWaterGrid()
     ++WaterGridRevision;
 
     const FIntRect Raw = bMoved ? Window : *Dirty;
+    if (bSceneFluidTopology) FluidTopology.Upload(*RippleTopologyTexture, Origin, Expanded(Raw, 1));
+    if (bAutoFlow && (bInitFlow || Raw.Intersect(Near)))
+        FluidTopology.BuildFlow(*WaterFlowTexture,Origin);
     const FIntRect Field = Intersection(Expanded(Raw, FetchLimit), Window);
     if (!IsNonEmpty(Field)) return;
     const FIntRect RawUpload = Intersection(Raw, Window);
@@ -597,7 +793,211 @@ void ABridgeViewer::UpdateWaterGrid()
 }
 
 
+
+void FBridgeWaterGridOwner::DropChunk(FIntPoint Chunk, int32 SectionCount)
+{
+    FluidTopology.Chunks.Remove(Chunk);
+    if (HasLinkedFlow())
+    {
+        for (int32 Index = 0; Index < SectionCount; ++Index)
+        {
+            const FIntVector Section(Chunk.X, FluidTopology.FirstSection + Index, Chunk.Y);
+            FluidTopology.Committed.Remove(Section);
+            FluidTopology.Faces.Remove(Section);
+            if (FluidTopology.Falls.Remove(Section)) ++WaterGridRevision;
+        }
+    }
+    if (ChunkWaterData.Remove(Chunk)) DirtyWaterChunks.Add(Chunk);
+}
+
+void FBridgeWaterGridOwner::ReadSunGeometry(FBridgeWaterSunInputs& Sun, int32 MinY, bool bOptimizeNearBridge) const
+{
+    Sun.GridOrigin = BridgeWire::ToUnreal(WaterGridOrigin.X, MinY, WaterGridOrigin.Y) * BridgeWire::BlockSize;
+    Sun.GridRevision = WaterShadowGridRevision;
+    if (bOptimizeNearBridge && bWaterGridReady)
+    {
+        Sun.GridPixels = WaterGridCache.Current.Raw;
+    }
+}
+
+void FBridgeWaterGridOwner::BindSunGrid(FBridgeWaterSunInputs& Sun) const
+{
+    Sun.GridTexture = bWaterGridReady ? WaterGridTexture.Get() : nullptr;
+    Sun.Grid = Sun.GridTexture ? Sun.GridTexture->GetResource() : nullptr;
+}
+
+namespace
+{
+    TAutoConsoleVariable<int32> CVarFoamTransport(TEXT("mc.Water.FoamTransport"), 0,
+        TEXT("With flow map and P3: 0 stationary, 1 midpoint, 2 limited correction, 3 also track age."));
+}
+
+void FBridgeWaterGridOwner::BindRippleGrid(FBridgeRippleFrame& Frame)
+{
+    Frame.bResetHistory |= FluidTopology.bClearHistory;
+    FluidTopology.bClearHistory = false;
+    Frame.TransportGroup = BridgeFluid::FTopology::WaterGroup;
+    Frame.GridOrigin = WaterGridOrigin;
+    if (bWaterGridReady)
+    {
+        if (bSceneFluidTopology) Frame.Topology = RippleTopologyTexture.Get();
+        static const auto* FoamSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("mc.Water.Foam"));
+        if (Frame.Topology && WaterFlowTexture && WaterFlowTexture->GetResource() && FoamSwitch && FoamSwitch->GetInt() != 0)
+        {
+            Frame.Transport = FMath::Clamp(CVarFoamTransport.GetValueOnGameThread(), 0, 3);
+            if (Frame.Transport) Frame.Flow = WaterFlowTexture.Get();
+        }
+        Frame.Grid = WaterGridTexture->GetResource();
+        Frame.Field = WaterFieldTexture->GetResource();
+    }
+}
+
+FLinearColor FBridgeWaterGridOwner::MaterialOrigin(int32 MinY) const
+{
+    return FLinearColor(float(WaterGridOrigin.X), float(WaterGridOrigin.Y), float(MinY),
+        bWaterGridReady ? 1.0f : 0.0f);
+}
+
+void FBridgeWaterGridOwner::BindMaterial(UMaterialInstanceDynamic& Material) const
+{
+    if (WaterGridTexture) Material.SetTextureParameterValue(TEXT("WaterGrid"), WaterGridTexture);
+    if (WaterFieldTexture) Material.SetTextureParameterValue(TEXT("WaterField"), WaterFieldTexture);
+    if (WaterSurfaceTexture) Material.SetTextureParameterValue(TEXT("WaterSurface"), WaterSurfaceTexture);
+}
+
+void FBridgeWaterGridOwner::BindHandoff(UMaterialInstanceDynamic& Material, UTexture* Mask) const
+{
+    Material.SetTextureParameterValue(TEXT("WaterHandoffSections"), Mask ? Mask : WaterGridTexture.Get());
+}
+
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWaterGridOwnerTest,
+    "MinecraftUEViewer.SceneLifecycle.WaterGrid.Owner",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeWaterGridOwnerTest::RunTest(const FString& Parameters)
+{
+    FBridgeWaterGridOwner Grid;
+    constexpr uint32 Scene = 7;
+    constexpr int32 Height = 384;
+    const uint32 Water = Known | Present | Sky | (4u << 17) | 64u;
+    TArray<uint8> Packet;
+    Packet.SetNumZeroed(BridgeWire::ChunkWaterGridBytes);
+    const auto Write = [&](int32 Offset, uint32 V)
+    {
+        Packet[Offset] = uint8(V >> 24);
+        Packet[Offset + 1] = uint8(V >> 16);
+        Packet[Offset + 2] = uint8(V >> 8);
+        Packet[Offset + 3] = uint8(V);
+    };
+    Write(0, Scene);
+    Write(4, uint32(-2));
+    Write(8, uint32(-1));
+    Write(12 + 255 * 4, Water);
+    const auto Receive = [&](uint32 InScene = 7, int32 InHeight = 384, int32 Size = BridgeWire::ChunkWaterGridBytes)
+    {
+        return Grid.ReceiveChunk(BridgeWire::FReader{Packet.GetData()}, Size, InScene, InHeight);
+    };
+    TestTrue(TEXT("Valid negative-coordinate water chunk"), Receive());
+    TestEqual(TEXT("Last cell uses negative coordinate masking"), Grid.Column(FIntPoint(-17, -1)), Water);
+    TestEqual(TEXT("Other cells remain unknown"), Grid.Column(FIntPoint(-32, -16)), 0u);
+    TestEqual(TEXT("A chunk dirties once on admission"), Grid.DirtyWaterChunks.Num(), 1);
+    Grid.DirtyWaterChunks.Reset();
+    TestTrue(TEXT("Identical chunk accepted"), Receive());
+    TestTrue(TEXT("Identical chunk is not dirty"), Grid.DirtyWaterChunks.IsEmpty());
+    TestFalse(TEXT("Wrong scene rejected"), Receive(Scene + 1));
+    TestFalse(TEXT("Title page rejected"), Receive(Scene, 0));
+    TestFalse(TEXT("Short message rejected"), Receive(Scene, Height, BridgeWire::ChunkWaterGridBytes - 1));
+    Write(12 + 255 * 4, Known | Present | 64u);
+    TestFalse(TEXT("Water column with zero depth rejected"), Receive());
+    TestEqual(TEXT("Invalid update preserves prior data"), Grid.Column(FIntPoint(-17, -1)), Water);
+    TestTrue(TEXT("Invalid update does not dirty"), Grid.DirtyWaterChunks.IsEmpty());
+    Write(12 + 255 * 4, 0);
+    TestTrue(TEXT("Empty chunk deletes previous data"), Receive());
+    TestEqual(TEXT("Deleted column is unknown"), Grid.Column(FIntPoint(-17, -1)), 0u);
+    TestEqual(TEXT("Deletion dirties once"), Grid.DirtyWaterChunks.Num(), 1);
+    Grid.DirtyWaterChunks.Reset();
+    Write(12 + 255 * 4, Water);
+    TestTrue(TEXT("Re-admission after deletion"), Receive());
+    Grid.DirtyWaterChunks.Reset();
+    Grid.DropChunk(FIntPoint(-2, -1), Height / 16);
+    TestEqual(TEXT("Drop marks deleted chunk dirty"), Grid.DirtyWaterChunks.Num(), 1);
+    Grid.bWaterGridReady = true;
+    Grid.WaterGridOrigin = FIntPoint(-128, -64);
+    Grid.WaterGridCache.Current.Raw.Add(FColor::White);
+    const uint64 GridRevision = Grid.WaterGridRevision;
+    const uint64 ShadowRevision = Grid.WaterShadowGridRevision;
+    Grid.Reset();
+    TestFalse(TEXT("Reset invalidates publication"), Grid.IsReady());
+    TestTrue(TEXT("Reset removes chunks and dirties"), Grid.ChunkWaterData.IsEmpty() && Grid.DirtyWaterChunks.IsEmpty());
+    TestEqual(TEXT("Reset increments grid revision"), Grid.Revision(), GridRevision + 1);
+    TestEqual(TEXT("Reset increments shadow revision"), Grid.WaterShadowGridRevision, ShadowRevision + 1);
+    TestEqual(TEXT("Reset origin becomes zero"), Grid.WaterGridOrigin, FIntPoint::ZeroValue);
+    TestTrue(TEXT("Reset discards CPU baseline"), Grid.WaterGridCache.Current.Raw.IsEmpty());
+
+    // A new world can reuse the same coordinates, with or without the extension.
+    constexpr int32 BaseBytes = BridgeWire::ChunkWaterGridBytes;
+    const FIntPoint Block(-17, -1);
+    const uint32 Lower = (Water & ~2047u) | 56u;
+    Packet.AddZeroed(16);
+    Write(BaseBytes, 0x00010001u);       // v1, one wet column
+    Write(BaseBytes + 4, 0xff100001u);  // column 255, lower layer, group 1
+    Write(BaseBytes + 8, Lower);
+    Write(BaseBytes + 12, 0x00010000u);
+    TestFalse(TEXT("Unnegotiated topology rejected"), Receive(Scene, Height, Packet.Num()));
+    Grid.BeginScene(true, false, -4);
+    TestTrue(TEXT("Admit layered chunk"), Receive(Scene, Height, Packet.Num()));
+    TestTrue(TEXT("Lower layer visible"), Grid.LowerSurface(Block).Group != 0);
+    TestEqual(TEXT("Upper contact"), Grid.RippleColumn(Block, 0.0, -64), Water);
+    TestEqual(TEXT("Lower contact"), Grid.RippleColumn(Block, -8.0, -64), Lower);
+    TestFalse(TEXT("Truncated replacement rejected"), Receive(Scene, Height, Packet.Num() - 1));
+    TestEqual(TEXT("Failed replacement preserves lower layer"), Grid.RippleColumn(Block, -8.0, -64), Lower);
+    Grid.DropChunk(FIntPoint(-2, -1), Height / 16);
+    TestFalse(TEXT("Dropped chunk loses lower contact"), Grid.LowerSurface(Block).Group != 0);
+    TestTrue(TEXT("Reload layered chunk"), Receive(Scene, Height, Packet.Num()));
+    Write(BaseBytes + 4, 0xff100002u);
+    TestTrue(TEXT("Replace top with non-water"), Receive(Scene, Height, Packet.Num()));
+    TestEqual(TEXT("Non-water top does not activate waves"), Grid.TopWaterColumn(Block), 0u);
+    TestEqual(TEXT("Non-water contact does not leak to lower water"), Grid.RippleColumn(Block, 0.0, -64), 0u);
+    TestEqual(TEXT("Lower water contact survives non-water top"), Grid.RippleColumn(Block, -8.0, -64), Lower);
+    Write(BaseBytes + 4, 0xff100001u);
+    Grid.FluidTopology.bClearHistory = true;
+    FBridgeRippleFrame Wrap, Next;
+    Grid.BindRippleGrid(Wrap);
+    Grid.BindRippleGrid(Next);
+    TestTrue(TEXT("Retire wrapped history exactly once"), Wrap.bResetHistory && !Next.bResetHistory);
+    Grid.Reset();
+    TestFalse(TEXT("Reset clears negotiated mode"), Grid.HasTopology());
+    TestTrue(TEXT("Reset clears all topology"), Grid.FluidTopology.Chunks.IsEmpty());
+    // At heights 64 and 56 the same section (3 relative to -64) owns both surfaces.
+    Grid.BeginScene(true, true, -4);
+    TestFalse(TEXT("Linked scene rejects v1"), Receive(Scene, Height, Packet.Num()));
+    Packet.AddZeroed(16);
+    Write(BaseBytes, 0x00020001u);
+    Write(BaseBytes + 20, 1u << 3);
+    Write(BaseBytes + 28, 42u);
+    const FIntVector Section(-2, -1, -1);
+    TestTrue(TEXT("Admit revision-linked chunk"), Receive(Scene, Height, Packet.Num()));
+    Grid.CommitSection(Section, 41);
+    TestFalse(TEXT("Different revision blocked"), Grid.LowerSurface(Block).Group != 0);
+    Grid.DirtyWaterChunks.Reset();
+    Grid.CommitSection(Section, 42);
+    TestTrue(TEXT("Matching revision publishes lower contact"), Grid.LowerSurface(Block).Group != 0);
+    TestTrue(TEXT("Matching commit dirties grid"), Grid.DirtyWaterChunks.Contains(FIntPoint(-2, -1)));
+    Grid.RemoveSection(Section);
+    TestFalse(TEXT("Removal immediately hides contact"), Grid.LowerSurface(Block).Group != 0);
+    Grid.CommitSection(Section, 42);
+    Grid.FluidTopology.Faces.FindOrAdd(Section);
+    Grid.DropChunk(FIntPoint(-2, -1), Height / 16);
+    TestTrue(TEXT("Drop retires revisions and faces"), Grid.FluidTopology.Committed.IsEmpty() && Grid.FluidTopology.Faces.IsEmpty());
+    Grid.CommitSection(Section, 42);
+    Grid.Reset();
+    TestTrue(TEXT("New scene inherits no revision"), !Grid.HasLinkedFlow() && Grid.FluidTopology.Committed.IsEmpty());
+    TestTrue(TEXT("Legacy packet after reset"), Receive());
+    TestEqual(TEXT("Legacy contact uses column regardless of height"), Grid.RippleColumn(Block, -8.0, -64), Water);
+    return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWaterFieldExtentTest,
     "MinecraftUEViewer.SceneLifecycle.WaterGrid.DirectedFetch",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

@@ -19,31 +19,13 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.world.InteractionHand;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.storage.LevelResource;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
-import net.minecraft.world.phys.Vec3;
-import net.minecraft.world.phys.shapes.CollisionContext;
-import net.minecraft.world.phys.shapes.VoxelShape;
 import net.minecraft.client.renderer.GameRenderer;
-import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import net.minecraft.resources.Identifier;
-import net.minecraft.tags.FluidTags;
-import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.level.GameType;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.border.WorldBorder;
-import net.minecraft.world.level.material.FogType;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
-import org.joml.Vector3fc;
 import org.slf4j.Logger;
 
 import java.nio.ByteBuffer;
@@ -51,7 +33,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -59,10 +40,7 @@ import java.util.function.Consumer;
 public final class WorldBridge {
     public static final WorldBridge INSTANCE = new WorldBridge();
     private static final Logger LOGGER = LogUtils.getLogger();
-    private final SceneMeshStream terrain = new SceneMeshStream();
-    private final ClipmapMaterialResolver clipmapMaterials = new ClipmapMaterialResolver();
-    private final SceneEffectsStream effects = new SceneEffectsStream();
-    private final DynamicSceneStream dynamic = new DynamicSceneStream();
+    private final SceneCapture capture = new SceneCapture();
     private final MotionSmoothnessProbe motion = new MotionSmoothnessProbe();
     private long frameStarted, extractionStarted, dynamicStarted, renderStarted, cameraSampled;
     private double motionX, motionY, motionZ, motionFx, motionFy, motionFz;
@@ -77,73 +55,18 @@ public final class WorldBridge {
     private PerfRequest perfRequest;
     private long perfFinishDeadline;
     private int perfId;
-    private final BeaconSceneStream beacons = new BeaconSceneStream();
-    private final PrecipitationGridStream precipitation = new PrecipitationGridStream();
-    private final WaterGridStream waterGrid = new WaterGridStream();
-    private final LightningStream lightning = new LightningStream();
-    private final RemoteChunkCache remoteCache = new RemoteChunkCache();
-    private VoxyClientIngest voxyIngest;
-    private final ControlSharedMemory.StateSnapshot shmState = new ControlSharedMemory.StateSnapshot();
-    private final ControlSharedMemory.LookSample ueLook = new ControlSharedMemory.LookSample();
-    private final ByteBuffer cameraPose = ByteBuffer.allocate(ControlSharedMemory.CAMERA_SAMPLE_BYTES);
+    private final FarCacheLifecycle farCache = new FarCacheLifecycle();
+    private final LodCapture lodCapture = new LodCapture();
+    private final ControlHistory controlHistory = new ControlHistory();
+    private final ControlCapture controlCapture = new ControlCapture(controlHistory);
     private ClientLevel level;
-    private LocalTransport transport;
-    private LocalTransport.Connection connection;
-    private ControlSharedMemory controlShm;
-    private boolean selectionOutlineSupported;
-    private BlockStateModelSet modelSource;
-    private Object atlasSource;
-    private MeshOptions meshOptions;
-    private VideoSettings advertisedVideo;
-    private FarTerrainSettings advertisedFarTerrain;
-    private FarTerrainSettings.ContractRequest advertisedLodRequest;
-    private FarTerrainSettings lodRequestSettings;
-    private int lodRequestNearOption;
-    private FarTerrainSettings.ContractRequest lodRequest;
-    private NearRange advertisedNearRange;
-    private ChunkPos advertisedNearCenter;
-    private long nextNearHeartbeatNs;
-    private int advertisedInput = -1;
-    private int advertisedFullscreen = -1;
-    private boolean advertisedWindow;
-    private int sceneSerial;
-    // Unlike the global allocator, only describes a World actually queued on this connection.
-    private int publishedScene;
-    private boolean worldPending;
-    private boolean preloadWorld;
-    private Path advertisedRemoteSave;
+    private final BridgeConnectionSession session = new BridgeConnectionSession();
+    private final ScenePublication scenePublication = new ScenePublication();
     private boolean sceneBridged;
     private boolean compiledSectionNotified;
     private LocalPlayer pendingRespawn;
-    private boolean terrainFailed;
-    private boolean sampleEnvironment;
-    private EnvironmentState advertisedEnvironment;
-    private boolean advertisedEnvironmentExtended;
-    private long tickCounter;
-    private long lastTickTimeNs;
-    private long overrideEpoch;
-    private int teleportEpoch;
-    private float mainHandEquip = 1.0f;
-    private float offHandEquip = 1.0f;
-    private boolean lastGameplayLook;
-    private boolean hasEyeHeight;
-    private float prevEyeHeight;
-    private float currEyeHeight;
-    private boolean hasEyePose;
-    private double lastEyeX;
-    private double lastEyeY;
-    private double lastEyeZ;
-    private float lastVerticalFov = 70.0f;
-    private float lastAspectRatio = 16.0f / 9.0f;
-    private final VisualEffectsSharedMemory.StateSnapshot vfxState = new VisualEffectsSharedMemory.StateSnapshot();
-    private final Quaternionf qDelta = new Quaternionf();
-    private boolean hasVfxSnapshot;
-    private int vfxFrameTag;
-    private int cameraEntityEpoch;
-    private Entity lastCameraEntity;
-    private boolean forceAuthoritativeLook;
-    private int lastViewportGeneration;
-    private float currentMenuBlurRadius;
+    private final VisualEffectsCapture visualEffects = new VisualEffectsCapture(session, controlHistory);
+    private final CameraCapture cameraCapture = new CameraCapture(session, controlHistory, controlCapture, visualEffects);
 
     private WorldBridge() {}
 
@@ -164,180 +87,119 @@ public final class WorldBridge {
 
     public void start() {
         BridgeSettings.read();
-        if (!RendererProcess.autostartEnabled() && transport == null) {
-            transport = new LocalTransport(null);
-        }
+        session.start();
     }
 
     LocalTransport openSession(RendererProcess renderer) {
-        transport = new LocalTransport(renderer);
-        return transport;
+        return session.openSession(renderer);
     }
 
     void pauseWrites() {
-        IntegratedChunkPreloader.suspend();
-        remoteCache.pause();
+        farCache.pauseWrites();
     }
 
     void endSession() {
-        suspendExternalLod();
-        remoteCache.unbind();
-        IntegratedChunkPreloader.suspend();
-        remoteCache.suspend();
-        transport.close();
-        transport = null;
+        lodCapture.suspendExternalLod(session.peer());
+        farCache.endSession();
+        session.endTransport();
         level = null;
-        controlShm = null;
-        connection = null;
+        session.clearControl();
+        session.adoptPeer(null);
         sceneBridged = false;
-        terrain.reset();
-        dynamic.reset();
-        beacons.reset();
-        DirtyChunkSaves.select(null, 0);
+        capture.endSessionStreams();
+        farCache.clearDirty();
     }
 
     public void close() {
-        suspendExternalLod();
-        IntegratedChunkPreloader.suspend();
-        remoteCache.close();
-        terrain.close();
-        dynamic.reset();
-        beacons.reset();
-        if (transport != null) {
-            transport.close(true);
-        }
+        lodCapture.suspendExternalLod(session.peer());
+        farCache.close();
+        capture.closeStreams();
+        session.closeTransport();
     }
 
     private void refreshConnection(Minecraft minecraft) {
-        if (transport != null && BridgePresentation.legacySingleWindow()) {
-            BridgePresentation.updateStartupScreen(minecraft, transport);
-        }
-        LocalTransport.Connection ready = transport == null ? null : transport.current();
-        if (connection != ready) {
-            suspendExternalLod();
-            remoteCache.unbind();
-            pauseWrites();
-            connection = ready;
-            publishedScene = 0;
+        LocalTransport.Connection ready = session.current(minecraft);
+        if (session.peer() != ready) {
+            lodCapture.suspendExternalLod(session.peer());
+            farCache.connectionChanging();
+            session.adoptPeer(ready);
+            scenePublication.connectionChanged();
             RenderModeController.INSTANCE.connect(ready);
             level = null;
-            advertisedInput = -1;
-            advertisedFullscreen = -1;
-            advertisedWindow = false;
-            advertisedVideo = null;
-            advertisedFarTerrain = null;
-            advertisedLodRequest = null;
-            advertisedNearRange = null;
-            controlShm = ready == null ? null : ready.controlShm;
-            selectionOutlineSupported = controlShm != null && controlShm.supports(ControlSharedMemory.CAP_SELECTION_OUTLINE);
-            terrain.reset();
-            effects.reset();
-            dynamic.reset();
-            beacons.reset();
-            precipitation.reset();
-            waterGrid.reset();
-            lightning.reset();
-            terrainFailed = false;
-            sampleEnvironment = false;
-            advertisedEnvironment = null;
-            advertisedEnvironmentExtended = false;
-            hasEyePose = false;
-            hasEyeHeight = false;
-            lastGameplayLook = false;
-            forceAuthoritativeLook = false;
-            lastViewportGeneration = 0;
-            currentMenuBlurRadius = 0.0f;
-            hasVfxSnapshot = false;
-            lastCameraEntity = null;
+            session.resetAdvertisements();
+            lodCapture.resetAdvertised();
+            session.bindControl(ready);
+            capture.resetWorldStreams();
+            scenePublication.clearTerrainFailure();
+            capture.resetEnvironment();
+            controlHistory.resetView();
+            visualEffects.resetScene();
         }
-        if (ready != null && BridgePresentation.canCapture(minecraft) && mayStream(ready)) {
-            if (!advertisedWindow) {
-                var window = minecraft.getWindow();
-                advertisedWindow = ready.sendControl(BridgeWire.frame(BridgeWire.WINDOW, 13)
-                        .putInt(window.getX()).putInt(window.getY()).putShort((short) window.getWidth())
-                        .putShort((short) window.getHeight()).put((byte) (BridgePresentation.wantsSingleWindow() ? 1 : 0)).flip());
-                if (!advertisedWindow) {
-                    return;
-                }
-            }
-            VideoSettings video = VideoSettings.read(minecraft);
-            if (!video.equals(advertisedVideo) && ready.sendControl(
-                    BridgeWire.frame(BridgeWire.VIDEO_SETTINGS, BridgeWire.VIDEO_SETTINGS_BYTES)
-                            .put((byte) video.viewDistance()).putShort((short) video.fpsLimit())
-                            .put((byte) video.flags()).put((byte) video.filtering()).put((byte) video.anisotropy()).flip())) {
-                advertisedVideo = video;
-            }
-            if (BridgePresentation.wantsSingleWindow()) {
-                int fullscreen = McWindow.fullscreen(minecraft.getWindow()) ? 1 : 0;
-                if (advertisedFullscreen != fullscreen && ready.sendControl(BridgeWire.frame(BridgeWire.WINDOW_MODE, 1)
-                        .put((byte) fullscreen).flip())) {
-                    advertisedFullscreen = fullscreen;
-                }
-            }
-            int inputMode = inputConnection() == null ? 0 : RemoteControls.inputMode(minecraft);
-            if (advertisedInput != inputMode && ready.sendControl(BridgeWire.frame(BridgeWire.INPUT_AVAILABILITY, 1)
-                    .put((byte) inputMode).flip())) {
-                advertisedInput = inputMode;
-            }
-        }
+        session.publishAdvertisements(minecraft, ready);
     }
 
     static final class TerrainPolicy {
         private TerrainPolicy() {}
 
         static boolean canBridge(int height, boolean sameLevel, boolean terrainFailed) {
-            return height > 0 && height <= BridgeWire.MAX_HEIGHT && !(sameLevel && terrainFailed);
+            return ScenePublication.canBridge(height, sameLevel, terrainFailed);
         }
 
         static boolean canWrite(boolean streaming, boolean managed, boolean foreground,
                                 boolean currentScene, boolean ready) {
-            // Unmanaged replays have no owned desktop window. Keep their existing explicit opt-ins.
-            return streaming && (!managed || (foreground && currentScene && ready));
+            return ScenePublication.canWrite(streaming, managed, foreground, currentScene, ready);
         }
     }
 
+    boolean connectedWithoutFluidHabitat() {
+        var peer = session.peer();
+        return peer != null && !peer.controlShm.supports(ControlSharedMemory.CAP_FLUID_HABITAT);
+    }
+
     private boolean rendererSceneReady(LocalTransport.Connection peer) {
-        return peer != null && peer == connection && !worldPending && !terrainFailed && level != null
-                && publishedScene != 0 && publishedScene == sceneSerial && peer.readyScene == publishedScene;
+        return peer != null && peer == session.peer() && scenePublication.mayCompareRendererReceipt(level != null)
+                && scenePublication.matchesRendererReceipt(peer.readyScene);
     }
 
     private boolean mayStartWrites(boolean streaming, ClientLevel currentLevel) {
         var mode = RenderModeController.INSTANCE;
-        return TerrainPolicy.canWrite(streaming, mode.managesWindow(), mode.allowsNewWrites(connection),
-                currentLevel != null && level == currentLevel, rendererSceneReady(connection));
+        return TerrainPolicy.canWrite(streaming, mode.managesWindow(), mode.allowsNewWrites(session.peer()),
+                currentLevel != null && level == currentLevel, rendererSceneReady(session.peer()));
     }
 
     public void tick(Minecraft minecraft) {
+        if (!SessionPerf.ACTIVE) { tickBridge(minecraft); return; }
+        long begin = System.nanoTime();
+        try { tickBridge(minecraft); } finally { SessionPerf.span("fabricTick", begin); }
+    }
+
+    private void tickBridge(Minecraft minecraft) {
         FarTerrainControls.openRequestedScreen(minecraft);
         refreshConnection(minecraft);
         boolean streaming = presentationConnection() != null && (RenderModeController.INSTANCE.managesWindow()
-                ? RenderModeController.INSTANCE.streams(connection) : inputConnection() != null);
+                ? RenderModeController.INSTANCE.streams(session.peer()) : inputConnection() != null);
         var farTerrain = FarTerrainSettings.current();
         ClientLevel currentLevel = minecraft.player != null ? minecraft.level : null;
         boolean mayWrite = mayStartWrites(streaming, currentLevel);
-        if (!mayWrite) IntegratedChunkPreloader.suspend();
+        if (!mayWrite) farCache.suspendPreload();
         // The path may be read for warm-up. Opening the writer and taking new snapshots
         // require a separate grant, including on the column unload path.
         boolean useCache = farTerrain.allowsCache(streaming) && currentLevel != null
-                && TerrainPolicy.canBridge(currentLevel.getHeight(), currentLevel == level, terrainFailed);
-        remoteCache.tick(minecraft, RemoteChunkCache.Access.forSession(useCache, mayWrite));
+                && TerrainPolicy.canBridge(currentLevel.getHeight(), currentLevel == level, scenePublication.terrainFailed());
+        farCache.tick(minecraft, useCache, mayWrite);
         if (!streaming) {
-            suspendExternalLod();
-            DirtyChunkSaves.select(null, 0);
-            remoteCache.unbind();
-            IntegratedChunkPreloader.suspend();
-            worldPending |= level != null;
+            lodCapture.suspendExternalLod(session.peer());
+            farCache.notStreaming();
+            scenePublication.pausedWithWorld(level != null);
             return;
         }
-        if (connection.controlShm.supports(ControlSharedMemory.CAP_CLIPMAP_SETTINGS)) {
+        if (session.peer().controlShm.supports(ControlSharedMemory.CAP_CLIPMAP_SETTINGS)) {
             FarTerrainSettings settings = farTerrain;
-            if (!settings.allowsGeneration()) IntegratedChunkPreloader.suspend();
+            if (!settings.allowsGeneration()) farCache.suspendPreload();
             // Keep the initial settings ahead of World in the reliable terrain queue.
-            if (!settings.equals(advertisedFarTerrain)) {
-                if (!connection.sendTerrain(settings.encode())) {
-                    return;
-                }
-                advertisedFarTerrain = settings;
+            if (session.advertisements().farChanged(settings)
+                    && !session.advertisements().publishFar(settings, settings::encode, session.peer()::sendTerrain)) {
+                return;
             }
         }
         var listener = minecraft.getConnection();
@@ -356,52 +218,34 @@ public final class WorldBridge {
         BlockStateModelSet currentModels = currentLevel == null ? null : McTerrain.models(minecraft);
         var currentAtlas = currentLevel == null ? null : McAtlas.blocks(minecraft);
         Object currentTexture = currentAtlas == null ? null : McAtlas.generation(currentAtlas);
-        Path remoteSave = currentLevel == null ? null : remoteCache.saveRoot(currentLevel);
-        MeshOptions currentOptions = new MeshOptions(minecraft.options.ambientOcclusion().get(),
+        Path remoteSave = currentLevel == null ? null : farCache.saveRoot(currentLevel);
+        SceneCaptureHistory.MeshOptions currentOptions = new SceneCaptureHistory.MeshOptions(minecraft.options.ambientOcclusion().get(),
                 McTerrain.cutoutLeaves(minecraft), minecraft.options.biomeBlendRadius().get(),
                 BridgeSettings.connectedGlassEnabled(), BridgeSettings.cullInnerLeavesEnabled());
-        if (worldPending || restartForRespawn || level != currentLevel || remoteCache.needsWorldRefresh()
-                || !Objects.equals(advertisedRemoteSave, remoteSave)
-                || (currentLevel != null && (modelSource != currentModels
-                || atlasSource != currentTexture || !currentOptions.equals(meshOptions)))) {
-            suspendExternalLod();
+        if (scenePublication.pending() || restartForRespawn || level != currentLevel || farCache.needsWorldRefresh()
+                || scenePublication.saveChanged(remoteSave)
+                || (currentLevel != null && capture.basisChanged(currentModels, currentTexture, currentOptions))) {
+            lodCapture.suspendExternalLod(session.peer());
             pauseWrites();
             level = currentLevel;
-            modelSource = currentModels;
-            atlasSource = currentTexture;
-            meshOptions = currentOptions;
-            terrain.reset();
-            effects.reset();
-            dynamic.reset();
-            beacons.reset();
-            precipitation.reset();
-            waterGrid.reset();
-            lightning.reset();
+            capture.selectBasis(currentModels, currentTexture, currentOptions);
+            capture.resetWorldStreams();
             compiledSectionNotified = false;
-            advertisedLodRequest = null;
-            advertisedNearRange = null;
-            terrainFailed = false;
-            sampleEnvironment = false;
-            advertisedEnvironment = null;
-            advertisedEnvironmentExtended = false;
-            hasEyePose = false;
-            hasEyeHeight = false;
-            lastGameplayLook = false;
-            forceAuthoritativeLook = false;
-            lastViewportGeneration = 0;
-            currentMenuBlurRadius = 0.0f;
-            hasVfxSnapshot = false;
-            lastCameraEntity = null;
-            overrideEpoch++;
-            teleportEpoch++;
-            connection.changeInputScene(sceneSerial + 1);
+            lodCapture.resetAdvertised();
+            scenePublication.clearTerrainFailure();
+            capture.resetEnvironment();
+            controlHistory.resetView();
+            visualEffects.resetScene();
+            controlHistory.bumpOverride();
+            controlHistory.noteTeleport();
+            session.peer().changeInputScene(scenePublication.nextInputScene());
             var server = minecraft.getSingleplayerServer();
             var serverLevel = (server != null && level != null) ? server.getLevel(level.dimension()) : null;
             boolean hasSeed = serverLevel != null;
             long worldSeed = hasSeed ? serverLevel.getSeed() : 0L;
             byte[] save = null;
             byte[] dimension = null;
-            if (level != null && connection.controlShm.supports(ControlSharedMemory.CAP_WORLD_SAVE)) {
+            if (level != null && session.peer().controlShm.supports(ControlSharedMemory.CAP_WORLD_SAVE)) {
                 dimension = McWorld.id(level.dimension()).toString().getBytes(StandardCharsets.UTF_8);
                 Path saveRoot = serverLevel != null ? server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize()
                         : remoteSave;
@@ -412,71 +256,62 @@ public final class WorldBridge {
             }
             boolean hasSaveInfo = dimension != null && dimension.length <= BridgeWire.MAX_WORLD_DIMENSION_BYTES;
             int metadataBytes = hasSaveInfo ? 4 + save.length + dimension.length : 0;
-            ByteBuffer world = BridgeWire.frame(BridgeWire.WORLD, 21 + metadataBytes).putInt(++sceneSerial)
+            FluidProfiles profiles;
+            try {
+                profiles = level != null && session.peer().controlShm.supports(ControlSharedMemory.CAP_FLUID_PROFILES)
+                        ? FluidProfiles.load(minecraft.getResourceManager(), session.peer().controlShm.supports(ControlSharedMemory.CAP_LAVA),
+                                session.peer().controlShm.supports(ControlSharedMemory.CAP_FLUID_APPEARANCE))
+                        : FluidProfiles.EMPTY;
+            } catch (RuntimeException failure) {
+                fallBackToMinecraft(minecraft, failure);
+                return;
+            }
+            int topologyFlag = capture.beginWaterGrid(level != null &&
+                    session.peer().controlShm.supports(ControlSharedMemory.CAP_FLUID_TOPOLOGY),
+                    session.peer().controlShm.supports(ControlSharedMemory.CAP_FLUID_REVISIONS),
+                    session.peer().controlShm.supports(ControlSharedMemory.CAP_FLUID_HABITAT));
+            ByteBuffer world = BridgeWire.frame(BridgeWire.WORLD, 21 + metadataBytes).putInt(scenePublication.allocate())
                     .putInt(level == null ? 0 : McWorld.minY(level)).putInt(level == null ? 0 : level.getHeight())
-                    .put((byte) (hasSeed ? 1 : 0)).putLong(worldSeed);
+                    .put((byte) ((hasSeed ? 1 : 0) | profiles.worldFlags() | topologyFlag)).putLong(worldSeed);
             if (hasSaveInfo) {
                 world.putShort((short) save.length).putShort((short) dimension.length).put(save).put(dimension);
             }
             boolean dirtyChunks = hasSaveInfo && save.length > 0
-                    && connection.controlShm.supports(ControlSharedMemory.CAP_DIRTY_CHUNKS);
-            synchronized (remoteCache) {
-                ByteBuffer worldFrame = world.flip();
-                boolean accepted = connection.controlShm.supports(ControlSharedMemory.CAP_API_LIGHTS)
-                        ? connection.sendTerrain(List.of(worldFrame, BridgeWire.apiLights(sceneSerial, List.of())))
-                        : connection.sendTerrain(worldFrame);
-                if (!accepted) {
-                    worldPending = true;
-                    DirtyChunkSaves.select(null, 0);
-                    remoteCache.unbind();
-                    return;
-                }
-                remoteCache.bind(dirtyChunks && remoteSave != null);
+                    && session.peer().controlShm.supports(ControlSharedMemory.CAP_DIRTY_CHUNKS);
+            if (!farCache.enqueueWorld(session.peer(), scenePublication, world, dirtyChunks, remoteSave)) {
+                return;
             }
-            worldPending = false;
-            publishedScene = sceneSerial;
-            advertisedRemoteSave = remoteSave;
-            preloadWorld = dirtyChunks && serverLevel != null;
-            DirtyChunkSaves.select(dirtyChunks ? serverLevel : null, sceneSerial);
+            scenePublication.acceptedWorld(remoteSave, dirtyChunks && serverLevel != null);
+            farCache.selectDirty(dirtyChunks ? serverLevel : null, scenePublication.allocated());
             publishControlState(minecraft, false);
             if (level != null) {
                 try {
-                    boolean extendedAtlas = connection.controlShm.supports(ControlSharedMemory.CAP_EXTENDED_ATLAS);
-                    terrain.start(minecraft, currentLevel, currentAtlas,
-                            connection.controlShm.supports(ControlSharedMemory.CAP_STAINED_GLASS),
-                            connection.controlShm.supports(ControlSharedMemory.CAP_TERRAIN_EDIT_BATCH),
-                            extendedAtlas);
-                    dynamic.configure(connection.controlShm, extendedAtlas);
-                    var atlasLayout = terrain.blockAtlasLayout();
-                    dynamic.trackBlockAtlas(currentAtlas, atlasLayout.mips(), atlasLayout.scaleShift());
+                    capture.start(minecraft, currentLevel, currentAtlas, session, profiles);
                 } catch (RuntimeException failure) {
                     fallBackToMinecraft(minecraft, failure);
                 }
             }
         }
         publishControlState(minecraft, true);
-        if (level == null || terrainFailed || advertisedVideo == null) {
+        if (level == null || scenePublication.terrainFailed() || session.advertisements().video() == null) {
             return;
         }
-        updateVoxyIngest(minecraft);
-        if (listener != null && connection.controlShm.supports(ControlSharedMemory.CAP_LOD_CONTRACT)
-                && !publishLodContract(minecraft, listener, farTerrain)) {
+        lodCapture.updateVoxyIngest(minecraft, level, sceneBridged, scenePublication);
+        if (listener != null && session.peer().controlShm.supports(ControlSharedMemory.CAP_LOD_CONTRACT)
+                && !lodCapture.publishContract(minecraft, listener, farTerrain, session.peer(), scenePublication, session.advertisements())) {
             return;
         }
-        var externalLod = updateExternalLod(minecraft, currentTexture, farTerrain);
-        if (mayWrite && mayStartWrites(streaming, currentLevel) && farTerrain.allowsGeneration() && preloadWorld
-                && connection.controlShm.supports(ControlSharedMemory.CAP_CLIPMAP_SETTINGS)
-                && (externalLod == null || !externalLod.pausesBuiltinPrefetch(sceneSerial))) {
-            var server = minecraft.getSingleplayerServer();
-            IntegratedChunkPreloader.updateRequest(minecraft, server == null ? null : server.getLevel(level.dimension()),
-                    advertisedVideo.viewDistance());
+        var externalLod = lodCapture.updateExternalLod(minecraft, currentTexture, farTerrain, session.peer(), level, scenePublication, session.advertisements());
+        if (mayWrite && mayStartWrites(streaming, currentLevel) && farTerrain.allowsGeneration() && scenePublication.preload()
+                && session.peer().controlShm.supports(ControlSharedMemory.CAP_CLIPMAP_SETTINGS)
+                && (externalLod == null || !externalLod.pausesBuiltinPrefetch(scenePublication.allocated()))) {
+            farCache.requestPreload(minecraft, level, () -> session.advertisements().video().viewDistance());
         } else {
-            IntegratedChunkPreloader.suspend();
+            farCache.suspendPreload();
         }
-        DirtyChunkSaves.publish(connection, sceneSerial);
-        remoteCache.publish(connection, sceneSerial);
-        sampleEnvironment = true;
-        if (!compiledSectionNotified && rendererSceneReady(connection) && listener != null && presentationActive()) {
+        farCache.publish(session.peer(), scenePublication.allocated());
+        capture.requestEnvironmentSample();
+        if (!compiledSectionNotified && rendererSceneReady(session.peer()) && listener != null && presentationActive()) {
             // Replace the vanilla compiled-section signal with confirmation from the renderer owning the scene.
             Runnable ready = McView.compiled(listener);
             if (ready != null) {
@@ -486,128 +321,52 @@ public final class WorldBridge {
         }
 
         try {
-            if (!clipmapMaterials.tick(connection, sceneSerial, minecraft, level, modelSource)) return;
-            Vec3 eye = minecraft.player.getEyePosition();
-            // The UE acknowledgement follows the block atlas and initial terrain meshes in the reliable stream.
-            if (connection.readyScene == sceneSerial) {
-                effects.tick(connection, sceneSerial, minecraft, level, modelSource, eye);
-                waterGrid.tick(connection, sceneSerial, level, minecraft.player.chunkPosition(),
-                        advertisedVideo.viewDistance());
-                precipitation.tick(connection, sceneSerial, level, minecraft.player.chunkPosition(),
-                        advertisedVideo.viewDistance());
-                lightning.tick(connection, sceneSerial, level);
-                beacons.tick(connection, sceneSerial, level);
-            }
-            terrain.tick(connection, sceneSerial, SectionPos.of(minecraft.player),
-                    eye, advertisedVideo.viewDistance());
+            capture.tick(minecraft, level, session, scenePublication);
         } catch (RuntimeException failure) {
             fallBackToMinecraft(minecraft, failure);
         }
     }
 
-    private FarTerrainSettings.ContractRequest lodRequest(FarTerrainSettings settings, int nearOption) {
-        if (lodRequestSettings != settings || lodRequestNearOption != nearOption) {
-            lodRequest = settings.contractRequest(nearOption);
-            lodRequestSettings = settings;
-            lodRequestNearOption = nearOption;
-        }
-        return lodRequest;
-    }
-
-    private boolean publishLodContract(Minecraft minecraft, ClientPacketListener listener, FarTerrainSettings settings) {
-        int option = BridgeMath.clamp(minecraft.options.renderDistance().get(), 2, 255);
-        var request = lodRequest(settings, option);
-        boolean requestChanged = !request.equals(advertisedLodRequest);
-        if (requestChanged) {
-            if (!connection.sendTerrain(request.encode(sceneSerial))) return false;
-            advertisedLodRequest = request;
-        }
-
-        // Vanilla applies the server's announced radius on the client thread at login and on radius packets.
-        int vanillaEffective = minecraft.options.getEffectiveRenderDistance();
-        int effective = advertisedVideo.viewDistance();
-        int server = BridgeMath.clamp(listener.serverChunkRadius, 0, 255);
-        int reasons = (option < request.nearRd() ? 1 : 0)
-                | (server > 0 && server < Math.max(option, request.nearRd()) ? 2 : 0)
-                | (vanillaEffective != effective ? 4 : 0)
-                | (minecraft.getSingleplayerServer() != null ? 8 : 0);
-        NearRange range = new NearRange(effective, option, server, reasons);
-        ChunkPos center = minecraft.player.chunkPosition();
-        long now = System.nanoTime();
-        boolean rangeChanged = !range.equals(advertisedNearRange);
-        if (requestChanged || rangeChanged || !center.equals(advertisedNearCenter) || now >= nextNearHeartbeatNs) {
-            DebugStats stats = connection.debugStats;
-            int maxEdge = 2 * BridgeWire.MAX_VIEW_DISTANCE + 1;
-            int synced = stats != null && stats.scene() == sceneSerial
-                    ? Math.min(stats.receivedColumns(), maxEdge * maxEdge) : 0;
-            if (!connection.sendTerrain(BridgeWire.frame(BridgeWire.LOD_CLIENT_NEAR_STATE, BridgeWire.LOD_CLIENT_NEAR_STATE_BYTES)
-                    .putInt(sceneSerial).put((byte) effective).put((byte) option).put((byte) server).put((byte) reasons)
-                    .putShort((short) synced).putInt(McWorld.x(center)).putInt(McWorld.z(center)).flip())) return false;
-            if (requestChanged || rangeChanged) {
-                LOGGER.info("VoxGlint LOD world={} policy={} policySource={} requestedNearRd={} nearSource={} "
-                                + "effectiveNearRd={} clientOption={} serverRadius={} reasons=0x{} syncedColumns={} "
-                                + "requestedFar={}/{}/{} (client CLI > clipmap JSON > Minecraft option/default)",
-                        Integer.toUnsignedString(sceneSerial), request.policy(), request.policySource(), request.nearRd(),
-                        request.nearSource(), effective, option, server, Integer.toHexString(reasons), synced,
-                        request.radius(), request.density(), request.maxVoxel());
-            }
-            advertisedNearRange = range;
-            advertisedNearCenter = center;
-            nextNearHeartbeatNs = now + 1_000_000_000L;
-        }
-        return true;
-    }
-
     private void fallBackToMinecraft(Minecraft minecraft, RuntimeException failure) {
         LOGGER.error("Minecraft UE terrain export failed, rendering this world in Minecraft", failure);
-        suspendExternalLod();
-        remoteCache.unbind();
-        remoteCache.suspend();
+        lodCapture.suspendExternalLod(session.peer());
+        farCache.cacheFallback();
         // The empty World below already revoked its save path. Don't restart this failed
         // scene next tick just because the cache no longer returns a path.
-        advertisedRemoteSave = null;
-        IntegratedChunkPreloader.suspend();
-        terrainFailed = true;
-        terrain.reset();
-        effects.reset();
-        dynamic.reset();
-        beacons.reset();
-        hasEyePose = false;
-        hasEyeHeight = false;
-        lastGameplayLook = false;
-        forceAuthoritativeLook = false;
-        lastViewportGeneration = 0;
-        currentMenuBlurRadius = 0.0f;
-        hasVfxSnapshot = false;
-        lastCameraEntity = null;
-        overrideEpoch++;
-        connection.changeInputScene(sceneSerial + 1);
-        connection.sendTerrain(BridgeWire.frame(BridgeWire.WORLD, 12).putInt(++sceneSerial).putLong(0).flip());
-        DirtyChunkSaves.select(null, 0);
+        scenePublication.revokeAdvertisedSave();
+        farCache.suspendPreload();
+        scenePublication.failTerrain();
+        capture.fallbackStreams();
+        controlHistory.resetView();
+        visualEffects.resetScene();
+        controlHistory.bumpOverride();
+        session.peer().changeInputScene(scenePublication.nextInputScene());
+        session.peer().sendTerrain(BridgeWire.frame(BridgeWire.WORLD, 12).putInt(scenePublication.allocate()).putLong(0).flip());
+        farCache.clearDirty();
         clearVisualEffectsIfConnected();
         publishControlState(minecraft, false);
     }
 
     public void onServerForcedLook(Minecraft minecraft) {
-        teleportEpoch++;
+        controlHistory.noteTeleport();
         publishControlState(minecraft, false, true);
     }
 
     public void onServerPositionSync(Minecraft minecraft) {
-        teleportEpoch++;
+        controlHistory.noteTeleport();
         publishControlState(minecraft, false, false);
     }
 
     public void onTeleport(Minecraft minecraft) {
-        hasEyeHeight = false;
-        teleportEpoch++;
+        controlHistory.clearEyeHeight();
+        controlHistory.noteTeleport();
         publishControlState(minecraft, false, true);
     }
 
     public void onServerRespawn(Minecraft minecraft) {
         onTeleport(minecraft);
         // An in-dimension respawn replaces the player and starts a new load on the same ClientLevel.
-        pendingRespawn = level != null && level == minecraft.level && !terrainFailed ? minecraft.player : null;
+        pendingRespawn = level != null && level == minecraft.level && !scenePublication.terrainFailed() ? minecraft.player : null;
     }
 
     public void syncControlState(Minecraft minecraft) {
@@ -619,52 +378,16 @@ public final class WorldBridge {
     }
 
     public void updateHandEquip(float mainHeight, float offHeight) {
-        mainHandEquip = mainHeight;
-        offHandEquip = offHeight;
+        controlHistory.updateHandEquip(mainHeight, offHeight);
     }
 
     boolean canUseZeroLatencyLook(Minecraft minecraft) {
-        if (controlShm == null || level == null || terrainFailed || forceAuthoritativeLook) {
-            return false;
-        }
-        LocalPlayer player = minecraft.player;
-        boolean cameraDetached = minecraft.gameRenderer != null && McView.main(minecraft.gameRenderer).isDetached();
-        return RemoteControls.acceptsGameplayInput(minecraft)
-                && player != null
-                && !cameraDetached
-                && minecraft.options.getCameraType().isFirstPerson()
-                && !minecraft.options.smoothCamera
-                && player.getVehicle() == null
-                && !player.isSleeping()
-                && minecraft.getCameraEntity() == player;
+        return controlCapture.canUseZeroLatencyLook(minecraft, session.controlShm(), level, scenePublication.terrainFailed());
     }
 
     boolean applyZeroLatencyLook(Minecraft minecraft, int activeCapture, LocalTransport.Connection peer) {
-        if (activeCapture == 0 || !canUseZeroLatencyLook(minecraft)) {
-            return false;
-        }
-        if (!controlShm.readUeLook(ueLook)) {
-            return false;
-        }
-        if (!ueLook.active() || ueLook.worldSerial != sceneSerial || ueLook.captureId != activeCapture
-                || ueLook.ackOverrideEpoch != overrideEpoch
-                || !Float.isFinite(ueLook.yaw) || !Float.isFinite(ueLook.pitch)) {
-            return false;
-        }
-        float clampedPitch = BridgeMath.clamp(ueLook.pitch, -90.0f, 90.0f);
-        LocalPlayer player = minecraft.player;
-        boolean changed = player.getYRot() != ueLook.yaw || player.getXRot() != clampedPitch;
-        player.setYRot(ueLook.yaw);
-        player.setXRot(clampedPitch);
-        player.yRotO = ueLook.yaw;
-        player.xRotO = clampedPitch;
-        if (changed) {
-            McClient.idleLimit().ifPresent(limit -> limit.input(minecraft));
-        }
-        if (ueLook.lookSerial != 0) {
-            peer.recordAppliedLook(activeCapture, ueLook.lookSerial);
-        }
-        return true;
+        return controlCapture.applyZeroLatencyLook(minecraft, activeCapture, peer, session.controlShm(), level,
+                scenePublication.terrainFailed(), scenePublication.allocated());
     }
 
     private void publishControlState(Minecraft minecraft, boolean advanceTick) {
@@ -672,175 +395,33 @@ public final class WorldBridge {
     }
 
     private void publishControlState(Minecraft minecraft, boolean advanceTick, boolean bumpOverride) {
-        if (controlShm == null) {
-            return;
-        }
-        LocalPlayer player = minecraft.player;
-        boolean inWorld = level != null && player != null && !terrainFailed;
-        boolean paused = minecraft.isPaused();
-        if (advanceTick && inWorld && !paused) {
-            tickCounter++;
-            lastTickTimeNs = System.nanoTime();
-        }
-        boolean gameplayLook = canUseZeroLatencyLook(minecraft);
-        if (bumpOverride || (gameplayLook && !lastGameplayLook)) {
-            overrideEpoch++;
-        }
-        lastGameplayLook = gameplayLook;
-
-        int flags = 0;
-        if (inWorld) {
-            flags |= ControlSharedMemory.FLAG_IN_WORLD;
-        }
-        if (gameplayLook) {
-            flags |= ControlSharedMemory.FLAG_GAMEPLAY_LOOK;
-        }
-        if (McClient.screen(minecraft) != null || McClient.overlay(minecraft) != null) {
-            flags |= ControlSharedMemory.FLAG_GUI_OPEN;
-        }
-        if (paused) {
-            flags |= ControlSharedMemory.FLAG_IS_PAUSED;
-        }
-        flags |= McClient.inversionFlags(minecraft);
-        if (hasEyePose && inWorld) {
-            flags |= ControlSharedMemory.FLAG_HAS_EYE_POSE;
-        }
-
-        double d = minecraft.options.sensitivity().get() * 0.6000000238418579 + 0.20000000298023224;
-        double e = d * d * d;
-        double mouseFactor = (player != null && minecraft.options.getCameraType().isFirstPerson() && player.isScoping())
-                ? e : e * 8.0;
-
-        ControlSharedMemory.StateSnapshot s = shmState;
-        s.worldSerial = sceneSerial;
-        s.tickId = tickCounter;
-        s.tickTimeNs = lastTickTimeNs;
-        s.overrideEpoch = overrideEpoch;
-        s.teleportEpoch = teleportEpoch;
-        s.mouseFactor = mouseFactor;
-        s.verticalFov = lastVerticalFov;
-        s.aspectRatio = lastAspectRatio;
-        s.eyeX = lastEyeX;
-        s.eyeY = lastEyeY;
-        s.eyeZ = lastEyeZ;
-        s.hitBlockX = 0;
-        s.hitBlockY = 0;
-        s.hitBlockZ = 0;
-        s.hitFace = 0;
-        VoxelShape selectionOutline = null;
-
-        if (player != null && inWorld) {
-            if (player.isShiftKeyDown()) {
-                flags |= ControlSharedMemory.FLAG_SNEAKING;
-            }
-            if (player.isSprinting()) {
-                flags |= ControlSharedMemory.FLAG_SPRINTING;
-            }
-            if (player.isSwimming()) {
-                flags |= ControlSharedMemory.FLAG_SWIMMING;
-            }
-            if (player.isUsingItem()) {
-                flags |= ControlSharedMemory.FLAG_USING_ITEM;
-            }
-            s.prevX = player.xo;
-            s.prevY = player.yo;
-            s.prevZ = player.zo;
-            s.currX = player.getX();
-            s.currY = player.getY();
-            s.currZ = player.getZ();
-            float eyeH = player.getEyeHeight();
-            if (!hasEyeHeight) {
-                prevEyeHeight = currEyeHeight = eyeH;
-                hasEyeHeight = true;
-            } else if (advanceTick && !paused) {
-                prevEyeHeight = currEyeHeight;
-                currEyeHeight += (eyeH - currEyeHeight) * 0.5f;
-            }
-            s.prevEyeHeight = prevEyeHeight;
-            s.currEyeHeight = currEyeHeight;
-            s.forcedYaw = player.getYRot();
-            s.forcedPitch = player.getXRot();
-            s.mainHandSwing = McScene.swing(player);
-            s.mainHandEquip = mainHandEquip;
-            s.offHandSwing = 0.0f;
-            s.offHandEquip = offHandEquip;
-            s.useAction = player.isUsingItem() ? (byte) player.getUseItem().getUseAnimation().ordinal() : 0;
-            s.useProgress = player.isUsingItem() ? player.getTicksUsingItem() / 20.0f : 0.0f;
-            s.mainHandModelHash = computeItemModelHash(player.getItemInHand(InteractionHand.MAIN_HAND));
-            s.offHandModelHash = computeItemModelHash(player.getItemInHand(InteractionHand.OFF_HAND));
-
-            if (!McView.hidden(minecraft) && minecraft.hitResult instanceof BlockHitResult bhr
-                    && bhr.getType() == HitResult.Type.BLOCK) {
-                BlockPos hitPos = bhr.getBlockPos();
-                flags |= ControlSharedMemory.FLAG_HAS_BLOCK_HIT;
-                s.hitBlockX = hitPos.getX();
-                s.hitBlockY = hitPos.getY();
-                s.hitBlockZ = hitPos.getZ();
-                s.hitFace = (byte) bhr.getDirection().ordinal();
-                if (selectionOutlineSupported && (flags & ControlSharedMemory.FLAG_GUI_OPEN) == 0) {
-                    var cameraEntity = minecraft.getCameraEntity();
-                    var context = cameraEntity == null ? CollisionContext.empty() : CollisionContext.of(cameraEntity);
-                    selectionOutline = level.getBlockState(hitPos).getShape(level, hitPos, context);
-                }
-            }
-        } else {
-            hasEyeHeight = false;
-            s.prevX = s.prevY = s.prevZ = 0.0;
-            s.currX = s.currY = s.currZ = 0.0;
-            s.prevEyeHeight = s.currEyeHeight = 0.0f;
-            s.forcedYaw = s.forcedPitch = 0.0f;
-            s.mainHandSwing = s.offHandSwing = s.useProgress = 0.0f;
-            s.useAction = 0;
-            s.mainHandModelHash = s.offHandModelHash = 0L;
-        }
-        s.flags = flags;
-        controlShm.publishState(s, selectionOutline);
-    }
-
-    private static long computeItemModelHash(ItemStack stack) {
-        if (stack.isEmpty()) {
-            return 0L;
-        }
-        String key = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
-        long h = 0xcbf29ce484222325L;
-        for (int i = 0; i < key.length(); i++) {
-            h ^= key.charAt(i);
-            h *= 0x100000001b3L;
-        }
-        return h;
+        controlCapture.publishControlState(minecraft, advanceTick, bumpOverride, session.controlShm(), level,
+                scenePublication.terrainFailed(), scenePublication.allocated(), session.selectionOutlineSupported());
     }
 
     LocalTransport.Connection inputConnection() {
-        RenderModeController mode = RenderModeController.INSTANCE;
-        if ((mode.managesWindow() && !mode.acceptsRemoteInput(connection))
-                || (BridgePresentation.wantsSingleWindow() && !BridgePresentation.isHidden())) {
-            return null;
-        }
-        return presentationConnection();
+        return session.inputConnection();
     }
 
     private boolean presentationActive() {
-        // Loading a world must also complete while an already acquired window is in the background.
-        var mode = RenderModeController.INSTANCE;
-        return mode.managesWindow() ? mode.active() && presentationConnection() != null : inputConnection() != null;
+        return session.presentationActive();
     }
 
     private boolean mayStream(LocalTransport.Connection peer) {
-        return !RenderModeController.INSTANCE.managesWindow() || RenderModeController.INSTANCE.streams(peer);
+        return session.mayStream(peer);
     }
 
     void deliverFileDrops(Minecraft minecraft, LocalTransport.Connection peer) {
         LocalTransport.DroppedFiles drop;
         while ((drop = peer.fileDrops.poll()) != null) {
-            if (drop.scene() == sceneSerial && McClient.overlay(minecraft) == null && McClient.screen(minecraft) != null) {
+            if (drop.scene() == scenePublication.allocated() && McClient.overlay(minecraft) == null && McClient.screen(minecraft) != null) {
                 McClient.screen(minecraft).onFilesDrop(drop.paths());
             }
         }
     }
 
     private LocalTransport.Connection presentationConnection() {
-        return connection != null && transport != null && connection.viewport.packedSize() != 0
-                && transport.current() == connection ? connection : null;
+        return session.presentationConnection();
     }
 
     public boolean suppressInactiveWindowPause(Minecraft minecraft) {
@@ -849,8 +430,12 @@ public final class WorldBridge {
     }
 
     public void beginClientFrame(Minecraft minecraft) {
+        // Both renderFrame(false) and legacy runTick(false) can run during the integrated
+        // server save after stop(). A closing renderer must not trigger a native redraw.
+        if (!minecraft.isRunning()) return;
         long now = System.nanoTime();
         if (frameStarted != 0) {
+            SessionPerf.frame(frameStarted, extractionStarted, dynamicStarted, renderStarted, now);
             motion.sample(motionHasCamera ? cameraSampled : frameStarted, motionEpoch, motionPaused || !motionHasCamera,
                     motionX, motionY, motionZ, motionFx, motionFy, motionFz,
                     elapsed(frameStarted, extractionStarted), elapsed(extractionStarted, dynamicStarted),
@@ -870,28 +455,28 @@ public final class WorldBridge {
         }
         LocalTransport.Connection peer = presentationConnection();
         boolean closeRequested = mode.managesWindow() ? mode.consumeGameClose()
-                : transport != null && transport.takeCloseRequest() != null && BridgePresentation.isHidden();
+                : session.unmanagedCloseRequested();
         if (closeRequested) {
             minecraft.stop();
             return;
         }
-        boolean ready = !worldPending && (minecraft.level == null ? level == null
+        boolean ready = !scenePublication.pending() && (minecraft.level == null ? level == null
                 : minecraft.player != null && level == minecraft.level && rendererSceneReady(peer));
         if (ready && minecraft.level != null && (mode.managesWindow() ? mode.streams(peer) : inputConnection() != null)) {
             try {
-                terrain.publishReadyEdit(peer, sceneSerial, minecraft.level);
+                capture.publishReadyEdit(peer, scenePublication.allocated(), minecraft.level);
             } catch (RuntimeException failure) {
                 fallBackToMinecraft(minecraft, failure);
                 ready = false;
             }
         }
-        mode.update(minecraft, peer, publishedScene, ready);
+        mode.update(minecraft, peer, scenePublication.published(), ready);
         if (mode.managesWindow() && !mayStartWrites(mode.streams(peer), minecraft.player == null ? null : minecraft.level)) {
             // Focus, world and session changes can precede the next game tick.
             pauseWrites();
         }
         if (perfRequest != null) {
-            BridgeLatencyCapture.frameContext(connection, sceneSerial, mode.managesWindow() && mode.acceptsRemoteInput(peer));
+            BridgeLatencyCapture.frameContext(session.peer(), scenePublication.allocated(), mode.managesWindow() && mode.acceptsRemoteInput(peer));
         }
     }
 
@@ -912,20 +497,20 @@ public final class WorldBridge {
         UiCapture.INSTANCE.setConnection(peer);
         sceneBridged = (mode.managesWindow() ? mode.ownsWorld() : inputConnection() != null)
                 && renderLevel && minecraft.level != null && minecraft.player != null
-                && TerrainPolicy.canBridge(minecraft.level.getHeight(), minecraft.level == level, terrainFailed);
+                && TerrainPolicy.canBridge(minecraft.level.getHeight(), minecraft.level == level, scenePublication.terrainFailed());
         var externalLod = peer == null ? null : peer.externalLod();
         boolean externallyOwned = sceneBridged && level == minecraft.level && externalLod != null
-                && peer.readyScene == sceneSerial && externalLod.ownsScene(sceneSerial);
+                && peer.readyScene == scenePublication.allocated() && externalLod.ownsScene(scenePublication.allocated());
         if (externallyOwned != ExternalLodHooks.renderOwned()) ExternalLodHooks.nativeOwnership(externallyOwned);
         if (InspectProbe.INSTANCE.pending()) {
-            var atlas = terrain.blockAtlasLayout();
+            var atlas = capture.blockAtlasLayout();
             var probe = InspectProbe.INSTANCE;
-            probe.begin(minecraft, sceneBridged, sceneSerial, rendererSceneReady(connection), atlas == null ? null : atlas.scaleShift());
+            probe.begin(minecraft, sceneBridged, scenePublication.allocated(), rendererSceneReady(session.peer()), atlas == null ? null : atlas.scaleShift());
             if (probe.blockPosition() != null && sceneBridged && level == minecraft.level) {
-                NearRange range = advertisedNearRange;
-                probe.event("terrain-section", "state", terrain.sectionStatus(SectionPos.of(probe.blockPosition())),
-                        "clipmapSettings", advertisedFarTerrain != null, "nearRange", range == null ? null : JsonWriter.object(
-                                "effective", range.effective, "option", range.option, "server", range.server, "reasons", range.reasons));
+                LodPublicationHistory.NearRange range = lodCapture.advertisedNearRange();
+                probe.event("terrain-section", "state", capture.sectionStatus(SectionPos.of(probe.blockPosition())),
+                        "clipmapSettings", session.advertisements().hasFarSettings(), "nearRange", range == null ? null : JsonWriter.object(
+                                "effective", range.effective(), "option", range.option(), "server", range.server(), "reasons", range.reasons()));
             }
         }
         return sceneBridged;
@@ -937,75 +522,39 @@ public final class WorldBridge {
 
     public boolean isSceneBridged() { return sceneBridged; }
 
-    private ExternalLodStream updateExternalLod(Minecraft minecraft, Object currentTexture, FarTerrainSettings settings) {
-        var stream = connection.externalLod();
-        if (stream == null && connection.controlShm.supports(ControlSharedMemory.CAP_EXTERNAL_LOD_SHM)
-                && ExternalLodStream.wantsStream(settings)) {
-            stream = connection.startExternalLod();
-        }
-        if (stream != null) {
-            var cameraEntity = minecraft.getCameraEntity();
-            int option = BridgeMath.clamp(minecraft.options.renderDistance().get(), 2, 255);
-            stream.update(level, sceneSerial, (cameraEntity != null ? cameraEntity : minecraft.player).blockPosition(),
-                    advertisedVideo.viewDistance(), settings, System.identityHashCode(currentTexture),
-                    lodRequest(settings, option).strictMaxVoxel());
-        }
-        return stream;
-    }
-
-    private void suspendExternalLod() {
-        if (voxyIngest != null) voxyIngest.clear();
-        if (connection != null) {
-            var stream = connection.externalLod();
-            if (stream != null) stream.suspend();
-        }
-        if (ExternalLodHooks.renderOwned()) ExternalLodHooks.nativeOwnership(false);
-    }
-
-    private void updateVoxyIngest(Minecraft minecraft) {
-        if (!sceneBridged || minecraft.level != level || !ExternalLodHooks.voxyIngestHooked()) {
-            if (voxyIngest != null) voxyIngest.clear();
-            return;
-        }
-        if (voxyIngest == null) voxyIngest = new VoxyClientIngest();
-        var cameraEntity = minecraft.getCameraEntity();
-        voxyIngest.tick(level, SectionPos.of(cameraEntity != null ? cameraEntity : minecraft.player), sceneSerial);
-    }
-
     ExternalLodStream.Status externalLodStatus() {
-        var stream = connection == null ? null : connection.externalLod();
-        return stream == null ? ExternalLodStream.Status.EMPTY : stream.snapshot();
+        return lodCapture.externalLodStatus(session.peer());
     }
 
     public boolean supportsVisualEffectsShm() {
-        return controlShm != null && controlShm.supports(ControlSharedMemory.CAP_VISUAL_EFFECTS_SHM);
+        return session.controlShm() != null && session.controlShm().supports(ControlSharedMemory.CAP_VISUAL_EFFECTS_SHM);
     }
 
     public boolean supportsCameraBobRigid() {
-        return controlShm != null && controlShm.supports(ControlSharedMemory.CAP_CAMERA_BOB_RIGID);
+        return session.controlShm() != null && session.controlShm().supports(ControlSharedMemory.CAP_CAMERA_BOB_RIGID);
     }
 
     public boolean supportsScreenEffects() {
-        return controlShm != null && controlShm.supports(ControlSharedMemory.CAP_SCREEN_EFFECTS_V1);
+        return session.controlShm() != null && session.controlShm().supports(ControlSharedMemory.CAP_SCREEN_EFFECTS_V1);
     }
 
     /** Returns -1 for a hidden counter and 0 while its FPS sample is unavailable. */
     public float outputFps() {
-        return controlShm != null && debugStats() != null ? controlShm.readOutputFps(sceneSerial) : -1;
+        return session.controlShm() != null && debugStats() != null ? session.controlShm().readOutputFps(scenePublication.allocated()) : -1;
     }
 
     public void atlasAnimated(TextureAtlas atlas) {
-        dynamic.atlasAnimated(atlas);
+        capture.atlasAnimated(atlas);
     }
 
     public void captureDynamic(Minecraft minecraft, Camera camera, GameRenderState renderState, McFrameTime delta,
                                Consumer<PoseStack> handEffects, boolean forceAuthoritative) {
         String result = "bridge-scene-unavailable";
         try {
-            if (sceneBridged && !terrainFailed && connection != null && level != null && minecraft.level == level
-                    && minecraft.player != null && connection.readyScene == sceneSerial) {
+            if (sceneBridged && !scenePublication.terrainFailed() && session.peer() != null && level != null && minecraft.level == level
+                    && minecraft.player != null && session.peer().readyScene == scenePublication.allocated()) {
                 result = "capture-error";
-                dynamic.capture(connection, sceneSerial, minecraft, level, camera, renderState, delta,
+                capture.captureDynamic(session.peer(), scenePublication.allocated(), minecraft, level, camera, renderState, delta,
                         handEffects, forceAuthoritative);
                 result = "bridge-frame";
             }
@@ -1022,7 +571,7 @@ public final class WorldBridge {
     }
 
     public void beginVisualEffectsFrame() {
-        currentMenuBlurRadius = 0.0f;
+        visualEffects.beginFrame();
     }
 
     public void clearVisualEffectsIfConnected() {
@@ -1030,346 +579,67 @@ public final class WorldBridge {
             dynamicStarted = renderStarted = System.nanoTime();
             if (InspectProbe.INSTANCE.inFrame()) VoxGlintCommands.finishInspect(Minecraft.getInstance(), "native-frame");
         }
-        forceAuthoritativeLook = false;
-        hasVfxSnapshot = false;
-        if (connection == null) {
-            return;
-        }
-        VisualEffectsSharedMemory shm = connection.visualEffectsShm();
-        if (shm == null) {
-            return;
-        }
-        vfxState.reset();
-        vfxState.worldSerial = sceneBridged ? sceneSerial : 0;
-        vfxState.frameTag = ++vfxFrameTag;
-        vfxState.cameraEntityEpoch = cameraEntityEpoch;
-        vfxState.viewportGeneration = lastViewportGeneration;
-        shm.publishState(vfxState);
+        visualEffects.clearIfConnected(sceneBridged, scenePublication);
     }
 
     public void updateMenuBlurAndRepublish(float blurRadius) {
-        float clamped = Float.isFinite(blurRadius) ? BridgeMath.clamp(blurRadius, 0.0f, 10.0f) : 0.0f;
-        currentMenuBlurRadius = clamped;
-        if (!supportsVisualEffectsShm() || connection == null || !hasVfxSnapshot) {
-            return;
-        }
-        VisualEffectsSharedMemory shm = connection.visualEffectsShm();
-        if (shm == null || vfxState.menuBlurRadius == clamped) {
-            return;
-        }
-        vfxState.frameTag = ++vfxFrameTag;
-        vfxState.menuBlurRadius = clamped;
-        shm.publishState(vfxState);
+        visualEffects.updateMenuBlurAndRepublish(blurRadius);
     }
 
     public boolean publishVisualEffects(Minecraft client, GameRenderer renderer, GameRenderState renderState,
                                         McFrameTime delta,
                                         boolean bobValid, Vector3f bobTrans, Quaternionf bobRot, float bobScaleX) {
         dynamicStarted = System.nanoTime();
-        if (!sceneBridged || terrainFailed || connection == null || level == null || client.level != level
-                || client.player == null || connection.readyScene != sceneSerial) {
+        if (!sceneBridged || scenePublication.terrainFailed() || session.peer() == null || level == null || client.level != level
+                || client.player == null || session.peer().readyScene != scenePublication.allocated()) {
             clearVisualEffectsIfConnected();
             return false;
         }
-
-        LocalPlayer player = client.player;
-        Camera camera = McView.main(renderer);
-        var cameraState = McView.camera(renderState);
-        float cameraPartialTick = delta.camera();
-        float partialTick = delta.world();
-
-        boolean camInitialized = camera.isInitialized();
-        Entity camEntity = camInitialized ? McView.entity(camera) : null;
-        if (camEntity != lastCameraEntity) {
-            lastCameraEntity = camEntity;
-            cameraEntityEpoch++;
-        }
-
-        float viewYaw = player.getViewYRot(cameraPartialTick);
-        float viewPitch = player.getViewXRot(cameraPartialTick);
-        boolean detached = !camInitialized || camera.isDetached();
-        boolean sameEntity = camInitialized && camEntity == player;
-        float yawDeltaDeg = sameEntity ? Mth.degreesDifference(viewYaw, McView.yaw(camera)) : 0.0f;
-        float pitchDeltaDeg = sameEntity ? Mth.degreesDifference(viewPitch, McView.pitch(camera)) : 0.0f;
-        boolean sleeping = McView.sleeping(cameraState) || player.isSleeping();
-        boolean forceAuth = detached
-                || camEntity != player
-                || sleeping
-                || client.options.smoothCamera
-                || !Float.isFinite(yawDeltaDeg) || !Float.isFinite(pitchDeltaDeg)
-                || Math.abs(yawDeltaDeg) > 5.0f
-                || Math.abs(pitchDeltaDeg) > 5.0f;
-        this.forceAuthoritativeLook = forceAuth;
-
-        if (!supportsVisualEffectsShm()) {
-            return forceAuth;
-        }
-        VisualEffectsSharedMemory shm = connection.ensureVisualEffectsShm();
-        if (shm == null) {
-            return forceAuth;
-        }
-
-        VisualEffectsSharedMemory.StateSnapshot s = vfxState;
-        s.reset();
-        s.worldSerial = sceneSerial;
-        s.frameTag = ++vfxFrameTag;
-        s.cameraEntityEpoch = cameraEntityEpoch;
-        s.viewportGeneration = lastViewportGeneration;
-
-        int flags = 0;
-        if (forceAuth) {
-            flags |= VisualEffectsSharedMemory.FLAG_FORCE_AUTHORITATIVE;
-        }
-        boolean firstPerson = McView.firstPerson(renderState);
-        boolean hudHidden = McView.hidden(renderState);
-        boolean spectator = client.gameMode != null
-                ? client.gameMode.getPlayerMode() == GameType.SPECTATOR
-                : player.isSpectator();
-        boolean scoping = firstPerson && player.isScoping();
-        boolean handsVisible = firstPerson && !cameraState.isPanoramicMode && !sleeping
-                && !hudHidden && !spectator && !scoping;
-        if (handsVisible) {
-            flags |= VisualEffectsSharedMemory.FLAG_HANDS_VISIBLE;
-        }
-        if (scoping) {
-            flags |= VisualEffectsSharedMemory.FLAG_SCOPING;
-        }
-        if (client.isPaused()) {
-            flags |= VisualEffectsSharedMemory.FLAG_IS_PAUSED;
-        }
-        if (supportsScreenEffects()) {
-            flags |= VisualEffectsSharedMemory.FLAG_HUD_VIGNETTE_SUPPRESSED;
-        }
-        if (firstPerson && !hudHidden
-                && McView.debugCrosshair(client)) {
-            flags |= VisualEffectsSharedMemory.FLAG_RENDER_3D_CROSSHAIR;
-        }
-        if (isItemActivationActive(renderer, hudHidden)) {
-            flags |= VisualEffectsSharedMemory.FLAG_ITEM_ACTIVATION_ACTIVE;
-        }
-
-        double sens = client.options.sensitivity().get() * 0.6000000238418579 + 0.20000000298023224;
-        double sensCubed = sens * sens * sens;
-        double mouseFactor = scoping ? sensCubed : sensCubed * 8.0;
-        s.effectiveMouseFactor = Double.isFinite(mouseFactor) && mouseFactor > 0.0 ? mouseFactor : 0.0;
-
-        boolean sameFirstPerson = sameEntity && !detached;
-        double horizCamOffsetSq = 0.0;
-        if (sameFirstPerson) {
-            Vec3 camPos = McView.eye(camera);
-            double baseEyeX;
-            double baseEyeY;
-            double baseEyeZ;
-            if (hasEyeHeight) {
-                baseEyeX = Mth.lerp(cameraPartialTick, player.xo, player.getX());
-                baseEyeY = Mth.lerp(cameraPartialTick, player.yo, player.getY())
-                        + Mth.lerp(cameraPartialTick, prevEyeHeight, currEyeHeight);
-                baseEyeZ = Mth.lerp(cameraPartialTick, player.zo, player.getZ());
-            } else {
-                Vec3 eyePos = player.getEyePosition(cameraPartialTick);
-                baseEyeX = eyePos.x;
-                baseEyeY = eyePos.y;
-                baseEyeZ = eyePos.z;
-            }
-            double dx = camPos.x - baseEyeX;
-            double dy = camPos.y - baseEyeY;
-            double dz = camPos.z - baseEyeZ;
-            horizCamOffsetSq = dx * dx + dz * dz;
-            double camOffsetSq = horizCamOffsetSq + dy * dy;
-            FramePublisher.cameraRotationDelta(camera, viewYaw, viewPitch, qDelta);
-            if (Double.isFinite(camOffsetSq)
-                    && Float.isFinite(qDelta.x) && Float.isFinite(qDelta.y)
-                    && Float.isFinite(qDelta.z) && Float.isFinite(qDelta.w)) {
-                flags |= VisualEffectsSharedMemory.FLAG_CAM_DELTA_VALID;
-                s.camPosDeltaX = dx;
-                s.camPosDeltaY = dy;
-                s.camPosDeltaZ = dz;
-                s.camRotDeltaQx = qDelta.x;
-                s.camRotDeltaQy = qDelta.y;
-                s.camRotDeltaQz = qDelta.z;
-                s.camRotDeltaQw = qDelta.w;
-            }
-        }
-        if (sameFirstPerson && firstPerson && !sleeping && horizCamOffsetSq > 0.04) {
-            flags |= VisualEffectsSharedMemory.FLAG_SHOW_LOCAL_PLAYER_FP;
-        }
-
-        if (bobValid && supportsCameraBobRigid()
-                && Float.isFinite(bobTrans.x) && Float.isFinite(bobTrans.y) && Float.isFinite(bobTrans.z)
-                && Float.isFinite(bobRot.x) && Float.isFinite(bobRot.y)
-                && Float.isFinite(bobRot.z) && Float.isFinite(bobRot.w)
-                && Float.isFinite(bobScaleX) && bobScaleX != 0.0f) {
-            flags |= VisualEffectsSharedMemory.FLAG_BOB_VALID;
-            s.bobTransX = bobTrans.x;
-            s.bobTransY = bobTrans.y;
-            s.bobTransZ = bobTrans.z;
-            s.bobRotQx = bobRot.x;
-            s.bobRotQy = bobRot.y;
-            s.bobRotQz = bobRot.z;
-            s.bobRotQw = bobRot.w;
-            s.bobScaleX = bobScaleX;
-        }
-
-        s.handVerticalFov = Float.isFinite(cameraState.hudFov) && cameraState.hudFov > 0.0f
-                ? cameraState.hudFov : lastVerticalFov;
-
-        s.vignetteDarkness = McView.vignette(client);
-        Entity borderEntity = camEntity != null ? camEntity : client.getCameraEntity();
-        s.worldBorderWarning = computeWorldBorderWarning(level, borderEntity);
-
-        float portal = McView.portal(player, partialTick);
-        s.portalIntensity = Float.isFinite(portal) ? BridgeMath.clamp(portal, 0.0f, 1.0f) : 0.0f;
-        float nausea = McView.nausea(player, partialTick);
-        s.nauseaIntensity = Float.isFinite(nausea) ? BridgeMath.clamp(nausea, 0.0f, 1.0f) : 0.0f;
-        s.screenEffectScale = BridgeMath.clamp(McView.effectScale(renderState), 0.0f, 1.0f);
-        float phaseRad = McScene.spinningAngle(renderer, partialTick) * Mth.DEG_TO_RAD;
-        s.spinningPhaseRad = Float.isFinite(phaseRad) ? phaseRad : 0.0f;
-        float blur = McView.blur(renderState);
-        if (blur >= 0) currentMenuBlurRadius = blur;
-        s.menuBlurRadius = BridgeMath.clamp(currentMenuBlurRadius, 0.0f, 10.0f);
-        s.hurtFlash = McView.hurt(cameraState);
-
-        if (firstPerson && !sleeping) {
-            if (!spectator && player.isOnFire()) {
-                flags |= VisualEffectsSharedMemory.FLAG_ON_FIRE;
-                s.fireOpacity = 0.9f;
-                TextureAtlasSprite fireSprite = McView.fire(client);
-                if (fireSprite != null && TextureAtlas.LOCATION_BLOCKS.equals(fireSprite.atlasLocation())) {
-                    s.fireU0 = fireSprite.getU0();
-                    s.fireV0 = fireSprite.getV0();
-                    s.fireU1 = fireSprite.getU1();
-                    s.fireV1 = fireSprite.getV1();
-                }
-            }
-            BlockState blocking = McScene.blocking(player, camera);
-            if (blocking != null) {
-                TextureAtlasSprite suffSprite = McQuads.particle(McQuads.model(McTerrain.models(client), blocking));
-                if (suffSprite != null && TextureAtlas.LOCATION_BLOCKS.equals(suffSprite.atlasLocation())) {
-                    flags |= VisualEffectsSharedMemory.FLAG_SUFFOCATING;
-                    s.suffocateU0 = suffSprite.getU0();
-                    s.suffocateV0 = suffSprite.getV0();
-                    s.suffocateU1 = suffSprite.getU1();
-                    s.suffocateV1 = suffSprite.getV1();
-                }
-            }
-        }
-
-        if (camEntity instanceof LivingEntity living) {
-            s.nightVisionFrame = EnvironmentState.nightVisionStrength(living, partialTick);
-            s.blindnessFrame = EnvironmentState.blindnessStrength(living, partialTick);
-            s.darknessFrame = EnvironmentState.darknessStrength(client, living, partialTick);
-        } else {
-            s.nightVisionFrame = 0.0f;
-            s.blindnessFrame = 0.0f;
-            s.darknessFrame = 0.0f;
-        }
-        s.bossFogFrame = EnvironmentState.bossFogStrength(client, partialTick);
-
-        if (isCustomFluidFog(camera, cameraState)) {
-            flags |= VisualEffectsSharedMemory.FLAG_CUSTOM_FLUID_FOG;
-        }
-        s.postFilterId = resolvePostFilterId(McScene.effectActive(renderer), McScene.postEffect(renderer));
-        s.flags = flags;
-        hasVfxSnapshot = true;
-        shm.publishState(s);
-        return forceAuth;
-    }
-
-    private static boolean isItemActivationActive(GameRenderer renderer, boolean hudHidden) {
-        if (hudHidden) {
-            return false;
-        }
-        return McScene.activating(renderer);
-    }
-
-    private static float computeWorldBorderWarning(ClientLevel level, Entity entity) {
-        if (entity == null) {
-            return 0.0f;
-        }
-        WorldBorder border = level.getWorldBorder();
-        float dist = (float) border.getDistanceToBorder(entity);
-        if (!Float.isFinite(dist)) {
-            return 0.0f;
-        }
-        double shrinkingWarning = Math.min(border.getLerpSpeed() * border.getWarningTime(),
-                Math.abs(border.getLerpTarget() - border.getSize()));
-        double warningDist = Math.max(border.getWarningBlocks(), shrinkingWarning);
-        if (dist >= warningDist) {
-            return 0.0f;
-        }
-        return warningDist <= 0.0 ? 1.0f : BridgeMath.clamp(1.0f - (float) (dist / warningDist), 0.0f, 1.0f);
-    }
-
-    private boolean isCustomFluidFog(Camera camera, CameraRenderState cameraState) {
-        FogType fogType = cameraState.fogType;
-        if (!McView.air(fogType)
-                && fogType != FogType.WATER && fogType != FogType.LAVA && fogType != FogType.POWDER_SNOW) {
-            return true;
-        }
-        if (!camera.isInitialized() || (!McView.air(fogType))) {
-            return false;
-        }
-        BlockPos camBlock = McView.block(camera);
-        var fluid = level.getFluidState(camBlock);
-        return !fluid.isEmpty() && !fluid.is(FluidTags.WATER) && !fluid.is(FluidTags.LAVA)
-                && McView.eye(camera).y < camBlock.getY() + WaterCapture.height(level, camBlock, fluid);
-    }
-
-    private static int resolvePostFilterId(boolean effectActive, Identifier postEffectId) {
-        if (!effectActive || postEffectId == null) {
-            return VisualEffectsSharedMemory.POST_FILTER_NONE;
-        }
-        if ("minecraft".equals(postEffectId.getNamespace())) {
-            return switch (postEffectId.getPath()) {
-                case "creeper" -> VisualEffectsSharedMemory.POST_FILTER_CREEPER;
-                case "spider" -> VisualEffectsSharedMemory.POST_FILTER_SPIDER;
-                case "invert" -> VisualEffectsSharedMemory.POST_FILTER_INVERT;
-                default -> VisualEffectsSharedMemory.POST_FILTER_CUSTOM_UNSUPPORTED;
-            };
-        }
-        return VisualEffectsSharedMemory.POST_FILTER_CUSTOM_UNSUPPORTED;
+        return visualEffects.publish(client, renderer, renderState, delta, bobValid, bobTrans, bobRot, bobScaleX, level, scenePublication, capture.fluids());
     }
 
     public List<dev.minecraftue.bridge.translator.TranslatorDiagnosticsSnapshot> translatorDiagnostics() {
-        return dynamic.translatorDiagnostics();
+        return capture.translatorDiagnostics();
     }
 
     public boolean retryTranslator(String id) {
-        return dynamic.retryTranslator(id);
+        return capture.retryTranslator(id);
     }
 
     public CompletableFuture<Long> clearFarCache() {
-        return remoteCache.clearCurrentCache();
+        return farCache.clearCurrentCache();
     }
+
+    void suspendFarCache() { farCache.suspendCache(); }
 
     public MotionSmoothnessProbe.Summary diagnosticsMotion(long start, long end) {
         return motion.summarize(start, end);
     }
 
     public Map<String, Object> diagnosticsTranslators() {
-        return JsonWriter.object("translators", translatorDiagnostics(), "claims", dynamic.claimStats(),
-                "captureOutcomes", dynamic.translatorOutcomes(),
-                "claimsByTranslator", dynamic.translatorClaims());
+        return JsonWriter.object("translators", translatorDiagnostics(), "claims", capture.claimStats(),
+                "captureOutcomes", capture.translatorOutcomes(),
+                "claimsByTranslator", capture.translatorClaims());
     }
 
     public StatusSnapshot diagnosticsStatus(long start, long end) {
-        long capabilities = controlShm == null ? 0 : controlShm.peerCapabilities();
-        var atlas = terrain.blockAtlasLayout();
-        var cache = remoteCache.stats();
-        var preload = IntegratedChunkPreloader.stats(Minecraft.getInstance().getSingleplayerServer());
+        long capabilities = session.controlShm() == null ? 0 : session.controlShm().peerCapabilities();
+        var atlas = capture.blockAtlasLayout();
+        var cache = farCache.remoteStats();
+        var preload = farCache.preloadStats(Minecraft.getInstance().getSingleplayerServer());
         var translators = translatorDiagnostics();
         var presentation = RenderModeController.INSTANCE;
         var lodStatus = externalLodStatus();
         var status = JsonWriter.object("protocol", BridgeWire.VERSION, "capabilitiesHex", "0x" + Long.toHexString(capabilities),
                 "presentation", presentation.diagnostic(),
-                "compatibility", BridgeCompatibility.snapshot(connection, lodStatus, presentation.active()),
+                "compatibility", BridgeCompatibility.snapshot(session.peer(), lodStatus, presentation.active()),
                 "capabilities", capabilities, "perfCaptureControl", (capabilities & ControlSharedMemory.CAP_PERF_CAPTURE_CONTROL) != 0,
-                "connected", connection != null, "scene", sceneSerial, "sceneReady", rendererSceneReady(connection),
+                "connected", session.peer() != null, "scene", scenePublication.allocated(), "sceneReady", rendererSceneReady(session.peer()),
                 "compiledSectionNotified", compiledSectionNotified, "sceneBridged", sceneBridged,
                 "hud", UiCapture.INSTANCE.diagnosticPath(), "atlasScaleShift", atlas == null ? null : atlas.scaleShift(),
-                "rendererFps", outputFps(), "dynamic", dynamic.diagnostics(),
+                "rendererFps", outputFps(), "dynamic", capture.dynamicDiagnostics(),
                 "externalLod", lodStatus.asMap(),
-                "voxyIngest", voxyIngest == null ? JsonWriter.object("active", false) : voxyIngest.diagnostics(),
+                "voxyIngest", lodCapture.voxyDiagnostics(),
                 "remoteCache", JsonWriter.object("requested", FarTerrainSettings.current().cacheMultiplayer(),
                         "recording", cache.recording(), "snapshots", cache.snapshots(),
                         "writtenChunks", cache.writtenChunks(), "queueDepth", cache.queueDepth(),
@@ -1381,12 +651,12 @@ public final class WorldBridge {
                 "translators", JsonWriter.object("registered", translators.size(),
                         "active", translators.stream().filter(t -> t.status() ==
                                 dev.minecraftue.bridge.translator.TranslatorDiagnosticsSnapshot.Status.ACTIVE).count(),
-                        "errors", translators.stream().mapToLong(t -> t.totalErrors()).sum(), "claims", dynamic.claimStats()));
+                        "errors", translators.stream().mapToLong(t -> t.totalErrors()).sum(), "claims", capture.claimStats()));
         return new StatusSnapshot(status, motion.summarize(start, end));
     }
 
     public CompletableFuture<Map<String, Object>> beginPerfCapture(int seconds, long localEnd) {
-        LocalTransport.Connection peer = connection;
+        LocalTransport.Connection peer = session.peer();
         if (peer == null || !peer.controlShm.supports(ControlSharedMemory.CAP_PERF_CAPTURE_CONTROL)) {
             return CompletableFuture.completedFuture(perfUnavailable(peer == null ? "disconnected" : "unsupported", seconds));
         }
@@ -1401,12 +671,12 @@ public final class WorldBridge {
         if (peer.controlShm.supports(ControlSharedMemory.CAP_FRAME_TIMING)) {
             int requestId = perfId;
             peer.timingRequest = requestId;
-            BridgeLatencyCapture.start(peer, requestId, sceneSerial);
-            terrain.timeEdits(perfId);
+            BridgeLatencyCapture.start(peer, requestId, scenePublication.allocated());
+            capture.timeEdits(perfId);
             future.whenComplete((result, failure) -> {
                 if (peer.timingRequest == requestId) {
                     peer.timingRequest = 0;
-                    terrain.timeEdits(0);
+                    capture.timeEdits(0);
                 }
             });
         }
@@ -1422,10 +692,10 @@ public final class WorldBridge {
     }
 
     private void pollPerfResults(long now) {
-        if (connection != null) {
+        if (session.peer() != null) {
             BridgeWire.PerfCaptureResult result;
-            while ((result = connection.pollPerfCaptureResult()) != null) {
-                if (perfRequest != null && perfRequest.peer == connection && perfRequest.id == result.requestId()
+            while ((result = session.peer().pollPerfCaptureResult()) != null) {
+                if (perfRequest != null && perfRequest.peer == session.peer() && perfRequest.id == result.requestId()
                         && result.status() != 1) {
                     var request = perfRequest;
                     perfRequest = null;
@@ -1451,9 +721,9 @@ public final class WorldBridge {
         }
         var request = perfRequest;
         if (request == null) return;
-        boolean connected = request.peer == connection;
+        boolean connected = request.peer == session.peer();
         if (connected && perfFinishDeadline == 0 && now - request.localEnd >= 0) {
-            connected = connection.sendControl(BridgeWire.perfCaptureControl(request.id, 2, 2, 0));
+            connected = session.peer().sendControl(BridgeWire.perfCaptureControl(request.id, 2, 2, 0));
             perfFinishDeadline = System.nanoTime() + PERF_FINISH_GRACE_NS;
             if (connected) {
                 CompletableFuture.delayedExecutor(PERF_FINISH_GRACE_NS, TimeUnit.NANOSECONDS, Minecraft.getInstance())
@@ -1464,7 +734,7 @@ public final class WorldBridge {
         }
         if (!connected || (perfFinishDeadline != 0 && now - perfFinishDeadline >= 0)) {
             perfRequest = null;
-            if (connected) connection.sendControl(BridgeWire.perfCaptureControl(request.id, 2, 0, 0));
+            if (connected) session.peer().sendControl(BridgeWire.perfCaptureControl(request.id, 2, 0, 0));
             BridgeLatencyCapture.finish(request.peer, request.id);
             request.result.complete(JsonWriter.object("state", connected ? "timeout" : "disconnected",
                     "requestId", Integer.toUnsignedLong(request.id), "targetFrames", PERF_FRAME_CAP,
@@ -1473,11 +743,11 @@ public final class WorldBridge {
     }
 
     public DebugStats debugStats() {
-        if (!sceneBridged || connection == null) {
+        if (!sceneBridged || session.peer() == null) {
             return null;
         }
-        DebugStats stats = connection.debugStats;
-        return stats != null && stats.scene() == sceneSerial && System.nanoTime() - stats.receivedAt() < 1_000_000_000L
+        DebugStats stats = session.peer().debugStats;
+        return stats != null && stats.scene() == scenePublication.allocated() && System.nanoTime() - stats.receivedAt() < 1_000_000_000L
                 ? stats : null;
     }
 
@@ -1490,59 +760,52 @@ public final class WorldBridge {
     }
 
     public void blockChanged(ClientLevel changedLevel, BlockPos pos) {
-        remoteCache.changed(changedLevel, SectionPos.of(pos).chunk());
-        terrain.blockChanged(changedLevel, pos);
-        if (voxyIngest != null) voxyIngest.sectionChanged(changedLevel, SectionPos.asLong(pos));
+        if (changedLevel == level) SessionPerf.counter("block", scenePublication.allocated(), 1, 0);
+        farCache.changed(changedLevel, SectionPos.of(pos).chunk());
+        capture.blockChanged(changedLevel, pos);
+        lodCapture.blockChanged(changedLevel, pos);
         if (level == changedLevel) {
-            precipitation.blockChanged(pos);
-            waterGrid.blockChanged(pos);
+            capture.blockWeatherChanged(pos);
         }
     }
 
     public void lightChanged(ClientLevel changedLevel, SectionPos section) {
-        remoteCache.changed(changedLevel, section.chunk());
-        terrain.lightChanged(changedLevel, section);
-        if (voxyIngest != null) voxyIngest.sectionChanged(changedLevel, section.asLong());
+        farCache.changed(changedLevel, section.chunk());
+        capture.lightChanged(changedLevel, section);
+        lodCapture.lightChanged(changedLevel, section);
     }
 
     public void chunkReplaced(LevelChunk chunk) {
-        remoteCache.changed(chunk);
-        terrain.chunkReplaced(chunk);
-        if (voxyIngest != null && chunk.getLevel() instanceof ClientLevel clientLevel) {
-            voxyIngest.chunkChanged(clientLevel, chunk.getPos());
-        }
+        farCache.changed(chunk);
+        capture.chunkReplaced(chunk);
+        lodCapture.chunkChanged(chunk);
         if (level == chunk.getLevel()) {
-            precipitation.chunkReplaced(chunk.getPos());
-            waterGrid.chunkChanged(chunk.getPos(), false);
+            capture.chunkWeatherChanged(chunk.getPos());
         }
     }
 
     public void chunkStorageChanged(ClientLevel world, ChunkPos center) {
-        terrain.storageChanged(world, center);
+        capture.storageChanged(world, center, level == world);
     }
 
     public void chunkBiomesChanged(LevelChunk chunk) {
-        terrain.chunkReplaced(chunk);
-        remoteCache.changed(chunk);
-        if (voxyIngest != null && chunk.getLevel() instanceof ClientLevel clientLevel) {
-            voxyIngest.chunkChanged(clientLevel, chunk.getPos());
-        }
+        capture.chunkReplaced(chunk);
+        farCache.changed(chunk);
+        lodCapture.chunkChanged(chunk);
         if (level == chunk.getLevel()) {
-            precipitation.chunkReplaced(chunk.getPos());
+            capture.chunkWeatherChanged(chunk.getPos());
         }
     }
 
     public void chunkDropped(ClientLevel changedLevel, ChunkPos pos) {
-        remoteCache.dropped(changedLevel, pos);
-        if (voxyIngest != null) voxyIngest.chunkDropped(changedLevel, pos);
+        farCache.dropped(changedLevel, pos);
+        lodCapture.chunkDropped(changedLevel, pos);
         if (level != changedLevel) return;
-        terrain.chunkDropped(pos);
-        precipitation.chunkDropped(pos);
-        waterGrid.chunkChanged(pos, true);
+        capture.chunkDropped(pos);
     }
 
-    RemoteChunkCache remoteCache() {
-        return remoteCache;
+    RemoteChunkCache.Stats remoteCacheStats() {
+        return farCache.remoteStats();
     }
 
     public void captureCamera(Camera camera, CameraRenderState state, float partialTick) {
@@ -1550,10 +813,10 @@ public final class WorldBridge {
                 && camera == McView.main(Minecraft.getInstance().gameRenderer)) {
             Entity entity = McView.entity(camera);
             boolean detached = camera.isDetached();
-            if (entity != motionEntity || teleportEpoch != motionTeleportEpoch || detached != motionDetached) {
+            if (entity != motionEntity || controlHistory.teleportEpoch() != motionTeleportEpoch || detached != motionDetached) {
                 motionEpoch++;
                 motionEntity = entity;
-                motionTeleportEpoch = teleportEpoch;
+                motionTeleportEpoch = controlHistory.teleportEpoch();
                 motionDetached = detached;
             }
             var forward = McView.forward(camera);
@@ -1566,99 +829,10 @@ public final class WorldBridge {
             cameraSampled = System.nanoTime();
             motionHasCamera = true;
         }
-        if (controlShm == null || connection == null || !mayStream(connection)
-                || level == null || terrainFailed || !state.initialized || state.isPanoramicMode) {
-            return;
-        }
-        float verticalScale = Math.abs(state.projectionMatrix.m11());
-        float aspect = verticalScale / Math.abs(state.projectionMatrix.m00());
-        float verticalFov = (float) Math.toDegrees(2 * Math.atan(1.0 / verticalScale));
-        if (!(verticalFov > 0.1f && verticalFov < 179.0f) || !Float.isFinite(aspect) || aspect <= 0) {
-            return;
-        }
-        lastEyeX = state.pos.x;
-        lastEyeY = state.pos.y;
-        lastEyeZ = state.pos.z;
-        lastVerticalFov = verticalFov;
-        lastAspectRatio = aspect;
-        hasEyePose = true;
-        Minecraft client = Minecraft.getInstance();
-        int width = client.getWindow().getWidth();
-        int height = client.getWindow().getHeight();
-        int generation = BridgePresentation.viewportGeneration(connection, width, height);
-        if (generation != 0) {
-            float framebufferAspect = (float) width / height;
-            if (!(Math.abs(aspect - framebufferAspect) <= framebufferAspect * 0.0001f)) {
-                generation = 0;
-            }
-        }
-        lastViewportGeneration = generation;
-        publishControlState(client, false);
-
-        LocalPlayer player = client.player;
-        int playerView = DynamicSceneStream.playerView(camera, player);
-        Vec3 playerPosition = playerView != BridgeWire.PLAYER_VIEW_NONE ? player.getPosition(partialTick) : Vec3.ZERO;
-
-        Vector3fc forward = McView.forward(camera);
-        Vector3fc up = McView.up(camera);
-        ExternalLodStream lodStream = connection.externalLod();
-        if (lodStream != null && camera == McView.main(client.gameRenderer)) {
-            lodStream.captureVoxyCamera(sceneSerial, teleportEpoch, generation, width, height, state.pos.x, state.pos.y, state.pos.z,
-                    forward.x(), forward.y(), forward.z(), up.x(), up.y(), up.z(), Math.abs(state.projectionMatrix.m00()),
-                    verticalScale, -state.projectionMatrix.m20(), -state.projectionMatrix.m21());
-        }
-        ByteBuffer pose = cameraPose.clear().putInt(sceneSerial);
-        pose.putDouble(state.pos.x).putDouble(state.pos.y).putDouble(state.pos.z);
-        pose.putFloat(forward.x()).putFloat(forward.y()).putFloat(forward.z());
-        pose.putFloat(up.x()).putFloat(up.y()).putFloat(up.z());
-        pose.putFloat(verticalFov).putFloat(aspect);
-        pose.putInt(connection.appliedLookSerial());
-        pose.put((byte) playerView).putDouble(playerPosition.x).putDouble(playerPosition.y).putDouble(playerPosition.z);
-        pose.putInt(connection.appliedLookCapture());
-        int movementFlags = 0;
-        if (playerView != BridgeWire.PLAYER_VIEW_NONE) {
-            movementFlags = ControlSharedMemory.CAMERA_MOVEMENT_KNOWN;
-            if (player.onGround() && !player.getAbilities().flying && !player.isFallFlying()
-                    && !player.isSpectator() && !player.isPassenger() && !player.isInWater()) {
-                movementFlags |= ControlSharedMemory.CAMERA_GROUNDED_ON_FOOT;
-            }
-        }
-        pose.put((byte) movementFlags);
-        pose.putInt(ControlSharedMemory.CAMERA_VIEWPORT_GENERATION_OFFSET, generation);
-        controlShm.publishCamera(pose);
+        cameraCapture.capture(camera, state, partialTick, level, scenePublication);
     }
 
     public void captureEnvironment(Minecraft client, Camera camera, CameraRenderState state, float partialTick) {
-        if (!sampleEnvironment || connection == null || level == null || client.level != level
-                || terrainFailed || !state.initialized || state.isPanoramicMode) {
-            return;
-        }
-        sampleEnvironment = false;
-        boolean extended = connection.controlShm.supports(ControlSharedMemory.CAP_NETHER_ATMOSPHERE);
-        EnvironmentState environment = EnvironmentState.sample(client, level, camera, state, partialTick);
-        if (!environment.equals(advertisedEnvironment) || extended != advertisedEnvironmentExtended) {
-            connection.sendEnvironment(environment.encode(sceneSerial, extended));
-            advertisedEnvironment = environment;
-            advertisedEnvironmentExtended = extended;
-        }
-    }
-
-    private record MeshOptions(boolean ambientOcclusion, boolean cutoutLeaves, int biomeBlendRadius,
-                               boolean connectedGlass, boolean cullInnerLeaves) {}
-
-    private record NearRange(int effective, int option, int server, int reasons) {}
-
-    private record VideoSettings(int viewDistance, int fpsLimit, int flags, int filtering, int anisotropy) {
-        private static VideoSettings read(Minecraft minecraft) {
-            int fps = minecraft.options.framerateLimit().get();
-            int flags = (minecraft.options.enableVsync().get() ? 1 : 0)
-                    | (McClient.idleLimit().filter(limit -> limit.enabled(minecraft.options)).isPresent() ? 2 : 0);
-            BridgeSettings.TerrainFiltering terrainFiltering = BridgeSettings.currentTerrainFiltering();
-            int filtering = terrainFiltering.wireValue;
-            int anisotropy = terrainFiltering == BridgeSettings.TerrainFiltering.ANISOTROPIC
-                    ? BridgeSettings.currentTerrainAnisotropy() : 1;
-            return new VideoSettings(BridgeMath.clamp(minecraft.options.getEffectiveRenderDistance(), 2, BridgeWire.MAX_VIEW_DISTANCE),
-                    fps == BridgeWire.UNLIMITED_FPS ? 0 : fps, flags, filtering, anisotropy);
-        }
+        capture.captureEnvironment(client, camera, state, partialTick, level, session, scenePublication);
     }
 }

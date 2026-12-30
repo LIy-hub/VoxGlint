@@ -1,12 +1,24 @@
 #pragma once
 
 #include "BridgeAurora.h"
+#include "BridgeRegionalWeather.h"
 #include "MinecraftWeatherSubsystem.h"
 
 // A single presentation state per viewer. All positions are absolute UE cm unless marked otherwise.
 struct FBridgeAtmosphereBus
 {
     FMinecraftClimateWeights Climate;
+    BridgeRegionalWeather::FGeometry MainCloud;
+    BridgeRegionalWeather::FAdvection CloudWind{};
+    FVector2D CloudOriginKm = FVector2D::ZeroVector;
+    float CloudOutsideMetres = 0.f;
+    FVector2f CycloneWind = FVector2f::ZeroVector;
+    float CycloneWeight = 0.f;
+    // Same absolute UE centre as the main cloud, signed radius in world km.
+    FLinearColor CirrusStorm = FLinearColor::Transparent;
+    // Local fraction of precipitation authorised by MC. Never add rain to a
+    // dry column or change the global cloud envelope when moving into the eye.
+    float PrecipitationWeight = 1.f;
     FBridgeAuroraCloudLight AuroraLight;
     FVector2f WindDir2D{0.92f, 0.39f};
     // Integrated motion, independent of world age. Previous samples feed the velocity pass.
@@ -27,7 +39,7 @@ struct FBridgeAtmosphereBus
     FLinearColor MieColor = FLinearColor::White, FogColor = FLinearColor::White;
 
     void Advance(float Dt, const UMinecraftWeatherSubsystem* Weather, float Wind,
-                 const TOptional<FVector>& Strike, bool bAllowSheet, bool bTwoCloudLayers);
+                 const TOptional<FVector>& Strike, bool bAllowSheet, bool bTwoCloudLayers, float RegionalDeckTopKm);
 
 private:
     float SheetDelay = 2.5f;

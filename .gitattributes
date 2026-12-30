@@ -7,6 +7,9 @@
 *.jar binary
 *.jpg binary
 *.png binary
+*.pbr binary
+*.dyn binary
+*.vgf binary
 *.uasset binary
 
 /ue-renderer/EnginePatches/* text eol=lf

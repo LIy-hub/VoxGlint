@@ -83,7 +83,7 @@ public:
     bool Pump();
 
     int32 FindAvailableStagingSlot(uint32 PendingReceipts = 0) const;
-    bool IsStagingSlotComplete(int32 Slot) const { return Staging[Slot].Bytes.Load() == 0; }
+    bool IsStagingSlotComplete(int32 Slot) const { return Staging.IsComplete(Slot); }
     void QueueUploads(int32 Slot, TArray<FClipmapArenaUpload>&& Uploads, uint32 Bytes);
     int64 GetSharedGeometryBytes() const;
     int64 GetUsedBytes() const;
@@ -92,9 +92,23 @@ public:
     uint32 GetLargestAllocatableGeometryBytes() const;
     uint32 GetLargestFreeBrickCount() const { return BrickRanges.GetLargestFree(); }
     int32 GetRetiringTiles() const;
+#if WITH_DEV_AUTOMATION_TESTS
+    // Game-thread snapshot. Completion is read from the actual RT-polled atomic
+    // signal, not inferred from an elapsed frame or queued command.
+    struct FRetirementEvidence
+    {
+        int32 PublishedGroups = 0;
+        int32 UnpublishedGroups = 0;
+        int32 CompletedGroups = 0;
+        int32 PendingAllocations = 0;
+        int64 PendingGeometryBytes = 0;
+        int64 PendingBrickIndices = 0;
+    };
+    FRetirementEvidence GetRetirementEvidence() const;
+#endif
     int64 GetOutstandingStagingBytes() const;
     int64 GetQueuedCpuBytes() const;
-    int64 GetPeakStagingBytes() const { return PeakStagingBytes; }
+    int64 GetPeakStagingBytes() const { return Staging.PeakBytes(); }
     double GetFragmentation() const;
 
     FClipmapQuadDraw GetDrawData(const FClipmapArenaAllocation& Allocation, FIntVector Origin, int32 LocalBrick) const;
@@ -142,11 +156,134 @@ private:
     FClipmapArenaFreeList BrickRanges;
     TArray<TUniquePtr<FClipmapArenaSlab>> Slabs;
     int64 SlabBytes = 0;
-    int64 PeakStagingBytes = 0;
-    int32 StagingCursor = 0;
-    FStagingSlot Staging[ClipmapStagingSlots];
-    TArray<FRetiredRanges> Retired; // Game thread only.
-    TArray<TSharedRef<FRetirement, ESPMode::ThreadSafe>> RetireFences; // Render thread only.
+    // Physical staging slots are shared by GT submission and RT completion.
+    // The occupied byte receipt is set before queuing and cleared only after
+    // the actual GPU fence poll; CPU-copy completion is a separate receipt.
+    class FStagingLedger
+    {
+    public:
+        bool IsComplete(int32 Slot) const { return Slots[Slot].Bytes.Load() == 0; }
+        int32 FindAvailable(uint32 PendingReceipts) const
+        {
+            check(IsInGameThread());
+            for (int32 Index = 0; Index < ClipmapStagingSlots; ++Index)
+            {
+                const int32 Slot = (Cursor + Index) % ClipmapStagingSlots;
+                if (!(PendingReceipts & (1u << Slot)) && !Slots[Slot].Bytes.Load()) return Slot;
+            }
+            return INDEX_NONE;
+        }
+        void Reserve(int32 Slot, uint32 Bytes)
+        {
+            check(IsInGameThread() && Slot >= 0 && Slot < ClipmapStagingSlots
+                && !Slots[Slot].Bytes.Load() && Bytes && Bytes <= ClipmapStagingSlotBytes);
+            Slots[Slot].Bytes.Store(Bytes);
+            Cursor = (Slot + 1) % ClipmapStagingSlots;
+            Peak = FMath::Max(Peak, OutstandingBytes());
+        }
+        void RecordQueuedCpu(int32 Slot, int64 Bytes) { Slots[Slot].QueuedCpuBytes.Store(Bytes); }
+        void CompleteCpu_RenderThread(int32 Slot) { Slots[Slot].QueuedCpuBytes.Store(0); }
+        int64 QueuedCpuBytes() const
+        {
+            int64 Result = 0;
+            for (const FStagingSlot& Slot : Slots) Result += Slot.QueuedCpuBytes.Load();
+            return Result;
+        }
+        int64 OutstandingBytes() const
+        {
+            int64 Bytes = 0;
+            for (const FStagingSlot& Slot : Slots) Bytes += Slot.Bytes.Load();
+            return Bytes;
+        }
+        int64 PeakBytes() const { return Peak; }
+        void WriteFence_RenderThread(int32 SlotIndex, FRHICommandListImmediate& RHICmdList);
+        void Poll_RenderThread();
+    private:
+        int64 Peak = 0; // GT only.
+        int32 Cursor = 0; // GT only.
+        FStagingSlot Slots[ClipmapStagingSlots];
+    };
+
+    FStagingLedger Staging;
+    // GT allocation ledger and RT fence ledger have disjoint writers. The
+    // shared signal is the only completion witness; no fence polling on GT.
+    class FRetirementLedger
+    {
+    public:
+        void RegisterRanges(TArray<FClipmapArenaAllocation>&& Allocations,
+            const TSharedRef<FRetirement, ESPMode::ThreadSafe>& Signal, ERetirementSource Source)
+        {
+            check(IsInGameThread());
+            Retired.Add({MoveTemp(Allocations), Signal, Source});
+        }
+        void RegisterFence(const TSharedRef<FRetirement, ESPMode::ThreadSafe>& Signal)
+        {
+            check(IsInRenderingThread());
+            RetireFences.Add(Signal);
+        }
+        template<typename Free>
+        bool ReclaimCompleted(Free&& Release)
+        {
+            check(IsInGameThread());
+            bool bPublishedRangeReleased = false;
+            for (int32 Index = Retired.Num() - 1; Index >= 0; --Index)
+            {
+                const FRetiredRanges& Ranges = Retired[Index];
+                if (!Ranges.Signal->bComplete.Load()) continue;
+                for (const FClipmapArenaAllocation& Allocation : Ranges.Allocations)
+                {
+                    Release(Allocation);
+                }
+                bPublishedRangeReleased |= Ranges.Source == ERetirementSource::Published;
+                Retired.RemoveAtSwap(Index, EAllowShrinking::No);
+            }
+            return bPublishedRangeReleased;
+        }
+        bool HasPendingRanges() const { return !Retired.IsEmpty(); }
+        int32 CountTiles() const
+        {
+            int32 Tiles = 0;
+            for (const FRetiredRanges& Group : Retired) Tiles += Group.Allocations.Num();
+            return Tiles;
+        }
+#if WITH_DEV_AUTOMATION_TESTS
+        FRetirementEvidence GetEvidence() const
+        {
+            check(IsInGameThread());
+            FRetirementEvidence Evidence;
+            for (const FRetiredRanges& Group : Retired)
+            {
+                if (Group.Source == ERetirementSource::Published) ++Evidence.PublishedGroups;
+                else ++Evidence.UnpublishedGroups;
+                Evidence.CompletedGroups += Group.Signal->bComplete.Load();
+                Evidence.PendingAllocations += Group.Allocations.Num();
+                for (const FClipmapArenaAllocation& Allocation : Group.Allocations)
+                {
+                    Evidence.PendingGeometryBytes += Allocation.QuadBytes.Size;
+                    Evidence.PendingBrickIndices += Allocation.BrickIndices.Size;
+                }
+            }
+            return Evidence;
+        }
+#endif
+        void Poll_RenderThread()
+        {
+            check(IsInRenderingThread());
+            for (int32 Index = RetireFences.Num() - 1; Index >= 0; --Index)
+            {
+                if (RetireFences[Index]->Fence->Poll())
+                {
+                    RetireFences[Index]->bComplete.Store(true);
+                    RetireFences.RemoveAtSwap(Index, EAllowShrinking::No);
+                }
+            }
+        }
+    private:
+        TArray<FRetiredRanges> Retired; // Game thread only.
+        TArray<TSharedRef<FRetirement, ESPMode::ThreadSafe>> RetireFences; // Render thread only.
+    };
+
+    FRetirementLedger Retirement;
     TAtomic<bool> bPollQueued{false};
 
     FBufferRHIRef StagingBuffer, BrickBuffer, MaterialBuffer, Ring0FaceLutBuffer;

@@ -1,13 +1,15 @@
 #include "BridgeLightingLod.h"
+#include "BridgeProxySpecular.h"
+#include "BridgeGlassSun.h"
 
 #include "BridgeQuality.h"
 #include "BridgeRasterCommon.h"
-#include "BridgeViewer.h"
+#include "GameFramework/Actor.h"
+#include "McTerrainRegionComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Engine/VolumeTexture.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
-#include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
 #include "Misc/CommandLine.h"
@@ -54,7 +56,6 @@ namespace
     constexpr float MinClusterRadius = 1.75f;
     constexpr uint8 CoveredEmitterFace = 0x80;
     const FColor EmptyTint(0, 0, 0, 0);
-    const FName VolumeParameter(TEXT("LightingLodVolume"));
 
     FIntVector FloorPosition(const FVector& Point)
     {
@@ -692,10 +693,10 @@ void FBridgeLightingLod::RebuildCluster(const FIntVector& ClusterKey)
     Clusters.Add(ClusterKey, Cluster);
 }
 
-float FBridgeLightingLod::SafeRadius(const ABridgeViewer& Viewer, const FCluster& Cluster) const
+float FBridgeLightingLod::SafeRadius(const FFrameInput& Frame, const FCluster& Cluster) const
 {
-    if (!Viewer.Environment) return 0.0f;
-    const BridgeWire::EDimension Dim = Viewer.Environment->Dimension;
+    if (!Frame.Dimension) return 0.0f;
+    const BridgeWire::EDimension Dim = *Frame.Dimension;
     if (Dim != BridgeWire::EDimension::Overworld && Dim != BridgeWire::EDimension::Nether) return 0.0f;
     const FVector& At = Cluster.Center;
     double Radius = FMath::Clamp(3.75 + 0.5 * Cluster.SourceBounds.GetExtent().Size(),
@@ -710,8 +711,7 @@ float FBridgeLightingLod::SafeRadius(const ABridgeViewer& Viewer, const FCluster
         for (int32 X = Base.X; X <= Top.X; ++X)
         {
             int32 Roof;
-            uint8 Kind;
-            if (!Viewer.SamplePrecipColumn(X, Z, Roof, Kind) || double(Roof) > Cluster.SourceBounds.Min.Y + 0.02) return 0.0f;
+            if (!Frame.SampleRoof(X, Z, Roof) || double(Roof) > Cluster.SourceBounds.Min.Y + 0.02) return 0.0f;
         }
         const FIntVector SkyCell = SourceCell(FloorPosition(At - FVector(0, 0.1, 0)));
         const FIntVector Section(SkyCell.X >> 2, SkyCell.Y >> 2, SkyCell.Z >> 2);
@@ -722,8 +722,7 @@ float FBridgeLightingLod::SafeRadius(const ABridgeViewer& Viewer, const FCluster
         for (int32 X = Lo.X; X <= Hi.X; ++X)
         {
             int32 Roof;
-            uint8 Kind;
-            if (Viewer.SamplePrecipColumn(X, Z, Roof, Kind) && double(Roof) <= At.Y + 0.02) continue;
+            if (Frame.SampleRoof(X, Z, Roof) && double(Roof) <= At.Y + 0.02) continue;
             const double DX = FMath::Max3(0.0, X - At.X, At.X - X - 1.0);
             const double DZ = FMath::Max3(0.0, Z - At.Z, At.Z - Z - 1.0);
             Radius = FMath::Min(Radius, FMath::Sqrt(DX * DX + DZ * DZ) - 0.05);
@@ -748,16 +747,28 @@ void FBridgeLightingLod::ConfigureClusterLight(UPointLightComponent& Light, bool
     Light.MegaLightsShadowMethod = EMegaLightsShadowMethod::RayTracing;
     Light.SetCastRaytracedShadows(ECastRayTracedShadow::Disabled);
     Light.SetCastShadows(bClusterMega);
-    if (Light.bAllowMegaLights != bClusterMega)
+    const bool bRouteMega = bClusterMega && !BridgeUseGlassDeferredLights();
+    if (Light.bAllowMegaLights != bRouteMega)
     {
-        Light.bAllowMegaLights = bClusterMega;
+        Light.bAllowMegaLights = bRouteMega;
         Light.MarkRenderStateDirty();
     }
     Light.SetSourceRadius(SourceRadius);
-    Light.SetSpecularScale(bClusterMega ? 0.14f : 0.04f);
+    Light.SetSpecularScale(FBridgeProxySpecular::Read().Cluster(bClusterMega));
     Light.SetIndirectLightingIntensity(bClusterMega ? 0.50f : 0.0f);
     Light.SetVolumetricScatteringIntensity(bClusterMega ? 0.28f : 0.0f);
     Light.SetAffectTranslucentLighting(bClusterMega);
+}
+
+void FBridgeLightingLod::VisitClusterShadowMaps(TFunctionRef<void(const UPointLightComponent&)> Visit) const
+{
+    for (const auto& Pair : ActiveClusters)
+    {
+        const UPointLightComponent& Light = *ClusterPool[Pair.Value.Slot];
+        if (Light.IsRegistered() && Light.IsVisible() && Light.Intensity > 0.f &&
+            Light.CastShadows && !Light.bAllowMegaLights)
+            Visit(Light);
+    }
 }
 
 void FBridgeLightingLod::RecycleCluster(FActiveCluster& Cluster)
@@ -768,18 +779,34 @@ void FBridgeLightingLod::RecycleCluster(FActiveCluster& Cluster)
     FreeClusters.Add(Cluster.Slot);
 }
 
-void FBridgeLightingLod::UpdateClusters(ABridgeViewer& Viewer, float DeltaSeconds)
+void FBridgeLightingLod::UpdateClusters(const FFrameInput& Frame, float DeltaSeconds)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(VoxGlintLightingLodClusters);
-    const FVector& Eye = Viewer.CameraPositionMC;
+    if (!bAllowClusterLights)
+    {
+        // The volume remains active. Drop real lights immediately and let
+        // coverage recover instead of leaving a lit component or a dark hole.
+        if (!ActiveClusters.IsEmpty())
+        {
+            for (auto& Pair : ActiveClusters) RecycleCluster(Pair.Value);
+            ActiveClusters.Reset();
+            CoverageSeconds = FMath::Max(CoverageSeconds, 1.f / 30.f);
+        }
+        bLastClusterMegaLights = false;
+        return;
+    }
+    const FVector& Eye = Frame.EyeMC;
     const double Now = FPlatformTime::Seconds();
-    const int32 NearSlots = Viewer.ActivePointLights.Num() + Viewer.ActiveShadowBlends;
+    const int32 NearSlots = Frame.NearCount + Frame.NearShadowBlends;
     const int32 Cap = FMath::Min3(128, TotalBudget / 4, FMath::Max(0, TotalBudget - FMath::Max(NearSlots, NearDemand)));
     if (bCheckSafety) ++SafetyRevision;
     const float UnitIntensity = Level15Lumens * BridgeQuality::BlockLightScale();
     const bool bClusterMega = BridgeQuality::MegaLights() && CVarClusterMegaLights.GetValueOnGameThread() != 0;
     const float ClusterMegaRadius = bClusterMega ? FMath::Clamp(CVarClusterMegaSourceRadius.GetValueOnGameThread(), 0.0f, 96.0f) : 0.0f;
-    if (bClusterMega != bLastClusterMegaLights || !FMath::IsNearlyEqual(ClusterMegaRadius, LastClusterMegaSourceRadius, 0.05f))
+    const bool bPolicyChanged = !ClusterPool.IsEmpty() && ClusterPool[0] &&
+        (ClusterPool[0]->bAllowMegaLights != (bClusterMega && !BridgeUseGlassDeferredLights()) ||
+         ClusterPool[0]->SpecularScale != FBridgeProxySpecular::Read().Cluster(bClusterMega));
+    if (bPolicyChanged || bClusterMega != bLastClusterMegaLights || !FMath::IsNearlyEqual(ClusterMegaRadius, LastClusterMegaSourceRadius, 0.05f))
     {
         bLastClusterMegaLights = bClusterMega;
         LastClusterMegaSourceRadius = ClusterMegaRadius;
@@ -798,7 +825,7 @@ void FBridgeLightingLod::UpdateClusters(ABridgeViewer& Viewer, float DeltaSecond
         }
         else if (bCheckSafety)
         {
-            const float Radius = SafeRadius(Viewer, Live.Source);
+            const float Radius = SafeRadius(Frame, Live.Source);
             if (Radius <= 0.0f)
             {
                 RecycleCluster(Live);
@@ -847,7 +874,7 @@ void FBridgeLightingLod::UpdateClusters(ABridgeViewer& Viewer, float DeltaSecond
             {
                 if (SafetyChecks == 0) continue;
                 --SafetyChecks;
-                Candidate.Source->SafeRadius = SafeRadius(Viewer, *Candidate.Source);
+                Candidate.Source->SafeRadius = SafeRadius(Frame, *Candidate.Source);
                 Candidate.Source->SafetyRevision = SafetyRevision;
             }
             const float Radius = Candidate.Source->SafeRadius;
@@ -864,8 +891,8 @@ void FBridgeLightingLod::UpdateClusters(ABridgeViewer& Viewer, float DeltaSecond
                 }
                 else
                 {
-                    UPointLightComponent* Light = NewObject<UPointLightComponent>(&Viewer);
-                    Light->SetupAttachment(Viewer.GetRootComponent());
+                    UPointLightComponent* Light = NewObject<UPointLightComponent>(&Frame.ResourceOwner);
+                    Light->SetupAttachment(Frame.ResourceOwner.GetRootComponent());
                     Light->SetMobility(EComponentMobility::Movable);
                     Light->SetIntensityUnits(ELightUnits::Lumens);
                     ConfigureClusterLight(*Light, bClusterMega);
@@ -924,39 +951,43 @@ void FBridgeLightingLod::UpdateClusters(ABridgeViewer& Viewer, float DeltaSecond
     }
 }
 
-void FBridgeLightingLod::UpdateCoverage(const ABridgeViewer& Viewer, float DeltaSeconds)
+void FBridgeLightingLod::AccumulateNearPower(TMap<FIntVector, float>& NearPower,
+    const FNearLightSample& Near, float FullPower)
+{
+    const float Intensity = Near.Intensity;
+    if (Intensity > 0.0f)
+    {
+        if (Near.MergedWidthX > 0 && Near.MergedWidthZ > 0)
+        {
+            const FIntVector MinCell = SourceCell(Near.Block);
+            const FIntVector MaxCell = SourceCell(Near.Block + FIntVector(Near.MergedWidthX - 1, 0, Near.MergedWidthZ - 1));
+            const float AreaPower = float(Near.MergedWidthX * Near.MergedWidthZ) * FMath::Min(1.0f, Intensity / FullPower);
+            const float CellCount = float((MaxCell.X - MinCell.X + 1) * (MaxCell.Z - MinCell.Z + 1));
+            const float Share = AreaPower / FMath::Max(1.0f, CellCount);
+            for (int32 CZ = MinCell.Z; CZ <= MaxCell.Z; ++CZ)
+            for (int32 CX = MinCell.X; CX <= MaxCell.X; ++CX)
+            {
+                NearPower.FindOrAdd(FIntVector(CX, MinCell.Y, CZ)) += Share;
+            }
+        }
+        else
+        {
+            NearPower.FindOrAdd(SourceCell(Near.Block)) += Intensity / FullPower;
+        }
+    }
+}
+
+void FBridgeLightingLod::UpdateCoverage(FVisitNear VisitNear, float DeltaSeconds)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(VoxGlintLightingLodCoverage);
     TMap<FIntVector, float> NearPower;
     const float FullPower = Level15Lumens * BridgeQuality::BlockLightScale();
     if (FullPower > 0.0f)
     {
-        for (const auto& Pair : Viewer.ActivePointLights)
+        VisitNear([&](const FNearLightSample& Near)
         {
-            const auto& Near = Pair.Value;
-            float Intensity = Viewer.PointLightPool[Near.Slot]->Intensity;
-            if (Near.AlternateSlot != INDEX_NONE) Intensity += Viewer.PointLightPool[Near.AlternateSlot]->Intensity;
-            if (Intensity > 0.0f)
-            {
-                if (Near.MergedWidthX > 0 && Near.MergedWidthZ > 0)
-                {
-                    const FIntVector MinCell = SourceCell(Near.Block);
-                    const FIntVector MaxCell = SourceCell(Near.Block + FIntVector(Near.MergedWidthX - 1, 0, Near.MergedWidthZ - 1));
-                    const float AreaPower = float(Near.MergedWidthX * Near.MergedWidthZ) * FMath::Min(1.0f, Intensity / FullPower);
-                    const float CellCount = float((MaxCell.X - MinCell.X + 1) * (MaxCell.Z - MinCell.Z + 1));
-                    const float Share = AreaPower / FMath::Max(1.0f, CellCount);
-                    for (int32 CZ = MinCell.Z; CZ <= MaxCell.Z; ++CZ)
-                    for (int32 CX = MinCell.X; CX <= MaxCell.X; ++CX)
-                    {
-                        NearPower.FindOrAdd(FIntVector(CX, MinCell.Y, CZ)) += Share;
-                    }
-                }
-                else
-                {
-                    NearPower.FindOrAdd(SourceCell(Near.Block)) += Intensity / FullPower;
-                }
-            }
-        }
+            AccumulateNearPower(NearPower, Near, FullPower);
+        });
     }
     for (const auto& Pair : NearPower) CoverageSources.Add(Pair.Key);
     for (const auto& Pair : ActiveClusters)
@@ -1041,15 +1072,18 @@ void FBridgeLightingLod::UploadVolume()
     });
 }
 
-void FBridgeLightingLod::BeginFrame(ABridgeViewer& Viewer, float DeltaSeconds)
+bool FBridgeLightingLod::BeginFrame(bool bHasEnvironment, bool bHasCamera, float DeltaSeconds)
 {
     const bool bWasEnabled = bEnabled;
-    bEnabled = Collection && CVarEnabled.GetValueOnGameThread() != 0 && Viewer.Environment && Viewer.CameraFrames > 0;
+    bEnabled = Collection && CVarEnabled.GetValueOnGameThread() != 0 && bHasEnvironment && bHasCamera;
     const int32 NextMode = BridgeQuality::HardwareLighting() ? 1 : BridgeQuality::SoftwareTracing() ? 2 : 0;
-    const bool bNextClusterMega = BridgeQuality::MegaLights() && CVarClusterMegaLights.GetValueOnGameThread() != 0;
-    if (Mode != NextMode || bWasEnabled != bEnabled || bNextClusterMega != bLastClusterMegaLights)
+    const bool bNextClusters = BridgeQuality::AutomaticLightsEnabled();
+    const bool bNextClusterMega = bNextClusters && BridgeQuality::MegaLights() && CVarClusterMegaLights.GetValueOnGameThread() != 0;
+    const bool bRequestNearReselection = Mode != NextMode || bWasEnabled != bEnabled ||
+        bNextClusters != bAllowClusterLights || bNextClusterMega != bLastClusterMegaLights;
+    bAllowClusterLights = bNextClusters;
+    if (bRequestNearReselection)
     {
-        Viewer.NextPointLightUpdate = 0.0;
         NextSelection = 0.0;
     }
     Mode = NextMode;
@@ -1062,15 +1096,16 @@ void FBridgeLightingLod::BeginFrame(ABridgeViewer& Viewer, float DeltaSeconds)
     Target.Y = FMath::Max(Target.X, Target.Y);
     Target.Z = FMath::Max(Target.Y + 32.0f, Target.Z);
     Distances = bWasEnabled && bEnabled ? FMath::Lerp(Distances, Target, FMath::Min(1.0f, 12.0f * DeltaSeconds)) : Target;
-    MiddleWeight = bEnabled ? FMath::FInterpConstantTo(MiddleWeight, Mode == 0 ? 0.0f : 1.0f,
+    MiddleWeight = bEnabled && bAllowClusterLights ? FMath::FInterpConstantTo(MiddleWeight, Mode == 0 ? 0.0f : 1.0f,
         DeltaSeconds, 1.0f / FadeSeconds) : 0.0f;
+    return bRequestNearReselection;
 }
 
-void FBridgeLightingLod::FinishFrame(ABridgeViewer& Viewer, float DeltaSeconds)
+void FBridgeLightingLod::FinishFrame(const FFrameInput& Frame, float DeltaSeconds)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_FinishLightingFrame);
     DeltaSeconds = FMath::Min(DeltaSeconds, 0.05f);
-    UpdateClusters(Viewer, DeltaSeconds);
+    UpdateClusters(Frame, DeltaSeconds);
     if (bEnabled)
     {
         if (!Volume && !Sources.IsEmpty())
@@ -1086,27 +1121,27 @@ void FBridgeLightingLod::FinishFrame(ABridgeViewer& Viewer, float DeltaSeconds)
                 Volume->AddressMode = TA_Wrap;
                 Volume->Filter = TF_Bilinear;
                 Volume->UpdateResource();
-                BindTerrainMaterials(Viewer);
+                BindTerrainMaterials(Frame.BindVolume);
             }
         }
         if (Volume)
         {
-            RefreshWindow(Viewer.CameraPositionMC, Viewer.bOptimizeNearBridge);
-            UpdateTint(Viewer.bOptimizeNearBridge);
+            RefreshWindow(Frame.EyeMC, Frame.bOptimizeNearBridge);
+            UpdateTint(Frame.bOptimizeNearBridge);
             CoverageSeconds += DeltaSeconds;
             if (CoverageSeconds >= 1.0f / 30.0f)
             {
-                UpdateCoverage(Viewer, CoverageSeconds);
+                UpdateCoverage(Frame.VisitNear, CoverageSeconds);
                 CoverageSeconds = 0.0f;
             }
             UploadVolume();
         }
     }
-    PublishParameters(Viewer);
+    PublishParameters(Frame.ResourceOwner.GetWorld(), Frame.EyeMC);
 
     static const bool bTrace = FParse::Param(FCommandLine::Get(), TEXT("BridgeLightingLodTrace"));
     const double Now = FPlatformTime::Seconds();
-    if (bTrace && Viewer.CameraFrames > 0 && Now >= NextTrace)
+    if (bTrace && Frame.bHasCamera && Now >= NextTrace)
     {
         NextTrace = Now + 0.5;
         float Radius = 0.0f;
@@ -1117,23 +1152,19 @@ void FBridgeLightingLod::FinishFrame(ABridgeViewer& Viewer, float DeltaSeconds)
             Visible += ClusterPool[Pair.Value.Slot]->IsVisible();
         }
         UE_LOG(LogBridgeLightingLod, Display, TEXT("LightingLod enabled=%d mode=%d near=%.2f start=%.2f end=%.2f individual=%d clusters=%d visible=%d radius=%.2f tintCells=%d tintPending=%d"),
-            bEnabled, Mode, Distances.X, Distances.Y, Distances.Z, Viewer.ActivePointLights.Num(),
+            bEnabled, Mode, Distances.X, Distances.Y, Distances.Z, Frame.NearCount,
             ActiveClusters.Num(), Visible, Radius, Receivers.Num(), DirtyTint.Num());
     }
 }
 
-void FBridgeLightingLod::BindTerrainMaterials(ABridgeViewer& Viewer) const
+void FBridgeLightingLod::BindTerrainMaterials(FBindVolume Bind) const
 {
     if (!Volume) return;
-    for (int32 Layer = 0; Layer < Viewer.TerrainMaterials.Num(); ++Layer)
-    {
-        if (Layer != McTerrain::Water) Viewer.TerrainMaterials[Layer]->SetTextureParameterValue(VolumeParameter, Volume.Get());
-    }
+    Bind(*Volume);
 }
 
-void FBridgeLightingLod::PublishParameters(ABridgeViewer& Viewer) const
+void FBridgeLightingLod::PublishParameters(UWorld* World, const FVector& Eye) const
 {
-    UWorld* World = Viewer.GetWorld();
     if (!Collection || !World) return;
     UMaterialParameterCollectionInstance* Parameters = World->GetParameterCollectionInstance(Collection.Get());
     if (!Parameters) return;
@@ -1151,7 +1182,6 @@ void FBridgeLightingLod::PublishParameters(ABridgeViewer& Viewer) const
         FMath::Max(0.0f, CVarFullPeak.GetValueOnGameThread()), bEnabled && CVarClamping.GetValueOnGameThread() != 0 ? 1.0f : 0.0f, HandoffCenter));
     if (!bEnabled) return;
 
-    const FVector& Eye = Viewer.CameraPositionMC;
     const FVector Location = BridgeWire::ToUnreal(Eye.X, Eye.Y, Eye.Z) * BridgeWire::BlockSize;
     const FVector High = FVector(FVector3f(Location));
     Parameters->SetVectorParameterValue(EyeHigh, ToParameter(High));
@@ -1160,7 +1190,7 @@ void FBridgeLightingLod::PublishParameters(ABridgeViewer& Viewer) const
     Parameters->SetVectorParameterValue(CacheWrap, ToParameter(FVector(WindowMin & (TextureEdge - 1)), TextureEdge));
 }
 
-void FBridgeLightingLod::Reset(ABridgeViewer& Viewer)
+void FBridgeLightingLod::Reset(UWorld* World)
 {
     for (auto& Pair : ActiveClusters) RecycleCluster(Pair.Value);
     ActiveClusters.Reset();
@@ -1184,13 +1214,14 @@ void FBridgeLightingLod::Reset(ABridgeViewer& Viewer)
     bEnabled = false;
     bCheckSafety = false;
     bLastClusterMegaLights = false;
+    bAllowClusterLights = false;
     LastClusterMegaSourceRadius = -1.0f;
     MiddleWeight = 0.0f;
     CoverageSeconds = 0.0f;
     NextSelection = 0.0;
     NearDemand = 0;
     TotalBudget = 0;
-    PublishParameters(Viewer);
+    PublishParameters(World, FVector::ZeroVector);
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1202,6 +1233,17 @@ bool FNearBridgeLightingWindowTest::RunTest(const FString& Parameters)
     using FLighting = FBridgeLightingLod;
     FLighting Lighting;
     FLighting Packed;
+    TMap<FIntVector, float> NearPower;
+    FLighting::AccumulateNearPower(NearPower, {FIntVector(-1, 0, -1), 0, 0, 0.f}, 100.f);
+    TestTrue(TEXT("Zero emitted power adds no coverage"), NearPower.IsEmpty());
+    FLighting::AccumulateNearPower(NearPower, {FIntVector(-1, 0, -1), 0, 0, 150.f}, 100.f);
+    TestEqual(TEXT("Unmerged light preserves uncapped near ratio"), NearPower.FindRef(FIntVector(-1, 0, -1)), 1.5f);
+    // A 2x2 merged light crosses both negative coordinate cell boundaries.
+    FLighting::AccumulateNearPower(NearPower, {FIntVector(-1, 0, -1), 2, 2, 200.f}, 100.f);
+    TestEqual(TEXT("Merged cap and cell split preserves previous single-light power"),
+        NearPower.FindRef(FIntVector(-1, 0, -1)), 2.5f);
+    TestEqual(TEXT("Merged coverage across four cells"), NearPower.Num(), 4);
+    TestEqual(TEXT("Merged capped share to adjacent cell"), NearPower.FindRef(FIntVector(0, 0, 0)), 1.f);
     TSet<FIntVector> ExpectedDirty;
     const FLighting::FCellBox Clip{FIntVector(-7, -6, -5), FIntVector(9, 8, 7)};
     for (FIntVector Source : {FIntVector(-4, -3, -2), FIntVector(-2, -1, 0), FIntVector(7, 6, 5), FIntVector(2, 2, 2)})

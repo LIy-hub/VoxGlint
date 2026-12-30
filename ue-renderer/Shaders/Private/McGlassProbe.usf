@@ -1,0 +1,60 @@
+#include "/Engine/Private/Common.ush"
+#include "/MinecraftUEViewer/Private/McGlassDeepAddress.ush"
+
+Texture2D<float4> ProbeAtlas;
+RWStructuredBuffer<uint> ProbeCounts;
+float3 ProbeOrigin;
+float3 ProbeForward;
+float3 ProbeRight;
+float3 ProbeUp;
+uint ProbeResolution;
+
+// Sample the fixed test wall (Minecraft Z=8.25, UE X=825 cm) at the
+// centers of a 64x36 screen grid. These are geometric queries, not timings
+// or hardware invocation counters. Depth, shadow and stencil culls are omitted.
+[numthreads(8,4,1)]
+void ProbeCS(uint3 T : SV_DispatchThreadID)
+{
+    float2 Screen = (float2(T.xy) + .5f) / float2(64,36) * 2.f - 1.f;
+    float3 Ray = ProbeForward + ProbeRight * Screen.x - ProbeUp * Screen.y;
+    if (abs(Ray.x) < 1.e-8f || (825.f - ProbeOrigin.x) * Ray.x <= 0)
+    {
+        InterlockedAdd(ProbeCounts[5], 1u);
+        return;
+    }
+    float3 World = ProbeOrigin + Ray * ((825.f - ProbeOrigin.x) / Ray.x);
+    float4 High = ProbeAtlas.Load(int3(2,1024,0));
+    float3 Low = ProbeAtlas.Load(int3(3,1024,0)).xyz;
+    float3 Receiver = ((World - High.xyz) - Low) * High.w;
+    float3 Source = ProbeAtlas.Load(int3(8 + T.z,1024,0)).xyz;
+    uint Width, Height;
+    ProbeAtlas.GetDimensions(Width, Height);
+    float Axial;
+    uint3 Cell = McGlassDirection(Receiver - Source, ProbeResolution, Axial);
+    uint2 Addr;
+    if (ProbeAtlas.Load(int3(7,1024,0)).w == 2)
+    {
+        uint4 Rect = uint4(ProbeAtlas.Load(int3(72 + 6*T.z + Cell.z,1024,0)));
+        if (!McGlassSparseAddress(Cell.xy, Rect, Addr))
+        {
+            InterlockedAdd(ProbeCounts[4], 1u);
+            return;
+        }
+    }
+    else Addr = McGlassDeepAddress(Cell, T.z, ProbeResolution, Width);
+    if (Addr.x + 1u >= Width || Addr.y >= Height)
+    {
+        InterlockedAdd(ProbeCounts[5], 1u);
+        return;
+    }
+    float Dist = ProbeAtlas.Load(int3(Addr,0)).w;
+    uint Bin = 4u;
+    if (Dist == -1.e20f) Bin = 3u;
+    else if (Dist >= 0)
+    {
+        if (Axial >= Dist) Bin = 0u;
+        else if (Axial < ProbeAtlas.Load(int3(Addr + uint2(1,0),0)).w) Bin = 1u;
+    }
+    else if (Axial >= -Dist - 1.f) Bin = 2u;
+    InterlockedAdd(ProbeCounts[Bin], 1u);
+}

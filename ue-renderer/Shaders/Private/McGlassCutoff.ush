@@ -1,0 +1,8 @@
+#pragma once
+
+// Extinction is nonnegative in base-2 optical depth. Subsequent hits can
+// only decrease transmission. Preserve a bright channel even in a deep stack.
+bool McGlassExtinguished(float3 Depth)
+{
+    return all(Depth >= 12.f); // At most 1/4096 of incident light in every channel.
+}

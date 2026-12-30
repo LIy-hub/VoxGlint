@@ -1,0 +1,20 @@
+#include "/Engine/Private/Common.ush"
+
+// One row appended to the light index. Kept outside the sparse page table.
+// A view without glass only needs this row. Units are translated-world cm.
+RWTexture2D<float4> MotionAtlas;
+float4 BoundsMinCount;
+float4 BoundsMaxTag;
+float4 Spheres[64];
+uint MotionRow;
+
+[numthreads(64,1,1)]
+void PackCS(uint I : SV_GroupIndex)
+{
+    if (I == 0)
+    {
+        MotionAtlas[uint2(0,MotionRow)] = BoundsMinCount;
+        MotionAtlas[uint2(1,MotionRow)] = BoundsMaxTag;
+    }
+    if (I < uint(BoundsMinCount.w)) MotionAtlas[uint2(I+2,MotionRow)] = Spheres[I];
+}

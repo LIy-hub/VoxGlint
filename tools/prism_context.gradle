@@ -1,0 +1,19 @@
+allprojects {
+    afterEvaluate {
+        // Loom resolves and sets the process working directory in exec().
+        // Point its run configuration at the clone as well as --gameDir, so
+        // repeated tests do not rotate the interactive client's logs.
+        def loomSettings = project.extensions.findByName('loom')
+        if (loomSettings != null) {
+            loomSettings.runConfigs.named('client').configure {
+                runDirectory.set(project.file(System.getenv('VG_BENCH_DIR')))
+            }
+        }
+        tasks.matching { it.name == 'runClient' }.configureEach {
+            if (System.getenv('VG_WEATHER_PROFILE') == '1') {
+                maxHeapSize = '2250m'
+            }
+            args '--gameDir', System.getenv('VG_BENCH_DIR'), '--quickPlaySingleplayer', 'PrismFoundry'
+        }
+    }
+}

@@ -1,0 +1,138 @@
+#include "/MinecraftUEViewer/Private/McFluidVelocity.ush"
+// Flow vector components are MC X,Z in blocks/s. The producer clamps each
+// component to 1; the ripple clock caps dt at .05 and dx >= 1/16. A bilinear
+// departure footprint therefore touches only the current and adjacent cells.
+Texture2D<float4> TransportFlow;
+uint TransportGroup;
+uint TransportMode;
+#if MC_FOAM_AGE
+Texture2D<float> PreviousAge;
+RWTexture2D<float> OutAge;
+uint ClearAge;
+#endif
+
+float2 TransportVelocity(float2 P, int Layer, uint3 Column, out float2 CompressionShear)
+{
+    CompressionShear=0;
+    int2 B=int2(floor(P))-88;
+    if (any(B<0) || any(B>=96)) return 0;
+    float4 Field=TransportFlow.Load(int3(B+int2(0,96*Layer),0));
+    if (Field.x<=0 || int(McFlowHeight(Field.x))!=RippleHeight64(Column.x)) return 0;
+    float2 T=frac(P);
+    float4 X=McFlowUnpack(Field.y), Z=McFlowUnpack(Field.z);
+    float Converge=max(0,X.x-X.y+Z.z-Z.w);
+    // Tangential values on a wall are not observations of zero water
+    // velocity. Only paired wet faces can supply a cross-stream gradient.
+    uint Links=(uint(Field.x)-1u)>>16;
+    float Shear=((Links&3u) && (Links&12u) ? abs(Z.y-Z.x) : 0)
+               +((Links&48u) && (Links&192u) ? abs(X.w-X.z) : 0);
+    // Do not turn uniform near-wall tangential motion into a source.
+    float Through=min(length(float2(X.x,Z.x))+length(float2(X.z,Z.z)),
+                      length(float2(X.y,Z.y))+length(float2(X.w,Z.w)));
+    CompressionShear=float2(Converge,Shear*smoothstep(.08,.4,Through));
+    return McFlowSample(T,X,Z);
+}
+
+bool TransportReach(int2 B, int2 End, inout int Page, inout uint3 C)
+{
+    int2 Delta=End-B;
+    // Reject diagonal corner taps even when just one ordering is open.
+    if (abs(Delta.x)+abs(Delta.y)>1) return false;
+    if (all(Delta==0)) return true;
+    int D=Delta.x!=0 ? (Delta.x<0 ? 0 : 1) : (Delta.y<0 ? 2 : 3);
+    int2 Cell=B-88;
+    if (any(Cell<0) || any(Cell>=96)) return false;
+    uint Payload=uint(TransportFlow.Load(int3(Cell+int2(0,96*Page),0)).x);
+    if (!Payload || int(McFlowHeight(Payload))!=RippleHeight64(C.x)) return false;
+    uint Targets=(Payload-1u)>>16;
+    uint Target=(Targets>>(2*D))&3u;
+    if (!Target || Target!=((C.z>>(2*D))&3u)) return false;
+    int Previous=Page;
+    if (!CrossRippleEdge(End,D,Page,C)) return false;
+    int2 Other=End-88;
+    if (any(Other<0) || any(Other>=96)) return false;
+    uint PayloadB=uint(TransportFlow.Load(int3(Other+int2(0,96*Page),0)).x);
+    if (!PayloadB || int(McFlowHeight(PayloadB))!=RippleHeight64(C.x)) return false;
+    return (((PayloadB-1u)>>(16+2*(D^1)))&3u)==uint(Previous+1);
+}
+
+float2 TransportHistory(int2 Pixel, int Layer, uint3 Column, float2 Offset, out float2 Bounds)
+{
+    int2 B=RippleGridUnits(Pixel)>>5;
+    int2 Corner=int2(floor(Offset));
+    float2 F=frac(Offset), Value=0;
+    float Weight=0;
+    Bounds=float2(1,0);
+    [unroll] for (int I=0;I<4;++I)
+    {
+        int2 Step=int2(I&1,I>>1);
+        int2 SamplePixel=Pixel+Corner+Step;
+        int2 Old=SamplePixel+GridShift;
+        float2 W=lerp(1-F,F,float2(Step));
+        if (W.x*W.y<=0 || !InsideRipple(Old) || !InsideRipple(SamplePixel)) continue;
+        int Page=Layer;
+        uint3 C=Column;
+        int2 End=RippleGridUnits(SamplePixel)>>5;
+        if (!TransportReach(B,End,Page,C)) continue;
+        Page=RippleHistoryLayer(End,Page,C);
+        if (Page<0) continue;
+        int3 At=int3(RipplePage(Old,Page),0);
+        float Cover=PreviousSurface.Load(At).z;
+        float AgeMass=0;
+#if MC_FOAM_AGE
+        if (!ClearAge) AgeMass=PreviousAge.Load(At);
+#endif
+        Value+=float2(Cover,AgeMass)*(W.x*W.y);
+        Bounds=float2(min(Bounds.x,Cover),max(Bounds.y,Cover));
+        Weight+=W.x*W.y;
+    }
+    return Value/max(Weight,1.e-6);
+}
+
+float2 AdvectScalar(int2 Pixel,int Layer,uint3 Column,float2 ReturnFlow,out float2 CompressionShear)
+{
+    float2 P=(OriginInGridUnits+(float2(Pixel)+.5)*TexelUnits)/32.;
+    float2 V=TransportVelocity(P,Layer,Column,CompressionShear);
+    float2 HalfPoint=P-V*(.5*RippleFrameSeconds);
+    int Page=Layer;
+    uint3 C=Column;
+    float2 Dummy;
+    if (TransportReach(int2(floor(P)),int2(floor(HalfPoint)),Page,C))
+        V=TransportVelocity(HalfPoint,Page,C,Dummy);
+    // The return current is a displacement, not a velocity. Preserve the
+    // single-neighbour bound of the departure footprint and its edge checks.
+    float2 Drift=clamp(V*RippleFrameSeconds+ReturnFlow,-RippleFrameSeconds,RippleFrameSeconds);
+    float2 Offset=-Drift*(32.0/TexelUnits);
+    float2 H=0;
+    [branch] if (!ResetRipple)
+    {
+        float2 Range;
+        H=TransportHistory(Pixel,Layer,Column,Offset,Range);
+        // Limited anti-diffusion using the directional second difference.
+        [branch] if ((TransportMode&3u)>=2 && H.x>1.e-5 && Range.y>Range.x)
+        {
+            float2 Ignore;
+            float Forward=TransportHistory(Pixel,Layer,Column,-Offset,Ignore).x;
+            float Center=TransportHistory(Pixel,Layer,Column,0,Ignore).x;
+            float Corrected=clamp(H.x+.5*(1-saturate(length(Offset)))*(2*Center-H.x-Forward),Range.x,Range.y);
+            H*=Corrected/H.x;
+        }
+    }
+    return H;
+}
+
+// Water response: mass in [0,1], first age moment in coverage-seconds.
+// A tracer follows the same reachable samples without appearance or sources.
+float2 WaterFoamResponse(int2 Pixel,int Layer,uint3 Column,float Inject,float2 ReturnFlow)
+{
+    float2 CS;
+    float2 H=AdvectScalar(Pixel,Layer,Column,ReturnFlow,CS);
+    float Source=.8*smoothstep(.15,.58,CS.x)+.32*smoothstep(.24,.85,CS.y);
+#if MC_FOAM_AGE
+    H.y+=H.x*RippleFrameSeconds;
+#endif
+    H*=exp(-.88*RippleFrameSeconds);
+    if ((TransportMode&8u)!=0) Source=0;
+    float Coverage=saturate(H.x+Inject+Source*RippleFrameSeconds);
+    return float2(Coverage,Coverage<.0001 ? 0 : min(H.y,Coverage*12));
+}

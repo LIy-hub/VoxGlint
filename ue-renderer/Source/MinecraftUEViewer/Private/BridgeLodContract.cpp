@@ -1,7 +1,8 @@
 #include "BridgeLodContract.h"
 
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS || PLATFORM_MAC
 #include "Async/Async.h"
+#include "Containers/StringConv.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/AutomationTest.h"
@@ -15,13 +16,15 @@
 #include "Modules/ModuleManager.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonWriter.h"
+#if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
+#else
+#include "HAL/PlatformFileManager.h"
+#endif
 
 using namespace MinecraftVoxelClipmap;
 
 DEFINE_LOG_CATEGORY_STATIC(LogBridgeLod, Log, All);
-
-enum class ELodTelemetryWriteResult : uint8 { Complete, SnapshotBusy, JournalFailed, SnapshotFailed };
 
 namespace
 {
@@ -84,42 +87,73 @@ FString HashBinaries(const TArray<FString>& Paths)
     return TEXT("sha1:") + Hash.Finalize().ToString().ToLower();
 }
 
-ELodTelemetryWriteResult WriteBatch(const FString& Directory, const FString& RunId, const TArray<FString>& Records,
-    bool bFinalFlush)
+#if PLATFORM_WINDOWS
+// The previous attempt may have left a locked, partial or outdated staging file.
+// Always replace its contents from the last journaled record before publishing.
+uint32 StageLodSnapshot(const FString& Temp, const FTCHARToUTF8& Bytes)
 {
-    using EResult = ELodTelemetryWriteResult;
-    const FString Status = Directory / TEXT("lod_status.json");
-    const FString Temp = Status + TEXT(".") + RunId + TEXT(".tmp");
+    HANDLE File = ::CreateFileW(*Temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (File == INVALID_HANDLE_VALUE) return ::GetLastError();
+    DWORD Written = 0;
+    uint32 Error = ERROR_SUCCESS;
+    if (!::WriteFile(File, Bytes.Get(), DWORD(Bytes.Length()), &Written, nullptr)) Error = ::GetLastError();
+    else if (Written != DWORD(Bytes.Length())) Error = ERROR_WRITE_FAULT;
+    if (!::CloseHandle(File) && !Error) Error = ::GetLastError();
+    return Error;
+}
+#endif
+}
+
+FBridgeLodContract::FWriteResult FBridgeLodContract::WriteBatch(const FString& InDirectory, const FString& InRunId,
+    TArray<FString> Records, FString Snapshot, bool bPublish, bool bFinalFlush)
+{
+    using EState = FWriteResult::EState;
     if (!Records.IsEmpty())
     {
-        const FString Telemetry = Directory / TEXT("lod_telemetry.jsonl");
-        if (!IFileManager::Get().MakeDirectory(*Directory, true) ||
+        const FString Telemetry = InDirectory / TEXT("lod_telemetry.jsonl");
+        if (!IFileManager::Get().MakeDirectory(*InDirectory, true) ||
             !FFileHelper::SaveStringToFile(FString::Join(Records, TEXT("\n")) + TEXT("\n"), *Telemetry,
                 FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM, &IFileManager::Get(), FILEWRITE_Append | FILEWRITE_AllowRead))
         {
-            return EResult::JournalFailed;
+            return {EState::JournalFailed, {}};
         }
-        if (!FFileHelper::SaveStringToFile(Records.Last() + TEXT("\n"), *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
-        {
-            return EResult::SnapshotFailed;
-        }
+        Snapshot = MoveTemp(Records.Last());
+        Snapshot.AppendChar(TEXT('\n'));
     }
+    check(!Snapshot.IsEmpty());
+    if (!bPublish) return {EState::JournalOnly, MoveTemp(Snapshot)};
+
+    const FString Status = InDirectory / TEXT("lod_status.json");
+    const FString Temp = Status + TEXT(".") + InRunId + TEXT(".tmp");
+#if PLATFORM_WINDOWS
+    const FTCHARToUTF8 Bytes(*Snapshot);
+    uint32 Error = ERROR_SUCCESS;
     const int32 Attempts = bFinalFlush ? 8 : 1;
     for (int32 Attempt = 0; Attempt < Attempts; ++Attempt)
     {
-        if (::MoveFileExW(*Temp, *Status, MOVEFILE_REPLACE_EXISTING)) return EResult::Complete;
-        const uint32 Error = ::GetLastError();
-        if (Error != ERROR_SHARING_VIOLATION && Error != ERROR_ACCESS_DENIED)
+        Error = StageLodSnapshot(Temp, Bytes);
+        const bool bStaged = Error == ERROR_SUCCESS;
+        if (bStaged)
         {
-            IFileManager::Get().Delete(*Temp, false, true, true);
-            return EResult::SnapshotFailed;
+            if (::MoveFileExW(*Temp, *Status, MOVEFILE_REPLACE_EXISTING)) return {EState::Complete, {}};
+            Error = ::GetLastError();
         }
+        // A reader denying delete sharing can cause ACCESS_DENIED at rename.
+        if (Error != ERROR_SHARING_VIOLATION && Error != ERROR_LOCK_VIOLATION && !(bStaged && Error == ERROR_ACCESS_DENIED))
+            return {EState::SnapshotFailed, MoveTemp(Snapshot), Error};
         if (Attempt + 1 < Attempts) FPlatformProcess::SleepNoStats(0.01f);
     }
-    // A reader may deny Windows delete sharing. The records are already in the
-    // journal. Keep the staged status until it can be atomically replaced.
-    return EResult::SnapshotBusy;
-}
+    return {EState::SnapshotBusy, MoveTemp(Snapshot), Error};
+#else
+    // Apple platform files use rename() for same-directory moves. Readers
+    // always see a complete snapshot, even when a prior snapshot is open.
+    if (!FFileHelper::SaveStringToFile(Snapshot, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)
+        || !FPlatformFileManager::Get().GetPlatformFile().MoveFile(*Status, *Temp))
+    {
+        return {EState::SnapshotFailed, MoveTemp(Snapshot), FPlatformMisc::GetLastError()};
+    }
+    return {EState::Complete, {}};
+#endif
 }
 
 FBridgeLodContract::FBridgeLodContract()
@@ -255,9 +289,9 @@ void FBridgeLodContract::Observe(FLodContractSnapshot State, double Now)
     if (HashTask.IsValid() && HashTask.IsReady()) BuildHash = HashTask.Consume();
     State.BuildHash = BuildHash;
     State.ContractRevision = ContractRevision;
-    if (State.BlockReason.IsEmpty() && (!bHealthy || BuildHash.IsEmpty()))
+    if (State.BlockReason.IsEmpty() && (!IsTelemetryHealthy() || BuildHash.IsEmpty()))
     {
-        State.BlockReason = bHealthy ? TEXT("BuildFingerprintUnavailable") : TEXT("TelemetryWriteFailed");
+        State.BlockReason = IsTelemetryHealthy() ? TEXT("BuildFingerprintUnavailable") : TEXT("TelemetryWriteFailed");
     }
     State.bContractSatisfied = State.FallbackFlags == ELodFallbackFlags::None && State.BlockReason.IsEmpty();
     if (bExternalLock && State.bContractSatisfied && State.Policy == ELodExecutionPolicy::StrictCaptureMode)
@@ -309,7 +343,7 @@ void FBridgeLodContract::Observe(FLodContractSnapshot State, double Now)
 
 FString FBridgeLodContract::GetFailureReason() const
 {
-    if (!bHealthy) return TEXT("TelemetryWriteFailed");
+    if (!IsTelemetryHealthy()) return TEXT("TelemetryWriteFailed");
     if (!CaptureFailure.IsEmpty()) return CaptureFailure;
     if (Current.FallbackFlags != ELodFallbackFlags::None)
     {
@@ -320,31 +354,32 @@ FString FBridgeLodContract::GetFailureReason() const
 
 bool FBridgeLodContract::BeginCapture(const FString& Name)
 {
-    if (!bHealthy || !CaptureId.IsEmpty() || !Current.bContractSatisfied
+    if (!IsTelemetryHealthy() || !CaptureId.IsEmpty() || !Current.bContractSatisfied
         || Current.Policy != ELodExecutionPolicy::StrictCaptureMode || Current.LayoutEpoch == 0) return false;
     CaptureId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
     CaptureName = Name;
     CaptureBaseline = Current;
     WriteRecord(TEXT("CaptureBegin"));
-    return bHealthy;
+    return IsTelemetryHealthy();
 }
 
 bool FBridgeLodContract::RecordCapturedFrame(int32 ShotFrame)
 {
-    if (!bHealthy || CaptureId.IsEmpty() || !CaptureFailure.IsEmpty()) return false;
+    if (!IsTelemetryHealthy() || CaptureId.IsEmpty() || !CaptureFailure.IsEmpty()) return false;
     if (!Current.bLayoutLocked || Current.FrameIndex != GFrameCounter)
     {
         CaptureFailure = Current.bLayoutLocked ? TEXT("CaptureFrameMissingSnapshot") : TEXT("CaptureLayoutNotLocked");
         return false;
     }
     WriteRecord(TEXT("CaptureFrame"), ShotFrame);
-    return bHealthy;
+    return IsTelemetryHealthy();
 }
 
 void FBridgeLodContract::EndCapture(bool bSucceeded, const FString& Failure)
 {
     if (CaptureId.IsEmpty()) return;
     if (CaptureFailure.IsEmpty()) CaptureFailure = Failure;
+    if (CaptureFailure.IsEmpty() && !IsTelemetryHealthy()) CaptureFailure = TEXT("TelemetryWriteFailed");
     WriteRecord(TEXT("CaptureEnd"), INDEX_NONE, bSucceeded && CaptureFailure.IsEmpty() ? TEXT("VALID") : TEXT("INVALID"));
     CaptureId.Reset();
     CaptureName.Reset();
@@ -353,10 +388,10 @@ void FBridgeLodContract::EndCapture(bool bSucceeded, const FString& Failure)
 
 void FBridgeLodContract::WriteRecord(const TCHAR* Event, int32 ShotFrame, const FString& Result)
 {
-    if (!bHealthy) return;
+    if (!bJournalHealthy) return;
     if (PendingRecords.Num() >= 2048)
     {
-        bHealthy = false;
+        bJournalHealthy = false;
         UE_LOG(LogBridgeLod, Error, TEXT("LOD telemetry writer stalled: %s"), *Directory);
         return;
     }
@@ -668,26 +703,37 @@ void FBridgeLodContract::WriteRecord(const TCHAR* Event, int32 ShotFrame, const 
 
 void FBridgeLodContract::PumpWriter(bool bWait)
 {
-    using EResult = ELodTelemetryWriteResult;
+    using EState = FWriteResult::EState;
     const auto CompleteWrite = [this]
     {
-        const EResult Result = WriteTask.Consume();
-        const bool bWasPending = bSnapshotPending;
-        bSnapshotPending = Result == EResult::SnapshotBusy;
-        if (bSnapshotPending)
+        FWriteResult Result = WriteTask.Consume();
+        PendingSnapshot = MoveTemp(Result.Unpublished);
+        if (Result.State == EState::JournalOnly) return;
+        if (Result.State == EState::JournalFailed)
         {
-            SnapshotRetryAfter = FPlatformTime::Seconds() + 0.1;
-            UE_CLOG(!bWasPending, LogBridgeLod, Display, TEXT("LOD status snapshot is busy; journal remains writable: %s"), *Directory);
+            // An append may have partially succeeded. Replaying could duplicate records.
+            bJournalHealthy = false;
+            UE_LOG(LogBridgeLod, Error, TEXT("LOD journal write failed: %s"), *Directory);
         }
-        else if (Result != EResult::Complete)
+        else if (Result.State == EState::Complete)
         {
-            bHealthy = false;
-            UE_LOG(LogBridgeLod, Error, TEXT("LOD %s write failed: %s"),
-                Result == EResult::JournalFailed ? TEXT("journal") : TEXT("snapshot"), *Directory);
+            UE_CLOG(SnapshotRetryAfter > 0, LogBridgeLod, Display, TEXT("LOD status snapshot publication resumed: %s"), *Directory);
+            bSnapshotFailed = false;
+            SnapshotRetryAfter = 0;
         }
-        else if (bWasPending)
+        else
         {
-            UE_LOG(LogBridgeLod, Display, TEXT("LOD status snapshot publication resumed: %s"), *Directory);
+            if (Result.State == EState::SnapshotFailed)
+            {
+                UE_CLOG(!bSnapshotFailed, LogBridgeLod, Warning,
+                    TEXT("LOD snapshot write failed (error=%u); journal continues, retry pending: %s"), Result.Error, *Directory);
+                bSnapshotFailed = true;
+            }
+            else if (SnapshotRetryAfter == 0)
+            {
+                UE_LOG(LogBridgeLod, Display, TEXT("LOD status snapshot is busy; journal remains writable: %s"), *Directory);
+            }
+            SnapshotRetryAfter = FPlatformTime::Seconds() + (bSnapshotFailed ? 1.0 : 0.1);
         }
     };
     if (WriteTask.IsValid())
@@ -695,13 +741,16 @@ void FBridgeLodContract::PumpWriter(bool bWait)
         if (!bWait && !WriteTask.IsReady()) return;
         CompleteWrite();
     }
-    const bool bRetrySnapshot = bSnapshotPending && (bWait || FPlatformTime::Seconds() >= SnapshotRetryAfter);
-    if (bHealthy && (!PendingRecords.IsEmpty() || bRetrySnapshot))
+    // Only the snapshot is throttled. During backoff new records still reach
+    // the journal, each superseding the one retained for atomic publication.
+    const bool bPublish = bWait || FPlatformTime::Seconds() >= SnapshotRetryAfter;
+    if (bJournalHealthy && (!PendingRecords.IsEmpty() || (bPublish && !PendingSnapshot.IsEmpty())))
     {
         WriteTask = Async(EAsyncExecution::ThreadPool,
-            [Path = Directory, Id = RunId, Records = MoveTemp(PendingRecords), bWait]
+            [Path = Directory, Id = RunId, Records = MoveTemp(PendingRecords),
+                Snapshot = MoveTemp(PendingSnapshot), bPublish, bWait]() mutable
             {
-                return WriteBatch(Path, Id, Records, bWait);
+                return WriteBatch(Path, Id, MoveTemp(Records), MoveTemp(Snapshot), bPublish, bWait);
             });
         PendingRecords.Reset();
         if (bWait) CompleteWrite();
@@ -711,10 +760,10 @@ void FBridgeLodContract::PumpWriter(bool bWait)
 bool FBridgeLodContract::Flush()
 {
     PumpWriter(true);
-    return bHealthy && !bSnapshotPending;
+    return IsTelemetryHealthy() && PendingSnapshot.IsEmpty();
 }
 
-#if WITH_DEV_AUTOMATION_TESTS
+#if WITH_DEV_AUTOMATION_TESTS && PLATFORM_WINDOWS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FLodTelemetrySnapshotReader, "MinecraftUEViewer.Clipmap.TelemetrySnapshotReader",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
 
@@ -724,30 +773,96 @@ bool FLodTelemetrySnapshotReader::RunTest(const FString&)
     FString Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectIntermediateDir() / Id);
     FPaths::MakePlatformFilename(Directory);
     const FString Status = Directory / TEXT("lod_status.json");
+    const FString Temp = Status + TEXT(".") + Id + TEXT(".tmp");
     const FString Journal = Directory / TEXT("lod_telemetry.jsonl");
     ON_SCOPE_EXIT
     {
         auto& Files = IFileManager::Get();
         Files.Delete(*Status, false, true);
         Files.Delete(*Journal, false, true);
-        Files.Delete(*(Status + TEXT(".") + Id + TEXT(".tmp")), false, true);
+        Files.Delete(*Temp, false, true);
+        Files.DeleteDirectory(*Temp, false, false);
         Files.DeleteDirectory(*Directory, false, false);
     };
-    using EResult = ELodTelemetryWriteResult;
-    if (!TestTrue(TEXT("Initial snapshot written"), WriteBatch(Directory, Id, {TEXT("1")}, false) == EResult::Complete)) return false;
-    HANDLE Reader = ::CreateFileW(*Status, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (!TestTrue(TEXT("Reader holds snapshot without delete sharing"), Reader != INVALID_HANDLE_VALUE)) return false;
-    const auto Held = WriteBatch(Directory, Id, {TEXT("2"), TEXT("3")}, false);
-    ::CloseHandle(Reader);
-    TestTrue(TEXT("Locked snapshot remains staged"), Held == EResult::SnapshotBusy);
-    TestTrue(TEXT("Staged snapshot can publish without appending"), WriteBatch(Directory, Id, {}, false) == EResult::Complete);
     FString Text;
-    TestTrue(TEXT("Published status is readable"), FFileHelper::LoadFileToString(Text, *Status));
-    TestEqual(TEXT("Status contains latest record"), Text, FString(TEXT("3\n")));
+    {
+        FBridgeLodContract Writer(Directory, Id);
+        Writer.PendingRecords.Emplace(TEXT("1"));
+        if (!TestTrue(TEXT("Initial snapshot written"), Writer.Flush())) return false;
+        {
+            HANDLE Reader = ::CreateFileW(*Status, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (!TestTrue(TEXT("Reader denies status replacement"), Reader != INVALID_HANDLE_VALUE)) return false;
+            ON_SCOPE_EXIT { ::CloseHandle(Reader); };
+            Writer.PendingRecords.Emplace(TEXT("2"));
+            Writer.PendingRecords.Emplace(TEXT("3"));
+            Writer.PumpWriter(false);
+            Writer.WriteTask.Wait();
+            Writer.PumpWriter(false);
+            TestTrue(TEXT("Busy status retains latest record without failing capture"),
+                !Writer.HasCaptureFailure() && Writer.PendingSnapshot == TEXT("3\n"));
+            HANDLE Staged = ::CreateFileW(*Temp, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (!TestTrue(TEXT("Reader also denies staging writes"), Staged != INVALID_HANDLE_VALUE)) return false;
+            ON_SCOPE_EXIT { ::CloseHandle(Staged); };
+            Writer.PendingRecords.Emplace(TEXT("4"));
+            Writer.SnapshotRetryAfter = 0;
+            Writer.PumpWriter(false);
+            Writer.WriteTask.Wait();
+            Writer.PumpWriter(false);
+            TestTrue(TEXT("A staging collision retains the new record, not the old file"),
+                !Writer.HasCaptureFailure() && Writer.PendingSnapshot == TEXT("4\n")
+                && FFileHelper::LoadFileToString(Text, *Temp) && Text == TEXT("3\n"));
+            const double RetryAt = FPlatformTime::Seconds() + 60;
+            Writer.SnapshotRetryAfter = RetryAt;
+            Writer.PendingRecords.Emplace(TEXT("5"));
+            Writer.PumpWriter(false);
+            Writer.WriteTask.Wait();
+            Writer.PumpWriter(false);
+            TestTrue(TEXT("A journal-only batch advances the record without resetting the retry deadline"),
+                Writer.PendingSnapshot == TEXT("5\n") && Writer.SnapshotRetryAfter == RetryAt);
+            TestFalse(TEXT("Final flush cannot certify an unpublished snapshot"), Writer.Flush());
+            TestTrue(TEXT("Readers still see the last complete publication"),
+                FFileHelper::LoadFileToString(Text, *Status) && Text == TEXT("1\n"));
+        }
+        if (!TestTrue(TEXT("Simulate a partial staging file"), FFileHelper::SaveStringToFile(TEXT("partial"), *Temp))) return false;
+        TestTrue(TEXT("Retry restores latest snapshot without new input"),
+            Writer.Flush() && FFileHelper::LoadFileToString(Text, *Status) && Text == TEXT("5\n"));
+
+        if (!TestTrue(TEXT("Obstruct staging with a directory"), IFileManager::Get().MakeDirectory(*Temp))) return false;
+        AddExpectedMessagePlain(TEXT("LOD snapshot write failed"), ELogVerbosity::Warning);
+        Writer.PendingRecords.Emplace(TEXT("6"));
+        TestTrue(TEXT("Hard staging failure blocks capture and leaves publication intact"),
+            !Writer.Flush() && Writer.HasCaptureFailure() && Writer.bJournalHealthy
+            && FFileHelper::LoadFileToString(Text, *Status) && Text == TEXT("5\n"));
+        if (!TestTrue(TEXT("Remove staging obstruction"), IFileManager::Get().DeleteDirectory(*Temp))) return false;
+        Writer.PendingRecords.Emplace(TEXT("7"));
+        Writer.PumpWriter(false);
+        TestTrue(TEXT("Flush drains in-flight journal work and clears a recovered failure"),
+            Writer.Flush() && !Writer.HasCaptureFailure() && FFileHelper::LoadFileToString(Text, *Status) && Text == TEXT("7\n"));
+        Writer.PendingRecords.Emplace(TEXT("8"));
+        Writer.PumpWriter(false);
+        Writer.PendingRecords.Emplace(TEXT("9"));
+    }
+    TestTrue(TEXT("Destruction drains both the running and pending batches"),
+        FFileHelper::LoadFileToString(Text, *Status) && Text == TEXT("9\n"));
+    {
+        FBridgeLodContract Writer(Directory, Id);
+        {
+            HANDLE Locked = ::CreateFileW(*Journal, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (!TestTrue(TEXT("Reader denies journal append"), Locked != INVALID_HANDLE_VALUE)) return false;
+            ON_SCOPE_EXIT { ::CloseHandle(Locked); };
+            AddExpectedMessagePlain(TEXT("LOD journal write failed"), ELogVerbosity::Error);
+            Writer.PendingRecords.Emplace(TEXT("10"));
+            TestTrue(TEXT("An ambiguous journal failure is terminal"), !Writer.Flush() && Writer.HasCaptureFailure());
+        }
+        TestTrue(TEXT("Unlock does not replay a failed append or advance status"),
+            !Writer.Flush() && FFileHelper::LoadFileToString(Text, *Status) && Text == TEXT("9\n"));
+    }
     TestTrue(TEXT("Journal is readable"), FFileHelper::LoadFileToString(Text, *Journal));
-    TestEqual(TEXT("Journal preserved sequence without duplicates"), Text, FString(TEXT("1\n2\n3\n")));
-    return true;
+    TestEqual(TEXT("Journal preserved sequence without duplicates"), Text, FString(TEXT("1\n2\n3\n4\n5\n6\n7\n8\n9\n")));
+    return !HasAnyErrors();
 }
 #endif
 #endif

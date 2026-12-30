@@ -93,6 +93,18 @@ FIntRect Footprint(const FExternalLodPage& Page)
     return {Page.Key.Origin.X, Page.Key.Origin.Z, Max.X, Max.Z};
 }
 
+// A native Voxy section spans 32, 64, 128, 256 or 512 blocks. Every section
+// edge and every cell therefore respects the same 32-block bucket boundaries.
+// Bit 0 and the last bit are the vertical neighbor layers outside the page.
+struct FVoxyColumnBucket
+{
+    TArray<const FExternalLodPage*, TInlineAllocator<6>> Pages;
+    uint32 Claimed = 0;
+    uint32 FinerCoverage = 0;
+    uint32 PartialFiner = 0;
+    uint32 Finer[4]{};
+};
+
 class FNativePageMesher
 {
 public:
@@ -102,18 +114,22 @@ public:
         : Config(InConfig), Page(InPage), Neighbors(InNeighbors), Dictionary(InDictionary), Materials(InMaterials)
     {
         Result.Key = Page.Key;
+        bCollectSurface = Config.Source == EExternalLodSource::Voxy && Config.World.Dimension == TEXT("minecraft:overworld");
     }
 
     FExternalLodMesh Build(int64 MaxPackedBytes)
     {
         const int32 Step = Page.Step();
+        if (Config.Source == EExternalLodSource::Voxy) IndexVoxyColumns();
         for (int32 Z = 0; Z < Page.Depth; ++Z)
         {
             for (int32 X = 0; X < Page.Width; ++X)
             {
-                if (!Page.ReadColumn(Z * Page.Width + X).HasSpans()) continue;
+                const auto Column = Page.ReadColumn(Z * Page.Width + X);
+                if (!Column.HasSpans()) continue;
                 const FIntPoint At(Page.Key.Origin.X + X * Step, Page.Key.Origin.Z + Z * Step);
-                BuildPiece(FIntRect(At, At + FIntPoint(Step, Step)));
+                if (BucketStride) BuildVoxyColumn(At, Column);
+                else BuildPiece(FIntRect(At, At + FIntPoint(Step, Step)));
             }
         }
         Result.UnresolvedBlocks = UnresolvedBlocks.Num();
@@ -149,10 +165,149 @@ public:
         Pack(Water, EChannel::Water, ClipmapNativeWideBrick, QOrigin);
         PackVoxy(VoxyFaces[0], EChannel::VoxyMasked);
         PackVoxy(VoxyFaces[1], EChannel::VoxyTranslucent);
+        if (SurfaceTile.RowCount)
+        {
+            SurfaceTile.OriginChunk = ChunkAt(FIntPoint(Page.Key.Origin.X, Page.Key.Origin.Z));
+            Result.VoxySurface = MakeShared<FClipmapVoxySurfaceTile, ESPMode::ThreadSafe>(SurfaceTile);
+        }
         return MoveTemp(Result);
     }
 
 private:
+    static constexpr int32 BucketEdge = VoxyColumnPacking::Edge;
+
+    static uint32 LayerMask(int32 Begin, int32 End)
+    {
+        checkSlow(Begin >= -BucketEdge && End <= 17 * BucketEdge && Begin < End);
+        const int32 First = (Begin + BucketEdge) / BucketEdge;
+        const int32 Past = (End + 2 * BucketEdge - 1) / BucketEdge;
+        return (1u << Past) - (1u << First);
+    }
+
+    void IndexVoxyColumns()
+    {
+        // The wire validates aligned 32^3 sections before admission.
+        check(Page.Width == BucketEdge && Page.Depth == BucketEdge && Page.Key.Detail <= 4);
+        BucketStride = Page.Step() + 2;
+        VoxyBuckets.SetNum(BucketStride * BucketStride);
+        const FIntVector Origin = Page.Key.Origin;
+        const auto BucketCoord = [this](int32 Offset)
+        {
+            return FMath::Clamp(Offset / BucketEdge + 1, 0, BucketStride);
+        };
+        for (const FExternalLodPage* Candidate : Neighbors)
+        {
+            if (!Candidate->Covered) continue;
+            const FIntVector Min = Candidate->Key.Origin - Origin;
+            const FIntVector Max = Candidate->Max() - Origin;
+            const int32 Begin = FMath::Max(Min.Y, -1), End = FMath::Min(Max.Y, Page.Height + 1);
+            if (Begin >= End) continue;
+            const uint32 Layers = LayerMask(Begin, End);
+            const int32 X0 = BucketCoord(Min.X), X1 = BucketCoord(Max.X);
+            const int32 Z0 = BucketCoord(Min.Z), Z1 = BucketCoord(Max.Z);
+            for (int32 Z = Z0; Z < Z1; ++Z)
+                for (int32 X = X0; X < X1; ++X)
+                {
+                    auto& Bucket = VoxyBuckets[Z * BucketStride + X];
+                    const uint32 Open = Layers & ~Bucket.Claimed;
+                    if (!Open) continue;
+                    Bucket.Pages.Add(Candidate);
+                    // A partial page can refine individual samples. It is never
+                    // proof that an entire layer (including known air) is owned.
+                    const bool bComplete = Candidate->Covered == Candidate->NumColumns();
+                    if (bComplete) Bucket.Claimed |= Open;
+                    if (Candidate->Key.Detail < Page.Key.Detail)
+                    {
+                        Bucket.Finer[Candidate->Key.Detail] |= Open;
+                        if (bComplete) Bucket.FinerCoverage |= Open;
+                        else Bucket.PartialFiner |= Open;
+                    }
+                }
+        }
+    }
+
+    const FVoxyColumnBucket& BucketAt(FIntPoint At) const
+    {
+        const int32 X = (At.X - Page.Key.Origin.X + BucketEdge) / BucketEdge;
+        const int32 Z = (At.Y - Page.Key.Origin.Z + BucketEdge) / BucketEdge;
+        checkSlow(X >= 0 && X < BucketStride && Z >= 0 && Z < BucketStride);
+        return VoxyBuckets[Z * BucketStride + X];
+    }
+
+    TConstArrayView<const FExternalLodPage*> PagesAt(FIntPoint At) const
+    {
+        if (!BucketStride) return Neighbors;
+        return BucketAt(At).Pages;
+    }
+
+    int32 SampleStep(const FVoxyColumnBucket& Bucket, uint32 Layers) const
+    {
+        int32 Detail = 0;
+        while (Detail < Page.Key.Detail && !(Bucket.Finer[Detail] & Layers)) ++Detail;
+        return 1 << Detail;
+    }
+
+    static bool IsWholeCube(const FExternalLodVoxyModel& Model)
+    {
+        return Algo::AllOf(Model.Faces, [](uint32 Data) { return (Data & 0x003fffffu) == VoxyFullFace; });
+    }
+
+    static bool CanRetile(const FExternalLodVoxyModel& Model)
+    {
+        // Bit 23 enables cutout only after a face grows beyond a single cell.
+        // Keep the exact original partition for those models and for alpha blending.
+        return !Model.IsTranslucent() && Algo::AllOf(Model.Faces, [](uint32 Data)
+            { return (Data & (0x003fffffu | (1u << 23))) == VoxyFullFace; });
+    }
+
+    void BuildVoxyColumn(FIntPoint At, FExternalLodColumnReader Column)
+    {
+        const auto& Bucket = BucketAt(At);
+        const int32 Floor = Config.World.MinY - Page.Key.Origin.Y;
+        const int32 Ceiling = Floor + Config.World.Height;
+        uint32 Samples = 0;
+        while (Column.HasSpans())
+        {
+            const auto Span = Column.Next();
+            if (!Span.IsSolid() && !Span.IsWater()) continue;
+            const int32 Begin = FMath::Max<int32>(Span.Begin, Floor);
+            const int32 End = FMath::Min<int32>(Span.End, Ceiling);
+            if (Begin >= End) continue;
+            const uint32 Visible = LayerMask(Begin, End) & ~Bucket.FinerCoverage;
+            // Top/bottom lighting, water and occlusion can sample one block
+            // across the boundary, including cuts in the middle of a span.
+            Samples |= (Visible | (Visible << 1) | (Visible >> 1)) & LayerMask(Begin - 1, End + 1);
+        }
+        if (!Samples) return;
+        const int32 Size = SampleStep(Bucket, Samples);
+        if (Size < Page.Step() && Config.bVoxyModels && !(Bucket.PartialFiner & Samples))
+        {
+            // Complete finer sections own whole 32-block layers. The surviving
+            // solid runs are identical across this cell. Only a horizontal face
+            // touching the next layer needs the finer XZ samples. Side faces
+            // already walk the opposite column at each actual edge.
+            const auto& Own = Resolve(At);
+            if (Algo::AllOf(Own.Runs, [this](const FRun& Run)
+                {
+                    if (Run.Owner != &Page) return true;
+                    if (Run.Appearance.IsWater()) return false;
+                    if (!Run.Appearance.IsSolid()) return true;
+                    const auto* Model = VoxyModel(&Run);
+                    return Model && CanRetile(*Model);
+                }))
+            {
+                EmitPiece(FIntRect(At, At + FIntPoint(Page.Step(), Page.Step())), &Bucket);
+                return;
+            }
+        }
+        for (int32 Dz = 0; Dz < Page.Step(); Dz += Size)
+            for (int32 Dx = 0; Dx < Page.Step(); Dx += Size)
+            {
+                const FIntPoint Min = At + FIntPoint(Dx, Dz);
+                EmitPiece(FIntRect(Min, Min + FIntPoint(Size, Size)));
+            }
+    }
+
     const FResolvedColumn& Resolve(FIntPoint At)
     {
         if (const int32* Existing = ResolvedIndices.Find(At)) return Resolved[*Existing];
@@ -164,7 +319,7 @@ private:
         const int32 FloorY = Config.World.MinY;
         const int32 CeilingY = FloorY + Config.World.Height;
         // Neighbors are ordered finest first. A known-empty column still owns its interval.
-        for (const FExternalLodPage* Candidate : Neighbors)
+        for (const FExternalLodPage* Candidate : PagesAt(At))
         {
             auto Column = Candidate->At(At.X, At.Y);
             if (!Column.IsKnown()) continue;
@@ -289,13 +444,18 @@ private:
             return;
         }
 
+        EmitPiece(Bounds);
+    }
+
+    void EmitPiece(FIntRect Bounds, const FVoxyColumnBucket* CapSamples = nullptr)
+    {
         const FResolvedColumn& Own = Resolve(Bounds.Min);
         for (const FRun& Run : Own.Runs)
         {
             if (Run.Owner != &Page) continue;
             if (Run.Appearance.IsSolid())
             {
-                if (Config.bVoxyModels) EmitVoxyRun(Bounds, Own, Run);
+                if (Config.bVoxyModels) EmitVoxyRun(Bounds, Own, Run, CapSamples);
                 else EmitHorizontal(Bounds, Own, Run, false);
             }
             if (Run.Appearance.IsWater() && Run.WaterMax > Run.Min) EmitHorizontal(Bounds, Own, Run, true);
@@ -334,6 +494,16 @@ private:
         return Index;
     }
 
+    bool IsVoxyLeaf(uint32 Block)
+    {
+        if (const bool* Found = VoxyLeaves.Find(Block)) return *Found;
+        const FString* Key = Dictionary.Blocks.Find(Block);
+        int32 At;
+        const bool bLeaf = Key && (Key->FindChar('[', At) ? FStringView(*Key).Left(At) : FStringView(*Key)).EndsWith(TEXT("_leaves"));
+        VoxyLeaves.Add(Block, bLeaf);
+        return bLeaf;
+    }
+
     void AddVoxyFace(const FExternalLodVoxyModel& Model, EFace Face, const FRun& Run, const FRun* Neighbor,
         FIntPoint At, FIntVector Min, FIntVector Max, int32 WaterContactSample)
     {
@@ -357,8 +527,11 @@ private:
         const uint8 Light = (FaceMeta & 8) && !Model.IsFullyOpaque() ? Run.Appearance.Light : Neighbor ? Neighbor->Appearance.Light : 0;
         const uint8 FaceLight = (Light & 15u) | (FMath::Max<uint8>(Light >> 4, Model.LightEmission()) << 4);
         const uint32 Data = Model.Faces[SourceFace];
-        const bool bReceiver = Page.Key.Detail == 0 && ((Data >> 16u) & 63u) == 0u && FineWaterReaches(Neighbor, WaterContactSample);
+        const bool bWet = ((Data >> 16u) & 63u) == 0u && WaterReaches(Neighbor, WaterContactSample);
+        const bool bReceiver = bWet && Page.Key.Detail == 0 && Neighbor->Owner->Key.Detail == 0;
         const uint32 Flags = ExternalLodQuadVoxyModel | (Model.IsShaded() ? ExternalLodQuadVoxyShaded : 0u)
+            | (bWet && !bReceiver ? ExternalLodModelWaterContact : 0u)
+            | (IsVoxyLeaf(Run.Appearance.Block) ? ExternalLodQuadVoxyLeaf : 0u)
             | (Model.IsDoubleSided() ? ExternalLodQuadVoxyDoubleSided : 0u)
             | (Model.IsTranslucent() ? ExternalLodQuadVoxyTranslucent : 0u) | (bReceiver ? ExternalLodQuadWaterReceiver : 0u);
         const uint32 Info = uint32(Face) | (uint32(FaceLight) << 3) | (uint32(Model.GpuSlot) << 11) | (uint32(Page.Key.Detail) << 28);
@@ -371,7 +544,8 @@ private:
         if (To - From <= 1) return To;
         const int32 Axis2 = Axis ? 1 : 0;
         int32 Next = To;
-        for (const FExternalLodPage* Candidate : Neighbors)
+        const FIntPoint Sample = Axis ? FIntPoint(From, Outside) : FIntPoint(Outside, From);
+        for (const FExternalLodPage* Candidate : PagesAt(Sample))
         {
             if (!Candidate->Covered) continue;
             const FIntRect Bounds = Footprint(*Candidate);
@@ -388,24 +562,67 @@ private:
         return Next;
     }
 
+    void EmitFineCap(const FVoxyColumnBucket& Bucket, const FExternalLodVoxyModel& Model, EFace Face, const FRun& Run,
+        int32 Row, int32 NeighborY, FIntVector Min, FIntVector Max)
+    {
+        // Fine sections are complete here. At this Y, the first one in the
+        // finest-first list owns the entire footprint, including known air.
+        // A dry cube only needs the facing sample's appearance and water
+        // contact, not all the runs across the page's vertical extent.
+        const FIntVector Origin = Page.Key.Origin;
+        const int32 Y = Origin.Y + Row;
+        for (const FExternalLodPage* Candidate : Bucket.Pages)
+        {
+            const int32 Base = Candidate->Key.Origin.Y, Local = Y - Base;
+            if (Local < 0 || Local >= Candidate->Height) continue;
+            checkSlow(Candidate->Covered == Candidate->NumColumns() && Candidate->Key.Detail < Page.Key.Detail);
+            const int32 Pitch = Candidate->Step() * VoxyUnits;
+            for (int32 Z = Min.Z; Z < Max.Z; Z += Pitch)
+                for (int32 X = Min.X; X < Max.X; X += Pitch)
+                {
+                    const FIntPoint At(Origin.X + X / VoxyUnits, Origin.Z + Z / VoxyUnits);
+                    auto Column = Candidate->At(At.X, At.Y);
+                    TOptional<FRun> Neighbor;
+                    while (Column.HasSpans())
+                    {
+                        const auto Span = Column.Next();
+                        if (Span.Begin > Local) break;
+                        if (Span.End <= Local) continue;
+                        const int32 Top = (Base + Span.End) * WaterUnits;
+                        Neighbor = FRun{Candidate, Span.Appearance(), (Base + Span.Begin) * WaterUnits, Top,
+                            Span.IsWater() ? Top - WaterUnits + Span.WaterTop : 0};
+                        break;
+                    }
+                    AddVoxyFace(Model, Face, Run, Neighbor ? &*Neighbor : nullptr, At,
+                        {X, Min.Y, Z}, {X + Pitch, Max.Y, Z + Pitch}, NeighborY + 1);
+                }
+            return;
+        }
+        checkNoEntry();
+    }
+
     void EmitVoxySide(const FExternalLodVoxyModel& Model, EFace Face, const FRun& Run, FIntPoint At, int32 Outside,
-        FIntVector Min, FIntVector Max)
+        FIntVector Min, FIntVector Max, bool bCut, bool bRetile)
     {
         const int32 Axis = int32(Face) >> 1, Tangent = 2 - Axis;
         const FIntVector Origin = Page.Key.Origin;
         const int32 YBase = Origin.Y * WaterUnits, HorizontalBase = Origin[Tangent];
         const int32 To = HorizontalBase + FMath::DivideAndRoundUp(Max[Tangent], VoxyUnits);
+        // A covered layer below a wall cannot affect it. Include the sample
+        // above the wall because connected water can fill its top cell.
+        const uint32 Layers = bRetile ? LayerMask(Min.Y / VoxyUnits, Max.Y / VoxyUnits + 1) : 0;
         for (int32 From = HorizontalBase + Min[Tangent] / VoxyUnits; From < To;)
         {
-            const int32 Next = NextEdgeSample(Axis, Outside, From, To);
             const FIntPoint Sample = Axis ? FIntPoint(From, Outside) : FIntPoint(Outside, From);
+            const int32 Next = bRetile ? From + SampleStep(BucketAt(Sample), Layers) : NextEdgeSample(Axis, Outside, From, To);
+            checkSlow(Next <= To);
             const FResolvedColumn& Opposite = Resolve(Sample);
             FIntVector SliceMin = Min, SliceMax = Max;
             SliceMin[Tangent] = FMath::Max(Min[Tangent], (From - HorizontalBase) * VoxyUnits);
             SliceMax[Tangent] = FMath::Min(Max[Tangent], (Next - HorizontalBase) * VoxyUnits);
             const auto Emit = [&](int32 Start, int32 End, const FRun* Neighbor)
             {
-                if (Start >= End) return;
+                if (Start >= End || (bCut && Neighbor && Neighbor->Owner == &Page)) return;
                 SliceMin.Y = (Start - YBase) / WaterToVoxy;
                 SliceMax.Y = (End - YBase) / WaterToVoxy;
                 AddVoxyFace(Model, Face, Run, Neighbor, At, SliceMin, SliceMax, End);
@@ -419,7 +636,7 @@ private:
                 Emit(Start, Neighbor.Min, nullptr);
                 int32 LitFrom = FMath::Max(Start, Neighbor.Min);
                 const int32 LitEnd = FMath::Min(End, Neighbor.Max);
-                if (Page.Key.Detail == 0 && Neighbor.Owner->Key.Detail == 0 && Neighbor.Appearance.IsWater() && !Neighbor.Appearance.IsSolid())
+                if (Neighbor.Appearance.IsWater() && !Neighbor.Appearance.IsSolid())
                 {
                     // Whole submerged faces and the partially submerged top cell have different receiver state.
                     const int32 WetCeiling = Neighbor.WaterMax & ~(WaterUnits - 1);
@@ -437,7 +654,7 @@ private:
         }
     }
 
-    void EmitVoxyRun(FIntRect Piece, const FResolvedColumn& Own, const FRun& Run)
+    void EmitVoxyRun(FIntRect Piece, const FResolvedColumn& Own, const FRun& Run, const FVoxyColumnBucket* CapSamples)
     {
         const auto* Model = VoxyModel(&Run);
         if (!Model) return;
@@ -449,6 +666,7 @@ private:
             (Piece.Max.Y - Origin.Z) * VoxyUnits);
         FIntVector Cell((ClipMin.X / CellUnits) * CellUnits, (ClipMin.Y / CellUnits) * CellUnits,
             (ClipMin.Z / CellUnits) * CellUnits);
+        const bool bPartial = Piece.Width() < Step && BucketAt(Piece.Min).PartialFiner && IsWholeCube(*Model);
         const auto EmitSpan = [&](const FIntVector& SpanMin, const FIntVector& SpanMax)
         {
             for (uint8 Index = 0; Index < 6; ++Index)
@@ -465,7 +683,15 @@ private:
                 Min[Axis] = bPositive ? SpanMax[Axis] - Depth : SpanMin[Axis] + Depth;
                 Max[Axis] = Min[Axis];
                 const int32 Owner = FMath::Clamp(Min[Axis] - int32(bPositive), SpanMin[Axis], SpanMax[Axis] - 1);
-                if (Owner < ClipMin[Axis] || Owner >= ClipMax[Axis]) continue;
+                const bool bCut = Owner < ClipMin[Axis] || Owner >= ClipMax[Axis];
+                if (bCut)
+                {
+                    // A sparse finer page may remove only part of a full cell.
+                    // Close that cut against the actual neighbor. Never insert
+                    // walls between two pieces owned by this same coarse cell.
+                    if (!bPartial || Axis == 1) continue;
+                    Min[Axis] = Max[Axis] = bPositive ? ClipMax[Axis] : ClipMin[Axis];
+                }
                 const int32 UnitU = (SpanMax[U] - SpanMin[U]) / 16, UnitV = (SpanMax[V] - SpanMin[V]) / 16;
                 Min[U] = FMath::Max(ClipMin[U], SpanMin[U] + int32(Data & 15u) * UnitU);
                 Max[U] = FMath::Min(ClipMax[U], SpanMin[U] + int32(((Data >> 4) & 15u) + 1u) * UnitU);
@@ -475,17 +701,29 @@ private:
                 if (Axis == 1)
                 {
                     const int32 NeighborY = YBase + (bPositive ? SpanMax.Y : SpanMin.Y) * WaterToVoxy - int32(!bPositive);
+                    if (CapSamples)
+                    {
+                        const int32 Row = (bPositive ? SpanMax.Y : SpanMin.Y) / VoxyUnits - int32(!bPositive);
+                        if ((CapSamples->FinerCoverage & LayerMask(Row, Row + 1))
+                            && Origin.Y + Row >= Config.World.MinY && Origin.Y + Row < Config.World.MinY + Config.World.Height)
+                        {
+                            EmitFineCap(*CapSamples, *Model, Face, Run, Row, NeighborY, Min, Max);
+                            continue;
+                        }
+                    }
                     AddVoxyFace(*Model, Face, Run, Own.At(NeighborY), Piece.Min, Min, Max, NeighborY + 1);
                 }
                 else
                 {
-                    const int32 Outside = Origin[Axis] + (bPositive ? SpanMax[Axis] : SpanMin[Axis]) / VoxyUnits - int32(!bPositive);
-                    EmitVoxySide(*Model, Face, Run, Piece.Min, Outside, Min, Max);
+                    const int32 Boundary = bCut ? Min[Axis] : (bPositive ? SpanMax[Axis] : SpanMin[Axis]);
+                    const int32 Outside = Origin[Axis] + Boundary / VoxyUnits - int32(!bPositive);
+                    EmitVoxySide(*Model, Face, Run, Piece.Min, Outside, Min, Max, bCut, CapSamples != nullptr);
                 }
             }
         };
-        // An opaque, zero-inset full cube has no faces between the identical cells in this RLE.
-        if (Model->IsFullyOpaque() && Algo::AllOf(Model->Faces, [](uint32 Data) { return (Data & 0x003fffffu) == VoxyFullFace; }))
+        // Internal faces disappear only when the source guarantees self-culling.
+        if ((Model->IsFullyOpaque() && IsWholeCube(*Model))
+            || (Model->CullsSame() && !Run.Appearance.IsWater() && CanRetile(*Model)))
         {
             FIntVector End = Cell + FIntVector(CellUnits);
             End.Y = FMath::DivideAndRoundUp(ClipMax.Y, CellUnits) * CellUnits;
@@ -550,7 +788,7 @@ private:
     }
 
     void AddFace(FIntVector Min, FIntVector Max, EFace Face, const FRun& Run, bool bWater, FIntPoint At, uint8 Light,
-        uint64 WaterHeights = 0, bool bWaterReceiver = false)
+        uint64 WaterHeights = 0, uint32 WaterFlags = 0)
     {
         using MinecraftAnvil::ETint;
         FLinearColor Color;
@@ -583,7 +821,7 @@ private:
         const FColor Linear = Color.ToFColor(false);
         const uint32 Rgb = uint32(Linear.R) | (uint32(Linear.G) << 8) | (uint32(Linear.B) << 16)
             | (WaterHeights ? ExternalLodQuadWaterHeights : 0u)
-            | (bWaterReceiver ? ExternalLodQuadWaterReceiver : 0u);
+            | WaterFlags;
         const uint32 Info = uint32(Face) | (uint32(Light) << 3) | (Visual << 11) | (Roughness << 21)
             | (uint32(bVegetation) << 29) | (uint32(bEmissive) << 30) | (uint32(bWater) << 31);
         (bWater ? Water : Solid).Add({Min, Max, Rgb, Info, Face, WaterHeights});
@@ -650,10 +888,17 @@ private:
         return Sky | (BlockLight << 4);
     }
 
-    static bool FineWaterReaches(const FRun* Neighbor, int32 End)
+    static bool WaterReaches(const FRun* Neighbor, int32 End)
     {
-        return Neighbor && Neighbor->Owner->Key.Detail == 0 && Neighbor->Appearance.IsWater()
+        return Neighbor && Neighbor->Appearance.IsWater()
             && !Neighbor->Appearance.IsSolid() && Neighbor->WaterMax >= End;
+    }
+
+    uint32 SolidWaterFlags(const FRun* Neighbor, int32 End) const
+    {
+        if (!WaterReaches(Neighbor, End)) return 0;
+        if (Page.Key.Detail == 0 && Neighbor->Owner->Key.Detail == 0) return ExternalLodQuadWaterReceiver;
+        return Config.Source == EExternalLodSource::Voxy ? ExternalLodSolidWaterContact : 0u;
     }
 
     void EmitHorizontal(FIntRect Piece, const FResolvedColumn& Own, const FRun& Run, bool bWater)
@@ -683,9 +928,9 @@ private:
                         continue;
                     }
                 }
-                const bool bWaterReceiver = !bWater && Page.Key.Detail == 0 && FineWaterReaches(Own.At(Sample), Sample + 1);
+                const uint32 WaterFlags = bWater ? 0u : SolidWaterFlags(Own.At(Sample), Sample + 1);
                 AddFace(FIntVector(Piece.Min.X, Plane, Piece.Min.Y), FIntVector(Piece.Max.X, Plane, Piece.Max.Y),
-                    Face, Run, bWater, Piece.Min, Light, 0, bWaterReceiver);
+                    Face, Run, bWater, Piece.Min, Light, 0, WaterFlags);
             }
         }
     }
@@ -734,12 +979,12 @@ private:
                 Covered.Add(*Range);
             }
         }
-        const auto EmitRange = [&](int32 MinY, int32 MaxY, uint8 Light, bool bWaterReceiver = false)
+        const auto EmitRange = [&](int32 MinY, int32 MaxY, uint8 Light, uint32 WaterFlags = 0)
         {
             if (MinY >= MaxY) return;
             const FIntVector Min = Axis ? FIntVector(From, MinY, Plane) : FIntVector(Plane, MinY, From);
             const FIntVector Max = Axis ? FIntVector(To, MaxY, Plane) : FIntVector(Plane, MaxY, To);
-            AddFace(Min, Max, Face, Run, bWater, Piece.Min, Light, 0, bWaterReceiver);
+            AddFace(Min, Max, Face, Run, bWater, Piece.Min, Light, 0, WaterFlags);
         };
         VisitUncovered(FSpanRange{Run.Min, Top}, Covered, [&](FSpanRange Open)
         {
@@ -748,12 +993,21 @@ private:
             {
                 if (Other.Min >= Open.Max) break;
                 if (Other.Max <= At || Other.Appearance.IsSolid()) continue;
-                const int32 LitFrom = FMath::Max(Other.Min, At), LitTo = FMath::Min(Other.Max, Open.Max);
+                int32 LitFrom = FMath::Max(Other.Min, At);
+                const int32 LitTo = FMath::Min(Other.Max, Open.Max);
                 const uint8 SourceLight = Run.Appearance.Light, NeighborLight = Other.Appearance.Light;
                 const uint8 Light = FMath::Max(SourceLight & 15, NeighborLight & 15) | FMath::Max(SourceLight & 240, NeighborLight & 240);
                 EmitRange(At, LitFrom, SourceLight);
-                const bool bWaterReceiver = !bWater && Page.Key.Detail == 0 && FineWaterReaches(&Other, LitTo);
-                EmitRange(LitFrom, LitTo, Light, bWaterReceiver);
+                if (!bWater && Config.Source == EExternalLodSource::Voxy && Other.Appearance.IsWater())
+                {
+                    const int32 WetCeiling = Other.WaterMax & ~(WaterUnits - 1);
+                    if (LitFrom < WetCeiling && WetCeiling < LitTo)
+                    {
+                        EmitRange(LitFrom, WetCeiling, Light, SolidWaterFlags(&Other, WetCeiling));
+                        LitFrom = WetCeiling;
+                    }
+                }
+                EmitRange(LitFrom, LitTo, Light, bWater ? 0u : SolidWaterFlags(&Other, LitTo));
                 At = LitTo;
             }
             EmitRange(At, Open.Max, Run.Appearance.Light);
@@ -819,12 +1073,20 @@ private:
         };
         Faces.Sort([&Axes](const FVoxyFaceRect& A, const FVoxyFaceRect& B)
         {
-            if (A.MaterialKey() != B.MaterialKey()) return A.MaterialKey() < B.MaterialKey();
+            // Preserve the exact material order, including the translucent pass.
+            // Most comparisons end with the packed face, light, slot and detail.
+            if (A.Info != B.Info) return A.Info < B.Info;
+            if (A.Flags != B.Flags) return A.Flags < B.Flags;
+            if (A.FaceData != B.FaceData) return A.FaceData < B.FaceData;
+            if (A.Tint != B.Tint) return A.Tint < B.Tint;
+            if (A.BedMaterial != B.BedMaterial) return A.BedMaterial < B.BedMaterial;
             const int32 N = A.Axis();
             const FIntPoint Directions = Axes(N);
             const int32 Fixed = Directions.X, Moving = Directions.Y;
-            return MakeTuple(A.Min[N], A.Min[Fixed], A.Max[Fixed], A.Min[Moving])
-                < MakeTuple(B.Min[N], B.Min[Fixed], B.Max[Fixed], B.Min[Moving]);
+            if (A.Min[N] != B.Min[N]) return A.Min[N] < B.Min[N];
+            if (A.Min[Fixed] != B.Min[Fixed]) return A.Min[Fixed] < B.Min[Fixed];
+            if (A.Max[Fixed] != B.Max[Fixed]) return A.Max[Fixed] < B.Max[Fixed];
+            return A.Min[Moving] < B.Min[Moving];
         });
         int32 Out = 0;
         for (const FVoxyFaceRect& Face : Faces)
@@ -875,9 +1137,10 @@ private:
 
     void Pack(const TArray<FFaceRect>& Faces, EChannel Channel, int32 Format, const FIntVector& QOrigin)
     {
-        PackFaces(Faces, Channel, Format, [&QOrigin, Format](const FFaceRect& Face, auto& Quads, FBox3f& Bounds)
+        PackFaces(Faces, Channel, Format, [this, &QOrigin, Format](const FFaceRect& Face, auto& Quads, FBox3f& Bounds)
         {
             const FIntVector Min = Face.Min - QOrigin, Max = Face.Max - QOrigin;
+            if (bCollectSurface && Face.Face == EFace::PositiveY) SurfaceTile.AddTop<1>(Min, Max);
             if (Format == ClipmapNativeDhSolidBrick)
             {
                 Quads.Add(PackExternalLodDhSolidBounds(Min, Max));
@@ -898,9 +1161,10 @@ private:
     void PackVoxy(const TArray<FVoxyFaceRect>& Faces, EChannel Channel)
     {
         const int32 CellUnits = Page.Step() * VoxyUnits;
-        PackFaces(Faces, Channel, ClipmapNativeWideBrick, [CellUnits](const FVoxyFaceRect& Face, auto& Quads, FBox3f& Bounds)
+        PackFaces(Faces, Channel, ClipmapNativeWideBrick, [this, CellUnits](const FVoxyFaceRect& Face, auto& Quads, FBox3f& Bounds)
         {
             const FIntVector Min = Face.Min, Max = Face.Max;
+            if (bCollectSurface && (Face.Info & 7u) == uint32(EFace::PositiveY)) SurfaceTile.AddTop<VoxyUnits>(Min, Max);
             check(Min.GetMin() >= 0 && Max.GetMax() <= MAX_uint16);
             const auto Pair = [](int32 A, int32 B) { return uint32(A) | (uint32(B) << 16u); };
             const bool bOverride = (Face.FaceData & (1u << 23)) && (Max - Min).GetMax() > CellUnits;
@@ -919,6 +1183,10 @@ private:
     const FExternalLodDictionary& Dictionary;
     MinecraftAnvil::FDynamicMaterialRegistry* Materials;
     FExternalLodMesh Result;
+    FClipmapVoxySurfaceTile SurfaceTile;
+    bool bCollectSurface;
+    TArray<FVoxyColumnBucket> VoxyBuckets;
+    int32 BucketStride = 0;
     TChunkedArray<FResolvedColumn> Resolved;
     TMap<FIntVector, TOptional<FWaterHeights>> WaterTops;
     TMap<FIntPoint, int32> ResolvedIndices;
@@ -926,6 +1194,7 @@ private:
     TSet<uint32> DhLeafStates;
     TMap<uint32, MinecraftAnvil::FBiomeColors> Biomes;
     TMap<uint32, uint32> VoxyWetBedMaterials;
+    TMap<uint32, bool> VoxyLeaves;
     TSet<uint32> UnresolvedBlocks, UnresolvedBiomes;
     TSet<uint32> UnresolvedVoxyModels;
     TArray<FFaceRect> Solid, Water;
@@ -938,6 +1207,12 @@ FExternalLodMesh BuildExternalLodPage(const FExternalLodConfig& Config, const FE
     MinecraftAnvil::FDynamicMaterialRegistry* Materials, int64 MaxPackedBytes)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftVoxelClipmap_MeshNativeLodPage);
-    return FNativePageMesher(Config, Page, Neighbors, Dictionary, Materials).Build(MaxPackedBytes);
+    auto Mesh = FNativePageMesher(Config, Page, Neighbors, Dictionary, Materials).Build(MaxPackedBytes);
+    if (!Mesh.PackedBudgetExceededBytes && Config.World.Dimension == TEXT("minecraft:overworld"))
+    {
+        for (const auto& Piece : Mesh.Pieces)
+            FClipmapSunTile::AppendNative(Mesh.SunTile, Piece, Page.Width * Page.Step());
+    }
+    return Mesh;
 }
 }

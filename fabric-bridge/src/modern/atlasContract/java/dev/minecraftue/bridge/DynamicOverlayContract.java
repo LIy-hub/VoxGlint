@@ -13,6 +13,7 @@ import static dev.minecraftue.bridge.BridgeWire.*;
 final class DynamicOverlayContract {
     public static void main(String[] args) {
         TextureReadbackRetryContract.main(args);
+        ParticleLightingContract.verify();
         verifySignTextNormalAndGlowingSeparation();
         verifyTextDisplayBackgroundVsText();
         verifyArmorTrimAndEnchantmentFoilMatching();

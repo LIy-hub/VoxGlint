@@ -330,6 +330,7 @@ final class ExternalLodStream {
             }
             if (!encoder.pendingPage()) {
                 if (ring.claim() == null) return false;
+                if (provider instanceof VoxyLodProvider activeVoxy) activeVoxy.admission(ring, epoch);
                 if (!provider.prepare(encoder)) return false;
                 if (provider instanceof VoxyLodProvider activeVoxy) activeVoxy.camera(voxyCamera);
             }

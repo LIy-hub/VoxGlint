@@ -1,4 +1,5 @@
 #include "McTerrainRegionComponent.h"
+#include "BridgeTerrainRegions.h"
 #include "BridgeQuality.h"
 
 #include "Algo/AnyOf.h"
@@ -45,7 +46,7 @@ namespace
     using namespace McTerrain;
 
     // Keep the shared index buffer's ray-traceable primitives contiguous.
-    constexpr ELayer IndexLayerOrder[] = {Solid, Lava, Cutout, CutoutNoShadow, Foliage, Translucent, Vegetation, FoliageInner, Water, SmallEmitter};
+    constexpr ELayer IndexLayerOrder[] = {Solid, Lava, Cutout, CutoutNoShadow, Foliage, Translucent, Vegetation, FoliageInner, SmallEmitter, Water};
     static_assert(UE_ARRAY_COUNT(IndexLayerOrder) == LayerCount);
 
     TAutoConsoleVariable<int32> CVarCsmCullTerrainPages(TEXT("mcue.Shadows.CsmCullTerrainPages"), 0,
@@ -124,6 +125,11 @@ namespace
     uint64 AllocatedBytes(const FSectionData& Data)
     {
         uint64 Bytes = sizeof(FSectionData);
+        if (const FLayerData* Source = Data.WaterSource.Get())
+        {
+            Bytes += sizeof(FLayerData) + Source->Positions.GetAllocatedSize() +
+                Source->Colors.GetAllocatedSize() + Source->WetFaces.GetAllocatedSize();
+        }
         for (const FLayerData& Layer : Data.Layers)
         {
             Bytes += Layer.Positions.GetAllocatedSize() + Layer.UVs.GetAllocatedSize() +
@@ -236,6 +242,31 @@ namespace
     {
         return Layer != Water && Layer != SmallEmitter && !(bOpaqueRayFoliage && Layer == FoliageInner);
     }
+
+#if RHI_RAYTRACING
+    template <typename TGeometry, typename TCollector>
+    bool PrepareTerrainRayGeometry(const TGeometry& Geometry, TCollector& Collector)
+    {
+        if (!Geometry.IsValid()) return false;
+
+        // UE keeps Valid set when evicting a BLAS. An instance would fail the
+        // renderer's residency check, but skipping its reference would prevent
+        // the geometry manager from bringing it back when the region reappears.
+        if (Geometry.IsEvicted())
+        {
+            Collector.AddReferencedGeometry(Geometry.GetGeometryHandle());
+            return false;
+        }
+        if (Geometry.HasPendingBuildRequest())
+        {
+            // A per-frame build budget can delay a newly resident BLAS.
+            Collector.AddReferencedGeometry(Geometry.GetGeometryHandle());
+            Geometry.BoostBuildPriority();
+            return false;
+        }
+        return true;
+    }
+#endif
 
     bool LayerCastsShadow(int32 Layer)
     {
@@ -628,8 +659,31 @@ public:
         check(IsInRenderingThread());
 #if RHI_RAYTRACING
         Geometry.ReleaseResource();
+        FixtureGeometry.ReleaseResource();
 #endif
         IndexBuffer.ReleaseResource();
+    }
+
+    // Only the render thread touches this sparse index. Rebuild on mesh edits, never on atlas animation.
+    struct FEmitterPlane { FVector3f Center, U, V; };
+    TMap<int32, TArray<FEmitterPlane>> EmitterPlanes;
+    TAtomic<bool> bHasEmitterPlanes{false};
+
+    void UpdateEmitters(int32 Slot, const FLayerData& Layer)
+    {
+        EmitterPlanes.Remove(Slot);
+        for (int32 I = 0; I < Layer.Positions.Num(); I += 4)
+        {
+            const int32 Flags = Layer.UVs[I].BlockLight >> 12;
+            // Bit 3 carries the per-face emission level. Mode 1 explicitly suppresses emission.
+            if (!(Flags & 8) || (Flags & 7) == 1) continue;
+            const auto* P = &Layer.Positions[I];
+            const FVector3f U = (P[1]-P[0])*.5f, V = (P[3]-P[0])*.5f;
+            if (U.SizeSquared() < 1 || V.SizeSquared() < 1 ||
+                FMath::Abs(U.Dot(V)) > .001f * U.Size() * V.Size() ||
+                !(P[0]+P[2]).Equals(P[1]+P[3], .1f)) continue;
+            EmitterPlanes.FindOrAdd(Slot).Add({(P[0]+P[2])*.5f, U, V});
+        }
     }
 
     bool HasUploadedSlot(int32 Index) const
@@ -648,9 +702,15 @@ public:
         bool bLayoutChanged = false;
         bool bShadowBoundsChanged = false;
         bool bRayLayoutChanged = false;
+        bool bFixturesChanged = false;
         bool bPositionsChanged = false;
         for (const FRegionUpload& Update : Updates)
         {
+            for (int32 L : {Solid, Translucent})
+            {
+                if (Update.Changed[L] & (PositionChanged | UVChanged))
+                    UpdateEmitters(Update.Slot * LayerCount + L, Update.Data->Layers[L]);
+            }
             FSlot& Slot = Slots.FindOrAdd(Update.Slot);
             for (int32 Layer = 0; Layer < LayerCount; ++Layer)
             {
@@ -658,6 +718,7 @@ public:
                 const int32 Count = Data.Positions.Num() / VerticesPerQuad;
                 FVertexPage*& Page = Slot.Pages[Layer];
                 const uint8 Changed = Update.Changed[Layer];
+                bFixturesChanged |= Layer == SmallEmitter && (Count || Page) && (Changed & PositionChanged);
                 if (Page)
                 {
                     FSectionRange& Range = Page->Sections.FindChecked(Update.Slot);
@@ -740,6 +801,7 @@ public:
                 Slots.Remove(Update.Slot);
             }
         }
+        bHasEmitterPlanes.Store(!EmitterPlanes.IsEmpty());
         if (bLayoutChanged)
         {
             RebuildIndexRanges(RHICmdList);
@@ -751,10 +813,16 @@ public:
         bool bRebuilt = false;
         double BuildMs = 0;
 #if RHI_RAYTRACING
-        if (IsRayTracingAllowed() && (bRayLayoutChanged || bPositionsChanged || !bInitializedGeometry))
+        // Fixtures occupy their own no-shadow instance. Otherwise a mixed
+        // opaque terrain BLAS may occlude the point placed inside the lamp.
+        const bool bUpdateTerrain = bRayLayoutChanged || bPositionsChanged || !bInitializedGeometry;
+        const bool bUpdateFixtures = bFixturesChanged || (bLayoutChanged && !Pages[SmallEmitter].IsEmpty()) ||
+            (Pages[SmallEmitter].IsEmpty() && FixtureGeometry.IsInitialized());
+        if (IsRayTracingAllowed() && (bUpdateTerrain || bUpdateFixtures))
         {
             const double Start = FPlatformTime::Seconds();
-            RebuildRayTracingGeometry(RHICmdList);
+            if (bUpdateTerrain) RebuildRayTracingGeometry(RHICmdList, Geometry, false);
+            if (bUpdateFixtures) RebuildRayTracingGeometry(RHICmdList, FixtureGeometry, true);
             bInitializedGeometry = true;
             bRebuilt = true;
             BuildMs = (FPlatformTime::Seconds() - Start) * 1000.0;
@@ -779,6 +847,7 @@ public:
 
 #if RHI_RAYTRACING
     FRayTracingGeometry Geometry;
+    FRayTracingGeometry FixtureGeometry;
     bool bInitializedGeometry = false;
 
     void SetOpaqueRayFoliage(FRHICommandListBase& RHICmdList, bool bUseOpaqueRayFoliage)
@@ -787,7 +856,7 @@ public:
         bOpaqueRayFoliage = bUseOpaqueRayFoliage;
         if (bInitializedGeometry && (!Pages[Foliage].IsEmpty() || !Pages[FoliageInner].IsEmpty()))
         {
-            RebuildRayTracingGeometry(RHICmdList);
+            RebuildRayTracingGeometry(RHICmdList, Geometry, false);
         }
     }
 #endif
@@ -898,24 +967,24 @@ private:
     }
 
 #if RHI_RAYTRACING
-    void RebuildRayTracingGeometry(FRHICommandListBase& RHICmdList)
+    void RebuildRayTracingGeometry(FRHICommandListBase& RHICmdList, FRayTracingGeometry& Target, bool bFixtures)
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftTerrainBLAS);
-        Geometry.ReleaseResource();
+        Target.ReleaseResource();
         if (!IndexBuffer.IndexBufferRHI)
         {
-            Geometry.SetInitializer(FRayTracingGeometryInitializer{});
+            Target.SetInitializer(FRayTracingGeometryInitializer{});
             return;
         }
         FRayTracingGeometryInitializer Initializer;
-        Initializer.DebugName = FName(TEXT("MinecraftTerrainRegion"));
+        Initializer.DebugName = bFixtures ? FName(TEXT("MinecraftLightFixtures")) : FName(TEXT("MinecraftTerrainRegion"));
         Initializer.IndexBuffer = IndexBuffer.IndexBufferRHI;
         Initializer.GeometryType = RTGT_Triangles;
         Initializer.bFastBuild = true;
         Initializer.bAllowUpdate = false;
         for (ELayer Layer : IndexLayerOrder)
         {
-            if (!IsLayerInRayTracing(Layer)) continue;
+            if (bFixtures ? Layer != SmallEmitter : !IsLayerInRayTracing(Layer)) continue;
             for (const TUniquePtr<FVertexPage>& Page : Pages[Layer])
             {
                 FRayTracingGeometrySegment& Segment = Initializer.Segments.AddDefaulted_GetRef();
@@ -932,11 +1001,11 @@ private:
         }
         if (Initializer.Segments.IsEmpty())
         {
-            Geometry.SetInitializer(FRayTracingGeometryInitializer{});
+            Target.SetInitializer(FRayTracingGeometryInitializer{});
             return;
         }
-        Geometry.SetInitializer(MoveTemp(Initializer));
-        Geometry.InitResource(RHICmdList);
+        Target.SetInitializer(MoveTemp(Initializer));
+        Target.InitResource(RHICmdList);
         if (!RayStatisticsPath().IsEmpty()) ++RayBlasBuilds;
     }
 #endif
@@ -945,6 +1014,62 @@ private:
 };
 
 #if WITH_DEV_AUTOMATION_TESTS
+#if RHI_RAYTRACING
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNearBridgeRayTracingResidencyTest, "MinecraftUEViewer.NearBridge.RayTracingResidency",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNearBridgeRayTracingResidencyTest::RunTest(const FString& Parameters)
+{
+    // Exercise the collection policy without evicting resources behind UE's
+    // geometry manager or changing the running editor's global BLAS budget.
+    struct FProbeGeometry
+    {
+        int32 Handle;
+        bool bValid = true;
+        bool bEvicted = false;
+        bool bPending = false;
+        mutable int32 Boosts = 0;
+
+        bool IsValid() const { return bValid; }
+        bool IsEvicted() const { return bEvicted; }
+        bool HasPendingBuildRequest() const { return bPending; }
+        int32 GetGeometryHandle() const { return Handle; }
+        void BoostBuildPriority() const { ++Boosts; }
+    };
+    struct FProbeCollector
+    {
+        TArray<int32> References;
+        void AddReferencedGeometry(int32 Handle) { References.Add(Handle); }
+    } Collector;
+
+    FProbeGeometry Terrain{1}, Fixtures{2};
+    Terrain.bEvicted = true;
+    TestFalse(TEXT("Valid but evicted terrain cannot enter the TLAS"), PrepareTerrainRayGeometry(Terrain, Collector));
+    TestTrue(TEXT("Resident light fixtures remain visible"), PrepareTerrainRayGeometry(Fixtures, Collector));
+    TestTrue(TEXT("Only the evicted terrain needs an explicit reference"), Collector.References == TArray<int32>{1});
+
+    Collector.References.Reset();
+    Terrain.bEvicted = false;
+    Terrain.bPending = true;
+    Fixtures.bEvicted = true;
+    TestFalse(TEXT("Restored terrain waits for its BLAS build"), PrepareTerrainRayGeometry(Terrain, Collector));
+    TestFalse(TEXT("Evicted fixtures are deferred independently"), PrepareTerrainRayGeometry(Fixtures, Collector));
+    TestTrue(TEXT("Both deferred handles stay referenced"), Collector.References == TArray<int32>{1, 2});
+    TestEqual(TEXT("The pending build gains priority"), Terrain.Boosts, 1);
+    TestEqual(TEXT("Evicted geometry has no build to boost"), Fixtures.Boosts, 0);
+
+    Collector.References.Reset();
+    Terrain.bPending = false;
+    Fixtures.bEvicted = false;
+    TestTrue(TEXT("Terrain resumes without a remesh"), PrepareTerrainRayGeometry(Terrain, Collector));
+    TestTrue(TEXT("Fixtures resume without a remesh"), PrepareTerrainRayGeometry(Fixtures, Collector));
+    Fixtures.bValid = false;
+    TestFalse(TEXT("A removed fixture cannot enter the TLAS"), PrepareTerrainRayGeometry(Fixtures, Collector));
+    TestTrue(TEXT("Submitted and removed geometry need no extra references"), Collector.References.IsEmpty());
+    return !HasAnyErrors();
+}
+#endif
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNearBridgeIndexPatchTest, "MinecraftUEViewer.NearBridge.IndexPatch",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -1306,7 +1431,7 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
         virtual void GetDynamicRayTracingInstances(FRayTracingInstanceCollector& Collector) override
         {
             TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_GatherTerrainRayTracing);
-            if (!Data->Geometry.IsValid())
+            if (!Data->Geometry.IsValid() && !Data->FixtureGeometry.IsValid())
             {
                 return;
             }
@@ -1334,33 +1459,42 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
                 }
             }
             if (!Accepted) return;
+            const bool bTerrainReady = PrepareTerrainRayGeometry(Data->Geometry, Collector);
+            const bool bFixturesReady = PrepareTerrainRayGeometry(Data->FixtureGeometry, Collector);
+            if (!bTerrainReady && !bFixturesReady) return;
+
             auto& Uniform = Collector.AllocateOneFrameResource<FDynamicPrimitiveUniformBuffer>();
             FPrimitiveUniformShaderParametersBuilder Builder;
             BuildUniformShaderParameters(Builder);
             Uniform.Set(Collector.GetRHICommandList(), Builder);
-            FRayTracingInstance Instance;
-            Instance.Geometry = &Data->Geometry;
-            Instance.InstanceTransforms.Add(GetLocalToWorld());
-            for (ELayer Layer : IndexLayerOrder)
+            const auto Submit = [&](FRayTracingGeometry& Target, bool bFixtures)
             {
-                if (!Data->IsLayerInRayTracing(Layer)) continue;
-                for (const TUniquePtr<FVertexPage>& Page : Data->Pages[Layer])
+                FRayTracingInstance Instance;
+                Instance.Geometry = &Target;
+                Instance.InstanceTransforms.Add(GetLocalToWorld());
+                for (ELayer Layer : IndexLayerOrder)
                 {
-                    const int32 Segment = Instance.Materials.Num();
-                    FMeshBatch& Batch = Instance.Materials.AddDefaulted_GetRef();
-                    FillBatch(Batch, *Page, Layer, Page->FirstIndex, Page->NumQuads, 0, Page->HighWater);
-                    Batch.Elements[0].PrimitiveUniformBufferResource = &Uniform.UniformBuffer;
-                    Batch.SegmentIndex = Segment;
+                    if (bFixtures ? Layer != SmallEmitter : !Data->IsLayerInRayTracing(Layer)) continue;
+                    for (const TUniquePtr<FVertexPage>& Page : Data->Pages[Layer])
+                    {
+                        const int32 Segment = Instance.Materials.Num();
+                        FMeshBatch& Batch = Instance.Materials.AddDefaulted_GetRef();
+                        FillBatch(Batch, *Page, Layer, Page->FirstIndex, Page->NumQuads, 0, Page->HighWater);
+                        Batch.Elements[0].PrimitiveUniformBufferResource = &Uniform.UniformBuffer;
+                        Batch.SegmentIndex = Segment;
+                    }
                 }
-            }
-            for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
-            {
-                if (Accepted & (1u << ViewIndex))
+                for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
                 {
-                    Collector.AddRayTracingInstance(ViewIndex, Instance);
-                    if (bTrace) ++RaySubmitted;
+                    if (Accepted & (1u << ViewIndex))
+                    {
+                        Collector.AddRayTracingInstance(ViewIndex, Instance);
+                        if (bTrace) ++RaySubmitted;
+                    }
                 }
-            }
+            };
+            if (bTerrainReady) Submit(Data->Geometry, false);
+            if (bFixturesReady) Submit(Data->FixtureGeometry, true);
         }
 #endif
 
@@ -1734,6 +1868,31 @@ namespace
         }
     };
 
+    TAutoConsoleVariable<int32> CVarEmitterReflections(TEXT("mcue.Reflections.EmitterPlanes"), 1,
+        TEXT("Reflect visible emissive terrain in smooth opaque surfaces."), ECVF_RenderThreadSafe);
+
+    class FEmitterReflectionPS final : public FGlobalShader
+    {
+        DECLARE_GLOBAL_SHADER(FEmitterReflectionPS);
+        SHADER_USE_PARAMETER_STRUCT(FEmitterReflectionPS, FGlobalShader);
+        BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+            SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+            SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, LitScene)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, OpaqueDepth)
+            SHADER_PARAMETER(FIntPoint, ColorMin)
+            SHADER_PARAMETER(FIntPoint, ColorSize)
+            SHADER_PARAMETER(int32, PlaneCount)
+            SHADER_PARAMETER_ARRAY(FVector4f, Planes, [48])
+            RENDER_TARGET_BINDING_SLOTS()
+        END_SHADER_PARAMETER_STRUCT()
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+        {
+            return SupportsCaveGlow(Parameters.Platform);
+        }
+    };
+    IMPLEMENT_GLOBAL_SHADER(FEmitterReflectionPS, "/MinecraftUEViewer/Private/McEmitterReflection.usf", "MainPS", SF_Pixel);
+
     class FCaveGlowCompositePS final : public FGlobalShader
     {
         DECLARE_GLOBAL_SHADER(FCaveGlowCompositePS);
@@ -1786,16 +1945,17 @@ class FBridgeCaveGlow::FView final : public FWorldSceneViewExtension
 public:
     FView(const FAutoRegister& AutoReg, UWorld* World) : FWorldSceneViewExtension(AutoReg, World) {}
 
-    void SetFrame(float Strength, FLinearColor Tint, TArray<FCaveGlowRegion>&& Regions)
+    void SetFrame(float Strength, FLinearColor Tint, TArray<FCaveGlowRegion>&& Regions, bool bReflect = false)
     {
         const bool bWasActive = bGameActive;
-        bGameActive = Strength > 0.0f && !Regions.IsEmpty();
+        bGameActive = !Regions.IsEmpty();
         if (bGameActive || bWasActive)
         {
             const FVector3f RenderTintVec(FMath::Max(0.01f, Tint.R), FMath::Max(0.01f, Tint.G), FMath::Max(0.01f, Tint.B));
             ENQUEUE_RENDER_COMMAND(MinecraftCaveGlowRegions)(
-                [Self = StaticCastSharedRef<FView>(AsShared()), Strength, RenderTintVec, Regions = MoveTemp(Regions)](FRHICommandListImmediate&) mutable
+                [Self = StaticCastSharedRef<FView>(AsShared()), Strength, RenderTintVec, bReflect, Regions = MoveTemp(Regions)](FRHICommandListImmediate&) mutable
                 {
+                    Self->bReflectEmitters = bReflect;
                     Self->RenderStrength = Strength;
                     Self->RenderTint = RenderTintVec;
                     Self->RenderRegions = MoveTemp(Regions);
@@ -1821,25 +1981,99 @@ public:
     virtual void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& SceneView,
         FPostProcessingPassDelegateArray& Callbacks, bool) override
     {
-        if (RenderStrength <= 0.0f || RenderRegions.IsEmpty() || !SceneView.bIsGameView || SceneView.bIsSceneCapture ||
+        if (RenderRegions.IsEmpty() || !SceneView.bIsGameView || SceneView.bIsSceneCapture ||
             SceneView.bIsReflectionCapture || SceneView.bIsPlanarReflection || SceneView.bIsOfflineRender ||
             SceneView.Family->EngineShowFlags.PathTracing || SceneView.Family->EngineShowFlags.VisualizeBuffer ||
             SceneView.Family->EngineShowFlags.RayTracingDebug || !SupportsCaveGlow(SceneView.GetShaderPlatform()))
         {
             return;
         }
-        if (Pass == EPostProcessingPass::BeforeDOF)
+        if (RenderStrength > 0 && Pass == EPostProcessingPass::BeforeDOF)
         {
             Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FView::DrawMask));
         }
         else if (Pass == EPostProcessingPass::MotionBlur)
         {
             // Temporal scene-color history has already been extracted at this point.
-            Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FView::Composite));
+            if (bReflectEmitters && Algo::AnyOf(RenderRegions,
+                [](const FCaveGlowRegion& Region){ return !Region.Data->EmitterPlanes.IsEmpty(); }))
+                Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FView::ReflectEmitters));
+            if (RenderStrength > 0)
+                Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FView::Composite));
         }
     }
 
 private:
+    // Share region lifetimes and the post-temporal HDR hook with cave glow. The two
+    // effects have independent enable flags and neither samples its own history.
+    FScreenPassTexture ReflectEmitters(FRDGBuilder& Graph, const FSceneView& SceneView, const FPostProcessMaterialInputs& Inputs)
+    {
+        const auto Textures = Inputs.SceneTextures.SceneTextures;
+        if (!Textures || !Textures->GetParameters()->GBufferATexture || !Textures->GetParameters()->GBufferBTexture ||
+            !Textures->GetParameters()->GBufferCTexture || !Textures->GetParameters()->SceneDepthTexture)
+            return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
+
+        using FPlaneData = FMcTerrainRegionRenderData::FEmitterPlane;
+        TArray<FPlaneData, TInlineAllocator<16>> Selected;
+        const FVector Eye = SceneView.ViewMatrices.GetViewOrigin();
+        const auto Closer = [](const FPlaneData& A, const FPlaneData& B)
+        {
+            return A.Center.SizeSquared() < B.Center.SizeSquared();
+        };
+        for (const auto& Region : RenderRegions)
+        {
+            if (Region.Data->EmitterPlanes.IsEmpty() ||
+                Region.Bounds.GetBox().ComputeSquaredDistanceToPoint(Eye) > 1600.*1600.) continue;
+            for (const auto& Entry : Region.Data->EmitterPlanes)
+            {
+                for (auto Plane : Entry.Value)
+                {
+                    const FVector Center = Region.Origin + FVector(Plane.Center);
+                    Plane.Center = FVector3f(Center - Eye);
+                    // MC winding flips during the coordinate conversion. Skip rear faces before
+                    // spending the bounded per-pixel intersection budget.
+                    if (FVector3f::DotProduct(FVector3f::CrossProduct(Plane.U,Plane.V), Plane.Center) <= 0 ||
+                        Plane.Center.SizeSquared() > 1600.f*1600.f ||
+                        !SceneView.ViewFrustum.IntersectSphere(Center, (Plane.U+Plane.V).Size())) continue;
+                    if (Selected.Num() == 16)
+                    {
+                        if (!Closer(Plane,Selected.Last())) continue;
+                        Selected.Pop(EAllowShrinking::No);
+                    }
+                    Selected.Add(Plane);
+                    Selected.Sort(Closer);
+                }
+            }
+        }
+        if (Selected.IsEmpty()) return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
+
+        const FScreenPassTexture Scene = FScreenPassTexture::CopyFromSlice(Graph, Inputs.GetInput(EPostProcessMaterialInput::SceneColor));
+        FScreenPassRenderTarget Output = Inputs.OverrideOutput;
+        if (!Output.IsValid())
+            Output = FScreenPassRenderTarget::CreateFromInput(Graph, Scene, ERenderTargetLoadAction::ENoAction,
+                TEXT("Minecraft.EmitterReflections"));
+        auto* Parameters = Graph.AllocParameters<FEmitterReflectionPS::FParameters>();
+        Parameters->View = SceneView.ViewUniformBuffer;
+        Parameters->SceneTextures = Textures;
+        Parameters->OpaqueDepth = Textures->GetParameters()->SceneDepthTexture;
+        Parameters->LitScene = Scene.Texture;
+        Parameters->ColorMin = Scene.ViewRect.Min;
+        Parameters->ColorSize = Scene.ViewRect.Size();
+        Parameters->PlaneCount = Selected.Num();
+        for (int32 I = 0; I < Selected.Num(); ++I)
+        {
+            const auto& P = Selected[I];
+            Parameters->Planes[I*3] = FVector4f(P.Center, 0);
+            Parameters->Planes[I*3+1] = FVector4f(P.U.GetSafeNormal(), P.U.Size());
+            Parameters->Planes[I*3+2] = FVector4f(P.V.GetSafeNormal(), P.V.Size());
+        }
+        Parameters->RenderTargets[0] = Output.GetRenderTargetBinding();
+        AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.EmitterReflections"), SceneView, FScreenPassTextureViewport(Output),
+            FScreenPassTextureViewport(Scene), TShaderMapRef<FEmitterReflectionPS>(GetGlobalShaderMap(SceneView.GetShaderPlatform())),
+            Parameters);
+        return MoveTemp(Output);
+    }
+
     FScreenPassTexture DrawMask(FRDGBuilder& Graph, const FSceneView& SceneView, const FPostProcessMaterialInputs& Inputs)
     {
         const FScreenPassTexture Scene = Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
@@ -1963,6 +2197,7 @@ private:
     }
 
     bool bGameActive = false;
+    bool bReflectEmitters = false;
     float RenderStrength = 0.0f;
     FVector3f RenderTint = FVector3f(1.0f, 1.0f, 1.0f);
     TArray<FCaveGlowRegion> RenderRegions;
@@ -1979,21 +2214,27 @@ FBridgeCaveGlow::~FBridgeCaveGlow()
     View->SetFrame(0.0f, FLinearColor::White, {});
 }
 
-void FBridgeCaveGlow::Update(float Strength, const TMap<FIntPoint, TObjectPtr<UMcTerrainRegionComponent>>& Regions,
+bool UMcTerrainRegionComponent::ReadCaveGlowSnapshot(FCaveGlowSnapshot& Snapshot) const
+{
+    if (!IsVisible() || !RenderData) return false;
+    Snapshot = {RenderData, GetComponentLocation(), Bounds};
+    return true;
+}
+
+void FBridgeCaveGlow::Update(float Strength, const FBridgeTerrainRegions& Regions,
     FLinearColor Tint)
 {
     TArray<FCaveGlowRegion> Visible;
-    if (Strength > 0.0f)
+    const bool bReflect = CVarEmitterReflections.GetValueOnGameThread() != 0 &&
+        (BridgeQuality::LumenReflectionsEnabled() || BridgeQuality::VoxelReflectionRoughness() > 0);
+    if (Strength > 0.0f || bReflect)
     {
-        Visible.Reserve(Regions.Num());
-        for (const auto& Pair : Regions)
+        Visible.Reserve(Regions.RegionCount());
+        Regions.VisitCaveGlowSnapshots([&Visible, Strength](UMcTerrainRegionComponent::FCaveGlowSnapshot&& Snapshot)
         {
-            const UMcTerrainRegionComponent& Component = *Pair.Value;
-            if (Component.IsVisible() && Component.RenderData)
-            {
-                Visible.Add({Component.RenderData, Component.GetComponentLocation(), Component.Bounds});
-            }
-        }
+            if (Strength <= 0 && !Snapshot.Data->bHasEmitterPlanes.Load()) return;
+            Visible.Add({MoveTemp(Snapshot.Data), Snapshot.Origin, Snapshot.Bounds});
+        });
     }
-    View->SetFrame(Strength, Tint, MoveTemp(Visible));
+    View->SetFrame(Strength, Tint, MoveTemp(Visible), bReflect);
 }

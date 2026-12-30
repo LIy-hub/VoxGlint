@@ -35,6 +35,7 @@ final class ProtocolParityContract {
         int wireValues = checkWireConstants(constants(wire));
         checkSharedMemory(shm);
         checkWave1Fixtures();
+        checkWaterGrid();
         System.out.printf("Protocol parity passed: %d message IDs, %d capabilities, %d wire constants and SHM layout%n",
                 messages, caps, wireValues);
     }
@@ -61,7 +62,7 @@ final class ProtocolParityContract {
                 putUnique(java, field.getName(), field.getLong(null));
             }
         }
-        checkInventory("EMessage", cpp, java, IntStream.rangeClosed(1, 58)
+        checkInventory("EMessage", cpp, java, IntStream.rangeClosed(1, 63)
                 .filter(id -> !RESERVED_MESSAGE_IDS.contains(id)).mapToLong(id -> id).boxed().collect(Collectors.toSet()));
         return cpp.size();
     }
@@ -73,7 +74,7 @@ final class ProtocolParityContract {
             Matcher shift = CAPABILITY.matcher(entry.getValue().strip());
             require(shift.matches(), "Malformed capability: " + entry);
             int bit = Integer.parseInt(shift.group(1));
-            require(bit >= 0 && bit <= 36, "Capability outside bits 0..36: " + entry);
+            require(bit >= 0 && bit <= 46 && bit != 37 && bit != 42, "Invalid or reserved capability: " + entry);
             String name = entry.getKey().equals("CapGlassLighting") ? "CAP_STAINED_GLASS" : javaName(entry.getKey());
             putUnique(cpp, name, 1L << bit);
         }
@@ -84,14 +85,30 @@ final class ProtocolParityContract {
             }
         }
         checkInventory("capabilities", cpp, java,
-                IntStream.rangeClosed(0, 36).mapToLong(bit -> 1L << bit).boxed().collect(Collectors.toSet()));
+                IntStream.rangeClosed(0, 46).filter(bit -> bit != 37 && bit != 42).mapToLong(bit -> 1L << bit).boxed().collect(Collectors.toSet()));
         // A coordinated renumbering would still pass Java/C++ parity, but break mixed releases.
         require(ControlSharedMemory.CAP_WATER_BODIES == (1L << 32)
                         && ControlSharedMemory.CAP_ATLAS_SPRITE_BOUNDS == (1L << 33)
                         && ControlSharedMemory.CAP_VOXEL_LIGHTING == (1L << 34)
                         && ControlSharedMemory.CAP_LAVA == (1L << 35)
-                        && ControlSharedMemory.CAP_LAVA_FLOW == (1L << 36),
+                        && ControlSharedMemory.CAP_LAVA_FLOW == (1L << 36)
+                        && ControlSharedMemory.CAP_FLUID_PROFILES == (1L << 38)
+                        && ControlSharedMemory.CAP_FLUID_APPEARANCE == (1L << 39)
+                        && ControlSharedMemory.CAP_FLUID_TOPOLOGY == (1L << 40)
+                        && ControlSharedMemory.CAP_FLUID_REVISIONS == (1L << 41)
+                        && ControlSharedMemory.CAP_FLUID_HABITAT == (1L << 44)
+                        && ControlSharedMemory.CAP_GLASS_FACES == (1L << 43)
+                        && ControlSharedMemory.CAP_ANIMATED_PBR == (1L << 45)
+                        && ControlSharedMemory.CAP_WATER_PARTICLE_KINDS == (1L << 46)
+                        && DynamicGeometry.PARTICLE_KIND_QUADS == 0x84
+                        && ParticleLighting.SPLASH == 0xb1 && ParticleLighting.BUBBLE == 0xb2
+                        && HeightWire.BEGIN == 59 && HeightWire.ROWS == 60
+                        && HeightWire.COMMIT == 61 && HeightWire.ABORT == 62
+                        && BridgeWire.CHUNK_WATER_HABITAT == 63,
                 "Incompatible high capability bits");
+        require(Integer.decode(shm.get("SplashParticle")) == ParticleLighting.SPLASH
+                        && Integer.decode(shm.get("BubbleParticle")) == ParticleLighting.BUBBLE,
+                "Particle type markers must match the renderer");
         return cpp.size();
     }
 
@@ -164,6 +181,8 @@ final class ProtocolParityContract {
 
     private static void checkSharedMemory(String header) throws Exception {
         var shm = constants(header);
+        compare(ControlSharedMemory.class, "UE_AUTOMATIC_LIGHTS", layout(header, "FShmHeader", "UeAutomaticLights"));
+        checkAutomaticLights();
         for (String name : List.of("CameraSampleBytes", "CameraViewportGenerationOffset", "CameraMovementKnown",
                 "CameraGroundedOnFoot")) {
             compare(ControlSharedMemory.class, javaName(name), evaluate(shm, name));
@@ -194,6 +213,20 @@ final class ProtocolParityContract {
         compare(VisualEffectsSharedMemory.class, "SEQ_OFFSET", sequenceOffset);
         compare(VisualEffectsSharedMemory.class, "DATA_OFFSET",
                 sequenceOffset + layout(header, "FSequenceBlock<sizeof(FVisualEffectsState)>", "Words"));
+    }
+
+    private static void checkAutomaticLights() {
+        var header = ByteBuffer.allocateDirect(64);
+        int scene = 0x80000001;
+        long tag = (long) scene << 32;
+        require(!ControlSharedMemory.automaticLights(header, scene), "Older viewer must not enable automatic lights");
+        SharedWords.LONG.setRelease(header, 40, 1L);
+        require(!ControlSharedMemory.automaticLights(header, 0), "Uninitialized scene accepted automatic lights");
+        SharedWords.LONG.setRelease(header, 40, tag | 1L);
+        require(ControlSharedMemory.automaticLights(header, scene), "Active viewer policy was ignored");
+        require(!ControlSharedMemory.automaticLights(header, scene + 1), "Automatic lights leaked across scenes");
+        SharedWords.LONG.setRelease(header, 40, tag | 2L);
+        require(!ControlSharedMemory.automaticLights(header, scene), "Only bit zero enables automatic lights");
     }
 
     private static long layout(String header, String struct, String field) {
@@ -311,6 +344,44 @@ final class ProtocolParityContract {
         var frame = ByteBuffer.wrap(HexFormat.of().parseHex(hex));
         require(frame.getInt() == frame.remaining() && Byte.toUnsignedInt(frame.get()) == type, "Fixture frame header");
         return frame.slice();
+    }
+
+    private static void checkWaterGrid() throws IOException {
+        var columns = new WaterGridColumn[256];
+        Arrays.fill(columns, WaterGridColumn.DRY);
+        require(WaterGridColumn.WORLD_TOPOLOGY == 8, "World topology bit");
+        var dry = WaterGridColumn.frame(7, -2, 3, columns, true);
+        require(dry.remaining() == 1041 && dry.equals(WaterGridColumn.frame(7, -2, 3, columns, false)), "Dry grid");
+        int upper = 0x0c05c080, lower = 0x0c05c078;
+        columns[0] = new WaterGridColumn(upper, 0, 0, 0, 0, 0, false);
+        var legacy = WaterGridColumn.frame(7, -2, 3, columns, false);
+        require(legacy.remaining() == 1041 && legacy.getInt(0) == 1037 && legacy.getInt(17) == upper, "Legacy grid");
+        try {
+            WaterGridColumn.frame(7, -2, 3, columns, true);
+            throw new AssertionError("Missing group");
+        } catch (IllegalArgumentException expected) {
+            require(expected.getMessage().contains("schemas"), "Mixed grid");
+        }
+        columns[0] = new WaterGridColumn(upper, 1, 2, 0, 0, 0, false).withLower(lower, 1, 2);
+        columns[1] = new WaterGridColumn(upper, 1, 1, 0, 0, 0, false).withLower(lower, 1, 1);
+        columns[255] = new WaterGridColumn(upper, 2, 0, 0, 0, 0, false);
+        var frame = WaterGridColumn.frame(7, -2, 3, columns, true);
+        var expected = ByteBuffer.allocate(1073).putInt(1069).put((byte) 37).putInt(7).putInt(-2).putInt(3);
+        for (int i = 0; i < 256; ++i) expected.putInt((i < 2 || i == 255) ? upper : 0x04000000);
+        expected.put(HexFormat.of().parseHex("00010003001200010c05c07800010200011100010c05c07800010100ff000002"));
+        require(frame.equals(expected.flip()), "Sparse two-layer grid");
+        Files.write(Path.of("fabric-grid37.bin"), frame.array());
+        var linked = WaterGridColumn.frame(7, -2, 3, columns, true, section -> 100L+section);
+        require(linked.remaining()==1097 && linked.getShort(1041)==2 && linked.getLong(1073)==384
+                && linked.getLong(1081)==107 && linked.getLong(1089)==108,"Section tokens");
+        Files.write(Path.of("fabric-grid37-v2.bin"), linked.array());
+        var ambiguous = columns[0].withLower(0x0c05c070, 2, 15);
+        require(ambiguous.overflow() && ambiguous.open() == 0 && ambiguous.lowerOpen() == 0
+                && ambiguous.lower() == lower, "Ambiguous column must close both layers");
+        Arrays.fill(columns, ambiguous);
+        var full = WaterGridColumn.frame(7, -2, 3, columns, true);
+        require(full.remaining() == 4117 && full.getShort(1043) == 256 && full.get(1046) == 0x30, "Maximum grid");
+        System.out.println("Water grid passed: legacy, dry, mixed-schema rejection, cross-language fixture, overflow and max size");
     }
 
     private static void require(boolean condition, String message) {

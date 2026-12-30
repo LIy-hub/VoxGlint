@@ -3,6 +3,7 @@
 
 float SimulationTime;
 float WindStrength;
+uint WaterSmoothing;
 float2 WindDirection;
 float FoamDecay;
 float Rain;
@@ -101,8 +102,9 @@ void SpectrumCS(uint3 Id : SV_DispatchThreadID)
         * exp(-1.25 * RatioSq * RatioSq) * PeakEnhancement * TmaCorrection(Omega * sqrt(Depth / Gravity));
     // Transform from frequency/angle to a discrete 2-D wavenumber spectrum.
     float Energy = Spectrum * (GroupSpeed / K) * (DeltaK * DeltaK) * CascadeBand(K, Id.z, DeltaK);
-    // Dampen the short capillary tail before it reaches the normal map.
-    Energy *= Id.z == 2 ? 0.30 * exp(-K * 0.030) : 1.0;
+    // Keep the original capillary spectrum unless stronger damping is requested.
+    const float2 Capillary = WaterSmoothing != 0 ? float2(0.30, 0.030) : float2(0.42, 0.0035);
+    Energy *= Id.z == 2 ? Capillary.x * exp(-K * Capillary.y) : 1.0;
     float AlongWind = dot(Direction, WindDirection);
     float Spread = Id.z == 2 ? 0.55 : 0.19;
     float Forward = Spread + 4.0 * (1.0 - Spread) * max(0.0, AlongWind) * max(0.0, AlongWind);

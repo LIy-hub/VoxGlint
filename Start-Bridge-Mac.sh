@@ -16,6 +16,24 @@ run="$root/fabric-bridge/run-mc$mc_version"
 if [[ "$mc_version" == 26.2 ]]; then run="$root/fabric-bridge/run"; fi
 logs="$root/ue-renderer/Saved/Logs"
 
+# Keep overrides local to this UE process and its one startup retry.
+for option in "$@"; do
+    case "$option" in
+        -BridgeNoClipmap) ;; # Skip distant terrain for this launch only.
+        -VoxCloud=auto|-VoxCloud=humilis|-VoxCloud=congestus|-VoxCloud=sc|-VoxCloud=ac|-VoxCloud=ns|-VoxCloud=cb|-VoxCloud=ci|-VoxCloud=clear|-VoxCloud=legacy) ;;
+        -VoxWeather=live|-VoxWeather=clear|-VoxWeather=rain|-VoxWeather=storm) ;;
+        -VoxCyclone=auto|-VoxCyclone=off|-VoxCyclone=depression|-VoxCyclone=typhoon|-VoxCyclone=mature|-VoxCyclone=decay) ;;
+        -VoxCloudScaleMode=[01]|-VoxLocalClouds=[01]|-VoxCloudValley=[01]|-VoxCloudAdaptive=[01]|-VoxCloudAdaptive=preview) ;;
+        -VoxCloudSeed=*)
+            seed=${option#*=}
+            if [[ ! "$seed" =~ ^[0-9]{1,5}$ ]] || (( 10#$seed > 65535 )); then
+                echo "VoxCloudSeed must be an integer in 0..65535" >&2
+                exit 2
+            fi ;;
+        *) echo "Unknown launch option: $option" >&2; exit 2 ;;
+    esac
+done
+
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app ]]; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
@@ -59,6 +77,15 @@ for asset in "${materials[@]}" "${niagara[@]}"; do
     fi
 done
 
+if [[ "${VG_PERF:-1}" != 0 ]] && command -v python3 >/dev/null; then
+    if session_dir=$(python3 -B "$root/tools/session_perf.py" start --parent "$$" --game "$run" --version "$mc_version"); then
+        export VOXGLINT_SESSION_DIR="$session_dir"
+        echo "VoxGlint P95 · $session_dir/report.html"
+    else
+        echo "VoxGlint session index unavailable. Continuing without capture." >&2
+    fi
+fi
+
 start_viewer() {
     local probe_dir="" metalfx_arg=""
     if [[ "${VG_METALFX:-0}" == 1 ]]; then
@@ -69,14 +96,19 @@ start_viewer() {
     fi
     MCUE_METAL_PROBE_DIR="$probe_dir" \
     "$editor" "$project" -game -windowed -ResX=1280 -ResY=720 -NoSplash -noraytracing -NoLiveCoding -NoEnginePlugins -EnablePlugins=ProceduralMeshComponent,Niagara,EnhancedInput,MinecraftAnvil,MinecraftVoxelClipmap -BridgeCpuHud ${metalfx_arg:+"$metalfx_arg"} "-ABSLOG=$logs/MinecraftUEViewer.log" \
-        "-BridgeQualityFile=$run/minecraftue-quality.txt" "-BridgeAtlasCacheRoot=$run/minecraftue-atlas-cache" &
+        "-BridgeQualityFile=$run/minecraftue-quality.txt" "-BridgeAtlasCacheRoot=$run/minecraftue-atlas-cache" "$@" &
     viewer=$!
     # A TCP probe would occupy the game's one bridge connection.
+    echo "VoxGlint 正在启动 UE，首次加载会编译着色器。窗口就绪后自动启动 Minecraft。"
+    local started=$SECONDS
     deadline=$((SECONDS + 1800))
     until lsof -nP -a -p "$viewer" -iTCP:39182 -sTCP:LISTEN >/dev/null; do
         if ! kill -0 "$viewer" 2>/dev/null; then
             echo "UnrealEditor exited before opening the bridge port." >&2
             return 1
+        fi
+        if (( SECONDS > started && (SECONDS - started) % 30 == 0 )); then
+            echo "VoxGlint 正在等待 UE 就绪，已用 $((SECONDS - started)) 秒。日志在 $logs/MinecraftUEViewer.log"
         fi
         if (( SECONDS >= deadline )); then
             echo "Timed out waiting for the UE bridge on port 39182. Check ue-renderer/Saved/Logs." >&2
@@ -90,12 +122,18 @@ start_viewer() {
 }
 
 viewer=
-trap 'if [[ -n "$viewer" ]]; then kill "$viewer" 2>/dev/null || true; fi' EXIT
-if ! start_viewer; then
+trap 'if [[ -n "${VOXGLINT_SESSION_DIR:-}" ]]; then : > "$VOXGLINT_SESSION_DIR/stop"; fi; if [[ -n "$viewer" ]]; then kill "$viewer" 2>/dev/null || true; fi' EXIT
+if ! start_viewer "$@"; then
     if kill -0 "$viewer" 2>/dev/null; then exit 1; fi
     echo "UE closed during startup. Reopening the game window once." >&2
-    start_viewer || exit 1
+    start_viewer "$@" || exit 1
 fi
 echo "UE window started. Loading Minecraft in the background."
 cd "$root/fabric-bridge"
-./gradlew runClient "-Pminecraft_version=$mc_version" -PexternalRenderer -PsingleWindow "-PbridgeViewerPid=$viewer"
+# Launch from an installed client without waiting for remote language
+# packs. Fresh installs still use Loom's regular asset provisioning.
+if [[ "${VG_CACHED_LAUNCH:-0}" == 1 ]]; then
+    ./gradlew --offline --max-workers=2 runClient -x downloadAssets "-Pminecraft_version=$mc_version" -PexternalRenderer -PsingleWindow "-PbridgeViewerPid=$viewer"
+else
+    ./gradlew runClient "-Pminecraft_version=$mc_version" -PexternalRenderer -PsingleWindow "-PbridgeViewerPid=$viewer"
+fi

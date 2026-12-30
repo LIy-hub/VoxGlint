@@ -8,7 +8,7 @@ param(
     [int]$OffsetX = 0,
     [int]$OffsetZ = 0,
     [switch]$CheckV25,
-    [ValidateSet(26,27,28)][int]$Protocol = 28,
+    [ValidateSet(26,27,28,29,30)][int]$Protocol = 30,
     [switch]$RayTracing,
     [ValidateSet('glass-fall','stacked-water')][string]$Fixture = 'glass-fall'
 )
@@ -23,7 +23,7 @@ $log = Join-Path $out 'renderer.log'
 $quality = Join-Path $out 'quality.txt'
 Set-Content -LiteralPath $quality -Value 'High'
 $projectPath=(Resolve-Path -LiteralPath $Project).Path
-$viewerArgs = '"{0}" -game -RenderOffscreen -unattended -windowed -ResX=1536 -ResY=864 -ForceRes -d3d12 -sm6 -NoSplash -NoLiveCoding -NoSound -NoScreenMessages -NoPauseWhenUnfocused -NoCrashDialog -BridgeQuality=High -BridgeTrace -BridgeQualityTrace -BridgeRegionTrace -BridgeQualityTraceShots="{1}" -BridgeHideDebugPanel -BridgePort={2} -BridgeQualityFile="{3}" -AbsLog="{4}" -UserDir="{5}" -ExecCmds="mc.Water.P1 {6},mc.Water.Debug {7}" -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient' -f $projectPath,$shots,$Port,$quality,$log,$profile,$P1,$DebugView
+$viewerArgs = '"{0}" -game -RenderOffscreen -unattended -multiprocess -windowed -ResX=1536 -ResY=864 -ForceRes -d3d12 -sm6 -NoSplash -NoLiveCoding -NoSound -NoScreenMessages -NoPauseWhenUnfocused -NoCrashDialog -BridgeQuality=High -BridgeTrace -BridgeQualityTrace -BridgeRegionTrace -BridgeQualityTraceShots="{1}" -BridgeHideDebugPanel -BridgePort={2} -BridgeQualityFile="{3}" -AbsLog="{4}" -UserDir="{5}" -ExecCmds="mc.Water.P1 {6},mc.Water.Debug {7}" -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient' -f $projectPath,$shots,$Port,$quality,$log,$profile,$P1,$DebugView
 if (!$RayTracing) {
     $viewerArgs += ' -noraytracing -ini:Engine:[/Script/Engine.RendererSettings]:r.RayTracing=0 -ini:Engine:[/Script/Engine.RendererSettings]:r.PathTracing=0'
 }

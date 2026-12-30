@@ -1,0 +1,110 @@
+#include "/Engine/Private/Common.ush"
+#include "/MinecraftUEViewer/Private/McGlassCutoff.ush"
+Texture2D<float4> DeepTree;
+RWTexture2D<float4> DeepAtlas;
+float3 DeepOrigin;
+uint DeepSlot;
+StructuredBuffer<float4> DeepPages;
+uint DeepCount;
+uint DeepSide;
+uint DeepWidth;
+uint DeepNodes;
+float4 ReadDeepTree(uint I) { return DeepTree.Load(int3(I & 511, I >> 9, 0)); }
+
+// Only integrate axial chords certified over the entire cone.
+[numthreads(8,8,1)]
+void BuildDeepCS(uint3 T : SV_DispatchThreadID)
+{
+    const bool Sparse = DeepSlot == 0xffffffffu;
+    float3 Lamp = DeepOrigin;
+    uint Linear = 2*(T.x + DeepSide*(T.y + DeepSide*(T.z + 6*DeepSlot)));
+    if (Sparse)
+    {
+        if (T.z < 12)
+        {
+            uint I = T.z*64 + T.y*8 + T.x;
+            if (I >= 7) DeepAtlas[uint2(I%512,1024 + I/512)] = DeepPages[I];
+            return;
+        }
+        uint4 Job = uint4(DeepPages[768 + T.z - 12]);
+        Lamp = DeepPages[8 + Job.z/6].xyz;
+        uint Stride = uint(DeepPages[72 + Job.z].z) & 255;
+        Linear = Job.w + 2*(T.x + T.y*Stride);
+        T.xy += Job.xy;
+        T.z = Job.z%6;
+    }
+    else if (all(T == 0))
+    {
+        if (!DeepSlot) DeepAtlas[uint2(7,1024)] = float4(DeepSide,DeepCount,DeepWidth,1);
+        DeepAtlas[uint2(8+DeepSlot,1024)] = float4(DeepOrigin,1);
+    }
+    uint Axis = T.z >> 1;
+    uint U = (Axis+1)%3, V = (Axis+2)%3;
+    bool Negative = (T.z & 1) != 0;
+    float2 S0 = float2(T.xy)*(2.f / DeepSide)-1.f;
+    float2 S1 = S0 + (2.f / DeepSide);
+    float3 Tau = 0;
+    float MaxDepth = 0;
+    float First = 1.e20f, Second = 1.e20f;
+    float4 Prefix = 0, Edges = 0;
+    uint PartialCount = 0;
+    bool Overflow = false, Stopped = false;
+    uint Node = 0;
+    [loop] while (Node < DeepNodes)
+    {
+        float4 A = ReadDeepTree(3*Node);
+        float4 B = ReadDeepTree(3*Node+1);
+        float3 L = A.xyz - Lamp;
+        float3 H = B.xyz - Lamp;
+        float Start = max(0.f, Negative ? -H[Axis] : L[Axis]);
+        float End = Negative ? -L[Axis] : H[Axis];
+        float2 MinUV = float2(L[U],L[V]), MaxUV = float2(H[U],H[V]);
+        float2 Lo = min(Start*S0,End*S0), Hi = max(Start*S1,End*S1);
+        float Padding = .00015f + .000003f * abs(End);
+        if (End <= Start || any(Hi < MinUV - Padding) || any(Lo > MaxUV + Padding))
+        {
+            Node = uint(A.w);
+            continue;
+        }
+        if (B.w > .5f)
+        {
+            if (B.w < 1.5f && all(Lo > MinUV + Padding) && all(Hi < MaxUV - Padding))
+            {
+                float3 Sigma = ReadDeepTree(3*Node+2).xyz;
+                Tau += select(Sigma < 0,1.e30f,Sigma*(End-Start));
+                MaxDepth = max(MaxDepth, End);
+                if (Start < First)
+                {
+                    Second = First;
+                    First = Start;
+                    Prefix = float4(Start,End,Node,0);
+                }
+                else Second = min(Start,Second);
+                if (McGlassExtinguished(Tau))
+                {
+                    Stopped = true;
+                    break;
+                }
+            }
+            else
+            {
+                if (PartialCount == 4)
+                {
+                    Overflow = true;
+                    break;
+                }
+                Edges[PartialCount++] = Node+1;
+            }
+        }
+        ++Node;
+    }
+    // Positive endpoint denotes cumulative depth plus first interval.
+    // Negative denotes cumulative depth plus up to four clipped leaves.
+    // Unresolved intervals always re-enter the exact traversal.
+    Prefix.w = Stopped ? 0 : Second;
+    bool HasEdges = PartialCount > 0 && !Stopped;
+    float Last = Overflow ? -1.e20f : HasEdges ? -(1.f+MaxDepth) : MaxDepth;
+    uint2 Addr = uint2(Linear % DeepWidth,(Sparse ? 1026 : 1025) + Linear/DeepWidth);
+    DeepAtlas[Addr] = float4(Tau,Last);
+    DeepAtlas[Addr+uint2(1,0)] = HasEdges ? Edges : Prefix;
+}

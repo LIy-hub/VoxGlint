@@ -55,6 +55,7 @@ public:
     virtual void LostFocus(FViewport* InViewport) override;
     virtual void Tick(float DeltaTime) override;
     virtual void Draw(FViewport* InViewport, FCanvas* SceneCanvas) override;
+    virtual bool ProcessScreenShots(FViewport* InViewport) override;
     virtual bool WindowCloseRequested() override;
     virtual void BeginDestroy() override;
     bool IsControlCaptured() const { return bCaptured; }
@@ -69,7 +70,7 @@ private:
     bool HasUiRect(FViewport* InViewport) const;
     void SendPointer(FIntPoint Cursor);
     FIntPoint PointerPosition(FViewport* InViewport) const;
-    void DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolated);
+    bool DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolated);
     uint16 DrawDebugPanel(UCanvas* Canvas, const ABridgeViewer& Target) const;
     struct FActiveTouch
     {
@@ -86,7 +87,7 @@ private:
     TSharedPtr<FBridgeWindowsInput> WindowsInput;
     TSharedPtr<SWidget> FileDropLayer;
     UPROPERTY(Transient)
-    TObjectPtr<UTextureRenderTarget2D> FrameGenerationHudTarget;
+    TObjectPtr<UTextureRenderTarget2D> IsolatedHudTarget;
     FString PendingRelease;
     FIntRect UiRect{0, 0, 0, 0};
     FIntPoint UiViewportSize = FIntPoint::ZeroValue;

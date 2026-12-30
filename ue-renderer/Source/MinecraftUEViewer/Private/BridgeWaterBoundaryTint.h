@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Async/Future.h"
+#include "BridgeWaterBoundaryBuildTicket.h"
 #include "UObject/StrongObjectPtr.h"
 
 class UTexture2D;
@@ -41,16 +42,17 @@ private:
         TArray<FLinearColor> Pixels;
         FLinearColor Info{0, 0, 0, 0}, Bounds{0, 0, 0, 0};
         int32 Edges = 0;
-        uint64 Scene = 0;
+        uint64 BuildReceipt = 0;
     };
     static FAtlas Build(TMap<FIntVector, FEdges> Sections, TMap<FIntPoint, uint32> NearMasks,
-        FIntPoint Origin, int32 MinY, uint64 Scene);
+        FIntPoint Origin, int32 MinY, uint64 BuildReceipt);
 
     TMap<FIntVector, FEdges> Sections;
     TFuture<FAtlas> Building;
     TStrongObjectPtr<UTexture2D> Texture;
     FLinearColor Info{0, 0, 0, 0}, Bounds{0, 0, 0, 0};
     int32 ActiveEdges = 0;
-    uint64 Scene = 0, Revision = 0, QueuedRevision = 0, QueuedMaskRevision = 0;
+    BridgeWaterBoundary::FBuildTicket BuildTicket;
+    uint64 Revision = 0, QueuedRevision = 0, QueuedMaskRevision = 0;
     double NextBuild = 0.0;
 };

@@ -4,6 +4,8 @@
 #include "AnvilDynamicMaterials.h"
 #include "ClipmapBuild.h"
 #include "ClipmapPackedData.h"
+#include "Compression/lz4.h"
+#include "Misc/Crc.h"
 #include "VoxelClipmapActor.h"
 #include "Camera/CameraActor.h"
 #include "Engine/Engine.h"
@@ -64,7 +66,8 @@ bool CompressSector(TConstArrayView<uint8> Nbt, uint8* Output)
     return true;
 }
 
-bool MakeSector(FIntPoint Chunk, const ANSICHAR* Material, uint8* Output, int32 Sections = 1)
+bool MakeSector(FIntPoint Chunk, const ANSICHAR* Material, uint8* Output, int32 Sections = 1,
+    const ANSICHAR* Generation = nullptr, bool bStringPalette = false, bool bDarkSky = false)
 {
     TArray<uint8> Nbt;
     Tag(Nbt, 10, "");
@@ -74,6 +77,11 @@ bool MakeSector(FIntPoint Chunk, const ANSICHAR* Material, uint8* Output, int32 
     Put32(Nbt, Chunk.X);
     Tag(Nbt, 3, "zPos");
     Put32(Nbt, Chunk.Y);
+    if (Generation)
+    {
+        Tag(Nbt, 8, "Status");
+        String(Nbt, Generation);
+    }
     Tag(Nbt, 9, "sections");
     Nbt.Add(10);
     Put32(Nbt, Sections);
@@ -81,13 +89,19 @@ bool MakeSector(FIntPoint Chunk, const ANSICHAR* Material, uint8* Output, int32 
     {
         Tag(Nbt, 1, "Y");
         Nbt.Add(uint8(Y));
+        if (bDarkSky)
+        {
+            Tag(Nbt, 7, "SkyLight");
+            Put32(Nbt, 2048);
+            Nbt.AddZeroed(2048);
+        }
         Tag(Nbt, 10, "block_states");
         Tag(Nbt, 9, "palette");
-        Nbt.Add(10);
+        Nbt.Add(bStringPalette ? 8 : 10);
         Put32(Nbt, 1);
-        Tag(Nbt, 8, "Name");
+        if (!bStringPalette) Tag(Nbt, 8, "Name");
         String(Nbt, Material);
-        Nbt.AddZeroed(3);
+        Nbt.AddZeroed(bStringPalette ? 2 : 3);
     }
     Nbt.Add(0);
     return CompressSector(Nbt, Output);
@@ -205,6 +219,452 @@ FBuildResult BuildFixture(const FFixture& Fixture, TArray<FIntPoint> Dirty = {})
         return Build(FIntPoint::ZeroValue, *Source, {Stop, {}}, Settings, Dirty, !Dirty.IsEmpty());
     }).Consume();
 }
+}
+
+namespace
+{
+// A complete interior 64^3 parent, a partial 0x33 log, and a distant
+// non-log palette brick. Keep sector numbers compatible with FNativeMcaWriter.
+bool WriteLogRegion(const FFixture& Fixture)
+{
+    TArray<uint8> Region;
+    Region.SetNumZeroed(102 * Sector);
+    const auto Allocate = [&](int32 At)
+    {
+        Put32(Region.GetData() + 4 * At, ((At + 2) << 8) | 1);
+        Put32(Region.GetData() + Sector + 4 * At, 1);
+        return Region.GetData() + (At + 2) * Sector;
+    };
+    for (int32 Z = 0; Z < 4; ++Z)
+        for (int32 X = 0; X < 4; ++X)
+            if (!MakeSector(FIntPoint(X, Z), "minecraft:jungle_log", Allocate(Z * 32 + X), 9)) return false;
+    if (!MakeSector(FIntPoint(8, 0), "minecraft:stone", Allocate(8))) return false;
+    TArray<uint8> Nbt;
+    Tag(Nbt, 10, "");
+    Tag(Nbt, 3, "DataVersion");
+    Put32(Nbt, 4903);
+    Tag(Nbt, 3, "xPos");
+    Put32(Nbt, 4);
+    Tag(Nbt, 3, "zPos");
+    Put32(Nbt, 0);
+    Tag(Nbt, 9, "sections");
+    Nbt.Add(10);
+    Put32(Nbt, 1);
+    Tag(Nbt, 1, "Y");
+    Nbt.Add(0);
+    Tag(Nbt, 10, "block_states");
+    Tag(Nbt, 9, "palette");
+    Nbt.Add(10);
+    Put32(Nbt, 2);
+    for (const ANSICHAR* Name : {"minecraft:air", "minecraft:jungle_log"})
+    {
+        Tag(Nbt, 8, "Name");
+        String(Nbt, Name);
+        Nbt.Add(0);
+    }
+    Tag(Nbt, 12, "data");
+    Put32(Nbt, 256);
+    for (int32 Row = 0; Row < 256; ++Row)
+    {
+        const uint32 Half = (Row & 1) ? 0 : 0x11111111u;
+        Put32(Nbt, Half);
+        Put32(Nbt, Half);
+    }
+    Nbt.AddZeroed(3);
+    return CompressSector(Nbt, Allocate(4)) && FFileHelper::SaveArrayToFile(Region, *Fixture.Mca);
+}
+
+// Independent v10 fixture writer for this 144-high world only. Remove the
+// new opaque tag from L1 palettes and uniform cells, then rebuild the exact
+// packed offsets and checksums. The v11 reader has no test-only bypass.
+struct FLogMigrationFile
+{
+    static constexpr int32 Header = 9300, Entry = 32, HeaderCRC = 8220, Levels = 8224, Generation = 8264;
+    static constexpr int32 DirectoryCRC = 8272;
+    template<typename T>
+    static T Load(const TArray<uint8>& Bytes, int32 At)
+    {
+        T Value;
+        FMemory::Memcpy(&Value, Bytes.GetData() + At, sizeof(T));
+        return Value;
+    }
+    template<typename T>
+    static void Store(TArray<uint8>& Bytes, int32 At, T Value)
+    {
+        FMemory::Memcpy(Bytes.GetData() + At, &Value, sizeof(T));
+    }
+    static void Seal(TArray<uint8>& File)
+    {
+        const int32 End = int32(Load<uint64>(File, Levels + 32)) + Entry;
+        Store(File, DirectoryCRC, FCrc::MemCrc32(File.GetData() + Header, End - Header));
+        Store(File, HeaderCRC, 0u);
+        Store(File, HeaderCRC, FCrc::MemCrc32(File.GetData(), Header));
+    }
+    static bool Legacy(const TArray<uint8>& Current, TArray<uint8>& File, bool bOldSparseTop = false)
+    {
+        if (Current.Num() < Header || Load<uint32>(Current, 8) != 11) return false;
+        const int32 Start = int32(Load<uint64>(Current, Levels + 8));
+        const int32 Stop = int32(Load<uint64>(Current, Levels + 16));
+        const int32 End = int32(Load<uint64>(Current, Levels + 32)) + Entry;
+        if (Start < Header || Stop <= Start || End < Stop || End > Current.Num()) return false;
+        File.Reset();
+        File.Append(Current.GetData(), End);
+        Store(File, 8, 10u);
+        const auto Strip = [](TArray<uint8>& Data, int32 At)
+        {
+            const FPyramidCell Cell = Load<FPyramidCell>(Data, At);
+            if (GetPyramidLogShape(Cell)) Store(Data, At, FPyramidCell{Cell.Solid & ~PyramidLeafShape, 0});
+        };
+        int32 Copied = End;
+        for (int32 At = Header; At < End; At += Entry)
+        {
+            const int32 Size = int32(Load<uint32>(Current, At + 8));
+            const bool bL1 = At >= Start && At < Stop;
+            if (!Size)
+            {
+                if (bL1) Strip(File, At + 20);
+                continue;
+            }
+            if (Load<uint64>(Current, At) != uint64(Copied) || Size <= 0 || Size > Current.Num() - Copied) return false;
+            const uint8* Payload = Current.GetData() + Copied;
+            Store(File, At, uint64(File.Num()));
+            Copied += Size;
+            const bool bTop = bOldSparseTop && At == End - Entry;
+            if (!bL1 && !bTop)
+            {
+                File.Append(Payload, Size);
+                continue;
+            }
+            TArray<uint8> Raw;
+            Raw.SetNumUninitialized(int32(Load<uint32>(Current, At + 12)));
+            if (LZ4_decompress_safe(reinterpret_cast<const char*>(Payload), reinterpret_cast<char*>(Raw.GetData()),
+                Size, Raw.Num()) != Raw.Num() || Raw.Num() < 2) return false;
+            const int32 Count = Load<uint16>(Raw, 0);
+            if (Count * 8 + 2 > Raw.Num()) return false;
+            if (bTop)
+            {
+                // Reproduce the real legacy L4 half-brick. The entire east
+                // side is outside generated terrain, left all-zero by an
+                // older incremental reduction instead of default sky.
+                const int32 Indices = 2 + Count * 8;
+                if (Count >= 256 || Raw.Num() != Indices + PyramidCellCount) return false;
+                Raw.InsertZeroed(Indices, 8);
+                Store(Raw, 0, uint16(Count + 1));
+                for (int32 I = 0; I < PyramidCellCount; ++I)
+                {
+                    if ((I % TileEdge) < TileEdge / 2) continue;
+                    uint8& Slot = Raw[Indices + 8 + I];
+                    if (Slot >= Count || Load<FPyramidCell>(Raw, 2 + 8 * Slot) != FPyramidCell{PyramidKnownAirSky | (15u << 24), 0})
+                        return false;
+                    Slot = uint8(Count);
+                }
+                Store(File, At + 12, uint32(Raw.Num()));
+            }
+            else for (int32 I = 0; I < Count; ++I) Strip(Raw, 2 + 8 * I);
+            Store(File, At + 16, FCrc::MemCrc32(Raw.GetData(), Raw.Num()));
+            const int32 Capacity = LZ4_compressBound(Raw.Num());
+            const int32 Begin = File.AddUninitialized(Capacity);
+            const int32 Written = LZ4_compress_default(reinterpret_cast<const char*>(Raw.GetData()),
+                reinterpret_cast<char*>(File.GetData() + Begin), Raw.Num(), Capacity);
+            if (Written <= 0) return false;
+            File.SetNum(Begin + Written);
+            Store(File, At + 8, uint32(Written));
+        }
+        if (Copied != Current.Num()) return false; // no material registry for this fixture
+        Seal(File);
+        return true;
+    }
+};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidV10Migration, "MinecraftVoxelClipmap.Pyramid.V10LogMigration",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPyramidV10Migration::RunTest(const FString&)
+{
+    using Disk = FLogMigrationFile;
+    FFixture Fixture(TEXT("v10-upgrade"));
+    Fixture.Settings.Dimension = TEXT("minecraft:overworld");
+    Fixture.Settings.DimensionHeight = 144;
+    if (!TestTrue(TEXT("Built sparse and uniform log columns"), WriteLogRegion(Fixture))) return false;
+
+    FVoxelPyramidStore Store(Fixture.Settings, Fixture.Settings.SaveDirectory, true);
+    const FString Cache = Store.GetDirectory() / TEXT("r.0.0.vgpyr");
+    const FTileKey Whole{FIntVector(0, 1, 0), 1}, Partial{FIntVector(1, 0, 0), 1};
+    const FTileKey Remote{FIntVector(4, 0, 0), 0};
+    const FTileKey Keys[] = {Whole, Partial, Remote};
+    const auto Prepare = [&] { return Store.PrepareStreamRegionBatch(Keys, 1).Num() == 1; };
+    const auto Validate = [&]
+    {
+        FPyramidBrick Brick;
+        return Store.ReadPreparedStreamBrick(Whole, Brick) == EPyramidBrickLookup::Ready
+            && Brick.Cells.IsEmpty() && GetPyramidLogShape(Brick.Uniform) == 255
+            && Store.ReadPreparedStreamBrick(Partial, Brick) == EPyramidBrickLookup::Ready
+            && !Brick.Cells.IsEmpty() && GetPyramidLogShape(Brick.At(0)) == 0x33;
+    };
+    Store.Begin([] { return false; }, 1);
+    if (!TestTrue(TEXT("Cold v11 contains both uniform and partial log masks"), Prepare() && Validate())) return false;
+    TestEqual(TEXT("Initial 18 columns decoded"), Store.End().McaDecompressions, 18);
+    TArray<uint8> Current, Legacy, Loaded;
+    if (!TestTrue(TEXT("Construct v10 without shape payloads"),
+        FFileHelper::LoadFileToArray(Current, *Cache) && Disk::Legacy(Current, Legacy))) return false;
+    const auto Reset = [&] { return FFileHelper::SaveArrayToFile(Legacy, *Cache); };
+    if (!TestTrue(TEXT("Saved v10"), Reset())) return false;
+
+    Store.Begin([] { return false; }, 1);
+    int64 Reserved = -1;
+    FPyramidBrick Brick;
+    uint64 Stamp = 0;
+    bool bGeometry = false, bOpaque = false;
+    TestTrue(TEXT("Old data cannot pass a cache probe, even for bootstrap or direct read"),
+        Store.QueryStreamBrick(Whole, Stamp, bGeometry, bOpaque, false, true) == EPyramidBrickLookup::NeedsBake
+        && Store.ReadPreparedStreamBrick(Whole, Brick) == EPyramidBrickLookup::NeedsBake
+        && Store.PrepareStreamRegionBatch(Keys, 1, 0, &Reserved).IsEmpty() && Reserved == 0);
+    {
+        auto Old = IPlatformFile::GetPlatformPhysical().OpenRead(*Cache, IPlatformFile::EOpenReadFlags::AllowDelete);
+        if (!TestTrue(TEXT("Concurrent handle to v10"), Old.HasValue())) return false;
+        if (!TestTrue(TEXT("Prepare a v10 region without dirty stacks"), Prepare())) return false;
+        if (!TestTrue(TEXT("Both L1 forms upgrade without dirty stacks"), Validate())) return false;
+        if (!TestTrue(TEXT("The absent L0 octant keeps the cold sky value in partial L1"),
+            Store.ReadPreparedStreamBrick(Partial, Brick) == EPyramidBrickLookup::Ready
+            && Brick.At(16) == FPyramidCell{PyramidKnownAirSky | (15u << 24), 0})) return false;
+        Loaded.SetNumUninitialized(Legacy.Num());
+        TestTrue(TEXT("Existing reader sees every byte of the old generation"),
+            Old.GetValue()->Read(Loaded.GetData(), Loaded.Num()) && Loaded == Legacy);
+        TestTrue(TEXT("New reader sees a fresh v11 generation"), FFileHelper::LoadFileToArray(Loaded, *Cache)
+            && Loaded.Num() == Current.Num() && Disk::Load<uint32>(Loaded, 8) == 11
+            && Disk::Load<uint64>(Loaded, Disk::Generation) != Disk::Load<uint64>(Legacy, Disk::Generation));
+    }
+    if (Loaded.Num() != Current.Num()) return false;
+    Disk::Store(Loaded, Disk::Generation, Disk::Load<uint64>(Current, Disk::Generation));
+    Disk::Seal(Loaded);
+    TestTrue(TEXT("Migrated bytes including every higher mip match a clean build"), Loaded == Current);
+    TestTrue(TEXT("Second pass is warm without workspace"), Store.PrepareStreamRegionBatch(Keys, 1, 0, &Reserved).Num() == 1
+        && Reserved == 0 && Store.GetStats().McaDecompressions == 0);
+    const FSourceStats Upgraded = Store.End();
+    TestTrue(TEXT("One region patch, no MCA inflate or unrelated upper mips"),
+        Upgraded.PyramidRegionsPatched == 1 && Upgraded.PyramidRegionsBuilt == 0 && Upgraded.PyramidBricksBaked == 4);
+    Store.Begin([] { return false; }, 1);
+    TestTrue(TEXT("Warm restart uses v11 immediately"), Store.QueryStreamBrick(Partial, Stamp, bGeometry, bOpaque, false)
+        == EPyramidBrickLookup::Ready && Validate());
+    TestEqual(TEXT("Warm restart does not regenerate L1"), Store.End().PyramidBricksBaked, 0);
+
+    {
+        TArray<uint8> OldSparse;
+        if (!TestTrue(TEXT("Recreate an unlit legacy half of L4 above omitted stacks"),
+            Disk::Legacy(Current, OldSparse, true) && FFileHelper::SaveArrayToFile(OldSparse, *Cache))) return false;
+        Store.Begin([] { return false; }, 1);
+        if (!TestTrue(TEXT("Upgrade wood and historical sky together"), Prepare() && Validate())) return false;
+        const FSourceStats Repair = Store.End();
+        TestTrue(TEXT("Repair exactly one extra L4 parent without re-inflating MCA"),
+            Repair.PyramidRegionsPatched == 1 && !Repair.McaDecompressions && Repair.PyramidBricksBaked == 5);
+        if (!TestTrue(TEXT("Recovered sparse top generation"),
+            FFileHelper::LoadFileToArray(Loaded, *Cache) && Loaded.Num() == Current.Num())) return false;
+        Disk::Store(Loaded, Disk::Generation, Disk::Load<uint64>(Current, Disk::Generation));
+        Disk::Seal(Loaded);
+        TestTrue(TEXT("Legacy sky repair agrees byte-for-byte with a clean generation"), Loaded == Current);
+    }
+    {
+        if (!TestTrue(TEXT("Restore the legacy cache for a four-column update"), Reset())) return false;
+        Store.Begin([] { return false; }, 1);
+        TArray<FIntPoint> Full = {FIntPoint(0, 0), FIntPoint(1, 0), FIntPoint(0, 1), FIntPoint(1, 1)};
+        TArray<FIntPoint> Delta, Pending;
+        bool bCoverageChanged = false;
+        Store.PatchStreamingColumns(Full, Delta, Pending, bCoverageChanged);
+        if (!TestTrue(TEXT("Complete dirty stack still preserves both masks"), Pending.IsEmpty() && Delta.Num() == 4
+            && Validate())) return false;
+        TestEqual(TEXT("Exactly four dirty columns inflated"), Store.End().McaDecompressions, 4);
+        if (!TestTrue(TEXT("Read the result of a full-stack rewrite"),
+            FFileHelper::LoadFileToArray(Loaded, *Cache) && Loaded.Num() == Current.Num())) return false;
+        Disk::Store(Loaded, Disk::Generation, Disk::Load<uint64>(Current, Disk::Generation));
+        Disk::Seal(Loaded);
+        TestTrue(TEXT("Full-stack overwrite retains all levels including final partial-height padding"), Loaded == Current);
+    }
+
+    for (const bool bIllegalTag : {false, true})
+    {
+        TArray<uint8> Invalid = bIllegalTag ? Current : Legacy;
+        if (bIllegalTag)
+        {
+            Disk::Store(Invalid, 8, 10u); // v11-only opaque tag, valid v10 header CRC.
+            Disk::Seal(Invalid);
+        }
+        else
+        {
+            const int32 At = Disk::Header + 4 * Disk::Entry;
+            const int32 Offset = int32(Disk::Load<uint64>(Invalid, At));
+            if (!TestTrue(TEXT("Unrequested distant stone has a palette"), Offset > Disk::Header && Invalid.IsValidIndex(Offset))) return false;
+            Invalid[Offset] ^= 0x55;
+        }
+        if (!TestTrue(TEXT("Saved invalid v10"), FFileHelper::SaveArrayToFile(Invalid, *Cache))) return false;
+        Store.Begin([] { return false; }, 1);
+        TestTrue(TEXT("Reject a v11 shape under v10 or a corrupt unused L0"), Prepare() && Validate());
+        TestEqual(TEXT("Legacy corruption requires complete source rebuild"), Store.End().McaDecompressions, 18);
+    }
+    {
+        // A structurally valid changed tint is incompatible with reusing L2.
+        TArray<uint8> Invalid = Legacy;
+        const int32 Uniform = int32(Disk::Load<uint64>(Legacy, Disk::Levels + 8)) + 64 * Disk::Entry + 20;
+        Invalid[Uniform + 1] ^= 0x10;
+        Disk::Seal(Invalid);
+        if (!TestTrue(TEXT("Saved internally inconsistent L1"), FFileHelper::SaveArrayToFile(Invalid, *Cache))) return false;
+        FVoxelPyramidStore Blocking(Fixture.Settings, Fixture.Settings.SaveDirectory);
+        Blocking.Begin([] { return false; }, 1);
+        FString Error;
+        TestTrue(TEXT("Refuse to mix old L2 with incompatible new L1"),
+            !Blocking.ReadBrick(Whole, Brick, Error) && FFileHelper::LoadFileToArray(Loaded, *Cache) && Loaded == Invalid);
+        TestTrue(TEXT("Next read rebuilds every affected level from source"),
+            Blocking.ReadBrick(Whole, Brick, Error) && GetPyramidLogShape(Brick.At(0)) == 255);
+        TestEqual(TEXT("Inconsistent hierarchy not patched incrementally"), Blocking.End().McaDecompressions, 18);
+    }
+
+    // Intervene at the actual temporary write, independent of wall-clock timing.
+    enum class EIntervention { Cancel, Save, Biome, Replace, Deny };
+    auto& Files = IPlatformFile::GetPlatformPhysical();
+    const FString Directory = Store.GetDirectory();
+    for (const auto Intervention : {EIntervention::Cancel, EIntervention::Save, EIntervention::Biome,
+        EIntervention::Replace, EIntervention::Deny})
+    {
+        if (!TestTrue(TEXT("Restored old generation"), Reset() && WriteLogRegion(Fixture))) return false;
+        using namespace MinecraftAnvil;
+        auto Registry = FDynamicMaterialRegistry::Open(Directory);
+        if (Intervention == EIntervention::Biome)
+        {
+            Registry->BeginScene();
+            FDynamicMaterialRegistry::SetActive(Registry);
+        }
+        ON_SCOPE_EXIT { if (Intervention == EIntervention::Biome) FDynamicMaterialRegistry::SetActive(nullptr); };
+        ON_SCOPE_EXIT
+        {
+            if (Intervention == EIntervention::Deny) Files.SetReadOnly(*Cache, false);
+        };
+        if (Intervention == EIntervention::Deny)
+        {
+            if (!TestTrue(TEXT("Denied cache replacement"), Files.SetReadOnly(*Cache, true))) return false;
+            AddExpectedMessagePlain(TEXT("Pyramid cache I/O failure stage=replace"), ELogVerbosity::Warning);
+        }
+        bool bIntervened = false, bOk = true;
+        Store.Begin([&]
+        {
+            if (bIntervened || !Store.GetStats().PyramidBricksBaked) return false;
+            TArray<FString> Staged;
+            Files.FindFiles(Staged, *Directory, TEXT(".tmp"));
+            if (Staged.IsEmpty()) return false;
+            bIntervened = true;
+            if (Intervention == EIntervention::Cancel) return true;
+            if (Intervention == EIntervention::Save)
+            {
+                FNativeMcaWriter Writer(Fixture.Mca);
+                bOk = Writer.Change(8, true);
+            }
+            if (Intervention == EIntervention::Biome)
+            {
+                const FBiomeColors Colors{FLinearColor::Green, FLinearColor::Blue, FLinearColor::Red};
+                Registry->ApplyBiome(TEXT("example:forest"), Colors);
+            }
+            if (Intervention == EIntervention::Replace)
+            {
+                const FString Alternate = Cache + TEXT(".other");
+                bOk = FFileHelper::SaveArrayToFile(Current, *Alternate) && ReplaceCacheFile(Alternate, Cache);
+            }
+            return false;
+        }, 1);
+        FString Error;
+        TestFalse(TEXT("A superseded or cancelled upgrade never publishes"), Store.ReadBrick(Whole, Brick, Error));
+        const FSourceStats Result = Store.End();
+        TestTrue(TEXT("Intervention really happened"), bIntervened && bOk);
+        TestEqual(TEXT("Only physical replacement failure counts as I/O error"),
+            Result.CacheWriteFailures, int32(Intervention == EIntervention::Deny));
+        TestTrue(TEXT("Only an independent publisher may advance the cache"),
+            FFileHelper::LoadFileToArray(Loaded, *Cache)
+            && Loaded == (Intervention == EIntervention::Replace ? Current : Legacy));
+        TArray<FString> Leftovers;
+        Files.FindFiles(Leftovers, *Directory, TEXT(".tmp"));
+        TestTrue(TEXT("No incomplete generation remains"), Leftovers.IsEmpty());
+    }
+
+    if (!TestTrue(TEXT("Restored old generation for forced patch"), Reset() && WriteLogRegion(Fixture))) return false;
+    FNativeMcaWriter Writer(Fixture.Mca);
+    if (!TestTrue(TEXT("Same-slot same-second source edit"), Writer.Change(8, false, 1, "minecraft:air"))) return false;
+    Store.Begin([] { return false; }, 1);
+    TArray<FIntPoint> Changed, Deferred;
+    bool bCoverage = false;
+    Store.PatchStreamingColumns(TArray<FIntPoint>{FIntPoint(8, 0)}, Changed, Deferred, bCoverage);
+    TestTrue(TEXT("Upgrade preserves a forced dirty column and adds unrelated L1 masks"),
+        Deferred.IsEmpty() && Changed.Num() == 1 && Changed.Contains(FIntPoint(8, 0)) && Validate()
+        && Store.ReadPreparedStreamBrick(Remote, Brick) == EPyramidBrickLookup::Ready
+        && !SelectPyramidMaterial(Brick.At(0)));
+    TestEqual(TEXT("Only the forced column decompressed"), Store.End().McaDecompressions, 1);
+    return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidSparseSkyPatch, "MinecraftVoxelClipmap.Pyramid.SparseSkyPatch",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPyramidSparseSkyPatch::RunTest(const FString&)
+{
+    using Disk = FLogMigrationFile;
+    for (const bool bSky : {false, true})
+    {
+        FFixture Fixture(TEXT("sparse-sky-patch"));
+        if (bSky) Fixture.Settings.Dimension = TEXT("minecraft:overworld");
+        // A genuinely generated sky-zero column in an otherwise sparse
+        // region, then one new 16x16 column in a previously absent stack.
+        const auto WriteSparse = [&](bool bAdd) -> bool
+        {
+            TArray<uint8> Data;
+            Data.SetNumZeroed((bAdd ? 4 : 3) * Sector);
+            Put32(Data.GetData(), (2u << 8) | 1);
+            Put32(Data.GetData() + Sector, 1);
+            if (!MakeSector(FIntPoint(0, 0), "minecraft:air", Data.GetData() + 2 * Sector, 2, "minecraft:full", false, true))
+                return false;
+            if (bAdd)
+            {
+                Put32(Data.GetData() + 8, (3u << 8) | 1);
+                Put32(Data.GetData() + Sector + 8, 2);
+                if (!MakeSector(FIntPoint(2, 0), "minecraft:stone", Data.GetData() + 3 * Sector, 2)) return false;
+            }
+            return FFileHelper::SaveArrayToFile(Data, *Fixture.Mca);
+        };
+        if (!TestTrue(TEXT("Created a sparse region with dark air"), WriteSparse(false))) return false;
+        FVoxelPyramidStore Live(Fixture.Settings, Fixture.Settings.SaveDirectory, true);
+        const FTileKey Dark{FIntVector(0, 0, 0), 0}, Added{FIntVector(1, 0, 0), 0};
+        const FTileKey Keys[] = {Dark, Added};
+        const FPyramidCell Empty = bSky ? FPyramidCell{PyramidKnownAirSky | (15u << 24), 0} : FPyramidCell{};
+        const FPyramidCell DarkCell{PyramidKnownAirBlock | (bSky ? PyramidKnownAirSky : 0u), 0};
+        FPyramidBrick Brick;
+        Live.Begin([] { return false; }, 1);
+        if (!TestTrue(TEXT("Prepare the original dark column"), Live.PrepareStreamRegionBatch(Keys, 1).Num() == 1
+            && Live.ReadPreparedStreamBrick(Dark, Brick) == EPyramidBrickLookup::Ready
+            && Brick.At(0) == DarkCell && Brick.At(16) == Empty)) return false;
+        if (!TestTrue(TEXT("Added a single column to an absent stack"), WriteSparse(true))) return false;
+        TArray<FIntPoint> Changed, Deferred;
+        bool bCoverageChanged = false;
+        Live.PatchStreamingColumns(TArray<FIntPoint>{FIntPoint(2, 0)}, Changed, Deferred, bCoverageChanged);
+        if (!TestTrue(TEXT("Only one source column changed"), Deferred.IsEmpty() && bCoverageChanged
+            && Changed.Num() == 1 && Changed.Contains(FIntPoint(2, 0)))) return false;
+        if (!TestTrue(TEXT("New terrain retains the other three unused quarters and old dark air"),
+            Live.ReadPreparedStreamBrick(Added, Brick) == EPyramidBrickLookup::Ready
+            && SelectPyramidMaterial(Brick.At(0)) && Brick.At(16) == Empty
+            && Brick.At(16 * 32) == Empty && Brick.At(16 * 32 + 16) == Empty
+            && Live.ReadPreparedStreamBrick(Dark, Brick) == EPyramidBrickLookup::Ready && Brick.At(0) == DarkCell)) return false;
+        TestEqual(TEXT("Initial and new columns were decoded once each"), Live.End().McaDecompressions, 2);
+        Fixture.Settings.PyramidDirectory /= TEXT("fresh");
+        FVoxelPyramidStore Fresh(Fixture.Settings, Fixture.Settings.SaveDirectory, true);
+        Fresh.Begin([] { return false; }, 1);
+        if (!TestTrue(TEXT("Independent cold build with both columns"), Fresh.PrepareStreamRegionBatch(Keys, 1).Num() == 1))
+            return false;
+        TestEqual(TEXT("Cold build did not reuse the live cache"), Fresh.End().McaDecompressions, 2);
+        TArray<uint8> A, B;
+        if (!TestTrue(TEXT("Read both independent generations"),
+            FFileHelper::LoadFileToArray(A, *(Live.GetDirectory() / TEXT("r.0.0.vgpyr")))
+            && FFileHelper::LoadFileToArray(B, *(Fresh.GetDirectory() / TEXT("r.0.0.vgpyr")))
+            && A.Num() >= Disk::Header && A.Num() == B.Num())) return false;
+        Disk::Store(A, Disk::Generation, Disk::Load<uint64>(B, Disk::Generation));
+        Disk::Seal(A);
+        TestTrue(TEXT("Every sparse L0-L4 byte matches a fresh build after generation normalization"), A == B);
+    }
+    return !HasAnyErrors();
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidRoundtrip, "MinecraftVoxelClipmap.Pyramid.RoundtripAndCorruption",
@@ -406,6 +866,243 @@ bool FPyramidMip::RunTest(const FString&)
     Children[7] = {};
     TestEqual(TEXT("A cave with no recorded sky remains dark"), ReducePyramidCell(Children).Solid >> 24 & 15, 0u);
     AddInfo(FString::Printf(TEXT("Pyramid mip: linear_green=%d sky=%u water=0x%08x"), Green, (MipGrass >> 24) & 15, Shore.Water));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidLogShapeTest, "MinecraftVoxelClipmap.Pyramid.LogShape",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPyramidLogShapeTest::RunTest(const FString&)
+{
+    const auto Visual = [this](const ANSICHAR* Name, bool bLeaf = false)
+    {
+        const int32 Id = MinecraftAnvil::FindCanonicalBlockVisualIndex(FAnsiStringView(Name));
+        TestTrue(TEXT("Canonical fixture is available"), Id != INDEX_NONE);
+        return FPyramidCell{MakePyramidCanonicalMaterial(uint16(Id), 0x8c7, 12, !bLeaf, true),
+            bLeaf ? PyramidDryLeafMask : 0u};
+    };
+    const FPyramidCell Log = Visual("minecraft:jungle_log");
+    const FPyramidCell Leaf = Visual("minecraft:jungle_leaves", true);
+    FPyramidCell Children[8]{};
+    for (int32 Mask = 1; Mask <= 255; ++Mask)
+    {
+        for (int32 I = 0; I < 8; ++I) Children[I] = (Mask & (1 << I)) ? Log : FPyramidCell{};
+        const FPyramidCell Reduced = ReducePyramidCell(Children);
+        if (GetPyramidLogShape(Reduced) != Mask || GetPyramidLeafOctants(Reduced)
+            || GetPyramidLight(Reduced) || SelectPyramidMaterial(Reduced) != Log.Solid)
+        {
+            AddError(FString::Printf(TEXT("Vertical log mask %d changed occupancy, light or material"), Mask));
+            return false;
+        }
+    }
+    const auto Shape = [&](uint8 Mask, FPyramidCell Other = {})
+    {
+        for (int32 I = 0; I < 8; ++I) Children[I] = (Mask & (1 << I)) ? Log : FPyramidCell{};
+        Children[2] = Other;
+        return ReducePyramidCell(Children);
+    };
+    const FPyramidCell Strip = Shape(0x33);
+    const FPyramidCell Contact = Shape(0x33, Leaf);
+    TestEqual(TEXT("Only wood is recorded where a leaf shares the end cell"), GetPyramidLogShape(Contact), uint16(0x133));
+    FPyramidCell Lit = Strip;
+    SetPyramidLight(Lit, 0x0abcdef0);
+    TestTrue(TEXT("All six face lights replace the detail"), GetPyramidLight(Lit) == 0x0abcdef0 && !GetPyramidLogShape(Lit));
+    const FPyramidCell Light = Shape(0x33, {PyramidKnownAirBlock, 9});
+    TestTrue(TEXT("An illuminated air child disables shrinking"), !GetPyramidLogShape(Light) && GetPyramidLight(Light));
+    const FPyramidCell Wet = Shape(0x33, {0, MakePyramidMaterial(MaterialWater | 0x00be3f18, 15, false, true)});
+    TestTrue(TEXT("Water retains its own word"), !GetPyramidLogShape(Wet) && (Wet.Water & PyramidPresent));
+    for (const auto& Other : {Visual("minecraft:jungle_log[axis=x]"), Visual("minecraft:jungle_log[axis=z]"),
+        Visual("minecraft:stripped_jungle_log"), Visual("minecraft:jungle_wood"), Visual("minecraft:jungle_planks")})
+    {
+        for (auto& Child : Children) Child = Other;
+        TestTrue(TEXT("Only vertical unstripped log states receive detail"), ReducePyramidCell(Children) == Other);
+    }
+    FPyramidCell Plain[8]{}, Tagged[8]{};
+    for (int32 Mask = 0; Mask <= 255; ++Mask)
+    {
+        for (int32 I = 0; I < 8; ++I)
+        {
+            const bool bWood = (Mask & (1 << I)) != 0;
+            const FPyramidCell Other = I & 1 ? Leaf : (I & 2 ? Wet : Light);
+            Plain[I] = bWood ? Log : Other;
+            Tagged[I] = bWood ? (I & 1 ? Strip : Contact) : Other;
+        }
+        const FPyramidCell A = ReducePyramidCell(Plain, 2);
+        const FPyramidCell B = ReducePyramidCell(Tagged, 2);
+        if (!(A == B) || GetPyramidLogShape(B))
+        {
+            AddError(FString::Printf(TEXT("Wood changed the L2 words at mask %d"), Mask));
+            return false;
+        }
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidCanopy, "MinecraftVoxelClipmap.Pyramid.CanopyCoverage",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPyramidCanopy::RunTest(const FString&)
+{
+    const auto Visual = [this](const ANSICHAR* Name, bool bOpaque, uint16 Tint = 0xfff)
+    {
+        const int32 Id = MinecraftAnvil::FindCanonicalBlockVisualIndex(FAnsiStringView(Name));
+        TestTrue(TEXT("Canonical fixture has a visual ID"), Id != INDEX_NONE);
+        return MakePyramidCanonicalMaterial(uint16(Id), Tint, 12, bOpaque, true);
+    };
+    const FPyramidCell Leaf{Visual("minecraft:oak_leaves", false, 0x4c7), PyramidDryLeafMask};
+    FPyramidCell Lit = Leaf;
+    SetPyramidLight(Lit, 0x0abcdefe);
+    TestEqual(TEXT("All 28 dry light bits round-trip"), GetPyramidLight(Lit), 0x0abcdefeu);
+    TestEqual(TEXT("Light does not clear leaf volume"), GetPyramidLeafCoverage(Lit), 7u);
+    TestEqual(TEXT("Leaf volume alone is dark"), GetPyramidLight(Leaf), 0u);
+    FPyramidCell Children[8]{};
+    for (int32 I = 0; I < 8; ++I)
+    {
+        Children[I] = Leaf;
+        const FPyramidCell Air = ReducePyramidCell(Children);
+        TestFalse(TEXT("An isolated leaf cannot fill an octant"), bool(SelectPyramidMaterial(Air)));
+        TestEqual(TEXT("Culling retains measured sky"), GetPyramidNeighborSky(Air), uint8(12));
+        Children[I] = {};
+    }
+    Children[0] = Children[4] = Leaf;
+    TestFalse(TEXT("A vertical strand cannot make a thick column"), bool(SelectPyramidMaterial(ReducePyramidCell(Children))));
+    Children[4] = {};
+    Children[1] = Leaf;
+    TestFalse(TEXT("A low sparse fringe does not raise the canopy"), bool(SelectPyramidMaterial(ReducePyramidCell(Children))));
+    Children[0] = Children[1] = {};
+    Children[4] = Children[5] = Leaf;
+    const FPyramidCell Fringe = ReducePyramidCell(Children);
+    TestEqual(TEXT("A high fringe keeps the original biome tint and visual"), SelectPyramidMaterial(Fringe), Leaf.Solid);
+    TestEqual(TEXT("Only the two occupied upper octants are saved"), GetPyramidLeafOctants(Fringe), uint8(0x30));
+    TestEqual(TEXT("Canopy geometry cannot act as block light"), GetPyramidLight(Fringe), 0u);
+    FPyramidCell Repeated[8];
+    for (auto& Child : Repeated) Child = Fringe;
+    TestEqual(TEXT("Eight equal partial cells fill the parent footprint"),
+        GetPyramidLeafOctants(ReducePyramidCell(Repeated, 2)), uint8(255));
+    FPyramidCell Illuminated = Fringe;
+    SetPyramidLight(Illuminated, 0x01234567);
+    TestEqual(TEXT("Lighting supersedes the optional contour"), GetPyramidLeafOctants(Illuminated), uint8(255));
+    TestEqual(TEXT("Retained face lighting wins losslessly"), GetPyramidLight(Illuminated), 0x01234567u);
+    TestEqual(TEXT("Two eighths become two sevenths of stored volume"), GetPyramidLeafCoverage(Fringe), 2u);
+    Children[4] = Fringe;
+    Children[5] = {};
+    TestFalse(TEXT("Retained fringe never promotes itself to full volume"), bool(SelectPyramidMaterial(ReducePyramidCell(Children, 2))));
+    Children[5] = Children[6] = Children[7] = Fringe;
+    const FPyramidCell Thin = ReducePyramidCell(Children, 2);
+    TestEqual(TEXT("A broad upper crown survives another mip"), GetPyramidLeafCoverage(Thin), 1u);
+    FPyramidCell Coarse[8]{};
+    Coarse[4] = Thin;
+    Coarse[5] = Thin;
+    const FPyramidCell High = ReducePyramidCell(Coarse, 4);
+    TestEqual(TEXT("Adjacent 4-block clusters keep the 8-block crown"), SelectPyramidMaterial(High), Leaf.Solid);
+    TestEqual(TEXT("Thin 8-block crown retains a leaf tag"), GetPyramidLeafCoverage(High), 1u);
+    Coarse[4] = High;
+    Coarse[5] = {};
+    TestFalse(TEXT("A single weak cluster cannot expand again"), bool(SelectPyramidMaterial(ReducePyramidCell(Coarse, 8))));
+    Coarse[4] = Fringe;
+    Coarse[0] = {Visual("minecraft:oak_log[axis=x]", true), 0};
+    Coarse[1] = {Visual("minecraft:oak_log", true), 0};
+    TestEqual(TEXT("Horizontal branches support the upper crown instead of becoming bare log pillars"),
+        SelectPyramidMaterial(ReducePyramidCell(Coarse, 2)), Leaf.Solid);
+    TestEqual(TEXT("Both supporting branches remain in the occupancy byte"),
+        GetPyramidLeafOctants(ReducePyramidCell(Coarse, 2)), uint8(0x13));
+    Coarse[0] = {Visual("minecraft:oak_planks", true), 0};
+    TestEqual(TEXT("A roof never receives canopy coverage"), GetPyramidLeafCoverage(ReducePyramidCell(Coarse, 2)), 0u);
+    Coarse[0] = Coarse[1] = {};
+    Coarse[4] = Leaf;
+    TestEqual(TEXT("A complete upper 2-block cluster is more than one leaf"),
+        GetPyramidLeafCoverage(ReducePyramidCell(Coarse, 2)), 1u);
+    for (auto& Child : Children) Child = Leaf;
+    TestTrue(TEXT("Uniform crown remains unchanged"), ReducePyramidCell(Children) == Leaf);
+    Children[0] = {Visual("minecraft:oak_log", true), 0};
+    TestEqual(TEXT("An enclosed trunk cannot turn leaves opaque"), ReducePyramidCell(Children).Solid, Leaf.Solid);
+    for (const uint32 Material : {Visual("minecraft:grass_block", true, 0x4b3), Visual("minecraft:glass", false),
+        Visual("minecraft:glowstone", true), Visual("minecraft:oak_planks", true), Visual("minecraft:stripped_oak_log", true)})
+    {
+        Children[0] = {Material, 0};
+        const FPyramidCell Mixed = ReducePyramidCell(Children);
+        TestEqual(TEXT("Foliage does not replace a non-trunk material"), Mixed.Solid, Material);
+        TestEqual(TEXT("Non-leaf material cannot inherit leaf volume"), GetPyramidLeafCoverage(Mixed), 0u);
+    }
+    const uint32 Water = MakePyramidMaterial(MaterialWater | MaterialEmissive | 0x005b3718, 14, false, true);
+    Children[0] = {0, Water};
+    SetPyramidLight(Children[0], 13);
+    TestEqual(TEXT("Wet light does not overlap leaf volume"), GetPyramidLeafCoverage(Children[0]), 0u);
+    TestEqual(TEXT("Wet light retains the high bit"), GetPyramidLight(Children[0]), 13u);
+    const FPyramidCell Wet = ReducePyramidCell(Children);
+    TestEqual(TEXT("Leaves do not erase a wet surface"), SelectPyramidMaterial(Wet), DecodePyramidWaterWord(Water));
+    TestEqual(TEXT("Water elevation survives a canopy merge"), GetPyramidWaterTopDrop(Wet), uint8(1));
+    TestEqual(TEXT("Wet and leaf metadata never alias"), GetPyramidLeafCoverage(Wet), 0u);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidColumnIdentity, "MinecraftVoxelClipmap.Pyramid.CanopyAndProtochunkRoundtrip",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPyramidColumnIdentity::RunTest(const FString&)
+{
+    FFixture Fixture(TEXT("column-identity"));
+    Fixture.Settings.Dimension = TEXT("minecraft:overworld");
+    struct FColumnFixture { const ANSICHAR* Name; const ANSICHAR* Generation; };
+    constexpr FColumnFixture Columns[] = {
+        {"minecraft:air", "minecraft:biomes"}, {"minecraft:air", "structure_references"},
+        {"minecraft:air", "minecraft:full"}, {"minecraft:air", nullptr},
+        {"minecraft:water", "minecraft:biomes"}, {"minecraft:stone", "minecraft:noise"},
+        {"minecraft:cherry_leaves", "minecraft:full"}, {"minecraft:oak_leaves", "minecraft:full"},
+        {"minecraft:grass_block", "minecraft:full"}, {"minecraft:air", "mod:unknown"}
+    };
+    TArray<uint8> Region;
+    constexpr int32 Count = UE_ARRAY_COUNT(Columns);
+    Region.SetNumZeroed((Count + 2) * Sector);
+    for (int32 I = 0; I < Count; ++I)
+    {
+        Put32(Region.GetData() + 4 * I, ((I + 2) << 8) | 1);
+        Put32(Region.GetData() + Sector + 4 * I, 1);
+        if (!MakeSector(FIntPoint(I, 0), Columns[I].Name, Region.GetData() + (I + 2) * Sector,
+            1, Columns[I].Generation, (I & 1) != 0)) return false;
+    }
+    if (!TestTrue(TEXT("Wrote foliage and generation fixture"), FFileHelper::SaveArrayToFile(Region, *Fixture.Mca))) return false;
+    FVoxelPyramidStore Store(Fixture.Settings, Fixture.Settings.SaveDirectory, true);
+    const FIntRect Bounds(0, 0, Count, 1);
+    const auto CountPresent = [&]
+    {
+        int32 Present = 0;
+        Store.VisitStreamingColumns(Bounds, [&](FIntPoint, bool bAvailable) { Present += bAvailable; });
+        return Present;
+    };
+    for (int32 Pass = 0; Pass < 2; ++Pass)
+    {
+        Store.Begin([] { return false; }, 2);
+        TestEqual(TEXT("Anvil coverage still includes all saved columns"), CountPresent(), Count);
+        TestEqual(TEXT("A cold header alone proves nothing; hot cache retains protochunk status"),
+            Store.HasKnownEmptyColumn(FIntPoint(0, 0)), Pass != 0);
+        FPyramidBrick Brick;
+        FString Error;
+        // Columns 6 and 7 share LOD0 brick 3. At LOD1 they occupy offsets 16 and 24 in brick 1.
+        if (!TestTrue(TEXT("Read baked leaf mip"), Store.ReadBrick({FIntVector(1, 0, 0), 1}, Brick, Error))) return false;
+        TestEqual(TEXT("Untinted cherry leaves survive the disk cache"), GetPyramidLeafCoverage(Brick.At(16)), 7u);
+        TestEqual(TEXT("String-palette oak leaves survive the disk cache"), GetPyramidLeafCoverage(Brick.At(24)), 7u);
+        if (!TestTrue(TEXT("Read grass mip"), Store.ReadBrick({FIntVector(2, 0, 0), 1}, Brick, Error))) return false;
+        TestTrue(TEXT("Biome-tinted grass remains solid ground"), (Brick.At(0).Solid & PyramidOpaque)
+            && GetPyramidLeafCoverage(Brick.At(0)) == 0);
+        for (int32 I = 0; I <= Count; ++I)
+            TestEqual(TEXT("Only verified empty protochunks are excluded from the saved edge"),
+                Store.HasKnownEmptyColumn(FIntPoint(I, 0)), I < 2);
+        TestEqual(TEXT("Warm read must not re-inflate the region"), Store.GetStats().McaDecompressions, Pass ? 0 : Count);
+        if (Pass)
+        {
+            FNativeMcaWriter Writer(Fixture.Mca);
+            if (!TestTrue(TEXT("Generate terrain in a protochunk"), Writer.Change(0, true))) return false;
+            bool bCoverageChanged = false;
+            TArray<FIntPoint> Changed, Deferred;
+            const FIntPoint Requested[] = {FIntPoint(0, 0)};
+            Store.PatchStreamingColumns(Requested, Changed, Deferred, bCoverageChanged);
+            TestTrue(TEXT("Terrain generation changes edge coverage without changing MCA column presence"),
+                bCoverageChanged && Deferred.IsEmpty() && !Store.HasKnownEmptyColumn(Requested[0]));
+            TestTrue(TEXT("Untouched neighboring protochunk survives the patch"), Store.HasKnownEmptyColumn(FIntPoint(1, 0)));
+        }
+        Store.End();
+    }
     return true;
 }
 
@@ -762,6 +1459,57 @@ bool FClipmapRegionRefreshTest::RunTest(const FString&)
     return !HasAnyErrors();
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClipmapStreamBrickDeltaTest, "MinecraftVoxelClipmap.Pyramid.StreamBrickDelta",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FClipmapStreamBrickDeltaTest::RunTest(const FString&)
+{
+    const FFixture Fixture(TEXT("stream-brick-delta"));
+    FVoxelPyramidStore Store(Fixture.Settings, Fixture.Settings.SaveDirectory, true);
+    Store.Begin([] { return false; }, 1);
+    const FTileKey Edited{FIntVector::ZeroValue, 0};
+    const FTileKey Parent{FIntVector::ZeroValue, 1};
+    const FTileKey Neighbor{FIntVector(1, 0, 0), 0};
+    const auto Observe = [&](FTileKey Key)
+    {
+        uint64 Stamp = 0;
+        bool bGeometry = false, bOpaque = false;
+        return Store.QueryStreamBrick(Key, Stamp, bGeometry, bOpaque, false) == EPyramidBrickLookup::Ready;
+    };
+    TArray<FTileKey> Delta;
+    const auto Patch = [&]
+    {
+        TArray<FIntPoint> Changed, Deferred;
+        bool bCoverageChanged = false;
+        Store.PatchStreamingColumns(TArray<FIntPoint>{FIntPoint::ZeroValue}, Changed, Deferred, bCoverageChanged);
+        Delta.Reset();
+        Store.TakeStreamBrickChanges(Delta);
+        return Deferred.IsEmpty();
+    };
+    TestTrue(TEXT("An unseen save cannot open a distant archive"),
+        !Store.FindDeferredStreamSaves(FIntPoint(1000, -1000)) && Store.GetStats().PyramidRegions == 0);
+    if (!TestTrue(TEXT("Missing source is a known empty observation"), Observe(Edited))) return false;
+    auto* PendingSaves = Store.FindDeferredStreamSaves(FIntPoint::ZeroValue);
+    if (!TestTrue(TEXT("A visited empty region retains late save notifications"), PendingSaves != nullptr)) return false;
+    PendingSaves->Init(false, ChunkColumns);
+    (*PendingSaves)[0] = true;
+    if (!TestTrue(TEXT("A first save invalidates the observed empty brick"),
+        Fixture.WriteRegion(8) && Patch() && Delta.Num() == 1 && Delta.Contains(Edited))) return false;
+    if (!TestTrue(TEXT("Query both levels and a neighbor"), Observe(Edited) && Observe(Parent) && Observe(Neighbor))) return false;
+    FNativeMcaWriter Writer(Fixture.Mca);
+    TestTrue(TEXT("A timestamp alone leaves every mesh valid"), Writer.TouchTimestamp(0) && Patch() && Delta.IsEmpty());
+    TestTrue(TEXT("Same timestamp, different payload invalidates both sampled levels, not shifted offsets"),
+        Writer.Change(0, false, 1, "minecraft:air") && Patch() && Delta.Num() == 2
+        && Delta.Contains(Edited) && Delta.Contains(Parent) && !Delta.Contains(Neighbor));
+    Delta.Reset();
+    Store.TakeStreamBrickChanges(Delta);
+    TestTrue(TEXT("The same change is drained once"), Delta.IsEmpty());
+    TestTrue(TEXT("Only the game thread can consume late saves, never a region bake"),
+        Store.FindDeferredStreamSaves(FIntPoint::ZeroValue) == PendingSaves && (*PendingSaves)[0]);
+    Store.End();
+    return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClipmapSourceCoverageTest, "MinecraftVoxelClipmap.Pyramid.StreamingCoverageDelta",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -826,6 +1574,249 @@ bool FClipmapRegionConcurrentSaveTest::RunTest(const FString&)
             SelectPyramidMaterial(Brick.At(16)), SelectPyramidMaterial(Brick.At(16 * TileEdge)));
     }
     Store.End();
+    return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidRepeatedSaveTest, "MinecraftVoxelClipmap.Pyramid.RepeatedSaveParents",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPyramidRepeatedSaveTest::RunTest(const FString&)
+{
+    using Disk = FLogMigrationFile;
+    FFixture Fixture(TEXT("repeated-save"));
+    Fixture.Settings.DimensionHeight = 48;
+    if (!TestTrue(TEXT("Sixteen full base stacks, partial top"), Fixture.WriteRegion(64))) return false;
+    FVoxelPyramidStore Store(Fixture.Settings, Fixture.Settings.SaveDirectory, true);
+    const FString Directory = Store.GetDirectory();
+    const FString Cache = Directory / TEXT("r.0.0.vgpyr");
+    const FTileKey Keys[] = {{FIntVector::ZeroValue, 0}};
+    const auto Patch = [&](int32 Count)
+    {
+        TArray<FIntPoint> Dirty, Changed, Deferred;
+        for (int32 I = 0; I < Count; ++I) Dirty.Add(FIntPoint(I % 32, I / 32));
+        bool bCoverage = false;
+        Store.PatchStreamingColumns(Dirty, Changed, Deferred, bCoverage);
+        return !bCoverage && Deferred.IsEmpty() && Changed == Dirty;
+    };
+    Store.Begin([] { return false; }, 1);
+    if (!TestTrue(TEXT("Built the reference generation"), Store.PrepareStreamRegionBatch(Keys, 1).Num() == 1)) return false;
+    Store.End();
+    TArray<uint8> Initial, Changed;
+    if (!TestTrue(TEXT("Snapshot reference"), FFileHelper::LoadFileToArray(Initial, *Cache)
+        && Initial.Num() > Disk::Header)) return false;
+    {
+        FNativeMcaWriter Writer(Fixture.Mca);
+        if (!TestTrue(TEXT("Only a timestamp changed"), Writer.TouchTimestamp(0))) return false;
+    }
+    Store.Begin([] { return false; }, 1);
+    if (!TestTrue(TEXT("A duplicate save is still acknowledged"), Patch(1))) return false;
+    const FSourceStats Same = Store.End();
+    TestTrue(TEXT("Re-encoded the base stack and published metadata without reducing its four parents"),
+        Same.PyramidBricksBaked == 2 && Same.McaDecompressions == 1 && Same.PyramidRegionsPatched == 1
+        && Same.CacheBytes == Initial.Num());
+    const auto MatchesReference = [&](const TArray<uint8>& Bytes)
+    {
+        return Bytes.Num() == Initial.Num() && Disk::Load<uint64>(Bytes, Disk::Generation)
+            == Disk::Load<uint64>(Initial, Disk::Generation)
+            && FMemory::Memcmp(Bytes.GetData() + Disk::Levels, Initial.GetData() + Disk::Levels,
+                Bytes.Num() - Disk::Levels) == 0;
+    };
+    if (!TestTrue(TEXT("Fresh MCA header, identical generation, directory and payload"),
+        FFileHelper::LoadFileToArray(Changed, *Cache) && Changed != Initial && MatchesReference(Changed))) return false;
+
+    // The initial pass can reuse every parent. A -> B -> A during two
+    // writes must remove even the temporary B parents before publication.
+    TSet<FString> Attempts;
+    bool bSaved = true;
+    Store.Begin([&]
+    {
+        if (!Store.GetStats().PyramidBricksBaked) return false;
+        TArray<FString> Staged;
+        IPlatformFile::GetPlatformPhysical().FindFiles(Staged, *Directory, TEXT(".tmp"));
+        if (Staged.IsEmpty() || Attempts.Contains(Staged[0])) return false;
+        Attempts.Add(Staged[0]);
+        if (Attempts.Num() <= 2)
+        {
+            FNativeMcaWriter Writer(Fixture.Mca);
+            bSaved &= Writer.Change(0, false, 1, Attempts.Num() == 1 ? "minecraft:air" : "minecraft:stone");
+        }
+        return false;
+    }, 1);
+    if (!TestTrue(TEXT("Two in-flight saves converge without losing a notification"),
+        Patch(64) && Attempts.Num() == 3 && bSaved)) return false;
+    const FSourceStats Refreshed = Store.End();
+    TestTrue(TEXT("Only two real refreshes propagated and all source records were verified"),
+        Refreshed.McaDecompressions == 72 && Refreshed.PyramidBricksBaked == 44);
+    TestTrue(TEXT("Returning to A eliminates B from every level"), FFileHelper::LoadFileToArray(Changed, *Cache)
+        && MatchesReference(Changed));
+
+    // A corrupt retained ancestor cannot be certified by matching L0.
+    const int32 L1 = int32(Disk::Load<uint64>(Initial, Disk::Levels + 8));
+    const int32 Byte = int32(Disk::Load<uint64>(Initial, L1));
+    if (!TestTrue(TEXT("First L1 is a compressed palette"), Byte > Disk::Header && Changed.IsValidIndex(Byte))) return false;
+    Changed[Byte] ^= 0x80;
+    if (!TestTrue(TEXT("Wrote isolated corrupt parent"), FFileHelper::SaveArrayToFile(Changed, *Cache))) return false;
+    Store.Begin([] { return false; }, 1);
+    if (!TestTrue(TEXT("Repair a failed ancestor and its chain"), Patch(1))) return false;
+    TestEqual(TEXT("Both L0 bricks and all four parents recomputed"), Store.End().PyramidBricksBaked, 6);
+    if (!TestTrue(TEXT("No damaged payload retained"), FFileHelper::LoadFileToArray(Changed, *Cache)
+        && MatchesReference(Changed))) return false;
+
+    const int32 BaseByte = int32(Disk::Load<uint64>(Changed, Disk::Header));
+    if (!TestTrue(TEXT("Base is not a uniform brick"), BaseByte > Disk::Header && Changed.IsValidIndex(BaseByte))) return false;
+    Changed[BaseByte] ^= 0x80;
+    if (!TestTrue(TEXT("Wrote isolated corrupt L0"), FFileHelper::SaveArrayToFile(Changed, *Cache))) return false;
+    Store.Begin([] { return false; }, 1);
+    TArray<FIntPoint> DirtyChanges, DeferredSaves;
+    bool bCoverageChanged = false;
+    Store.PatchStreamingColumns(TArray<FIntPoint>{FIntPoint::ZeroValue}, DirtyChanges, DeferredSaves, bCoverageChanged);
+    TestTrue(TEXT("A failed base read defers the forced edit"), DirtyChanges.IsEmpty()
+        && DeferredSaves.Num() == 1 && DeferredSaves[0] == FIntPoint::ZeroValue && !Store.GetStats().PyramidRegionsPatched);
+    Store.End();
+    TArray<uint8> OnDisk;
+    TestTrue(TEXT("Invalid input was not republished"), FFileHelper::LoadFileToArray(OnDisk, *Cache) && OnDisk == Changed);
+    Store.Begin([] { return false; }, 1);
+    FPyramidBrick Repaired;
+    FString Error;
+    TestTrue(TEXT("Normal brick recovery still rebuilds the source"), Store.ReadBrick(Keys[0], Repaired, Error)
+        && Store.GetStats().PyramidRegionsBuilt == 1 && SelectPyramidMaterial(Repaired.At(0)));
+    Store.End();
+    return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidExactCellSaveTest, "MinecraftVoxelClipmap.Pyramid.ExactCellSave",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPyramidExactCellSaveTest::RunTest(const FString&)
+{
+    FFixture Fixture(TEXT("exact-cell-save"));
+    Fixture.Settings.Dimension = TEXT("minecraft:overworld");
+    Fixture.Settings.DimensionHeight = 48;
+    FVoxelPyramidStore Store(Fixture.Settings, Fixture.Settings.SaveDirectory, true);
+    const auto Write = [&](const ANSICHAR* Material, uint32 Bits, uint8 Light)
+    {
+        TArray<uint8> Data, Nbt;
+        Data.SetNumZeroed(3 * Sector);
+        Put32(Data.GetData(), (2u << 8) | 1);
+        Put32(Data.GetData() + Sector, 1);
+        Tag(Nbt, 10, "");
+        Tag(Nbt, 3, "DataVersion");
+        Put32(Nbt, 4903);
+        Tag(Nbt, 3, "xPos");
+        Put32(Nbt, 0);
+        Tag(Nbt, 3, "zPos");
+        Put32(Nbt, 0);
+        Tag(Nbt, 9, "sections");
+        Nbt.Add(10);
+        Put32(Nbt, 1);
+        Tag(Nbt, 1, "Y");
+        Nbt.Add(0);
+        Tag(Nbt, 7, "BlockLight");
+        Put32(Nbt, 2048);
+        Nbt.Add(Light);
+        Nbt.AddZeroed(2047);
+        Tag(Nbt, 10, "block_states");
+        Tag(Nbt, 9, "palette");
+        Nbt.Add(10);
+        Put32(Nbt, 2);
+        for (const ANSICHAR* Key : {"minecraft:air", Material})
+        {
+            Tag(Nbt, 8, "Name");
+            String(Nbt, Key);
+            Nbt.Add(0);
+        }
+        Tag(Nbt, 12, "data");
+        Put32(Nbt, 256);
+        Put32(Nbt, 0);
+        Put32(Nbt, Bits);
+        Nbt.AddZeroed(255 * 8 + 3);
+        return CompressSector(Nbt, Data.GetData() + 2 * Sector) && FFileHelper::SaveArrayToFile(Data, *Fixture.Mca);
+    };
+    const FTileKey Tile{FIntVector::ZeroValue, 0};
+    const auto Patch = [&](int32 Expected)
+    {
+        const int32 Before = Store.GetStats().PyramidBricksBaked;
+        TArray<FIntPoint> Changed, Deferred;
+        bool bCoverage = false;
+        Store.PatchStreamingColumns(TArray<FIntPoint>{FIntPoint::ZeroValue}, Changed, Deferred, bCoverage);
+        return Changed.Num() == 1 && Deferred.IsEmpty() && !bCoverage
+            && Store.GetStats().PyramidBricksBaked - Before == Expected;
+    };
+    if (!TestTrue(TEXT("Initial air"), Write("minecraft:water", 0, 0))) return false;
+    Store.Begin([] { return false; }, 1);
+    if (!TestTrue(TEXT("Prepared sparse base"), Store.PrepareStreamRegionBatch(MakeArrayView(&Tile, 1), 1).Num() == 1)) return false;
+    FPyramidBrick Brick;
+    TestTrue(TEXT("One changed light nibble invalidates all ancestors"),
+        Write("minecraft:water", 0, 14) && Patch(6)
+        && Store.ReadPreparedStreamBrick(Tile, Brick) == EPyramidBrickLookup::Ready && (GetPyramidLight(Brick.At(0)) & 15u) == 14u);
+    TestTrue(TEXT("An identical light read still verifies the forced source"), Patch(2));
+    TestTrue(TEXT("One water voxel is not identical to air"), Write("minecraft:water", 1, 14) && Patch(6)
+        && Store.ReadPreparedStreamBrick(Tile, Brick) == EPyramidBrickLookup::Ready && (Brick.At(0).Water & PyramidPresent));
+    TestTrue(TEXT("Water light alone also changes the exact words"), Write("minecraft:water", 1, 2) && Patch(6));
+    TestTrue(TEXT("Two leaf voxels then one, both via same-sector overwrites"),
+        Write("minecraft:oak_leaves", 0x11, 0) && Patch(6)
+        && Write("minecraft:oak_leaves", 1, 0) && Patch(6) && Patch(2));
+    Store.End();
+    using namespace MinecraftAnvil;
+    auto Registry = FDynamicMaterialRegistry::Open(Store.GetDirectory());
+    Registry->BeginScene();
+    FDynamicMaterialRegistry::SetActive(Registry);
+    ON_SCOPE_EXIT { FDynamicMaterialRegistry::SetActive(nullptr); };
+    Store.Begin([] { return false; }, 1);
+    TestTrue(TEXT("No reuse while importing a different scene"), Patch(6));
+    Registry->ApplyBiome(TEXT("example:map"), FBiomeColors{FLinearColor::Red, FLinearColor::Blue, FLinearColor::Green});
+    TestTrue(TEXT("Different material fingerprint prevents reuse even for unchanged base words"), Patch(6));
+    Store.End();
+    return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPyramidPublicationTest, "MinecraftVoxelClipmap.Pyramid.PublicationOutcomes",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPyramidPublicationTest::RunTest(const FString&)
+{
+    const FTileKey Key{FIntVector::ZeroValue, 0};
+    FPyramidBrick Brick;
+    FString Error;
+    for (const bool bCancel : {true, false})
+    {
+        const FFixture Fixture(bCancel ? TEXT("cancel-write") : TEXT("churn-write"));
+        if (!TestTrue(TEXT("Populated enough stacks for a buffered snapshot"), Fixture.WriteRegion(64))) return false;
+        FVoxelPyramidStore Store(Fixture.Settings, Fixture.Settings.SaveDirectory, true);
+        const FString Directory = Store.GetDirectory();
+        auto& Files = IPlatformFile::GetPlatformPhysical();
+        TSet<FString> Attempts;
+        bool bEditsSucceeded = true;
+        // Intervene once per actual temporary file. No sleeps or dependency
+        // on how often cancellation is checked during decoding or mip builds.
+        Store.Begin([&]
+        {
+            if (!Files.DirectoryExists(*Directory)) return false;
+            TArray<FString> Staged;
+            Files.FindFiles(Staged, *Directory, TEXT(".tmp"));
+            if (Staged.IsEmpty() || Attempts.Contains(Staged[0])) return false;
+            Attempts.Add(Staged[0]);
+            if (bCancel) return true;
+            FNativeMcaWriter Writer(Fixture.Mca);
+            bEditsSucceeded &= Attempts.Num() == 2 ? Writer.TouchTimestamp(0) : Writer.Change(0, true);
+            return false;
+        }, 1);
+        TestFalse(TEXT("Incomplete snapshot not published"), Store.ReadBrick(Key, Brick, Error));
+        TestEqual(TEXT("Cancellation stops immediately; a changing snapshot gets two retries"), Attempts.Num(), bCancel ? 1 : 3);
+        TestTrue(TEXT("All intervening saves succeeded"), bEditsSucceeded);
+        TestEqual(TEXT("Cancellation and snapshot churn are not disk failures"), Store.End().CacheWriteFailures, 0);
+        TArray<FString> Leftovers;
+        Files.FindFiles(Leftovers, *Directory, TEXT(".tmp"));
+        TestTrue(TEXT("Unpublished generation removed"), Leftovers.IsEmpty() && !Files.FileExists(*(Directory / TEXT("r.0.0.vgpyr"))));
+    }
+    const FFixture Blocked(TEXT("blocked-cache-directory"));
+    if (!TestTrue(TEXT("Prepared real file obstructing the target directory"), Blocked.WriteRegion(1)
+        && FFileHelper::SaveStringToFile(TEXT("blocked"), *Blocked.Settings.PyramidDirectory))) return false;
+    FVoxelPyramidStore Store(Blocked.Settings, Blocked.Settings.SaveDirectory, true);
+    AddExpectedMessagePlain(TEXT("Pyramid cache I/O failure stage=create_directory"), ELogVerbosity::Warning);
+    Store.Begin([] { return false; }, 1);
+    TestFalse(TEXT("Cannot publish a cache under a regular file"), Store.ReadBrick(Key, Brick, Error));
+    TestEqual(TEXT("Actual I/O failure counted once"), Store.End().CacheWriteFailures, 1);
     return !HasAnyErrors();
 }
 

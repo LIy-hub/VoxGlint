@@ -382,6 +382,45 @@ bool FExternalLodPage::CompactDistantHorizons()
     return true;
 }
 
+namespace
+{
+// Bounded worker scratch. Assign indices in wire order so a repeated page
+// compares byte-for-byte even after a rollback. Excess diversity or collisions
+// simply retain the direct 64-bit representation for the whole page.
+struct FVoxyAppearancePalette
+{
+    static constexpr uint32 SlotBits = 11;
+    static constexpr uint32 SlotCount = 1u << SlotBits;
+    static constexpr int32 MaxEntries = SlotCount / 2;
+    static_assert(MaxEntries <= (1 << (24 - VoxyColumnPacking::EndpointBits)));
+    uint16 Slots[SlotCount]{}; // One-based, zero marks a free slot.
+    TArray<FExternalLodAppearance, TInlineAllocator<64>> Values;
+
+    bool Intern(const FExternalLodAppearance& Value, uint16& Ref)
+    {
+        uint32 Slot = (GetTypeHash(Value) * 2654435769u) >> (32 - SlotBits);
+        for (uint32 Probe = 0; Probe < 16; ++Probe)
+        {
+            const uint16 Id = Slots[Slot];
+            if (!Id)
+            {
+                if (Values.Num() == MaxEntries) return false;
+                Ref = uint16(Values.Add(Value));
+                Slots[Slot] = Ref + 1;
+                return true;
+            }
+            if (Values[Id - 1] == Value)
+            {
+                Ref = Id - 1;
+                return true;
+            }
+            Slot = (Slot + Probe + 1) & (SlotCount - 1);
+        }
+        return false;
+    }
+};
+}
+
 bool FExternalLodPage::CompactVoxy()
 {
     using namespace VoxyColumnPacking;
@@ -389,12 +428,13 @@ bool FExternalLodPage::CompactVoxy()
     if (!PackedColumns.IsEmpty()) return true;
     if (Columns.Num() != ColumnCount || Spans.Num() > ColumnCount * Edge) return false;
 
-    TArray<uint8> Bytes;
-    Bytes.SetNumZeroed(SpanOffset + Spans.Num() * int32(sizeof(uint64)));
-    if (Bytes.GetAllocatedSize() >= Columns.GetAllocatedSize() + Spans.GetAllocatedSize()) return false;
+    FVoxyAppearancePalette Palette;
+    TArray<uint16> Refs;
+    Refs.SetNumUninitialized(Spans.Num());
+    bool bIndexed = Spans.Num() > 2;
     const uint32 AlignmentMask = uint32(Step() - 1);
-    uint8* const Data = Bytes.GetData();
-    uint8* Offset = Data + KnownBytes;
+    uint8 Directory[SpanOffset]{};
+    uint8* Offset = Directory + KnownBytes;
     int32 First = 0;
     for (int32 Index = 0; Index < ColumnCount; ++Index, Offset += sizeof(uint16))
     {
@@ -404,7 +444,7 @@ bool FExternalLodPage::CompactVoxy()
         FMemory::Memcpy(Offset, &FirstSpan, sizeof(FirstSpan));
         if (Column.Count == ExternalLodMissingColumn) continue;
         if (Column.Count > Edge || First + Column.Count > Spans.Num()) return false;
-        Data[Index >> 3] |= uint8(1u << (Index & 7));
+        Directory[Index >> 3] |= uint8(1u << (Index & 7));
 
         int32 PreviousEnd = 0;
         for (int32 At = 0; At < Column.Count; ++At, ++First)
@@ -415,17 +455,56 @@ bool FExternalLodPage::CompactVoxy()
                 || ((Span.Begin | Span.End) & AlignmentMask) || Span.Block > MaxBlock || Span.Biome > MaxBiome || Span.Flags > 7
                 || (bWater ? Span.WaterTop == 0 || Span.WaterTop > ExternalLodWaterUnits : Span.WaterTop != 0)) return false;
 
-            // End uses the last covered sample. The water bit distinguishes zero from a height of one.
-            const uint64 Word = uint64(Span.Begin >> Key.Detail) | (uint64((Span.End >> Key.Detail) - 1) << 5)
-                | (uint64(Span.Light) << 10) | (uint64(Span.Flags) << 18) | (uint64(bWater ? Span.WaterTop - 1 : 0) << 21)
-                | (uint64(Span.Block) << 33) | (uint64(Span.Biome) << 53);
-            FMemory::Memcpy(Data + SpanOffset + First * sizeof(Word), &Word, sizeof(Word));
+            if (bIndexed) bIndexed = Palette.Intern(Span.Appearance(), Refs[First]);
             PreviousEnd = Span.End;
         }
     }
     if (First != Spans.Num()) return false;
     const uint16 End = uint16(First);
     FMemory::Memcpy(Offset, &End, sizeof(End));
+
+    // Ten low bits are Begin and End-1 in sample units. The rest index
+    // the full appearance, including light, corner flags and exact Q12 water.
+    const int32 RefBytes = Palette.Values.Num() <= (1 << (16 - EndpointBits)) ? 2 : 3;
+    const int32 PaletteBytes = Palette.Values.Num() * int32(sizeof(FExternalLodAppearance));
+    const int32 IndexedBytes = SpanOffset + Spans.Num() * RefBytes + PaletteBytes;
+    const int32 DirectBytes = SpanOffset + Spans.Num() * int32(sizeof(uint64));
+    if (bIndexed && FMemory::QuantizeSize(IndexedBytes) >= SIZE_T(DirectBytes)) bIndexed = false;
+    if (!bIndexed) Refs.Empty();
+    Directory[StrideOffset] = bIndexed ? uint8(RefBytes) : uint8(sizeof(uint64));
+    TArray<uint8> Bytes;
+    const int32 TotalBytes = bIndexed ? IndexedBytes : DirectBytes;
+    Bytes.Reserve(TotalBytes);
+    if (Bytes.GetAllocatedSize() >= Columns.GetAllocatedSize() + Spans.GetAllocatedSize()) return false;
+    Bytes.SetNumUninitialized(TotalBytes);
+    FMemory::Memcpy(Bytes.GetData(), Directory, sizeof(Directory));
+    uint8* Out = Bytes.GetData() + SpanOffset;
+    if (bIndexed)
+    {
+        for (int32 At = 0; At < Spans.Num(); ++At)
+        {
+            const auto& Span = Spans[At];
+            const uint32 Word = uint32(Span.Begin >> Key.Detail) | (uint32((Span.End >> Key.Detail) - 1) << 5)
+                | (uint32(Refs[At]) << EndpointBits);
+            const uint16 Low = uint16(Word);
+            FMemory::Memcpy(Out, &Low, sizeof(Low));
+            if (RefBytes == 3) Out[2] = uint8(Word >> 16);
+            Out += RefBytes;
+        }
+        FMemory::Memcpy(Out, Palette.Values.GetData(), PaletteBytes);
+    }
+    else
+    {
+        for (const auto& Span : Spans)
+        {
+            // The water bit distinguishes zero from a height of one.
+            const uint64 Word = uint64(Span.Begin >> Key.Detail) | (uint64((Span.End >> Key.Detail) - 1) << 5)
+                | (uint64(Span.Light) << 10) | (uint64(Span.Flags) << 18) | (uint64(Span.IsWater() ? Span.WaterTop - 1 : 0) << 21)
+                | (uint64(Span.Block) << 33) | (uint64(Span.Biome) << 53);
+            FMemory::Memcpy(Out, &Word, sizeof(Word));
+            Out += sizeof(Word);
+        }
+    }
     PackedColumns = MoveTemp(Bytes);
     Columns.Empty();
     Spans.Empty();
@@ -484,8 +563,11 @@ bool FExternalLodPage::IsKnownColumn(int32 Index) const
 
 bool FExternalLodPage::HasSameContents(const FExternalLodPage& Other) const
 {
-    if (Width != Other.Width || Depth != Other.Depth || Height != Other.Height
-        || Flags != Other.Flags || Children != Other.Children) return false;
+    if (Width != Other.Width || Depth != Other.Depth || Height != Other.Height) return false;
+    // For Voxy, DB/DIRTY describes the read and Children is a discovery
+    // hint. Neither changes a mesh or coverage. Only admitted columns own
+    // space, even when a parent reports that a child exists in storage.
+    if (Width != VoxyColumnPacking::Edge && (Flags != Other.Flags || Children != Other.Children)) return false;
     if (PackedColumns.IsEmpty() && Other.PackedColumns.IsEmpty()) return Columns == Other.Columns && Spans == Other.Spans;
     if (!PackedColumns.IsEmpty() && !Other.PackedColumns.IsEmpty()) return PackedColumns == Other.PackedColumns;
     for (int32 Index = 0; Index < NumColumns(); ++Index)

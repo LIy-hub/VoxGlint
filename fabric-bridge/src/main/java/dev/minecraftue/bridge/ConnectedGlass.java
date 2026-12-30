@@ -20,7 +20,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 
-/** Joins matching glass faces in the UE section mesh using the baked geometry of both blocks. */
+/** Removes coincident glass interfaces and joins matching outside faces in the UE section mesh using the baked geometry of both blocks. */
 final class ConnectedGlass {
     private static final Direction[] DIRECTIONS = Direction.values();
     private static final Direction.Axis[] AXES = Direction.Axis.values();
@@ -44,22 +44,14 @@ final class ConnectedGlass {
                 || block instanceof StainedGlassBlock || block instanceof StainedGlassPaneBlock;
     }
 
-    BakedQuad connect(BlockGetter region, BlockPos pos, BlockState state, BakedQuad quad) {
+    BakedQuad connect(BlockGetter region, BlockPos pos, BlockState state, BakedQuad quad, boolean joinEdges) {
         var material = McQuads.material(quad);
         TextureAtlasSprite sprite = material.sprite();
-        if (!McLayers.translucent(McQuads.layer(quad, state)) || McQuads.animated(sprite) || state.hasOffsetFunction()) {
+        if (!glassSurface(state, quad)) {
             return quad;
         }
-        var name = sprite.contents().name();
-        if (!name.getNamespace().equals("minecraft")) {
-            return quad;
-        }
-        String path = name.getPath();
-        boolean paneEdge = path.equals("block/glass_pane_top") || path.endsWith("_stained_glass_pane_top");
-        if (!paneEdge && !path.equals("block/glass") && !path.equals("block/tinted_glass")
-                && !path.endsWith("_stained_glass")) {
-            return quad;
-        }
+        String path = sprite.contents().name().getPath();
+        boolean paneEdge = path.endsWith("glass_pane_top");
         FaceBounds faceBounds = bounds.computeIfAbsent(quad, FaceBounds::of);
         if (faceBounds == null) {
             return quad;
@@ -70,7 +62,7 @@ final class ConnectedGlass {
         if (faceBounds.touches(face) && hasMatchingFace(region, pos, state, faceBounds, face, face.getOpposite(), sprite)) {
             return null;
         }
-        if (paneEdge) {
+        if (!joinEdges || paneEdge) {
             return quad;
         }
 
@@ -91,11 +83,28 @@ final class ConnectedGlass {
         return McQuads.withUv(quad, uv);
     }
 
+    // Clear vanilla glass is cutout in some versions. Exclude model decorations,
+    // animated replacements and offset models from both sides of this test.
+    static boolean glassSurface(BlockState state, BakedQuad quad) {
+        var layer = McQuads.layer(quad, state);
+        var sprite = McQuads.material(quad).sprite();
+        if ((!McLayers.translucent(layer) && !McLayers.cutout(layer)) || McQuads.animated(sprite)
+                || state.hasOffsetFunction()) return false;
+        var name = sprite.contents().name();
+        if (!name.getNamespace().equals("minecraft")) return false;
+        String path = name.getPath();
+        return path.equals("block/glass") || path.equals("block/tinted_glass") || path.equals("block/glass_pane_top")
+                || path.endsWith("_stained_glass") || path.endsWith("_stained_glass_pane_top");
+    }
+
     private boolean hasMatchingFace(BlockGetter region, BlockPos pos, BlockState state, FaceBounds faceBounds,
                                     Direction offset, Direction expected, TextureAtlasSprite sprite) {
         adjacent.setWithOffset(pos, offset);
         BlockState neighbor = region.getBlockState(adjacent);
-        if (!neighbor.is(state.getBlock())) {
+        // Different dyes change absorption, not the air/glass interface. Keep the
+        // sprite and block checks for exterior UV trimming only.
+        boolean interior = expected == offset.getOpposite();
+        if (interior ? !appliesTo(neighbor) : !neighbor.is(state.getBlock())) {
             return false;
         }
         parts.clear();
@@ -112,8 +121,8 @@ final class ConnectedGlass {
     private boolean matches(BlockState neighbor, List<BakedQuad> faces, FaceBounds faceBounds, Direction offset, Direction expected,
                             TextureAtlasSprite sprite) {
         for (BakedQuad candidate : faces) {
-            if (McQuads.direction(candidate) == expected && McQuads.material(candidate).sprite() == sprite
-                    && McLayers.translucent(McQuads.layer(candidate, neighbor))) {
+            if (McQuads.direction(candidate) == expected && glassSurface(neighbor, candidate)
+                    && (expected == offset.getOpposite() || McQuads.material(candidate).sprite() == sprite)) {
                 FaceBounds candidateBounds = bounds.computeIfAbsent(candidate, FaceBounds::of);
                 if (candidateBounds != null && candidateBounds.touches(offset.getOpposite())
                         && faceBounds.sameAlongSeam(candidateBounds, offset.getAxis())) {

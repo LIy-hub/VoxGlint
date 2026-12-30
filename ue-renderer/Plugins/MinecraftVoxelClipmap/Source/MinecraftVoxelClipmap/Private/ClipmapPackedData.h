@@ -43,9 +43,17 @@ inline int32 GetClipmapBlockLightWordCount(int32 FirstQuad, int32 QuadCount)
 }
 
 // The low nibble is the brightest cell centre in a quad. Each two-bit tangent
-// code specifies constant, falling or rising by one saved light level per cell.
+// code specifies constant (0), falling (3) or rising (1). U=2,V=0 is reserved
+// for coarse solid/water contact, where both light slopes are always zero.
+inline constexpr uint8 ClipmapCoarseWaterContact = 0x20;
+inline constexpr bool IsClipmapCoarseWaterContact(uint8 Code)
+{
+    return (Code & 0xf0u) == ClipmapCoarseWaterContact;
+}
+
 inline uint8 PackClipmapFaceLight(uint8 Peak, int32 DeltaU, int32 DeltaV)
 {
+    check(Peak <= 15 && FMath::Abs(DeltaU) <= 1 && FMath::Abs(DeltaV) <= 1);
     return Peak | (uint8(DeltaU & 3) << 4) | (uint8(DeltaV & 3) << 6);
 }
 

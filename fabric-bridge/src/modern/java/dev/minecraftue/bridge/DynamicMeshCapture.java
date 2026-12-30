@@ -100,7 +100,12 @@ public final class DynamicMeshCapture extends DynamicVertices implements Feature
                                     McFrameTime delta, Context context, int budget) {
         try {
             Frustum frustum = new Frustum(camera.getCullFrustum()).offset(-3.0f);
-            client.particleEngine.extract(particleState, frustum, camera, delta.world());
+            ParticleLighting.begin();
+            try {
+                client.particleEngine.extract(particleState, frustum, camera, delta.world());
+            } finally {
+                ParticleLighting.end();
+            }
             if (!particleState.particles.isEmpty()) {
                 var submits = new SubmitNodeStorage();
                 particleState.submit(submits, cameraState);

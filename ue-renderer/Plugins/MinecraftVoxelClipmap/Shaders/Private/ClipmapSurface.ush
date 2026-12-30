@@ -1,6 +1,7 @@
 #pragma once
 
 #include "/Plugin/MinecraftVoxelClipmap/Private/ClipmapLoadedSections.ush"
+#include "/Plugin/MinecraftVoxelClipmap/Private/ClipmapSunOcclusion.ush"
 #include "/MinecraftUEViewer/Private/McWaterMaterial.ush"
 
 // Keep the sub-block detail stable across tile origins, LODs and large world coordinates.
@@ -84,14 +85,45 @@ float3 ClipmapSolidRadiance(FMaterialPixelParameters Parameters, float3 Color, f
         + ClipmapBlockLightRadiance(BaseColor, BakedLight.x, Emissive, BlockLight, BlockLightEnergy);
 }
 
+float ClipmapTerrainSun(FMaterialPixelParameters Parameters, Texture2D Heights, float4 GridHigh, float4 GridLow,
+    float3 LightDirection)
+{
+    [branch] if (GridHigh.w < 0.5) return 1.0;
+    const float3 World = DFFastSubtractDemote(WSToDF(GetWorldPosition(Parameters)),
+        MakeDFVector3(float3(GridHigh.xy, 0), float3(GridLow.xy, 0))) * 0.01;
+    return ClipmapSunVisibility(Heights, float3(-World.y, World.x, World.z),
+        float3(-LightDirection.y, LightDirection.x, LightDirection.z), GridHigh.z);
+}
+
+float ClipmapLiveLightingShare(FMaterialPixelParameters Parameters, float Join)
+{
+    // A live chunk may hand off at any distance. The footprint of the engine's
+    // direct/indirect lighting fades out gradually, independent of ring swaps.
+    const float3 ToEye = GetTranslatedWorldPosition(Parameters) - ResolvedView.TranslatedWorldCameraOrigin;
+    return Join * (1.0 - smoothstep(9600.0, 32000.0, length(ToEye)));
+}
+
 float3 ClipmapOverworldSolidRadiance(FMaterialPixelParameters Parameters, float3 Color, float2 BakedLight,
     float PackedRoughness, float Emissive, float3 Sky, float3 Sun, float3 LightDirection, float3 TowardEye,
-    float LiveJoin, float Detail, float BlockLight, float BlockLightEnergy, float3 MoonIlluminance, float4 MoonDirection)
+    float LiveJoin, float Detail, float BlockLight, float BlockLightEnergy, float3 MoonIlluminance, float4 MoonDirection,
+    float SunVisibility, float Leaf, float LiveShare, out float3 LiveBase)
 {
     const float3 Normal = Parameters.TangentToWorld[2];
     const float Daylight = smoothstep(0.02, 0.60, LightDirection.z);
     const float Twilight = smoothstep(-0.17, 0.06, LightDirection.z);
-    const float3 SkyCeiling = max(Sky, 0.0) * lerp(lerp(0.46, 0.15, Daylight), lerp(0.58, 0.42, Daylight), LiveJoin);
+    // The live bridge decodes vanilla face brightness as sRGB vertex color.
+    // MC X maps to UE -Y, MC Z to UE X. Keep unshaded foliage and offline previews.
+    const float FaceShade = dot(abs(Normal), float3(0.603827, 0.318547,
+        Normal.z < 0.0 ? 0.214041 : 1.0));
+    const float Shade = lerp(1.0, FaceShade, LiveJoin * (1.0 - Leaf));
+    // Distant scattered luminance misses sky capture and sun bounce.
+    // Fit the extra daylight to exposed faces. A merged canopy already has
+    // transmission and should not reflect like a continuous opaque surface.
+    const float SunDot = dot(Normal, LightDirection);
+    const float Exposure = (1.0 - 0.8 * Leaf) * lerp(0.25, 1.0,
+        SunVisibility * smoothstep(0.0, 0.35, SunDot));
+    const float Outdoor = LiveJoin * Daylight * Exposure;
+    const float3 SkyCeiling = max(Sky, 0.0) * lerp(lerp(0.46, 0.15, Daylight), lerp(0.58, 0.42, Daylight) + 0.63 * Daylight * Exposure, LiveJoin);
     const float3 SkyFloor = float3(0.025, 0.029, 0.036) * lerp(0.6, 2.1, Twilight);
     const float3 Zenith = lerp(max(SkyCeiling, float3(0.29, 0.30, 0.32)), SkyCeiling + SkyFloor, LiveJoin);
     const float3 GroundOffline = Zenith * lerp(float3(0.58, 0.44, 0.38), float3(0.42, 0.47, 0.53), Daylight);
@@ -99,12 +131,11 @@ float3 ClipmapOverworldSolidRadiance(FMaterialPixelParameters Parameters, float3
     const float3 Ground = lerp(GroundOffline, GroundLive, LiveJoin);
     const float3 Ambient = lerp(Ground, Zenith, 0.5 + 0.5 * Normal.z) * ClipmapBakedAmbient(BakedLight);
     const float Canopy = saturate(BakedLight.y);
-    const float SunDot = dot(Normal, LightDirection);
     const float NoL = saturate((SunDot + 0.13) / 1.13);
-    const float SunWeight = lerp(0.19 * lerp(0.35, 1.0, NoL), 0.29 * saturate(SunDot), LiveJoin);
-    const float3 Direct = Sun * (SunWeight * Canopy * Canopy);
+    const float SunWeight = lerp(0.19 * lerp(0.35, 1.0, NoL), lerp(0.29, 0.34, Daylight * Exposure) * saturate(SunDot), LiveJoin);
+    const float3 Direct = Sun * (SunWeight * Canopy * Canopy * SunVisibility);
 
-    // The unlit clipmap does not receive the engine's indirect illumination. Preserve
+    // Beyond the deferred lighting transition the clipmap has no indirect illumination. Preserve
     // diffuse daylight reflected onto sky-exposed vertical faces on the shaded side.
     // The column skylight and AO gate keep this term out of enclosed spaces.
     const float Side = saturate(1.0 - abs(Normal.z));
@@ -113,7 +144,7 @@ float3 ClipmapOverworldSolidRadiance(FMaterialPixelParameters Parameters, float3
     const float3 DiffuseBounce = max(Sun, 0.0) * SkyBounce;
 
     // Directional light intensity is illuminance on a plane facing the light.
-    // DefaultLit's Lambert term is NoL / pi (the live sun uses the tuned 0.29).
+    // DefaultLit's Lambert term is NoL / pi (the far sun includes a fitted diffuse bounce).
     const float MoonNoL = saturate(dot(Normal, MoonDirection.xyz));
     const float MoonSkyFloor = 0.025 * (0.5 + 0.5 * Normal.z) * lerp(0.30, 1.0, saturate(BakedLight.x));
     const float MoonGate = (LiveJoin > 0.5 ? MoonDirection.w : 0.0) * Canopy * Canopy;
@@ -134,8 +165,26 @@ float3 ClipmapOverworldSolidRadiance(FMaterialPixelParameters Parameters, float3
     }
     const float EmissiveScale = lerp(0.85, 6.0, LiveJoin);
     const float3 SurfaceColor = Color * (1.0 + Grain * 0.05);
-    return SurfaceColor * (Ambient + Direct + DiffuseBounce + Moon + saturate(Emissive) * EmissiveScale)
-        + Direct * Specular + ClipmapBlockLightRadiance(SurfaceColor, BakedLight.x, Emissive, BlockLight, BlockLightEnergy);
+    // Leaves transmit light on the back face. Keep sky, block light and
+    // emissive energy independent of the directional horizon test.
+    const float Forward = saturate(dot(-LightDirection, TowardEye));
+    const float Through = Leaf * saturate(-SunDot) * (0.06 + 0.095 * Forward * Forward);
+    const float3 Transmitted = Through * Sun * SunVisibility * Canopy * Canopy;
+    const float AO = lerp(0.30, 1.0, saturate(BakedLight.x));
+    // Split diffuse energy between the real deferred receiver and the far
+    // approximation. Keep a small ambient floor under distant terrain shadows.
+    const float SunShare = LiveShare * lerp(1.0, SunVisibility, Daylight);
+    // Dry clipmap receivers have zero dielectric specular. Approximate the
+    // missing rough reflection separately from albedo, including in the blend.
+    const float3 EnvironmentReflection = Outdoor * AO *
+        (0.04 * SkyCeiling * Canopy * Canopy + 0.015 * Direct);
+    const float3 DiffuseColor = SurfaceColor * Shade;
+    LiveBase = DiffuseColor * (SunShare * Canopy * Canopy * AO);
+    const float3 Indirect = Ambient * (1.0 - SunShare);
+    return EnvironmentReflection + DiffuseColor * (Indirect + (Direct + DiffuseBounce + Moon) * (1.0 - LiveShare)
+        + Transmitted + saturate(Emissive) * EmissiveScale)
+        + Direct * (Specular * (1.0 - LiveShare))
+        + ClipmapBlockLightRadiance(SurfaceColor, BakedLight.x, Emissive, BlockLight, BlockLightEnergy);
 }
 
 float ClipmapCoverage(FMaterialPixelParameters Parameters, float4 CenterHigh, float4 CenterLow,
@@ -193,7 +242,17 @@ float ClipmapOverworldCoverage(FMaterialPixelParameters Parameters, float4 Cente
 
     const float Distance = max(abs(Relative.x), abs(Relative.y));
     Haze = smoothstep(CenterHigh.w, CenterLow.w, Distance);
-    [branch] if (Haze < 1.0 && SaveEdgeStart >= 0.0 && Distance > SaveEdgeStart)
+    // A missing save column terminates the water sheet and its bed. Keep
+    // actual dry shoreline and canopy geometry opaque. UV5.y is coarse
+    // solid/water contact, UV6.x is a fine solid facing water.
+#if MATERIAL_SHADINGMODEL_SINGLELAYERWATER
+    const bool FadeWater = true;
+#elif NUM_TEX_COORD_INTERPOLATORS > 6
+    const bool FadeWater = max(Parameters.TexCoords[5].y, Parameters.TexCoords[6].x) > 0.5;
+#else
+    const bool FadeWater = false;
+#endif
+    [branch] if (FadeWater && Haze < 1.0 && SaveEdgeStart >= 0.0 && Distance > SaveEdgeStart)
     {
         const float2 ToEye = GetTranslatedWorldPosition(Parameters).xy - ResolvedView.TranslatedWorldCameraOrigin.xy;
         const float CameraDistance = max(abs(ToEye.x), abs(ToEye.y));
@@ -271,14 +330,14 @@ float3 ClipmapWaterReflection(FMaterialPixelParameters Parameters, float3 FaceNo
 }
 
 float4 ClipmapWaterSurfaceWithExposure(FMaterialPixelParameters Parameters, Texture2DArray Derivatives,
-    Texture2DArray Moments, float Ready, float Wind, float3 Waves, float Exposed, float2 LocalRipple = 0.0)
+    Texture2DArray Moments, float Ready, float Wind, float3 Waves, float Exposed, float2 LocalRipple = 0.0, float Smoothing = 0.0)
 {
 #if PIXELSHADER
     [branch] if (Parameters.TangentToWorld[2].z <= 0.1)
         return float4(0.0, 0.0, 1.0, lerp(0.018, 0.025, Wind));
     const float3 Position = GetTranslatedWorldPosition_NoMaterialOffsets(Parameters);
     return McWaterFftSurface(Parameters, Position, Derivatives, Moments, Ready, Wind, Exposed,
-        Waves, 0.0, 0.0, LocalRipple);
+        Waves, 0.0, 0.0, LocalRipple, Smoothing);
 #else
     return float4(0.0, 0.0, 1.0, lerp(0.018, 0.025, Wind));
 #endif
@@ -287,7 +346,7 @@ float4 ClipmapWaterSurfaceWithExposure(FMaterialPixelParameters Parameters, Text
 float4 ClipmapWaterSurfaceWithExposure(FMaterialPixelParameters Parameters, Texture2DArray Derivatives,
     Texture2DArray Moments, float Ready, float Wind, float P1, float Exposed)
 {
-    const float3 Weights = float3(1.0, 1.0, lerp(1.0, 0.78, saturate(P1)));
+    const float3 Weights = 1.0.xxx;
     return ClipmapWaterSurfaceWithExposure(Parameters, Derivatives, Moments, Ready, Wind, Weights, Exposed);
 }
 
@@ -303,33 +362,25 @@ float4 ClipmapWaterFftSurface(FMaterialPixelParameters Parameters, Texture2DArra
     return ClipmapSharedWaterSurface(Parameters, Derivatives, Moments, Ready, Wind, 1.0, 0.0);
 }
 
-float ClipmapWaterReflectionSpecular(FMaterialPixelParameters Parameters, float Haze)
+float ClipmapCanopyCoverage(FMaterialPixelParameters Parameters, float Alpha)
 {
-#if PIXELSHADER
-    const float Grazing = 1.0 - smoothstep(0.035, 0.18, Parameters.CameraVector.z);
-    [branch] if (Haze <= 0.0 || Grazing <= 0.0 || Parameters.TangentToWorld[2].z < 0.3)
-    {
-        return 0.255;
-    }
-    const float3 RayM = (GetTranslatedWorldPosition_NoMaterialOffsets(Parameters) - ResolvedView.TranslatedWorldCameraOrigin) * 0.01;
-    const float AirPath = smoothstep(116.0, 224.0, length(RayM));
-    const float Transmission = 1.0 - 0.58 * saturate(Haze) * Grazing * AirPath;
-    return 0.255 * Transmission;
-#else
-    return 0.255;
-#endif
+    // Merged leaf volumes have no interior faces. Restore their silhouette
+    // continuously as holes become subpixel, instead of exposing sky through a tree.
+    const float3 ToEye = GetTranslatedWorldPosition(Parameters) - ResolvedView.TranslatedWorldCameraOrigin;
+    const float Restore = smoothstep(7800.0, 24500.0, length(ToEye));
+    return lerp(Alpha, 1.0, Restore);
 }
 
-float3 ClipmapSampleRing0Albedo(FMaterialPixelParameters Parameters, float3 VertexColor, float2 FaceUV,
+float4 ClipmapSampleRing0Albedo(FMaterialPixelParameters Parameters, float3 VertexColor, float2 FaceUV,
     float2 TexMeta, Texture2DArray Atlas, SamplerState AtlasSampler, float UseAtlas,
-    float FadeStartCm, float FadeEndCm, float4 CenterHigh, float4 CenterLow)
+    float4 FadeRange, float4 CenterHigh, float4 CenterLow)
 {
 #if PIXELSHADER
     const float2 UvDx = ddx(FaceUV);
     const float2 UvDy = ddy(FaceUV);
     [branch] if (UseAtlas < 0.5 || TexMeta.x >= 65534.5)
     {
-        return VertexColor;
+        return float4(VertexColor, 1.0);
     }
     const float Slice = round(TexMeta.x);
     const uint PackedOverlay = uint(round(max(TexMeta.y, 0.0)));
@@ -338,25 +389,25 @@ float3 ClipmapSampleRing0Albedo(FMaterialPixelParameters Parameters, float3 Vert
 
     // 1 = fine ring fading to the linear mean, 2 = full texture at all
     // distances, 3 = mean only. Preserve the side overlay and biome tint.
-    float3 AvgTex = 0.0;
+    float4 AvgTex = 0.0;
     [branch] if (UseAtlas < 1.5 || UseAtlas > 2.5)
     {
-        AvgTex = Atlas.SampleLevel(AtlasSampler, float3(0.5, 0.5, Slice), 8.0).rgb;
-        if (bFaceTinted) AvgTex *= VertexColor;
+        AvgTex = Atlas.SampleLevel(AtlasSampler, float3(0.5, 0.5, Slice), 8.0);
+        if (bFaceTinted) AvgTex.rgb *= VertexColor;
         [branch] if (OverlaySlice < 65535u)
         {
             const float4 OverAvg = Atlas.SampleLevel(AtlasSampler, float3(0.5, 0.5, float(OverlaySlice)), 8.0);
-            AvgTex = lerp(AvgTex, OverAvg.rgb * VertexColor, OverAvg.a);
+            AvgTex.rgb = lerp(AvgTex.rgb, OverAvg.rgb * VertexColor, OverAvg.a);
         }
         if (UseAtlas > 2.5) return AvgTex;
     }
 
-    float3 BaseTex = Atlas.SampleGrad(AtlasSampler, float3(FaceUV, Slice), UvDx, UvDy).rgb;
-    if (bFaceTinted) BaseTex *= VertexColor;
+    float4 BaseTex = Atlas.SampleGrad(AtlasSampler, float3(FaceUV, Slice), UvDx, UvDy);
+    if (bFaceTinted) BaseTex.rgb *= VertexColor;
     [branch] if (OverlaySlice < 65535u)
     {
         const float4 Over = Atlas.SampleGrad(AtlasSampler, float3(FaceUV, float(OverlaySlice)), UvDx, UvDy);
-        BaseTex = lerp(BaseTex, Over.rgb * VertexColor, Over.a);
+        BaseTex.rgb = lerp(BaseTex.rgb, Over.rgb * VertexColor, Over.a);
     }
     if (UseAtlas >= 1.5)
     {
@@ -365,10 +416,11 @@ float3 ClipmapSampleRing0Albedo(FMaterialPixelParameters Parameters, float3 Vert
 
     const float2 Relative = DFFastSubtractDemote(WSToDF(GetWorldPosition(Parameters)),
         MakeDFVector3(float3(CenterHigh.xy, 0), float3(CenterLow.xy, 0))).xy;
-    const float Distance = max(abs(Relative.x), abs(Relative.y));
-    const float Fade = smoothstep(FadeStartCm, max(FadeEndCm, FadeStartCm + 1.0), Distance);
+    const float2 FromRing = abs(Relative - FadeRange.zw);
+    const float Distance = max(FromRing.x, FromRing.y);
+    const float Fade = smoothstep(FadeRange.x, max(FadeRange.y, FadeRange.x + 1.0), Distance);
     return lerp(BaseTex, AvgTex, Fade);
 #else
-    return VertexColor;
+    return float4(VertexColor, 1.0);
 #endif
 }

@@ -41,6 +41,7 @@ final class ControlSharedMemory implements AutoCloseable {
     private static final int UE_CAPS = 16;
     private static final int MAPPING_SIZE = 24;
     private static final int UE_OUTPUT_FPS = 32;
+    private static final int UE_AUTOMATIC_LIGHTS = 40;
     static final long CAP_WATER_BUBBLES = 1L << 0;
     static final long CAP_COVERED_FACE_LIGHTS = 1L << 1;
     static final long CAP_SELECTION_OUTLINE = 1L << 2;
@@ -77,6 +78,15 @@ final class ControlSharedMemory implements AutoCloseable {
     static final long CAP_ATLAS_SPRITE_BOUNDS = 1L << 33;
     static final long CAP_VOXEL_LIGHTING = 1L << 34;
     static final long CAP_LAVA = 1L << 35;
+    static final long CAP_FLUID_PROFILES = 1L << 38;
+    static final long CAP_FLUID_APPEARANCE = 1L << 39;
+    static final long CAP_FLUID_TOPOLOGY = 1L << 40;
+    static final long CAP_FLUID_REVISIONS = 1L << 41;
+    // Bit 42 retired: the legacy packet overlapped the POM begin message.
+    static final long CAP_FLUID_HABITAT = 1L << 44;
+    static final long CAP_GLASS_FACES = 1L << 43;
+    static final long CAP_ANIMATED_PBR = 1L << 45;
+    static final long CAP_WATER_PARTICLE_KINDS = 1L << 46;
     static final long CAP_LAVA_FLOW = 1L << 36;
     private static final int MC_SEQ = 64;
     private static final int MC_DATA = 128;
@@ -125,6 +135,16 @@ final class ControlSharedMemory implements AutoCloseable {
 
     synchronized long peerCapabilities() {
         return closed ? 0 : (long) SharedWords.LONG.getAcquire(segment, UE_CAPS);
+    }
+
+    synchronized boolean automaticLights(int scene) {
+        return !closed && automaticLights(segment, scene);
+    }
+
+    static boolean automaticLights(ByteBuffer header, int scene) {
+        // Only the viewer knows the active preset after Auto and command-line overrides.
+        long policy = (long) SharedWords.LONG.getAcquire(header, UE_AUTOMATIC_LIGHTS);
+        return scene != 0 && (int) (policy >>> 32) == scene && (policy & 1L) != 0;
     }
 
     synchronized float readOutputFps(int scene) {
@@ -193,6 +213,7 @@ final class ControlSharedMemory implements AutoCloseable {
     synchronized void publishCamera(ByteBuffer pose) {
         if (!closed) {
             cameraSeq = SharedWords.publish(segment, CAMERA_SEQ, CAMERA_DATA, cameraSeq, pose, pose.capacity());
+            SessionPerf.counter("camera", cameraSeq, pose.capacity(), 0);
         }
     }
 

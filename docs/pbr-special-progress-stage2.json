@@ -1,0 +1,4838 @@
+{
+  "original_runtime_entries": 505,
+  "remaining_special_at_baseline": 804,
+  "counts": {
+    "offline_static_candidate": 627,
+    "offline_native_candidate": 55,
+    "intentionally_not_physical": 64,
+    "deferred": 27,
+    "offline_animated_candidate": 31
+  },
+  "records": [
+    {
+      "sprite": "block/acacia_door_bottom",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/acacia_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/acacia_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/acacia_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/acacia_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/acacia_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/acacia_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/acacia_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/activator_rail",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/activator_rail_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/allium",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/amethyst_cluster",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/anvil_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/attached_melon_stem",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/attached_pumpkin_stem",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/azalea_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/azalea_plant",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/azalea_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/azalea_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/azure_bluet",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_fence",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_fence_gate",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_fence_gate_particle",
+      "category": "particle_only",
+      "status": "intentionally_not_physical",
+      "reason": "Particle-only texture; texture atlas membership is not terrain material rendering."
+    },
+    {
+      "sprite": "block/bamboo_fence_particle",
+      "category": "particle_only",
+      "status": "intentionally_not_physical",
+      "reason": "Particle-only texture; texture atlas membership is not terrain material rendering."
+    },
+    {
+      "sprite": "block/bamboo_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/bamboo_large_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/bamboo_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/bamboo_singleleaf",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_small_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_stalk",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bamboo_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/beacon",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/bed_head_north",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/beetroots_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/beetroots_stage1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/beetroots_stage2",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/beetroots_stage3",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bell_bottom",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/bell_side",
+      "category": "dynamic_entity",
+      "status": "deferred",
+      "reason": "Needs full state/model or dynamic/entity renderer contract, not static sprite substitution."
+    },
+    {
+      "sprite": "block/bell_top",
+      "category": "dynamic_entity",
+      "status": "deferred",
+      "reason": "Needs full state/model or dynamic/entity renderer contract, not static sprite substitution."
+    },
+    {
+      "sprite": "block/big_dripleaf_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/big_dripleaf_stem",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/big_dripleaf_tip",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/big_dripleaf_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/birch_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/birch_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/birch_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/birch_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/birch_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/black_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/black_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/black_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/black_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/black_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/black_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/black_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/black_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/black_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/black_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blast_furnace_front_on",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/blue_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_orchid",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/blue_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/blue_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brain_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brain_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brewing_stand",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_mushroom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/brown_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/brown_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bubble_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bubble_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/bush",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cactus_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cactus_flower",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cactus_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cactus_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cake_bottom",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cake_inner",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cake_side",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cake_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/calibrated_sculk_sensor_amethyst",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/calibrated_sculk_sensor_input_side",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/calibrated_sculk_sensor_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/campfire_fire",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/campfire_log",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/campfire_log_lit",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/carrots_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/carrots_stage1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/carrots_stage2",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/carrots_stage3",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cauldron_bottom",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cauldron_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cave_vines",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cave_vines_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/cave_vines_plant",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cave_vines_plant_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/chain_command_block_back",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/chain_command_block_conditional",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/chain_command_block_front",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/chain_command_block_side",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/cherry_door_bottom",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cherry_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cherry_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/cherry_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cherry_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cherry_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/cherry_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/cherry_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/chipped_anvil_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/chorus_flower",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/chorus_flower_dead",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/chorus_plant",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/closed_eyeblossom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cobweb",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cocoa_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cocoa_stage1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cocoa_stage2",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/command_block_back",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/command_block_conditional",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/command_block_front",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/command_block_side",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/comparator",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/comparator_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/composter_compost",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/composter_ready",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/composter_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/conduit",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/copper_bars",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/copper_bulb",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/copper_bulb_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/copper_bulb_lit_powered",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/copper_bulb_powered",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/copper_chain",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/copper_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/copper_grate",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/copper_lantern",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/copper_torch",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/copper_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cornflower",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crafter_east_crafting",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crafter_east_triggered",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crafter_north_crafting",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crafter_south_triggered",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crafter_top_crafting",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crafter_top_triggered",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crafter_west_crafting",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crafter_west_triggered",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/creaking_heart",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/creaking_heart_awake",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/creaking_heart_dormant",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/creaking_heart_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/creaking_heart_top_awake",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/creaking_heart_top_dormant",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/crimson_fungus",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crimson_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/crimson_roots",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crimson_roots_pot",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crimson_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/crimson_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/crimson_stem",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Frame sequence and auxiliary maps verified offline; animation runtime not admitted."
+    },
+    {
+      "sprite": "block/crimson_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/crying_obsidian",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/cyan_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/cyan_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/damaged_anvil_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dandelion",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dark_oak_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dark_oak_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dark_oak_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dark_oak_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dark_oak_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/daylight_detector_inverted_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/daylight_detector_side",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/daylight_detector_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dead_brain_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_brain_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_bubble_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_bubble_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_bush",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_fire_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_fire_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_horn_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_horn_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_tube_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dead_tube_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/debug",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/debug2",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_0",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_1",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_2",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_3",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_4",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_5",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_6",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_7",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_8",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_oit_stage_9",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_0",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_1",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_2",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_3",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_4",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_5",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_6",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_7",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_8",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/destroy_stage_9",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/detector_rail",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/detector_rail_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dirt_path_side",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_0_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_0_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_0_north",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_0_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_0_tentacles",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_0_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_0_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_1_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_1_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_1_north",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_1_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_1_tentacles",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_1_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_1_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_2_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_2_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_2_north",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_2_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_2_tentacles",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_2_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_2_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_3_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_3_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_3_north",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_3_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_3_tentacles",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_3_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/dried_ghast_hydration_3_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/enchanting_table_side",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/enchanting_table_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/end_portal_frame_eye",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/end_portal_frame_side",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/end_portal_frame_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/end_rod",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_bars",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_bulb",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_bulb_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_bulb_lit_powered",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_bulb_powered",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_chain",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_grate",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_lantern",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/exposed_copper_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/exposed_lightning_rod",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/fern",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/fire_0",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/fire_1",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/fire_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/fire_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/firefly_bush",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/firefly_bush_emissive",
+      "category": "animated",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/flower_pot",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/flowering_azalea_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/flowering_azalea_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/flowering_azalea_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/frogspawn",
+      "category": "cutout_structure",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/frosted_ice_0",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/frosted_ice_1",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/frosted_ice_2",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/frosted_ice_3",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/furnace_front_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/glow_item_frame",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/glow_lichen",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/golden_dandelion",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/gray_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/gray_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/green_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/green_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/grindstone_pivot",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/grindstone_round",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/grindstone_side",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/hanging_roots",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/heavy_core",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/honey_block_bottom",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/honey_block_side",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/honey_block_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/hopper_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/horn_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/horn_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/iron_bars",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/iron_chain",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/iron_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/iron_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/item_frame",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/jack_o_lantern",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/jigsaw_bottom",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/jigsaw_lock",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/jigsaw_side",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/jigsaw_top",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/jungle_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/jungle_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/jungle_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/jungle_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/jungle_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/jungle_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/jungle_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/kelp",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/kelp_plant",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/ladder",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lantern",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/large_amethyst_bud",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/large_fern_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/large_fern_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lava_flow",
+      "category": "translucent",
+      "status": "deferred",
+      "reason": "Dedicated optical/flow/overlay semantics not proven by a PBR auxiliary map."
+    },
+    {
+      "sprite": "block/lava_still",
+      "category": "translucent",
+      "status": "deferred",
+      "reason": "Dedicated optical/flow/overlay semantics not proven by a PBR auxiliary map."
+    },
+    {
+      "sprite": "block/leaf_litter",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lever",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/light_blue_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_blue_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/light_gray_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/light_gray_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lightning_rod",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lightning_rod_on",
+      "category": "emissive_state",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/lilac_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lilac_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lily_of_the_valley",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lily_pad",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/lime_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/lime_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/magenta_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/magenta_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/mangrove_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/mangrove_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/mangrove_propagule",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/mangrove_propagule_hanging",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/mangrove_roots_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/mangrove_roots_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/mangrove_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/mangrove_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/mangrove_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/medium_amethyst_bud",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/melon_stem",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/nether_portal",
+      "category": "translucent",
+      "status": "deferred",
+      "reason": "Dedicated optical/flow/overlay semantics not proven by a PBR auxiliary map."
+    },
+    {
+      "sprite": "block/nether_sprouts",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/nether_wart_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/nether_wart_stage1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/nether_wart_stage2",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oak_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oak_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/oak_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oak_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/oak_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/oak_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/observer_back_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/ochre_froglight_side",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/ochre_froglight_top",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/open_eyeblossom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/open_eyeblossom_emissive",
+      "category": "emissive_state",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/orange_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_poplar_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/orange_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/orange_tulip",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxeye_daisy",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_bars",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_bulb",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_bulb_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_bulb_lit_powered",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_bulb_powered",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_chain",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_grate",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_lantern",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/oxidized_copper_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/oxidized_lightning_rod",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pale_hanging_moss",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pale_hanging_moss_tip",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pale_moss_carpet",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pale_moss_carpet_side_small",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pale_moss_carpet_side_tall",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pale_oak_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/pale_oak_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pale_oak_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pale_oak_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/pale_oak_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/pearlescent_froglight_side",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pearlescent_froglight_top",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/peony_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/peony_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_petals",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_petals_stem",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/pink_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pink_tulip",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/piston_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/piston_top_sticky",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_bottom_stage_1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_bottom_stage_2",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_bottom_stage_3",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_bottom_stage_4",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_top_stage_3",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pitcher_crop_top_stage_4",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_down_base",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_down_frustum",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_down_middle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_down_tip",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_down_tip_merge",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_up_base",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_up_frustum",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_up_middle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_up_tip",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/pointed_dripstone_up_tip_merge",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/poplar_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/poplar_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/poplar_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/poplar_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/poplar_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/poplar_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/poppy",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potatoes_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potatoes_stage1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potatoes_stage2",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potatoes_stage3",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potent_sulfur",
+      "category": "dynamic_entity",
+      "status": "deferred",
+      "reason": "Needs full state/model or dynamic/entity renderer contract, not static sprite substitution."
+    },
+    {
+      "sprite": "block/potted_azalea_bush_plant",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potted_azalea_bush_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potted_azalea_bush_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potted_flowering_azalea_bush_plant",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potted_flowering_azalea_bush_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/potted_flowering_azalea_bush_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/powder_snow",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/powered_rail",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/powered_rail_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/prismarine",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Frame sequence and auxiliary maps verified offline; animation runtime not admitted."
+    },
+    {
+      "sprite": "block/pumpkin_stem",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/purple_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/purple_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/rail",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/rail_corner",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_mushroom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_poplar_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_shrub",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/red_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/red_tulip",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/redstone_dust_dot",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/redstone_dust_line0",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/redstone_dust_line1",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/redstone_dust_overlay",
+      "category": "translucent",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/redstone_lamp",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/redstone_lamp_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/redstone_torch",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/redstone_torch_off",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/repeater",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/repeater_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/repeating_command_block_back",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/repeating_command_block_conditional",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/repeating_command_block_front",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/repeating_command_block_side",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/resin_clump",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/respawn_anchor_bottom",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/respawn_anchor_side0",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/respawn_anchor_side1",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/respawn_anchor_side2",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/respawn_anchor_side3",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/respawn_anchor_side4",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/respawn_anchor_top",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/respawn_anchor_top_off",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/rose_bush_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/rose_bush_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/scaffolding_bottom",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/scaffolding_side",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/scaffolding_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sculk",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/sculk_catalyst_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_catalyst_side",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_catalyst_side_bloom",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/sculk_catalyst_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_catalyst_top_bloom",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/sculk_sensor_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_sensor_side",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_sensor_tendril_active",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/sculk_sensor_tendril_inactive",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/sculk_sensor_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_shrieker_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_shrieker_can_summon_inner_top",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/sculk_shrieker_inner_top",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/sculk_shrieker_side",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_shrieker_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sculk_vein",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/sea_lantern",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sea_pickle",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/seagrass",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/shelf_mushroom_particle",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/shelf_mushroom_stage0",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/shelf_mushroom_stage1",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/short_dry_grass",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/short_grass",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/shroomlight",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/slime_block",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/small_amethyst_bud",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/small_dripleaf_side",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/small_dripleaf_stem_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/small_dripleaf_stem_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/small_dripleaf_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/smoker_front_on",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_not_cracked_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_not_cracked_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_not_cracked_north",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_not_cracked_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_not_cracked_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_not_cracked_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_slightly_cracked_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_slightly_cracked_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_slightly_cracked_north",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_slightly_cracked_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_slightly_cracked_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_slightly_cracked_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_very_cracked_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_very_cracked_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_very_cracked_north",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_very_cracked_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_very_cracked_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sniffer_egg_very_cracked_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/soul_campfire_fire",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/soul_campfire_log_lit",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/soul_fire_0",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/soul_fire_1",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/soul_lantern",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/soul_torch",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/spawner",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/spore_blossom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/spore_blossom_base",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/spruce_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/spruce_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/spruce_sapling",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/spruce_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/spruce_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/stonecutter_saw",
+      "category": "animated",
+      "status": "deferred",
+      "reason": "Dedicated frame sequence, interpolation and runtime patch transport require qualification."
+    },
+    {
+      "sprite": "block/stonecutter_side",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/straw_bed",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/straw_bed_particle",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/structure_block",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/structure_block_corner",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/structure_block_data",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/structure_block_load",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/structure_block_save",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/sugar_cane",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_down_base",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_down_frustum",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_down_middle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_down_tip",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_down_tip_merge",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_up_base",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_up_frustum",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_up_middle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_up_tip",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sulfur_spike_up_tip_merge",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sunflower_back",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sunflower_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sunflower_front",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sunflower_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sweet_berry_bush_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sweet_berry_bush_stage1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sweet_berry_bush_stage2",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/sweet_berry_bush_stage3",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/tall_dry_grass",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/tall_grass_bottom",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/tall_grass_top",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/tall_seagrass_bottom",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/tall_seagrass_top",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/test_block_accept",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/test_block_fail",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/test_block_log",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/test_block_start",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/test_instance_block",
+      "category": "overlay_debug",
+      "status": "intentionally_not_physical",
+      "reason": "Diagnostic/destruction overlay; preserve existing semantic rendering, no physical PBR map required."
+    },
+    {
+      "sprite": "block/tinted_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/tnt_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/tnt_side",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/tnt_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/torch",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/torchflower",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/torchflower_crop_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/torchflower_crop_stage1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_side_active",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_side_active_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_side_inactive",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_side_inactive_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_top_active",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_top_active_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_top_ejecting_reward",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_top_ejecting_reward_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_top_inactive",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/trial_spawner_top_inactive_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/tripwire",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/tripwire_hook",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/tube_coral",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/tube_coral_fan",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/turtle_egg",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/turtle_egg_slightly_cracked",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/turtle_egg_very_cracked",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/twisting_vines",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/twisting_vines_plant",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/vault_bottom",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_bottom_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_front_ejecting",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_front_ejecting_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_front_off",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_front_off_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_front_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_front_on_ominous",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_side_off",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_side_off_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_side_on",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_side_on_ominous",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_top",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_top_ejecting",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_top_ejecting_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/vault_top_ominous",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/verdant_froglight_side",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/verdant_froglight_top",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/vine",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/warped_fungus",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/warped_hanging_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/warped_roots",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/warped_roots_pot",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/warped_shelf",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/warped_sign",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/warped_stem",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Frame sequence and auxiliary maps verified offline; animation runtime not admitted."
+    },
+    {
+      "sprite": "block/warped_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/water_flow",
+      "category": "translucent",
+      "status": "deferred",
+      "reason": "Dedicated optical/flow/overlay semantics not proven by a PBR auxiliary map."
+    },
+    {
+      "sprite": "block/water_overlay",
+      "category": "translucent",
+      "status": "deferred",
+      "reason": "Dedicated optical/flow/overlay semantics not proven by a PBR auxiliary map."
+    },
+    {
+      "sprite": "block/water_still",
+      "category": "translucent",
+      "status": "deferred",
+      "reason": "Dedicated optical/flow/overlay semantics not proven by a PBR auxiliary map."
+    },
+    {
+      "sprite": "block/weathered_copper_bars",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_bulb",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_bulb_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_bulb_lit_powered",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_bulb_powered",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_chain",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_door_top",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_grate",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_lantern",
+      "category": "animated",
+      "status": "offline_animated_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "block/weathered_copper_trapdoor",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weathered_lightning_rod",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weeping_vines",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/weeping_vines_plant",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wheat_stage0",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wheat_stage1",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wheat_stage2",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wheat_stage3",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wheat_stage4",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wheat_stage5",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wheat_stage6",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wheat_stage7",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/white_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/white_tulip",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wildflowers",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wildflowers_stem",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/wither_rose",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_bed_foot_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_bed_foot_south",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_bed_foot_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_bed_head_east",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_bed_head_west",
+      "category": "dynamic_entity",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_candle",
+      "category": "cutout_structure",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_candle_lit",
+      "category": "emissive_state",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_poplar_leaves",
+      "category": "foliage_plant",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_shulker_box",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "block/yellow_stained_glass",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "block/yellow_stained_glass_pane_top",
+      "category": "translucent",
+      "status": "offline_static_candidate",
+      "reason": "Authored fingerprint-bound auxiliary maps; runtime path not admitted."
+    },
+    {
+      "sprite": "entity/bell/bell_body",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "entity/conduit/base",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "entity/conduit/break_particle",
+      "category": "dynamic_entity",
+      "status": "intentionally_not_physical",
+      "reason": "Particle/model placeholder or explicit colour/emission overlay; keep semantic rendering, not a physical auxiliary texture."
+    },
+    {
+      "sprite": "entity/conduit/cage",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "entity/conduit/closed_eye",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "entity/conduit/open_eye",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    },
+    {
+      "sprite": "entity/conduit/wind",
+      "category": "dynamic_entity",
+      "status": "deferred",
+      "reason": "Needs full state/model or dynamic/entity renderer contract, not static sprite substitution."
+    },
+    {
+      "sprite": "entity/conduit/wind_vertical",
+      "category": "dynamic_entity",
+      "status": "deferred",
+      "reason": "Needs full state/model or dynamic/entity renderer contract, not static sprite substitution."
+    },
+    {
+      "sprite": "entity/enchantment/enchanting_table_book",
+      "category": "dynamic_entity",
+      "status": "offline_native_candidate",
+      "reason": "Independent fingerprint-matched auxiliary candidate, runtime not yet admitted."
+    }
+  ],
+  "limitations": "Offline-only; no candidate is counted in runtime acceptance or packaged PBR library."
+}

@@ -149,7 +149,7 @@ def translate_world(world, x_offset, z_offset):
     return shifted
 
 
-def replay(name, source, port, log_path, screenshot_dir, x_offset=0, z_offset=0, check_v25=False, protocol=28):
+def replay(name, source, port, log_path, screenshot_dir, x_offset=0, z_offset=0, check_v25=False, protocol=30):
     log = Log(log_path)
     world = source.read_bytes()
     camera_pose = bytearray(packet_camera(name))
@@ -203,7 +203,7 @@ def main():
     parser.add_argument("--shots", type=Path)
     parser.add_argument("--offset-x", type=int, default=0)
     parser.add_argument("--offset-z", type=int, default=0)
-    parser.add_argument("--protocol", type=int, choices=(26, 27, 28), default=28)
+    parser.add_argument("--protocol", type=int, choices=(26, 27, 28, 29, 30), default=30)
     parser.add_argument("--check-v25", action="store_true")
     args = parser.parse_args()
     if args.offset_x % 16 or args.offset_z % 16:

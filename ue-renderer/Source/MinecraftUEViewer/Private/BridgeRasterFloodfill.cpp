@@ -101,6 +101,18 @@ namespace
         FTextureRHIRef BlockAtlasRHI;
     };
 
+    // These are all non-texture inputs to InjectSurfaceBounceCS. Volume
+    // writes and reallocations are tracked separately on the render thread.
+    struct FBounceInputs
+    {
+        FIntVector Origin;
+        int32 Size, Dimension;
+        FVector3f Direction, Color;
+        float Visibility, Strength, ColorStrength, BlockScale, Gain;
+
+        bool operator==(const FBounceInputs&) const = default;
+    };
+
     class FFloodfillClearCS final : public FGlobalShader
     {
     public:
@@ -575,10 +587,20 @@ public:
                     FIntVector(SectionCount * 2, 2, 2));
             }
         }
+        int32 Steps = FMath::Clamp(RenderFrame.StepsThisFrame, 0, 8);
+#if PLATFORM_MAC
+        // Count actual render dispatches, not game ticks. Upload, slide and
+        // clear all invalidate the retained field. Emission is <= 1 and each
+        // hop loses at least 0.052, so allow two full propagation distances.
+        if (bNeedsCreate || bNeedsCreateBounce || !PendingOps.IsEmpty()) RemainingLightSteps = 40;
+        Steps = FMath::Min(Steps, RemainingLightSteps);
+        RemainingLightSteps -= Steps;
+#endif
+        if (!bWantBounce || bNeedsCreateBounce || !PendingOps.IsEmpty() || Steps != 0)
+            LastInjection.Reset();
         PendingOps.Reset();
 
         int32 ReadIdx = CurrentBufferIndex;
-        const int32 Steps = FMath::Clamp(RenderFrame.StepsThisFrame, 0, 8);
         for (int32 Step = 0; Step < Steps; ++Step)
         {
             const int32 WriteIdx = 1 - ReadIdx;
@@ -604,28 +626,37 @@ public:
 
         if (bWantBounce)
         {
-            auto* InjectParams = Graph.AllocParameters<FInjectSurfaceBounceCS::FParameters>();
-            InjectParams->WindowMinBlocks = RenderFrame.WindowMinBlocks;
-            InjectParams->VolumeSize = VolumeSize;
-            InjectParams->Dimension = uint32(FMath::Clamp(RenderFrame.Dimension, 0, 3));
-            InjectParams->KeyVisibility = RenderFrame.KeyVisibility;
-            InjectParams->KeyLightDirMC = RenderFrame.KeyLightDirMC;
-            InjectParams->KeyLightStrength = FMath::Max(0.0f, RenderFrame.KeyLightStrength);
-            InjectParams->KeyLightColor = RenderFrame.KeyLightColor;
-            InjectParams->ColorStrength = FMath::Clamp(RenderFrame.ColorStrength, 0.0f, 2.5f);
-            InjectParams->BlockLightScale = FMath::Max(0.0f, RenderFrame.BlockLightScale);
-            InjectParams->FloodfillGain = FMath::Max(0.0f, RenderFrame.FloodfillGain);
-            InjectParams->InOcclusion = OcclusionRDG;
-            InjectParams->InTransmission = TransmissionRDG;
-            InjectParams->InAlbedo = AlbedoRDG;
-            InjectParams->InFloodfill = FloodRDG[CurrentBufferIndex];
-            InjectParams->OutBounceDirect = Graph.CreateUAV(FRDGTextureUAVDesc(BounceDirectRDG, 0));
-            FComputeShaderUtils::AddPass(
-                Graph,
-                RDG_EVENT_NAME("McRaster.InjectSurfaceBounce"),
-                TShaderMapRef<FInjectSurfaceBounceCS>(Shaders),
-                InjectParams,
-                VolumeGroups);
+            const FBounceInputs Inputs{RenderFrame.WindowMinBlocks, VolumeSize, RenderFrame.Dimension,
+                RenderFrame.KeyLightDirMC, RenderFrame.KeyLightColor, RenderFrame.KeyVisibility,
+                RenderFrame.KeyLightStrength, RenderFrame.ColorStrength, RenderFrame.BlockLightScale, RenderFrame.FloodfillGain};
+            // BounceDirectRT survives extraction. Reuse only for identical
+            // inputs, and keep running every iteration of the bounce solver.
+            if (!LastInjection.IsSet() || !(LastInjection.GetValue() == Inputs))
+            {
+                LastInjection = Inputs;
+                auto* InjectParams = Graph.AllocParameters<FInjectSurfaceBounceCS::FParameters>();
+                InjectParams->WindowMinBlocks = RenderFrame.WindowMinBlocks;
+                InjectParams->VolumeSize = VolumeSize;
+                InjectParams->Dimension = uint32(FMath::Clamp(RenderFrame.Dimension, 0, 3));
+                InjectParams->KeyVisibility = RenderFrame.KeyVisibility;
+                InjectParams->KeyLightDirMC = RenderFrame.KeyLightDirMC;
+                InjectParams->KeyLightStrength = FMath::Max(0.0f, RenderFrame.KeyLightStrength);
+                InjectParams->KeyLightColor = RenderFrame.KeyLightColor;
+                InjectParams->ColorStrength = FMath::Clamp(RenderFrame.ColorStrength, 0.0f, 2.5f);
+                InjectParams->BlockLightScale = FMath::Max(0.0f, RenderFrame.BlockLightScale);
+                InjectParams->FloodfillGain = FMath::Max(0.0f, RenderFrame.FloodfillGain);
+                InjectParams->InOcclusion = OcclusionRDG;
+                InjectParams->InTransmission = TransmissionRDG;
+                InjectParams->InAlbedo = AlbedoRDG;
+                InjectParams->InFloodfill = FloodRDG[CurrentBufferIndex];
+                InjectParams->OutBounceDirect = Graph.CreateUAV(FRDGTextureUAVDesc(BounceDirectRDG, 0));
+                FComputeShaderUtils::AddPass(
+                    Graph,
+                    RDG_EVENT_NAME("McRaster.InjectSurfaceBounce"),
+                    TShaderMapRef<FInjectSurfaceBounceCS>(Shaders),
+                    InjectParams,
+                    VolumeGroups);
+            }
 
             int32 BounceRead = CurrentBounceIndex;
             const int32 BounceSteps = FMath::Clamp(RenderFrame.BounceStepsThisFrame, 1, 8);
@@ -688,6 +719,7 @@ private:
         FloodfillRT[1].SafeRelease();
         AlbedoRT.SafeRelease();
         BounceDirectRT.SafeRelease();
+        LastInjection.Reset();
         BounceRT[0].SafeRelease();
         BounceRT[1].SafeRelease();
         AllocatedVolumeSize = 0;
@@ -707,10 +739,14 @@ private:
     TRefCountPtr<IPooledRenderTarget> FloodfillRT[2];
     TRefCountPtr<IPooledRenderTarget> AlbedoRT;
     TRefCountPtr<IPooledRenderTarget> BounceDirectRT;
+    TOptional<FBounceInputs> LastInjection;
     TRefCountPtr<IPooledRenderTarget> BounceRT[2];
     int32 AllocatedVolumeSize = 0;
     int32 CurrentBufferIndex = 0;
     int32 CurrentBounceIndex = 0;
+#if PLATFORM_MAC
+    int32 RemainingLightSteps = 0;
+#endif
 };
 
 FBridgeRasterFloodfill::FBridgeRasterFloodfill(UWorld* World, TSharedRef<BridgeRaster::FSharedRenderState> InSharedState)
@@ -1164,6 +1200,25 @@ void FBridgeRasterFloodfill::UpdateFrame(const BridgeRaster::FFrameContext& Fram
     const bool bFullClear = bStateInvalidated || bShiftFullReset;
     const bool bWindowMoved = !bFullClear && (NewWindowMin != OldWindowMin);
 
+    // Update only sections whose ownership changed, including a light returning
+    // to the floodfill budget. CachedSections retains the original source data.
+    if (!DirectEmitters.IsEmpty() || !Frame.DirectEmitters.IsEmpty())
+    {
+        const auto MarkChanges = [&](const TSet<FIntVector>& From, const TSet<FIntVector>& To)
+        {
+            for (const FIntVector& Block : From)
+            {
+                if (To.Contains(Block)) continue;
+                const FIntVector Section(BridgeRasterFloodfillMath::FloorDiv16(Block.X),
+                    BridgeRasterFloodfillMath::FloorDiv16(Block.Y), BridgeRasterFloodfillMath::FloorDiv16(Block.Z));
+                if (CachedSections.Contains(Section)) PendingUploads.Add(Section, true);
+            }
+        };
+        MarkChanges(DirectEmitters, Frame.DirectEmitters);
+        MarkChanges(Frame.DirectEmitters, DirectEmitters);
+        DirectEmitters = Frame.DirectEmitters;
+    }
+
     if (bFullClear)
     {
         PendingUploads.Reset();
@@ -1297,6 +1352,8 @@ void FBridgeRasterFloodfill::UpdateFrame(const BridgeRaster::FFrameContext& Fram
             }
             for (const FSparseEmissionCell& Emit : Source->Emissions)
             {
+                const int32 I = Emit.CellIndex;
+                if (DirectEmitters.Contains(Origin + FIntVector(I & 15, I >> 8, (I >> 4) & 15))) continue;
                 Batch.EmissionHalf4[EmitBase + Emit.CellIndex] = PackHalf4(Emit.Emission);
             }
 
@@ -1371,6 +1428,13 @@ void FBridgeRasterFloodfill::UpdateFrame(const BridgeRaster::FFrameContext& Fram
         BounceStepsThisFrame = FMath::Clamp(FMath::Max(BounceStepsThisFrame, 6), 1, 8);
         --BounceBurstFramesRemaining;
     }
+
+#if PLATFORM_MAC
+    // During streaming, repeated section uploads otherwise keep both passes
+    // at the burst rate indefinitely. Respect manual iteration counts.
+    StepsThisFrame = FMath::Min(StepsThisFrame, FMath::Max(2, BaseSteps));
+    BounceStepsThisFrame = FMath::Min(BounceStepsThisFrame, FMath::Max(2, BaseSteps));
+#endif
 
     TOptional<FPendingWindowOp> Op;
     if (bFullClear || bWindowMoved || !Batch.IsEmpty())

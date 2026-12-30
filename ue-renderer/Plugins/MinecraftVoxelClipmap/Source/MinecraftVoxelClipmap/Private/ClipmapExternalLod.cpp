@@ -98,13 +98,14 @@ struct alignas(64) FExternalShmHeader
     uint8 Padding1[32];
     uint64 Published;
     uint8 Padding2[56];
-    uint64 Consumed, ViewerStatus;
-    uint8 Padding3[112];
+    uint64 Consumed, ViewerStatus, VoxyRawSpace;
+    uint8 Padding3[104];
 };
 static_assert(sizeof(FExternalShmHeader) == ExternalLodHeaderBytes);
 static_assert(offsetof(FExternalShmHeader, Published) == 64);
 static_assert(offsetof(FExternalShmHeader, Consumed) == 128);
 static_assert(offsetof(FExternalShmHeader, ViewerStatus) == 136);
+static_assert(offsetof(FExternalShmHeader, VoxyRawSpace) == 144);
 static_assert(FClipmapWordRef::is_always_lock_free);
 
 bool Intersects(const FIntVector& A, const FIntVector& Am, const FIntVector& B, const FIntVector& Bm)
@@ -270,7 +271,11 @@ struct FExternalLodStream::FState
     FState(FGuid InId, uint64 InNonce, bool bInAllowVoxyModels) : Id(InId), Nonce(InNonce), bAllowVoxyModels(bInAllowVoxyModels) {}
     ~FState()
     {
-        if (Header) FClipmapWordRef(Header->ViewerStatus).store(0, std::memory_order_release);
+        if (Header)
+        {
+            FClipmapWordRef(Header->VoxyRawSpace).store(0, std::memory_order_release);
+            FClipmapWordRef(Header->ViewerStatus).store(0, std::memory_order_release);
+        }
         if (Region) FPlatformMemory::UnmapNamedSharedMemoryRegion(Region);
     }
 
@@ -300,9 +305,20 @@ struct FExternalLodStream::FState
         return Header != nullptr;
     }
 
+    void WriteVoxyRawSpace()
+    {
+        // V1 extension in previously zeroed padding. Publish before releasing
+        // each lease and again after transaction receipts release undo bytes.
+        const int64 Free = FMath::Max<int64>(0, PageStorageLimit - RawBytes());
+        const uint64 Feedback = Config.Source == EExternalLodSource::Voxy && Config.Epoch
+            ? (uint64(Config.Epoch) << 32) | uint32(Free) : 0;
+        FClipmapWordRef(Header->VoxyRawSpace).store(Feedback, std::memory_order_release);
+    }
+
     void WriteStatus()
     {
         if (!Header) return;
+        WriteVoxyRawSpace();
         const FCommitSnapshot Commit = WorkerCommit;
         uint64 Flags = ExternalLodMapped;
         Status.PublishedOwnershipEpoch = 0;
@@ -363,6 +379,9 @@ struct FExternalLodStream::FState
         Status.SuppressedDhPages = 0;
         Status.PageBytes = 0;
         Status.PageStoreByDetail = {};
+#if !UE_BUILD_SHIPPING
+        VoxyPacking = {};
+#endif
         Status.RawPageBytes = Status.PeakRawPageBytes = 0;
         Status.PendingMaterialBytes = 0;
         Status.WaitingMaterialPages = Status.UnavailableMaterialPages = 0;
@@ -403,6 +422,21 @@ struct FExternalLodStream::FState
         Status.MissingSamples += Sign * Page.Missing;
         Status.WaterSpans += Sign * Page.Water;
         Status.WaterbedSpans += Sign * Page.Waterbed;
+#if !UE_BUILD_SHIPPING
+        // Count follows both admission and rollback. Only compare the payload of
+        // the same packed pages in the worker store, excluding queues and undo.
+        if (bTraceVoxyPacking && Config.Source == EExternalLodSource::Voxy && !Page.PackedColumns.IsEmpty())
+        {
+            using namespace VoxyColumnPacking;
+            const auto* Data = Page.PackedColumns.GetData();
+            const int32 Stride = Data[StrideOffset];
+            VoxyPacking.Index16 += Sign * (Stride == 2);
+            VoxyPacking.Index24 += Sign * (Stride == 3);
+            VoxyPacking.Direct64 += Sign * (Stride == 8);
+            VoxyPacking.DirectPayload += Sign * (SpanOffset + 8 * Load<uint16>(Data + EndOffset));
+            VoxyPacking.Allocated += Sign * int64(Page.PackedColumns.GetAllocatedSize());
+        }
+#endif
     }
 
     struct FPageChange
@@ -961,6 +995,7 @@ struct FExternalLodStream::FState
                 }
                 Status.bMemoryPressure = HasPendingMemoryPressure();
             }
+            WriteVoxyRawSpace();
             FClipmapWordRef(Header->Consumed).store(++Read, std::memory_order_release);
             ++Status.ConsumedRecords;
         }
@@ -996,12 +1031,46 @@ struct FExternalLodStream::FState
     {
         TArray<const FExternalLodPage*> Neighbors;
         Store.GatherRenderable(Config, Min, Max, Neighbors);
+        if (ChangedKey && Config.Source == EExternalLodSource::Voxy)
+        {
+            Neighbors.RemoveAllSwap([&](const FExternalLodPage* Candidate)
+            {
+                return Dirty.Contains(Candidate->Key) || !VoxyPageDependency(*ChangedKey,
+                    Min + FIntVector(1), Max - FIntVector(1), *Candidate,
+                    [this](const FExternalLodKey& Key) { return Store.Find(Key); });
+            }, EAllowShrinking::No);
+        }
         int32 NewKeys = ChangedKey && !Store.Find(*ChangedKey) && !Dirty.Contains(*ChangedKey) ? 1 : 0;
         for (const auto* Neighbor : Neighbors) NewKeys += !Dirty.Contains(Neighbor->Key);
         if (Transaction.NumChanges() > 0 && Dirty.Num() + NewKeys > FExternalLodCoalescingWindow::DirtyPageLimit) return false;
         for (const auto* Neighbor : Neighbors) Dirty.Add(Neighbor->Key);
         if (ChangedKey) Dirty.Add(*ChangedKey);
         return true;
+    }
+
+    void RestrictVoxyUpdate(const FExternalLodPage& Previous, const FExternalLodPage& Next,
+        FIntVector& Min, FIntVector& Max) const
+    {
+        // Replacing a page does not change ownership outside changed columns.
+        // Keep their entire height, including implicit air and light samples.
+        const int32 Step = Next.Step();
+        FIntVector First = Max, Last = Min;
+        for (int32 I = 0; I < Next.NumColumns(); ++I)
+        {
+            auto A = Previous.ReadColumn(I), B = Next.ReadColumn(I);
+            bool bEqual = A.GetCount() == B.GetCount();
+            while (bEqual && A.HasSpans()) bEqual = A.Next() == B.Next();
+            if (bEqual) continue;
+            const FIntVector Start = Next.Key.Origin + FIntVector(I % Next.Width * Step, 0, I / Next.Width * Step);
+            First = First.ComponentMin(Start);
+            Last = Last.ComponentMax(Start + FIntVector(Step, Next.Height, Step));
+        }
+        if (First.X >= Last.X || First.Z >= Last.Z) return;
+        // The side of a sloping unit of water can inspect a corner on
+        // the opposite cell. This is in addition to the normal face halo.
+        const int32 Extra = Config.bFluidCorners && Next.Key.Detail == 0 ? 1 : 0;
+        Min = Min.ComponentMax(First - FIntVector(Extra, 0, Extra));
+        Max = Max.ComponentMin(Last + FIntVector(Extra, 0, Extra));
     }
 
     void PrioritizeDhVisibleUpserts(TArrayView<FExternalLodKey> Ordered, const FClipmapStreamView& View) const
@@ -1091,13 +1160,16 @@ struct FExternalLodStream::FState
             const int64 NewBytes = Change.GetBytes();
             if (Transaction.NumChanges() > 0 && RawChangeBytes + OldBytes + NewBytes > FExternalLodCoalescingWindow::AdditionalPageBytes)
                 break;
+            FIntVector Begin = Key.Origin;
             FIntVector Limit = Previous ? Previous->Max() : Change.Upsert->Max();
             if (Change.Upsert)
             {
                 const FIntVector Next = Change.Upsert->Max();
                 Limit = FIntVector(FMath::Max(Limit.X, Next.X), FMath::Max(Limit.Y, Next.Y), FMath::Max(Limit.Z, Next.Z));
+                if (Previous && Config.Source == EExternalLodSource::Voxy)
+                    RestrictVoxyUpdate(*Previous, *Change.Upsert, Begin, Limit);
             }
-            if (!AddDependencies(Key.Origin - FIntVector(1), Limit + FIntVector(1), &Key)) break;
+            if (!AddDependencies(Begin - FIntVector(1), Limit + FIntVector(1), &Key)) break;
 
             FPageUndo& Undo = Transaction.Pages.AddDefaulted_GetRef();
             Undo.Key = Key;
@@ -1238,6 +1310,22 @@ struct FExternalLodStream::FState
         Status.RawPageBudgetBytes = PageStorageLimit;
         Status.RawPageBytes = RawBytes();
         Status.MeshStagingBytes = FClipmapStreamScheduler::GetExternalStagingUsedBytes();
+#if !UE_BUILD_SHIPPING
+        if (bTraceVoxyPacking && Config.Source == EExternalLodSource::Voxy && Status.Pages)
+        {
+            const double Now = FPlatformTime::Seconds();
+            if (Now >= VoxyPacking.NextLogAt)
+            {
+                VoxyPacking.NextLogAt = Now + 5.0;
+                const int32 Packed = VoxyPacking.Index16 + VoxyPacking.Index24 + VoxyPacking.Direct64;
+                UE_LOG(LogExternalLodStream, Display,
+                    TEXT("Voxy page packing epoch=%u seconds=%.3f storePages=%d index16=%d index24=%d direct64=%d raw=%d ")
+                    TEXT("direct64PayloadBytes=%lld packedAllocatedBytes=%lld"),
+                    Config.Epoch, Now - ConfigureAt, Status.Pages, VoxyPacking.Index16, VoxyPacking.Index24,
+                    VoxyPacking.Direct64, Status.Pages - Packed, VoxyPacking.DirectPayload, VoxyPacking.Allocated);
+            }
+        }
+#endif
         WriteStatus();
     }
 
@@ -1324,8 +1412,7 @@ struct FExternalLodStream::FState
             }
             Mesh.Coverage = Page->Coverage;
             Mesh.WatchedRevision = WatchedRevision;
-            int64 MeshBytes = Mesh.Pieces.GetAllocatedSize();
-            for (const auto& Piece : Mesh.Pieces) MeshBytes += Piece.GetAllocatedSize();
+            const int64 MeshBytes = Mesh.GetAllocatedSize();
             if (!Reserve(MeshBytes)) return;
             Mesh.StagingBytes = MeshBytes + sizeof(FExternalLodMesh);
             Batch->Meshes.Add(MoveTemp(Mesh));
@@ -1469,6 +1556,15 @@ struct FExternalLodStream::FState
     int64 StagingLimit = FClipmapStreamScheduler::GetExternalStagingLimit();
     int64 PageStorageLimit = NativePageBudget;
     int64 QueuedBytes = 0, UndoBytes = 0;
+#if !UE_BUILD_SHIPPING
+    const bool bTraceVoxyPacking = FParse::Param(FCommandLine::Get(), TEXT("ClipmapVoxyPackingStats"));
+    struct FVoxyPackingStats
+    {
+        int32 Index16 = 0, Index24 = 0, Direct64 = 0;
+        int64 DirectPayload = 0, Allocated = 0;
+        double NextLogAt = 0.0;
+    } VoxyPacking;
+#endif
     int32 MutationLimit = NativeChangesPerBatch;
     double ConfigureAt = 0.0;
     double PriorViewAt = 0.0;

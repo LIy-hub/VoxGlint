@@ -1,11 +1,14 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Templates/Function.h"
 #include "Async/Future.h"
 #include "RenderCommandFence.h"
 #include "UObject/StrongObjectPtr.h"
 
-class ABridgeViewer;
+class UObject;
+class UWorld;
+struct FPostProcessSettings;
 class FViewport;
 class ULocalPlayer;
 class USceneCaptureComponent2D;
@@ -17,7 +20,9 @@ public:
     FBridgePhotoCapture();
     ~FBridgePhotoCapture();
 
-    bool Start(ABridgeViewer& Viewer, ULocalPlayer& Player, FViewport& Viewport);
+    bool Start(UObject& ComponentOuter, ULocalPlayer& Player, FViewport& Viewport,
+        TFunctionRef<UWorld*()> GetWorld, TFunctionRef<bool()> IsSceneReady,
+        TFunctionRef<void(FPostProcessSettings&)> StripWeather);
     void Tick();
     void Cancel(const TCHAR* Reason);
     bool IsRendering() const { return Capture.IsValid(); }

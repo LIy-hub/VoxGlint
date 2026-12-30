@@ -2,7 +2,6 @@
 
 #include "BridgeViewer.h"
 
-#include "Async/Async.h"
 #include "Containers/BitArray.h"
 #include "Engine/Texture2D.h"
 #include "Misc/CommandLine.h"
@@ -332,63 +331,48 @@ bool BridgeWire::DecodeAtlasSpriteBounds(FReader Reader, int32 Size, uint32 Scen
 bool ABridgeViewer::ApplyAtlasSpriteBounds(BridgeWire::FReader Reader, int32 Size)
 {
     // World, optional bounds, then AtlasReference or the first AtlasRows share one ordered stream.
-    if (Height == 0 || AtlasBoundsMips != 0 || !AtlasOfferIdentity.IsEmpty() || TerrainAtlases[0].Texture ||
-        !BridgeWire::DecodeAtlasSpriteBounds(Reader, Size, SceneSerial, AtlasBoundsSize, AtlasBoundsMips, AtlasSpriteBounds))
+    if (Height == 0 || AtlasAssets.HasBounds() || AtlasAssets.HasOffer() || AtlasAssets.Texture(0) ||
+        !AtlasAssets.DecodeBounds(Reader, Size, SceneState.Serial()))
     {
         return false;
     }
     UE_LOG(LogTemp, Display, TEXT("Received Minecraft atlas sprite bounds %dx%d, mips=%d sprites=%d scene=%u."),
-        AtlasBoundsSize.X, AtlasBoundsSize.Y, AtlasBoundsMips, AtlasSpriteBounds.Num(), SceneSerial);
+        AtlasAssets.GetBoundsSize().X, AtlasAssets.GetBoundsSize().Y, AtlasAssets.GetBoundsMips(), AtlasAssets.GetSpriteBounds().Num(), SceneState.Serial());
     return true;
 }
 
 void ABridgeViewer::SetAtlasReply(BridgeWire::EAtlasCacheStatus Status)
 {
-    AtlasReplyScene = SceneSerial;
-    AtlasReplyStatus = Status;
-    bInputDirty = true;
+    AtlasReply.Set(SceneState.Serial(), Status);
+    InputState.MarkDirty();
 }
 
 void ABridgeViewer::ReleaseReusableTerrainAtlases()
 {
-    ReusableAtlasIdentity.Reset();
-    for (int32 Index = 0; Index < UE_ARRAY_COUNT(ReusableTerrainAtlases); ++Index)
-    {
-        if (UTexture2D* ReusableTex = ReusableTerrainAtlases[Index].Texture.Get();
-            ReusableTex && ReusableTex != TerrainAtlases[Index].Texture.Get())
-        {
-            ReusableTex->ReleaseResource();
-        }
-        ReusableTerrainAtlases[Index] = {};
-    }
+    AtlasAssets.ReleaseReusable();
 }
 
 void ABridgeViewer::ResetAtlasOffer()
 {
-    if (AtlasReadCancelled)
-    {
-        *AtlasReadCancelled = true;
-    }
-    PendingAtlasOffer.Reset();
-    PreparedAtlasFile.Reset();
-    AtlasOfferIdentity.Reset();
-    AtlasCacheIndex = AtlasCacheMip = AtlasCacheRow = 0;
-    AtlasCacheOffset = 0;
-    bAtlasUseDisk = bAtlasStaging = false;
+    TerrainPom.Reset();
+    AtlasReadOwner.Invalidate();
+    AtlasAssets.ClearOfferIdentity();
+    AtlasInstallCursor.Reset();
+    AtlasAssets.ClearOfferFlags();
     SetAtlasReply(BridgeWire::EAtlasCacheStatus::None);
 }
 
 bool ABridgeViewer::ApplyAtlasReference(BridgeWire::FReader Reader, int32 Size)
 {
     using namespace BridgeWire;
-    if (Size != AtlasReferenceBytes || Height == 0 || Reader.U32() != SceneSerial ||
-        !AtlasOfferIdentity.IsEmpty() || TerrainAtlases[0].Texture)
+    if (Size != AtlasReferenceBytes || Height == 0 || Reader.U32() != SceneState.Serial() ||
+        AtlasAssets.HasOffer() || AtlasAssets.Texture(0))
     {
         return false;
     }
     const FString Key = BytesToHex(Reader.Data, AtlasKeyBytes).ToLower();
-    AtlasOfferIdentity = BytesToHex(Reader.Data, AtlasKeyBytes + AtlasChecksumBytes);
-    if (AtlasOfferIdentity == ReusableAtlasIdentity)
+    AtlasAssets.SetOffer(BytesToHex(Reader.Data, AtlasKeyBytes + AtlasChecksumBytes));
+    if (AtlasAssets.MatchesReusableOffer())
     {
         SetAtlasReply(EAtlasCacheStatus::Ready);
         return true;
@@ -406,20 +390,11 @@ bool ABridgeViewer::ApplyAtlasReference(BridgeWire::FReader Reader, int32 Size)
     if (!Root.IsEmpty() && !FPaths::IsRelative(Root) && FPaths::GetCleanFilename(Root) == TEXT("minecraftue-atlas-cache"))
     {
         TArray<uint8> Reference(Reader.Data, AtlasKeyBytes + AtlasChecksumBytes);
-        if (AtlasRead.IsValid())
+        if (AtlasReadOwner.BeginOffer(SceneState.Serial(), MoveTemp(Root), Key, MoveTemp(Reference)))
         {
-            PendingAtlasOffer = FPendingAtlasOffer{SceneSerial, MoveTemp(Root), Key, MoveTemp(Reference)};
             SetAtlasReply(EAtlasCacheStatus::Preparing);
             return true;
         }
-        AtlasReadCancelled = MakeShared<FThreadSafeBool, ESPMode::ThreadSafe>(false);
-        AtlasRead = Async(EAsyncExecution::ThreadPool,
-            [Root = MoveTemp(Root), Key, Reference = MoveTemp(Reference), Cancelled = AtlasReadCancelled]()
-            {
-                return BridgeAtlasCache::LoadAtlasFile(Root, Key, Reference, *Cancelled);
-            });
-        SetAtlasReply(EAtlasCacheStatus::Preparing);
-        return true;
     }
 #endif
     SetAtlasReply(EAtlasCacheStatus::Rejected);
@@ -429,110 +404,55 @@ bool ABridgeViewer::ApplyAtlasReference(BridgeWire::FReader Reader, int32 Size)
 bool ABridgeViewer::PollAtlasCache()
 {
     using namespace BridgeWire;
-    if (AtlasRead.IsValid() && AtlasRead.IsReady())
-    {
-        TUniquePtr<FBridgeAtlasFile> Result = AtlasRead.Consume();
-        AtlasRead = {};
-        const bool bCancelled = AtlasReadCancelled ? bool(*AtlasReadCancelled) : true;
-        AtlasReadCancelled.Reset();
-        if (PendingAtlasOffer)
+    const auto ReadResult = AtlasReadOwner.Poll(SceneState.Serial(),
+        [this]() { return AtlasAssets.HasOffer() && !AtlasAssets.Texture(0) && !AtlasAssets.IsDiskInUse(); },
+        [this](FBridgeAtlasReadOwner::EPollResult Result)
         {
-            FPendingAtlasOffer Offer = MoveTemp(*PendingAtlasOffer);
-            PendingAtlasOffer.Reset();
-            if (Offer.Scene == SceneSerial && !AtlasOfferIdentity.IsEmpty() && !TerrainAtlases[0].Texture && !bAtlasUseDisk)
+            if (Result == FBridgeAtlasReadOwner::EPollResult::Restarted)
             {
-                AtlasReadCancelled = MakeShared<FThreadSafeBool, ESPMode::ThreadSafe>(false);
-                AtlasRead = Async(EAsyncExecution::ThreadPool,
-                    [Root = MoveTemp(Offer.Root), Key = MoveTemp(Offer.Key),
-                        Reference = MoveTemp(Offer.Reference), Cancelled = AtlasReadCancelled]()
-                    {
-                        return BridgeAtlasCache::LoadAtlasFile(Root, Key, Reference, *Cancelled);
-                    });
                 SetAtlasReply(EAtlasCacheStatus::Preparing);
-                return true;
             }
-        }
-        if (!bCancelled)
-        {
-            PreparedAtlasFile = MoveTemp(Result);
-            if (!PreparedAtlasFile)
+            else if (Result == FBridgeAtlasReadOwner::EPollResult::Rejected)
             {
-                UE_LOG(LogTemp, Display, TEXT("Minecraft terrain disk cache rejected scene=%u."), SceneSerial);
+                UE_LOG(LogTemp, Display, TEXT("Minecraft terrain disk cache rejected scene=%u."), SceneState.Serial());
                 SetAtlasReply(EAtlasCacheStatus::Rejected);
             }
-        }
-    }
-
-    if (!PreparedAtlasFile)
+        });
+    if (ReadResult == FBridgeAtlasReadOwner::EPollResult::Restarted)
     {
         return true;
     }
-    const FBridgeAtlasFile& File = *PreparedAtlasFile;
+
+    const FBridgeAtlasFile* Prepared = AtlasReadOwner.GetPrepared(SceneState.Serial());
+    if (!Prepared)
+    {
+        return true;
+    }
+    const FBridgeAtlasFile& File = *Prepared;
     int32 Budget = AtlasInstallBytesPerTick;
     const double TickStart = FPlatformTime::Seconds();
     bool bDidWork = false;
-    bAtlasStaging = true;
-    while (Budget > 0 && AtlasCacheIndex < int32(ETerrainAtlas::Count))
+    AtlasAssets.SetStaging(true);
+    while (Budget > 0 && !AtlasInstallCursor.IsComplete())
     {
         if (bDidWork && (FPlatformTime::Seconds() - TickStart) >= AtlasInstallMaxSecondsPerTick)
         {
             break;
         }
-        FBridgeTerrainAtlasUpload& Atlas = TerrainAtlases[AtlasCacheIndex];
-        if (!Atlas.Texture)
+        if (!AtlasAssets.CopyDiskRows(File, AtlasInstallCursor, Budget, bDidWork))
         {
-            StartTerrainTexture(Atlas, File.Width, File.Height, File.Mips, AtlasCacheIndex == 0);
-        }
-        const int32 Width = File.Width >> AtlasCacheMip;
-        const int32 HeightPx = File.Height >> AtlasCacheMip;
-        const int64 Pitch = int64(Width) * 4;
-        const int32 Rows = FMath::Min(HeightPx - AtlasCacheRow, FMath::Max(1, int32(Budget / Pitch)));
-        auto& Mips = Atlas.Texture->GetPlatformData()->Mips;
-        if (AtlasCacheRow == 0)
-        {
-            Mips.Add(new FTexture2DMipMap(Width, HeightPx, 1));
-        }
-        auto& Pixels = Mips[AtlasCacheMip].BulkData;
-        void* Dest = Pixels.Lock(LOCK_READ_WRITE);
-        if (AtlasCacheRow == 0)
-        {
-            Dest = Pixels.Realloc(Pitch * HeightPx);
-        }
-        const int64 CopyBytes = int64(Rows) * Pitch;
-        if (!Dest || !File.ReadNext(static_cast<uint8*>(Dest) + int64(AtlasCacheRow) * Pitch, int32(CopyBytes)))
-        {
-            Pixels.Unlock();
-            PreparedAtlasFile.Reset();
-            for (FBridgeTerrainAtlasUpload& Staged : TerrainAtlases)
-            {
-                Staged = {};
-            }
-            AtlasCacheIndex = AtlasCacheMip = AtlasCacheRow = 0;
-            AtlasCacheOffset = 0;
-            bAtlasStaging = false;
-            UE_LOG(LogTemp, Warning, TEXT("Minecraft terrain disk cache read failed scene=%u; falling back to rows."), SceneSerial);
+            AtlasReadOwner.ClosePrepared();
+            AtlasAssets.ClearCurrent();
+            AtlasInstallCursor.Reset();
+            AtlasAssets.SetStaging(false);
+            UE_LOG(LogTemp, Warning, TEXT("Minecraft terrain disk cache read failed scene=%u; falling back to rows."), SceneState.Serial());
             SetAtlasReply(EAtlasCacheStatus::Rejected);
             return true;
         }
-        Pixels.Unlock();
-        bDidWork = true;
-        Budget -= int32(CopyBytes);
-        AtlasCacheOffset += CopyBytes;
-        AtlasCacheRow += Rows;
-        if (AtlasCacheRow == HeightPx)
-        {
-            AtlasCacheRow = 0;
-            Atlas.NextMip = ++AtlasCacheMip;
-            if (AtlasCacheMip == File.Mips)
-            {
-                AtlasCacheMip = 0;
-                ++AtlasCacheIndex;
-            }
-        }
     }
-    if (AtlasCacheIndex == int32(ETerrainAtlas::Count))
+    if (AtlasInstallCursor.IsComplete())
     {
-        PreparedAtlasFile.Reset();
+        AtlasReadOwner.ClosePrepared();
         SetAtlasReply(EAtlasCacheStatus::Ready);
     }
     return true;
@@ -541,27 +461,25 @@ bool ABridgeViewer::PollAtlasCache()
 bool ABridgeViewer::ApplyAtlasUse(BridgeWire::FReader Reader, int32 Size)
 {
     using namespace BridgeWire;
-    if (Size != 4 || Reader.U32() != SceneSerial || AtlasReplyScene != SceneSerial ||
-        AtlasReplyStatus != EAtlasCacheStatus::Ready || bAtlasUseDisk)
+    if (Size != 4 || Reader.U32() != SceneState.Serial() || !AtlasReply.IsReadyFor(SceneState.Serial()) || AtlasAssets.IsDiskInUse())
     {
         return false;
     }
-    bAtlasUseDisk = true;
-    bool bReuse = AtlasOfferIdentity == ReusableAtlasIdentity;
+    AtlasAssets.MarkDiskInUse();
+    bool bReuse = AtlasAssets.MatchesReusableOffer();
     if (bReuse)
     {
-        for (int32 Index = 0; Index < UE_ARRAY_COUNT(TerrainAtlases); ++Index)
-        {
-            TerrainAtlases[Index] = ReusableTerrainAtlases[Index];
-        }
+        AtlasAssets.RestoreReusable();
         if (!BuildTerrainMaterials()) return false;
     }
     else
     {
-        bAtlasStaging = false;
+        AtlasAssets.SetStaging(false);
         if (!FinishTerrainAtlases()) return false;
     }
+    TerrainPom.Expect(AtlasAssets, SceneState.Serial(),
+        TerrainMaterials.IsValidIndex(McTerrain::Solid) ? TerrainMaterials[McTerrain::Solid].Get() : nullptr);
     UE_LOG(LogTemp, Display, TEXT("Minecraft terrain atlas %s scene=%u (no TCP pixels)."),
-        bReuse ? TEXT("GPU reuse") : TEXT("local cache"), SceneSerial);
+        bReuse ? TEXT("GPU reuse") : TEXT("local cache"), SceneState.Serial());
     return true;
 }

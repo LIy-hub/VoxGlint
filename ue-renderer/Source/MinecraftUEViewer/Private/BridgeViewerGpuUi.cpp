@@ -24,6 +24,7 @@ namespace
 {
     constexpr int32 MailboxBytes = 208;
     constexpr int32 RendererPidOffset = 40;
+    constexpr int32 ConsumerPollOffset = 44;
     constexpr int32 TextureHandleOffset = 160;
     constexpr int32 FenceHandleOffset = 184;
     constexpr int32 StatusOffset = 0;
@@ -96,7 +97,7 @@ namespace
     };
 }
 
-struct ABridgeViewer::FGpuUi
+struct FBridgeGpuHud::FGpuUi
 {
     struct FSlot
     {
@@ -104,8 +105,7 @@ struct ABridgeViewer::FGpuUi
         TRefCountPtr<ID3D12Fence> Fence;
         HANDLE TextureHandle = nullptr;
         HANDLE FenceHandle = nullptr;
-        uint64 Retiring = 0;
-        uint64 Released = 0;
+        BridgePresentation::FGpuHudSlotState State;
 
         ~FSlot()
         {
@@ -191,21 +191,21 @@ struct ABridgeViewer::FGpuUi
     uint32 Generation = 0;
     uint64 TimingPool = 0;
     bool bVulkan = false;
-    int32 DisplayedSlot = INDEX_NONE;
-    uint64 DisplayedSequence = 0;
-    uint64 LastDrawnSequence = 0;
-    uint64 Composited = 0;
+    BridgePresentation::FGpuHudPresentation Presentation;
     uint64 TracePublished = 0;
     uint64 TraceDropped = 0;
     uint64 TraceComposited = 0;
     uint32 TraceDrawn = 0;
+    // Zero is reserved for renderers that predate consumer progress reporting.
+    uint32 ConsumerPoll = 1;
     double TraceTime = 0;
 };
 #endif
 
-bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
+bool FBridgeGpuHud::Apply(BridgeWire::FReader Reader, int32 Size, bool bHasWindow, bool bSingleWindow,
+    TFunctionRef<bool(uint32, FIntPoint)> MatchesHudViewport)
 {
-    if (!bWindowReceived || !bSingleWindow || Size != BridgeWire::GpuUiOfferBytes)
+    if (!bHasWindow || !bSingleWindow || Size != BridgeWire::GpuUiOfferBytes)
     {
         return false;
     }
@@ -235,7 +235,7 @@ bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
     {
         return true;
     }
-    ResetGpuUi();
+    Reset();
     Offer->Generation = Generation;
     Offer->TimingPool = (uint64(Id.A) << 32) | Id.B;
     const bool bOffered = Offer->Create(Name, Dimensions, Adapter, Nodes);
@@ -253,21 +253,24 @@ bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
     }
     // Older v30 clients clamp a zero hint to 10 FPS.
     Offer->At<int32>(LegacyTargetFpsOffset).store(LegacyMaxHudFps, std::memory_order_relaxed);
+    Offer->At<uint32>(ConsumerPollOffset).store(Offer->ConsumerPoll, std::memory_order_relaxed);
     Offer->At<int32>(StatusOffset).store(bOffered ? 1 : -1, std::memory_order_release);
     if (bOffered)
     {
         UE_LOG(LogTemp, Display, TEXT("Minecraft UE HUD: offered %s/D3D12 shared textures %dx%d."),
             Offer->bVulkan ? TEXT("Vulkan") : TEXT("OpenGL"), Dimensions.X, Dimensions.Y);
-        GpuUi = MoveTemp(Offer);
+        PoolOwner.Install(MoveTemp(Offer));
     }
 #endif
     return true;
 }
 
-void ABridgeViewer::PollGpuUi()
+void FBridgeGpuHud::Poll(TFunctionRef<bool(uint32)> MatchesViewportGeneration, BridgePresentation::FCpuHudState& HudState,
+    FBridgePerfCommand& PerfCapture, uint32 Scene)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftHudSharedTextures);
 #if PLATFORM_WINDOWS
+    const auto& GpuUi = PoolOwner.Current();
     if (!GpuUi)
     {
         return;
@@ -275,13 +278,12 @@ void ABridgeViewer::PollGpuUi()
     FGpuUi& Pool = *GpuUi;
     if (Pool.At<int32>(AbandonedOffset).load(std::memory_order_acquire) != 0)
     {
-        ResetGpuUi();
+        Reset();
         return;
     }
     // Only consider frames whose producer writes have finished. Never queue a wait for a future frame.
     uint64 Ready[BridgeWire::UiSlots]{};
-    int32 Latest = Pool.DisplayedSlot;
-    uint64 LatestSequence = Pool.DisplayedSequence;
+    auto Latest = Pool.Presentation.GetDisplayed();
     for (int32 Index = 0; Index < BridgeWire::UiSlots; ++Index)
     {
         auto& Slot = Pool.Slots[Index];
@@ -290,39 +292,34 @@ void ABridgeViewer::PollGpuUi()
         const uint64 Completed = Slot.Fence->GetCompletedValue();
         if (Completed == MAX_uint64)
         {
-            ResetGpuUi();
+            Reset();
             return;
         }
-        if (Slot.Retiring > Slot.Released && Completed >= 2 * Slot.Retiring)
+        if (Slot.State.ReleaseCompleted(Completed))
         {
-            Slot.Released = Slot.Retiring;
-            Pool.At<uint64>(Offset + ReleasedOffset).store(Slot.Released, std::memory_order_release);
+            Pool.At<uint64>(Offset + ReleasedOffset).store(Slot.State.GetReleased(), std::memory_order_release);
         }
-        if (Sequence <= Slot.Retiring || Sequence > (MAX_uint64 / 2) || Completed < 2 * Sequence - 1)
+        if (!Slot.State.IsReady(Sequence, Completed))
         {
             continue;
         }
         Ready[Index] = Sequence;
-        if (Sequence > LatestSequence)
-        {
-            Latest = Index;
-            LatestSequence = Sequence;
-        }
+        BridgePresentation::FGpuHudPresentation::Consider(Latest, Index, Sequence);
     }
     for (int32 Index = 0; Index < BridgeWire::UiSlots; ++Index)
     {
-        if (Index == Latest || Ready[Index] == 0)
+        if (Index == Latest.Slot || Ready[Index] == 0)
         {
             continue;
         }
         auto& Slot = Pool.Slots[Index];
-        Slot.Retiring = Ready[Index];
-        if (Ready[Index] != Pool.LastDrawnSequence)
-            PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuSuperseded, SceneSerial, Ready[Index], Pool.TimingPool);
+        const uint64 FenceValue = Slot.State.Retire(Ready[Index]);
+        if (Ready[Index] != Pool.Presentation.GetLastDrawn())
+            PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuSuperseded, Scene, Ready[Index], Pool.TimingPool);
         // This render command follows Canvas work from previous frames. The RHI
         // adds the fence signal after the draws have been submitted to graphics.
         ENQUEUE_RENDER_COMMAND(ReleaseMinecraftHudSlot)(
-            [Owner = GpuUi, Index, Value = 2 * Slot.Retiring](FRHICommandListImmediate& RHICmdList)
+            [Owner = GpuUi, Index, Value = FenceValue](FRHICommandListImmediate& RHICmdList)
             {
                 FRHICommandListScopedPipeline Graphics(RHICmdList, ERHIPipeline::Graphics);
                 RHICmdList.EnqueueLambda([Owner, Index, Value](FRHICommandListImmediate& Executing)
@@ -331,52 +328,61 @@ void ABridgeViewer::PollGpuUi()
                 });
             });
     }
-    if (LatestSequence != Pool.DisplayedSequence)
-        PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuReady, SceneSerial, LatestSequence, Pool.TimingPool);
-    Pool.DisplayedSlot = Latest;
-    Pool.DisplayedSequence = LatestSequence;
-    if (Latest != INDEX_NONE && MatchesViewportGeneration(Pool.Generation))
+    if (Latest.Sequence != Pool.Presentation.GetDisplayed().Sequence)
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuReady, Scene, Latest.Sequence, Pool.TimingPool);
+    Pool.Presentation.CommitSelection(Latest);
+    if (Latest.Slot != INDEX_NONE && MatchesViewportGeneration(Pool.Generation))
     {
-        bUiOpaque = Pool.At<int32>(SlotsOffset + Latest * SlotBytes + OpaqueOffset).load(std::memory_order_relaxed) != 0;
+        HudState.SetOpaque(Pool.At<int32>(SlotsOffset + Latest.Slot * SlotBytes + OpaqueOffset).load(std::memory_order_relaxed) != 0);
     }
+    // Publish after checking every fence. A paused game thread cannot reclaim a slot
+    // even if graphics has already signalled its fence.
+    if (++Pool.ConsumerPoll == 0)
+    {
+        Pool.ConsumerPoll = 1;
+    }
+    Pool.At<uint32>(ConsumerPollOffset).store(Pool.ConsumerPoll, std::memory_order_release);
 #endif
 }
 
-void ABridgeViewer::RefreshGpuUiForDraw()
+void FBridgeGpuHud::RefreshForDraw(TFunctionRef<bool(uint32)> MatchesViewportGeneration, BridgePresentation::FCpuHudState& HudState,
+    FBridgePerfCommand& PerfCapture, uint32 Scene)
 {
 #if PLATFORM_WINDOWS
+    const auto& GpuUi = PoolOwner.Current();
     // Pick up HUD work that finished during world updates before queuing this frame's Canvas work.
-    if (GpuUi && GpuUi->At<uint64>(PublishedOffset).load(std::memory_order_acquire) > GpuUi->DisplayedSequence)
+    if (GpuUi && GpuUi->At<uint64>(PublishedOffset).load(std::memory_order_acquire) > GpuUi->Presentation.GetDisplayed().Sequence)
     {
-        PollGpuUi();
+        Poll(MatchesViewportGeneration, HudState, PerfCapture, Scene);
     }
 #endif
 }
 
-bool ABridgeViewer::HasGpuUi() const
+bool FBridgeGpuHud::HasReady(TFunctionRef<bool(uint32)> MatchesViewportGeneration) const
 {
 #if PLATFORM_WINDOWS
-    return GpuUi && GpuUi->DisplayedSlot != INDEX_NONE && MatchesViewportGeneration(GpuUi->Generation);
+    const auto& GpuUi = PoolOwner.Current();
+    return GpuUi && GpuUi->Presentation.GetDisplayed().Slot != INDEX_NONE && MatchesViewportGeneration(GpuUi->Generation);
 #else
     return false;
 #endif
 }
 
-void ABridgeViewer::DrawGpuUi(UCanvas* Canvas, bool bWriteAlpha)
+void FBridgeGpuHud::Draw(UCanvas* Canvas, bool bWriteAlpha, const BridgePresentation::FCpuHudState& HudState,
+    FBridgePerfCommand& PerfCapture, uint32 Scene)
 {
 #if PLATFORM_WINDOWS
+    const auto& GpuUi = PoolOwner.Current();
     FGpuUi& Pool = *GpuUi;
-    const FTexture& Texture = Pool.Slots[Pool.DisplayedSlot].Texture;
+    const FTexture& Texture = Pool.Slots[Pool.Presentation.GetDisplayed().Slot].Texture;
     FCanvasTileItem Overlay(FVector2D::ZeroVector, &Texture, FVector2D(Canvas->SizeX, Canvas->SizeY),
         FVector2D(0, 1), FVector2D(1, 0), FLinearColor::White);
-    Overlay.BlendMode = bUiOpaque ? SE_BLEND_Opaque : SE_BLEND_Translucent;
-    Overlay.BatchedElementParameters = new FHudCompositeParameters(bUiOpaque, bWriteAlpha, true);
+    Overlay.BlendMode = HudState.IsOpaque() ? SE_BLEND_Opaque : SE_BLEND_Translucent;
+    Overlay.BatchedElementParameters = new FHudCompositeParameters(HudState.IsOpaque(), bWriteAlpha, true);
     Canvas->DrawItem(Overlay);
-    if (Pool.LastDrawnSequence != Pool.DisplayedSequence)
+    if (Pool.Presentation.RecordDraw())
     {
-        Pool.LastDrawnSequence = Pool.DisplayedSequence;
-        ++Pool.Composited;
-        PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuComposite, SceneSerial, Pool.DisplayedSequence, Pool.TimingPool);
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudGpuComposite, Scene, Pool.Presentation.GetDisplayed().Sequence, Pool.TimingPool);
     }
 #endif
 }
@@ -385,38 +391,42 @@ void ABridgeViewer::DrawCpuUi(UCanvas* Canvas, const UTexture2D& Ui, bool bWrite
 {
     FCanvasTileItem Overlay(FVector2D::ZeroVector, Ui.GetResource(), FVector2D(Canvas->SizeX, Canvas->SizeY),
         FVector2D(0, 1), FVector2D(1, 0), FLinearColor::White);
-    Overlay.BlendMode = bUiOpaque ? SE_BLEND_Opaque : bWriteAlpha ? SE_BLEND_AlphaBlend : SE_BLEND_Translucent;
+    Overlay.BlendMode = HudState.IsOpaque() ? SE_BLEND_Opaque : bWriteAlpha ? SE_BLEND_AlphaBlend : SE_BLEND_Translucent;
 #if PLATFORM_WINDOWS
-    if (bUiOpaque && bWriteAlpha)
+    if (HudState.IsOpaque() && bWriteAlpha)
     {
         // Opaque menu readbacks can have arbitrary alpha bytes. The CPU upload already decodes sRGB on sampling.
         Overlay.BatchedElementParameters = new FHudCompositeParameters(true, true, false);
     }
 #endif
     Canvas->DrawItem(Overlay);
-    if (PerfCapture.ContainsCounter(UploadedCpuHudCounter))
+    const auto Timing = HudState.GetUploadedTiming();
+    if (PerfCapture.ContainsCounter(Timing.Counter))
     {
-        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuComposite, SceneSerial, UploadedCpuHudKey, UploadedCpuHudDetail);
-        UploadedCpuHudCounter = 0;
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuComposite, SceneState.Serial(), Timing.Key, Timing.Detail);
+        HudState.ClearUploadedTiming();
     }
 }
 
-void ABridgeViewer::ResetGpuUi()
+void FBridgeGpuHud::Reset()
 {
 #if PLATFORM_WINDOWS
-    if (GpuUi)
+    PoolOwner.Retire([](FGpuUi& Pool)
     {
-        GpuUi->At<int32>(StatusOffset).store(-1, std::memory_order_release);
+        Pool.At<int32>(StatusOffset).store(-1, std::memory_order_release);
+    }, [](TSharedPtr<FGpuUi>&& Pool)
+    {
         // Canvas batches hold a pointer to FTexture until their render command runs.
         ENQUEUE_RENDER_COMMAND(RetireMinecraftHudPool)(
-            [Retired = MoveTemp(GpuUi)](FRHICommandListImmediate&) {});
-    }
+            [Retired = MoveTemp(Pool)](FRHICommandListImmediate&) {});
+    });
 #endif
 }
 
-void ABridgeViewer::TraceGpuUi(double Now)
+void FBridgeGpuHud::Trace(double Now)
 {
 #if PLATFORM_WINDOWS
+    const auto& GpuUi = PoolOwner.Current();
     if (!GpuUi)
     {
         return;
@@ -431,12 +441,46 @@ void ABridgeViewer::TraceGpuUi(double Now)
         UE_LOG(LogTemp, Display, TEXT("HUD path=gpu backend=%s size=%dx%d mcDrawFps=%.1f publishFps=%.1f compositeFps=%.1f noSlotFps=%.1f"),
             Pool.bVulkan ? TEXT("Vulkan") : TEXT("OpenGL"), Pool.Size.X, Pool.Size.Y,
             (Drawn - Pool.TraceDrawn) / Interval, (Published - Pool.TracePublished) / Interval,
-            (Pool.Composited - Pool.TraceComposited) / Interval, (Dropped - Pool.TraceDropped) / Interval);
+            (Pool.Presentation.GetComposited() - Pool.TraceComposited) / Interval, (Dropped - Pool.TraceDropped) / Interval);
     }
     Pool.TraceTime = Now;
     Pool.TraceDrawn = Drawn;
     Pool.TracePublished = Published;
-    Pool.TraceComposited = Pool.Composited;
+    Pool.TraceComposited = Pool.Presentation.GetComposited();
     Pool.TraceDropped = Dropped;
 #endif
 }
+
+
+bool ABridgeViewer::ApplyGpuUi(BridgeWire::FReader Reader, int32 Size)
+{
+    // Preserve short-circuit window eligibility checks in the original order.
+    const bool bHasWindow = WindowHandoff.HasWindow();
+    return GpuHud.Apply(Reader, Size, bHasWindow, bHasWindow && WindowHandoff.IsSingleWindow(),
+        [this](uint32 Generation, FIntPoint Dimensions) { return MatchesHudViewport(Generation, Dimensions); });
+}
+
+void ABridgeViewer::PollGpuUi()
+{
+    GpuHud.Poll([this](uint32 Generation) { return MatchesViewportGeneration(Generation); },
+        HudState, PerfCapture, SceneState.Serial());
+}
+
+void ABridgeViewer::RefreshGpuUiForDraw()
+{
+    GpuHud.RefreshForDraw([this](uint32 Generation) { return MatchesViewportGeneration(Generation); },
+        HudState, PerfCapture, SceneState.Serial());
+}
+
+bool ABridgeViewer::HasGpuUi() const
+{
+    return GpuHud.HasReady([this](uint32 Generation) { return MatchesViewportGeneration(Generation); });
+}
+
+void ABridgeViewer::DrawGpuUi(UCanvas* Canvas, bool bWriteAlpha)
+{
+    GpuHud.Draw(Canvas, bWriteAlpha, HudState, PerfCapture, SceneState.Serial());
+}
+
+void ABridgeViewer::ResetGpuUi() { GpuHud.Reset(); }
+void ABridgeViewer::TraceGpuUi(double Now) { GpuHud.Trace(Now); }

@@ -1,9 +1,15 @@
 #include "BridgeViewer.h"
+#include "Components/PointLightComponent.h"
+#include "BridgeSessionPerf.h"
+#include "Misc/ScopeExit.h"
+#include "BridgeWeatherWriter.h"
 
 #include "BridgeFrameGeneration.h"
 #include "BridgeGlassCapture.h"
+#include "BridgeGlassMotion.h"
 #include "BridgeLodContract.h"
 #include "BridgeShotCapture.h"
+#include "BridgeShotLodPreflight.h"
 #include "BridgeQuality.h"
 #include "BridgeViewportClient.h"
 #include "BridgeWeatherProbe.h"
@@ -33,6 +39,9 @@
 #include "Sockets.h"
 #include "TimerManager.h"
 #include "Widgets/SWindow.h"
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+#include "VoxelClipmapActor.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogMinecraftBridge, Log, All);
 
@@ -47,43 +56,179 @@ namespace
     TAutoConsoleVariable<int32> CVarNearBridgeOptimizedPipeline(TEXT("r.VoxGlint.NearBridge.OptimizedPipeline"), 1,
         TEXT("Near bridge pipeline: 0 = baseline; 1 = optimized. Applied when a world connects."));
 
+
+    BridgeSceneTransition::EDimension TransitionDimension(const FString& Dimension)
+    {
+        using EDimension = BridgeSceneTransition::EDimension;
+        if (Dimension.IsEmpty()) return EDimension::Unknown;
+        if (Dimension == TEXT("minecraft:overworld")) return EDimension::Overworld;
+        if (Dimension == TEXT("minecraft:the_nether")) return EDimension::Nether;
+        if (Dimension == TEXT("minecraft:the_end")) return EDimension::End;
+        return EDimension::Custom;
+    }
+
+    BridgeSceneTransition::ERelation TransitionRelation(const FString& Old, const FString& New)
+    {
+        using ERelation = BridgeSceneTransition::ERelation;
+        if (Old.IsEmpty() || New.IsEmpty()) return ERelation::Unknown;
+        // Exact spelling, not filesystem/case identity; never log either value.
+        return Old.Equals(New, ESearchCase::CaseSensitive) ? ERelation::Same : ERelation::Different;
+    }
+
+#if !UE_BUILD_SHIPPING
+    void ObserveSceneTransition(const BridgeSceneTransition::FRecord& Record, bool bCompleted, uint32 ActorId)
+    {
+        static const bool bEnabled = FParse::Param(FCommandLine::Get(), TEXT("VoxArchSceneTransition"));
+        if (bEnabled)
+        {
+            UE_LOG(LogMinecraftBridge, Display, TEXT("VoxArchSceneTransition actor=%u cause=%u ordinal=%llu connection=%llu oldGeneration=%llu newGeneration=%llu identityKnown=%d completed=%d client=%d payloadBytes=%d oldWorldReceived=%d oldScene=%u oldMinY=%d oldHeight=%d oldDimension=%u oldSaveKnown=%d newWorldReceived=%d newScene=%u newMinY=%d newHeight=%d newDimension=%u newSaveKnown=%d actorScene=%u actorMinY=%d actorHeight=%d actorDimension=%u actorSaveKnown=%d dimensionRelation=%u saveRelation=%u"),
+                ActorId, uint32(Record.Cause), static_cast<unsigned long long>(Record.Ordinal), static_cast<unsigned long long>(Record.Connection),
+                static_cast<unsigned long long>(Record.OldGeneration), static_cast<unsigned long long>(Record.NewGeneration),
+                int32(Record.bIdentityKnown), int32(bCompleted), int32(Record.bClientPresent), Record.WorldPayloadBytes,
+                int32(Record.OldLogical.bWorldReceived), Record.OldLogical.Serial, Record.OldLogical.MinY, Record.OldLogical.Height, uint32(Record.OldLogical.Dimension), int32(Record.OldLogical.bSaveKnown),
+                int32(Record.NewLogical.bWorldReceived), Record.NewLogical.Serial, Record.NewLogical.MinY, Record.NewLogical.Height, uint32(Record.NewLogical.Dimension), int32(Record.NewLogical.bSaveKnown),
+                Record.OldActor.Serial, Record.OldActor.MinY, Record.OldActor.Height, uint32(Record.OldActor.Dimension), int32(Record.OldActor.bSaveKnown), uint32(Record.DimensionRelation), uint32(Record.SaveRelation));
+        }
+    }
+#endif
+
     bool InRange(int32 Value, int32 Limit)
     {
         return Value >= -Limit && Value <= Limit;
     }
 
-    void CloseSocket(FSocket*& Socket)
-    {
-        if (Socket)
-        {
-            Socket->Close();
-            ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Socket);
-            Socket = nullptr;
-        }
-    }
 
-    FSocket* ListenOnLoopback(int32 LocalPort, const TCHAR* Description)
-    {
-        ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-        const TSharedRef<FInternetAddr> Address = Sockets->CreateInternetAddr();
-        bool bValid = false;
-        Address->SetIp(TEXT("127.0.0.1"), bValid);
-        Address->SetPort(LocalPort);
-        FSocket* Socket = Sockets->CreateSocket(NAME_Stream, Description, FNetworkProtocolTypes::IPv4);
-        if (!bValid || !Socket || !Socket->SetNonBlocking(true) || !Socket->Bind(*Address) || !Socket->Listen(2))
-        {
-            UE_LOG(LogMinecraftBridge, Error, TEXT("Could not listen on 127.0.0.1:%d (socket error %d)."),
-                LocalPort, int32(Sockets->GetLastErrorCode()));
-            CloseSocket(Socket);
-        }
-        return Socket;
-    }
-
-    double Percentile(const TArray<double>& Sorted, double Fraction)
-    {
-        return Sorted.IsEmpty() ? 0.0 : Sorted[FMath::CeilToInt(Sorted.Num() * Fraction) - 1];
-    }
 }
+
+// Private host adapter: frame-local; no persistent callbacks, state or raw field views.
+class ABridgeViewer::FShotHost final : public IBridgeShotHost
+{
+public:
+    explicit FShotHost(ABridgeViewer& InOwner) : Owner(InOwner) {}
+
+    bool IsTerrainReady() const override
+    {
+        return Owner.Height > 0 && Owner.Environment.IsSet() && Owner.CameraPose.Frames() > 0
+            && !Owner.HudState.IsOpaque() && Owner.SceneState.Ready() == Owner.SceneState.Serial() && Owner.RegionOwner.SectionCount() > 0
+            && Owner.GetPendingSectionCount() == 0 && !Owner.NearTerrainQueue.HasJobs();
+    }
+    bool IsHudReady() const override
+    {
+        return Owner.HasGpuUi() || (Owner.UiTexture && Owner.UiTexture->GetResource() != nullptr);
+    }
+    bool HasHand() const override { return Owner.DynamicAssets.ReadSpace(BridgeWire::DynamicHand).LastInstances > 0; }
+    bool HasCamera() const override { return Owner.Camera != nullptr; }
+    int32 LoadedSectionCount() const override { return Owner.RegionOwner.SectionCount(); }
+    int32 PendingSectionCount() const override { return Owner.GetPendingSectionCount(); }
+    bool HasVisualEffects() const override { return Owner.bHasVisualEffects; }
+    uint64 VisualSequence() const override { return Owner.LastVisualEffectsSequence; }
+    bool IsWorldTimed() const override { return Owner.DynamicAssets.ReadSpace(BridgeWire::DynamicWorld).Playback.bTimed; }
+    float IndoorMetering() const override { return Owner.ExposureSim.GetIndoorMetering(); }
+    FVector2f AutoExposureBounds() const override { return Owner.ExposureSim.GetAutoBoundsEV(); }
+
+    void ResetEnvironmentForPass(float Clock) override
+    {
+        Owner.RegionalEnvelope = {};
+        Owner.LocalClouds.Reset();
+        Owner.Cyclone.Reset();
+        BridgePresentation::ResetShotEnvironment(Clock, Owner.WeatherSim.Climate, Owner.ExposureSim,
+            [this] { if (Owner.WaterSim) Owner.WaterSim->Reset(); },
+            [this] { if (Owner.Aurora) Owner.Aurora->Reset(); });
+    }
+
+    bool ApplyCamera(const FCameraCommand& Row) override
+    {
+        FVector ForwardMC, ForwardUE, UpUE;
+        BridgeShm::ComputeCameraVectors(float(Row.YawDeg), float(Row.PitchDeg), ForwardMC, ForwardUE, UpUE);
+        Owner.CameraPose.ApplyShot(Row.PosMC, ForwardMC,
+            [this, &Row]
+            {
+                if (Owner.ExposureSim.IsTeleport(Row.PosMC))
+                {
+                    Owner.RequestCameraCut();
+                    Owner.CheckExposureTeleport(Row.PosMC);
+                }
+            },
+            [this, &Row, &ForwardUE, &UpUE]
+            {
+                Owner.Camera->SetActorLocationAndRotation(
+                    BridgeWire::ToUnreal(Row.PosMC.X, Row.PosMC.Y, Row.PosMC.Z) * BridgeWire::BlockSize,
+                    FRotationMatrix::MakeFromXZ(ForwardUE, UpUE).Rotator());
+                UCameraComponent* CameraComponent = Owner.Camera->GetCameraComponent();
+                double Aspect = 16.0 / 9.0;
+                if (const UBridgeViewportClient* Viewport = Owner.InputViewport.Get())
+                {
+                    const FIntPoint Size = Viewport->GetBridgeViewportSize();
+                    if (Size.X > 0 && Size.Y > 0)
+                    {
+                        Aspect = double(Size.X) / double(Size.Y);
+                    }
+                }
+                CameraComponent->SetAspectRatio(float(Aspect));
+                const double HalfHorizontalFov = FMath::Atan(FMath::Tan(FMath::DegreesToRadians(Row.VerticalFov * 0.5)) * Aspect);
+                CameraComponent->SetFieldOfView(FMath::RadiansToDegrees(2.0 * HalfHorizontalFov));
+                if (Owner.LocalPlayerView != BridgeWire::ELocalPlayerView::None && Owner.LocalPlayerRoot)
+                {
+                    const FVector Feet = Row.PosMC + Owner.PlayerEyeOffsetMC;
+                    Owner.LocalPlayerRoot->SetRelativeLocation(
+                        BridgeWire::ToUnreal(Feet.X, Feet.Y, Feet.Z) * BridgeWire::BlockSize);
+                }
+            });
+        return true;
+    }
+
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    FLodPreflight ReadLodPreflight(bool bStrictRequested) const override
+    {
+        using namespace MinecraftVoxelClipmap;
+        if (!Owner.LodContract) return {};
+        const FLodContractSnapshot& Snapshot = Owner.LodContract->GetSnapshot();
+        FLodPreflight Out;
+        Out.bContractExists = true;
+        Out.bStrictMode = Snapshot.Policy == ELodExecutionPolicy::StrictCaptureMode;
+        Out.bSatisfied = Snapshot.bContractSatisfied;
+        Out.WorldEpoch = Snapshot.WorldEpoch;
+        if (bStrictRequested || Out.bStrictMode)
+        {
+            Out.Reason = Owner.LodContract->GetFailureReason();
+            Out.bConclusiveFailure = BridgeShotLod::GetConclusivePreflightFlags(Snapshot) != ELodFallbackFlags::None;
+        }
+        return Out;
+    }
+    FClipmapStats ReadClipmapStats() const override
+    {
+        if (const AVoxelClipmapActor* Actor = Owner.OfflineTerrain.Actor())
+        {
+            const auto Status = Actor->GetStreamingStatus();
+            return {Status.VisibleTiles, Status.StagedTiles, Status.PendingUploads};
+        }
+        return {};
+    }
+    bool BeginLodCapture(const FString& Name) override { return Owner.LodContract && Owner.LodContract->BeginCapture(Name); }
+    TOptional<FString> LodDirectory() const override
+    {
+        return Owner.LodContract ? TOptional<FString>(Owner.LodContract->GetDirectory()) : TOptional<FString>();
+    }
+    void EndLodCapture(bool bSucceeded, const FString& Reason) override
+    {
+        if (Owner.LodContract) Owner.LodContract->EndCapture(bSucceeded, Reason);
+    }
+    TOptional<FString> LodCaptureFailure() const override
+    {
+        if (Owner.LodContract && Owner.LodContract->HasCaptureFailure()) return Owner.LodContract->GetFailureReason();
+        return {};
+    }
+    bool FlushLodCapture() override { return !Owner.LodContract || Owner.LodContract->Flush(); }
+    TOptional<FString> RecordLodFrameFailure(int32 Frame) override
+    {
+        if (!Owner.LodContract) return FString(TEXT("Missing LOD telemetry"));
+        if (!Owner.LodContract->RecordCapturedFrame(Frame)) return Owner.LodContract->GetFailureReason();
+        return {};
+    }
+#endif
+private:
+    ABridgeViewer& Owner;
+};
 
 ABridgeViewer::ABridgeViewer()
 {
@@ -100,7 +245,7 @@ ABridgeViewer::ABridgeViewer()
 void ABridgeViewer::BeginPlay()
 {
     Super::BeginPlay();
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS || PLATFORM_MAC
     if (FApp::CanEverRender()) Ring0Pool.Initialize();
 #endif
     int32 NearPipeline = 1;
@@ -111,7 +256,7 @@ void ABridgeViewer::BeginPlay()
     }
     if (UMinecraftWeatherSubsystem* Weather = GetWorld()->GetSubsystem<UMinecraftWeatherSubsystem>())
     {
-        Weather->Bridge = this;
+        FBridgeWeatherWriter::Bind(*Weather, *this);
     }
     TerrainMaterialBases.SetNum(McTerrain::LayerCount);
     TerrainMaterialBases[McTerrain::Solid] = LoadObject<UMaterialInterface>(nullptr,
@@ -155,10 +300,7 @@ void ABridgeViewer::BeginPlay()
     WaterSim = MakeUnique<FBridgeWaterSim>(GetWorld());
     WaterOptics = MakeUnique<FBridgeWaterOptics>(GetWorld());
     LightingLod = MakeUnique<FBridgeLightingLod>();
-    RasterSharedState = MakeShared<BridgeRaster::FSharedRenderState>();
-    RasterFloodfill = MakeUnique<FBridgeRasterFloodfill>(GetWorld(), RasterSharedState.ToSharedRef());
-    RasterIndirect = MakeUnique<FBridgeRasterIndirect>(GetWorld(), RasterSharedState.ToSharedRef());
-    RasterVolumetrics = MakeUnique<FBridgeRasterVolumetrics>(GetWorld(), RasterSharedState.ToSharedRef());
+    RasterGroup.Initialize(GetWorld());
     LavaLighting = MakeUnique<FBridgeLavaLighting>(this);
     LumenTerrain = MakeUnique<FBridgeLumenTerrain>(this);
     if (FBridgeVoxelLighting::Supported()) VoxelLighting = MakeUnique<FBridgeVoxelLighting>(GetWorld()->Scene);
@@ -179,10 +321,9 @@ void ABridgeViewer::BeginPlay()
     bTerrainMip0 = FParse::Param(FCommandLine::Get(), TEXT("BridgeTerrainMip0"));
     if (bTrace)
     {
-        CameraIntervals.Reserve(256);
-        LookRoundTrips.Reserve(256);
+        CameraTiming.ReserveTraceBuffers();
     }
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS || PLATFORM_MAC
     LodContract = MakeUnique<FBridgeLodContract>();
     LodPostActorTickHandle = FWorldDelegates::OnWorldPostActorTick.AddWeakLambda(this,
         [this](UWorld* World, ELevelTick, float)
@@ -206,29 +347,28 @@ void ABridgeViewer::BeginPlay()
 
 void ABridgeViewer::EndPlay(const EEndPlayReason::Type Reason)
 {
+    LocalClouds.Reset();
+    Cyclone.Reset();
     PerfCapture.CancelIfRunning();
-    if (bSingleWindow && Client)
+    if (WindowHandoff.IsSingleWindow() && SessionSockets.HasClient())
     {
         DrainCloseOnShutdown();
     }
     Disconnect();
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS || PLATFORM_MAC
     FWorldDelegates::OnWorldPostActorTick.Remove(LodPostActorTickHandle);
     if (LodContract) LodContract->EndCapture(false, TEXT("RendererStopped"));
     LodContract.Reset();
 #endif
     if (UMinecraftWeatherSubsystem* Weather = GetWorld()->GetSubsystem<UMinecraftWeatherSubsystem>();
-        Weather && Weather->Bridge.Get() == this)
+        Weather)
     {
-        Weather->Bridge.Reset();
+        FBridgeWeatherWriter::Unbind(*Weather, *this);
     }
-    CloseSocket(Listener);
+    SessionSockets.CloseListener();
     WaterParticles.Reset();
     WaterOptics.Reset();
-    RasterVolumetrics.Reset();
-    RasterIndirect.Reset();
-    RasterFloodfill.Reset();
-    RasterSharedState.Reset();
+    RasterGroup.Shutdown();
     LightingLod.Reset();
     LavaLighting.Reset();
     LumenTerrain.Reset();
@@ -251,9 +391,11 @@ void ABridgeViewer::EndPlay(const EEndPlayReason::Type Reason)
 void ABridgeViewer::Tick(float DeltaSeconds)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridgeTick);
+    ON_SCOPE_EXIT { BridgeSessionPerf::Mark(nullptr); };
     const double FrameStart = FPlatformTime::Seconds();
+    BridgeSessionPerf::Mark(TEXT("control"));
     Super::Tick(DeltaSeconds);
-    if (bInputWriteFailed)
+    if (InputState.HasFailed())
     {
         Disconnect();
         return;
@@ -286,37 +428,35 @@ void ABridgeViewer::Tick(float DeltaSeconds)
         Viewport->FlushPendingMouseLook();
     }
     UpdateReportedViewport();
-    if (AuxOutbound.Offset > 0 && !FlushAuxOutbound())
+    if (AuxOutbound.HasPartialFrame() && !FlushAuxOutbound())
     {
         Disconnect();
         return;
     }
-    if (AuxOutbound.Offset == 0 && !bCloseSent && !FlushInput(true))
+    if (!AuxOutbound.HasPartialFrame() && !OutboundTail.IsCloseSent() && !FlushInput(true))
     {
         Disconnect();
         return;
     }
     // Photo mode defers the terrain inbox. Only time during which terrain can advance counts toward its deadlines.
     const double TerrainTickAt = FPlatformTime::Seconds();
-    if (LastTerrainEditTickAt > 0.0 && !bTerrainEditClockPaused)
-    {
-        TerrainEditClock += TerrainTickAt - LastTerrainEditTickAt;
-    }
-    LastTerrainEditTickAt = TerrainTickAt;
+    NearTerrainQueue.AdvanceEditClock(TerrainTickAt);
     const UBridgeViewportClient* TerrainViewport = InputViewport.Get();
-    bTerrainEditClockPaused = TerrainViewport && TerrainViewport->IsRenderingPhoto();
+    NearTerrainQueue.SetEditClockPaused(TerrainViewport && TerrainViewport->IsRenderingPhoto());
+    BridgeSessionPerf::Mark(TEXT("receive"));
     PollConnection();
     if (const UBridgeViewportClient* Viewport = InputViewport.Get(); Viewport && Viewport->IsRenderingPhoto())
     {
         // Keep the HUD fences and input heartbeat live while the scene is held still.
+        BridgeSessionPerf::Mark(TEXT("ui"));
         UploadUi();
         PollGpuUi();
-        if (AuxOutbound.Offset > 0 && !FlushAuxOutbound())
+        if (AuxOutbound.HasPartialFrame() && !FlushAuxOutbound())
         {
             Disconnect();
             return;
         }
-        if (AuxOutbound.Offset == 0 && !bCloseSent)
+        if (!AuxOutbound.HasPartialFrame() && !OutboundTail.IsCloseSent())
         {
             if (!FlushInput())
             {
@@ -331,6 +471,7 @@ void ABridgeViewer::Tick(float DeltaSeconds)
         }
         return;
     }
+    BridgeSessionPerf::Mark(TEXT("atlas"));
     if (!PollAtlasCache())
     {
         Disconnect();
@@ -338,22 +479,25 @@ void ABridgeViewer::Tick(float DeltaSeconds)
     }
     if (!ShotCapture)
     {
+        BridgeSessionPerf::Mark(TEXT("limit"));
         UpdateFrameRateLimit();
     }
+    BridgeSessionPerf::Mark(TEXT("ui"));
     UploadUi();
     PollGpuUi();
     // A small edit dispatched by this frame's inbox may still be decoding. Give
     // the worker the camera/environment interval, without blocking or running
     // a second harvest. Never defer older work, removals or an atomic group.
-    const bool bLateHarvest = DecodeJobs.Num() == 1 && DecodeJobs[0].bUrgent
-        && DecodeJobs[0].ReceivedAt >= FrameStart && !DecodeJobs[0].Result.IsReady()
-        && PendingSections.IsEmpty() && PendingRemoval.IsEmpty() && TerrainEditBatches.IsEmpty();
+    BridgeSessionPerf::Mark(TEXT("nearPlan"));
+    const bool bLateHarvest = NearTerrainQueue.ShouldLateHarvest(FrameStart);
     double NearMs = 0.0;
     const auto UploadNear = [&]()
     {
+        BridgeSessionPerf::Mark(TEXT("nearUpload"));
         const double NearStart = FPlatformTime::Seconds();
         const bool bSucceeded = UploadPendingSections(FrameStart);
         NearMs = (FPlatformTime::Seconds() - NearStart) * 1000.0;
+        BridgeSessionPerf::Mark(TEXT("nearFinish"));
         return bSucceeded;
     };
     if (!bLateHarvest && !UploadNear())
@@ -363,22 +507,35 @@ void ABridgeViewer::Tick(float DeltaSeconds)
     }
     if (ShotCapture)
     {
-        ShotCapture->PreFrameTick(*this);
+        FShotHost Host(*this);
+        ShotCapture->PreFrameTick(Host);
     }
+    BridgeSessionPerf::Mark(TEXT("camera"));
     PresentCamera(DeltaSeconds);
     const double EnvironmentStart = FPlatformTime::Seconds();
+    BridgeSessionPerf::Mark(TEXT("environment"));
     TickEnvironmentEffects(DeltaSeconds);
     const double EnvironmentMs = (FPlatformTime::Seconds() - EnvironmentStart) * 1000.0;
+    BridgeSessionPerf::Mark(TEXT("clipmap"));
     TickOfflineClipmap();
+    BridgeSessionPerf::Mark(TEXT("status"));
     ReportSceneStatus();
     UpdateHeldLight();
 #if !UE_BUILD_SHIPPING
     if (const UMinecraftWeatherSubsystem* Weather = GetWorld()->GetSubsystem<UMinecraftWeatherSubsystem>())
     {
-        PollBridgeWeatherProbe(*Weather, *this);
+        PollBridgeWeatherProbe(*Weather, {Wetness, TerrainWeatherBinding,
+            [this] { return bPlayerGroundedForFootsteps; },
+            [this] { return LastTeleportEpoch; },
+            [this] { return PlayerFeetMC; },
+            [this] { return CameraPose.Position(); },
+            [this](const FVector& Position) { return SampleTerrainMoisture(Position); }});
     }
 #endif
+    BridgeSessionPerf::Mark(TEXT("entities"));
     PresentDynamicMeshes();
+    ControlShm.WriteAutomaticLights(Height ? SceneState.Serial() : 0, BridgeQuality::AutomaticLightsEnabled());
+    BridgeSessionPerf::Mark(TEXT("emitters"));
     PresentApiLights(DeltaSeconds);
     PresentBeaconBeams();
     if (bLateHarvest && !UploadNear())
@@ -386,23 +543,42 @@ void ABridgeViewer::Tick(float DeltaSeconds)
         Disconnect();
         return;
     }
-    if (LightingLod) LightingLod->BeginFrame(*this, DeltaSeconds);
+    if (LightingLod && LightingLod->BeginFrame(Environment.IsSet(), CameraPose.Frames() > 0, DeltaSeconds))
+    {
+        NearLighting.RequestReselection();
+    }
+    BridgeSessionPerf::Mark(TEXT("light"));
     UpdatePointLights();
     TickPointLightFades(DeltaSeconds);
-    if (LightingLod) LightingLod->FinishFrame(*this, DeltaSeconds);
+    if (LightingLod) FinishLightingLodFrame(DeltaSeconds);
+    bool bWindowVisible = false;
+    if (Camera && BridgeQuality::HardwareLighting() && GlassLighting.HasWindowSurfaces())
+    {
+        const UCameraComponent* View = Camera->GetCameraComponent();
+        FTransform Absolute = View->GetComponentTransform();
+        Absolute.AddToTranslation(FVector(GetWorld()->OriginLocation));
+        bWindowVisible = GlassLighting.WindowInView(Absolute, View->FieldOfView, View->AspectRatio);
+    }
+    const bool bTraceHits = BridgeQuality::HardwareReflectionsEnabled();
+    BridgeQuality::SetReflectionHitLighting(bWindowVisible,
+        bTraceHits && (DynamicAssets.HasReflectedEmitters() || NearLighting.HasNearbyFixture()),
+        bTraceHits && WaterOptics && WaterOptics->HasWaterGeometry() && UsesWaterUnderside());
+    BridgeSessionPerf::Mark(TEXT("glass"));
     UpdateGlassLighting();
+    BridgeSessionPerf::Mark(TEXT("raster"));
     UpdateRasterPipeline();
+    BridgeSessionPerf::Mark(TEXT("outbound"));
     if (GlassCapture)
     {
-        GlassCapture->Tick(Environment.IsSet() && CameraFrames > 0 && LoadedSections > 0 &&
-            GetPendingSectionCount() == 0 && DecodeJobs.IsEmpty(), GlassLighting);
+        GlassCapture->Tick(Environment.IsSet() && CameraPose.Frames() > 0 && RegionOwner.SectionCount() > 0 &&
+            GetPendingSectionCount() == 0 && !NearTerrainQueue.HasJobs(), GlassLighting);
     }
-    if (AuxOutbound.Offset > 0 && !FlushAuxOutbound())
+    if (AuxOutbound.HasPartialFrame() && !FlushAuxOutbound())
     {
         Disconnect();
         return;
     }
-    if (AuxOutbound.Offset == 0 && !bCloseSent)
+    if (!AuxOutbound.HasPartialFrame() && !OutboundTail.IsCloseSent())
     {
         if (!FlushInput())
         {
@@ -417,8 +593,17 @@ void ABridgeViewer::Tick(float DeltaSeconds)
     }
     if (PerfCapture.IsCapturing())
     {
-        PerfCapture.FrameEnd(SceneSerial, LastCameraSequence, (FPlatformTime::Seconds() - FrameStart) * 1000.0,
+        PerfCapture.FrameEnd(SceneState.Serial(), AuthoritativeCamera.GetSequence(), (FPlatformTime::Seconds() - FrameStart) * 1000.0,
             NearMs, EnvironmentMs);
+    }
+    if (BridgeSessionPerf::Enabled())
+    {
+        BridgeSessionPerf::LightCounts(NearLighting.ActiveCount(), NearLighting.MergedLavaCount(),
+            LightingLod ? LightingLod->ActiveClusterCount() : 0, ApiLights.ActiveCount(),
+            int32(HeldLight && HeldLight->IsVisible()), int32(LightningLight && LightningLight->IsVisible()),
+            GlassLighting.PlanarGridCount());
+        BridgeSessionPerf::State(SceneState.Serial(), IsDrawingTerrain(), IsGameplayInput(), CameraPose.Position(),
+            RegionOwner.SectionCount(), GetPendingSectionCount(), AuthoritativeCamera.GetSequence());
     }
     Trace();
 }
@@ -435,8 +620,12 @@ void ABridgeViewer::OpenListener()
         return;
     }
     WorldPort = bManaged ? 0 : WorldPort;
-    Listener = ListenOnLoopback(WorldPort, TEXT("Minecraft Bridge"));
-    if (!Listener)
+    const bool bListening = SessionSockets.OpenLoopback(WorldPort, TEXT("Minecraft Bridge"), [WorldPort](int32 SocketError)
+    {
+        UE_LOG(LogMinecraftBridge, Error, TEXT("Could not listen on 127.0.0.1:%d (socket error %d)."),
+            WorldPort, SocketError);
+    });
+    if (!bListening)
     {
         if (bManaged)
         {
@@ -447,7 +636,7 @@ void ABridgeViewer::OpenListener()
     if (bManaged)
     {
         const TSharedRef<FInternetAddr> Address = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->CreateInternetAddr();
-        Listener->GetAddress(*Address);
+        SessionSockets.GetListenerAddress(*Address);
         WorldPort = Address->GetPort();
         const FString Ready = FString::Printf(TEXT("%u %u %d\n"), FPlatformProcess::GetCurrentProcessId(),
             BridgeWire::Version, WorldPort);
@@ -465,29 +654,25 @@ void ABridgeViewer::OpenListener()
 void ABridgeViewer::PollConnection()
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_PollConnection);
-    bool bPending = false;
-    if (Listener && !Client && Listener->HasPendingConnection(bPending) && bPending)
+    if (SessionSockets.TryAccept())
     {
-        Client.Socket = Listener->Accept(TEXT("Minecraft Bridge Client"));
-        if (Client)
+        SceneTransitionLedger.StartConnection();
+        if (!SessionSockets.SetNonBlocking())
         {
-            if (!Client.Socket->SetNonBlocking(true))
-            {
-                Disconnect();
-                return;
-            }
-            Client.Socket->SetNoDelay(true);
-            ConnectionStartedAt = FPlatformTime::Seconds();
-            UE_LOG(LogMinecraftBridge, Display, TEXT("Minecraft bridge connected."));
+            Disconnect();
+            return;
         }
+        SessionSockets.SetNoDelay();
+        Session.ConnectedAt(FPlatformTime::Seconds());
+        UE_LOG(LogMinecraftBridge, Display, TEXT("Minecraft bridge connected."));
     }
-    if (Client && !(bProtocolRejected && bSessionReplyPending) && !ReadFrames())
+    if (SessionSockets.HasClient() && Session.CanReadSocket() && !ReadFrames())
     {
         Disconnect();
     }
-    if (Client && !bReady && FPlatformTime::Seconds() - ConnectionStartedAt > 5.0)
+    if (SessionSockets.HasClient() && !Session.IsReady() && Session.HandshakeTimedOut(FPlatformTime::Seconds()))
     {
-        UE_CLOG(!bProtocolRejected, LogMinecraftBridge, Warning, TEXT("Minecraft session handshake timed out."));
+        UE_CLOG(!Session.IsRejected(), LogMinecraftBridge, Warning, TEXT("Minecraft session handshake timed out."));
         Disconnect();
     }
 }
@@ -501,108 +686,66 @@ bool ABridgeViewer::ReadFrames()
     {
         return false;
     }
-    constexpr int32 BufferSize = 64 * 1024;
-    constexpr int32 MaxDeferredPhotoBytes = 16 * 1024 * 1024;
-    uint8 Scratch[BufferSize];
+    uint8 Scratch[BridgeSession::FSessionState::ReadChunkBytes];
     // Keep draining the control/UI/terrain socket so terrain backlog cannot stall UI or input availability.
-    for (int32 Read = 0; Read < 64 &&
-        Client.Socket->Wait(ESocketWaitConditions::WaitForRead, FTimespan::Zero()); ++Read)
+    for (int32 Read = 0; Read < BridgeSession::FSessionState::MaxReadCalls &&
+        SessionSockets.Wait(ESocketWaitConditions::WaitForRead, FTimespan::Zero()); ++Read)
     {
         int32 Received = 0;
         {
             TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_ReceiveSocketBytes);
-            if (!Client.Socket->Recv(Scratch, sizeof(Scratch), Received) || Received <= 0)
+            if (!SessionSockets.Recv(Scratch, sizeof(Scratch), Received) || Received <= 0)
             {
                 return false;
             }
         }
-        if (bProtocolRejected)
-        {
-            // Wait only for the peer to read the rejection and close its side.
-            continue;
-        }
-        ReceiveBuffer.Append(Scratch, Received);
-        while (ReceiveBuffer.Num() - ReadOffset >= 5)
-        {
-            const uint8* Frame = ReceiveBuffer.GetData() + ReadOffset;
-            const uint32 Size = BridgeWire::ReadBigEndian(Frame);
-            if (Size == 0 || Size > BridgeWire::MaxFrame)
+        if (Session.IsRejected()) continue;
+        if (!Session.Append(Scratch, Received,
+            [Viewport](uint8 Message, bool bDeferredWouldOverflow)
             {
-                UE_LOG(LogMinecraftBridge, Warning, TEXT("Rejected invalid bridge frame length %u."), Size);
-                return false;
-            }
-            if (ReceiveBuffer.Num() - ReadOffset - 4 < int32(Size))
-            {
-                break;
-            }
-            if (Viewport && Viewport->IsRenderingPhoto())
-            {
-                const EMessage Type = static_cast<EMessage>(Frame[4]);
-                if (Type != EMessage::Ui && Type != EMessage::GpuUi && Type != EMessage::InputAvailability &&
-                    Type != EMessage::PerfCaptureControl)
+                using BridgeSession::EPhotoAction;
+                if (Viewport && Viewport->IsRenderingPhoto())
                 {
-                    // Atlas reloads and world changes expect immediate replies or change the scene identity.
-                    if (Type == EMessage::World || Type == EMessage::Close || Type == EMessage::RuntimePresentation ||
-                        Type == EMessage::AtlasSpriteBounds || Type == EMessage::AtlasReference ||
-                        Type == EMessage::AtlasUse || Type == EMessage::AtlasRows || Type == EMessage::ClipmapBlockTextures ||
-                        DeferredPhotoFrames.Num() + 4 + int32(Size) > MaxDeferredPhotoBytes)
+                    const EMessage Type = static_cast<EMessage>(Message);
+                    if (Type != EMessage::Ui && Type != EMessage::GpuUi && Type != EMessage::InputAvailability &&
+                        Type != EMessage::PerfCaptureControl)
                     {
-                        Viewport->CancelPhoto(TEXT("Minecraft scene changed"));
-                        if (!ReplayPhotoFrames())
+                        // Atlas reloads and world changes expect immediate replies or change the scene identity.
+                        if (Type == EMessage::World || Type == EMessage::Close || Type == EMessage::RuntimePresentation ||
+                            Type == EMessage::AtlasSpriteBounds || Type == EMessage::AtlasReference ||
+                            Type == EMessage::AtlasUse || Type == EMessage::AtlasRows || Type == EMessage::ClipmapBlockTextures ||
+                            bDeferredWouldOverflow)
                         {
-                            return false;
+                            return EPhotoAction::CancelAndReplay;
                         }
-                    }
-                    else
-                    {
-                        DeferredPhotoFrames.Append(Frame, 4 + int32(Size));
-                        ReadOffset += 4 + int32(Size);
-                        continue;
+                        return EPhotoAction::Defer;
                     }
                 }
-            }
-            if (!ApplyFrame(Frame + 4, int32(Size)))
+                return EPhotoAction::Apply;
+            },
+            [this, Viewport]()
             {
-                UE_LOG(LogMinecraftBridge, Warning, TEXT("Rejected bridge message type %u."), uint32(Frame[4]));
-                return false;
-            }
-            if (bProtocolRejected)
-            {
-                ReceiveBuffer.Reset();
-                ReadOffset = 0;
-                return true;
-            }
-            ReadOffset += 4 + int32(Size);
-        }
-        if (ReadOffset == ReceiveBuffer.Num())
+                Viewport->CancelPhoto(TEXT("Minecraft scene changed"));
+                return ReplayPhotoFrames();
+            },
+            [this](const uint8* Data, int32 Size) { return ApplyFrame(Data, Size); },
+            [](uint32 Size) { UE_LOG(LogMinecraftBridge, Warning, TEXT("Rejected invalid bridge frame length %u."), Size); },
+            [](uint8 Type) { UE_LOG(LogMinecraftBridge, Warning, TEXT("Rejected bridge message type %u."), uint32(Type)); }))
         {
-            ReceiveBuffer.Reset();
-            ReadOffset = 0;
+            return false;
         }
-        else if (ReadOffset >= BufferSize)
-        {
-            ReceiveBuffer.RemoveAt(0, ReadOffset, EAllowShrinking::No);
-            ReadOffset = 0;
-        }
+        // Original loop returns after applying a version rejection but remains
+        // in drain mode on subsequent calls until peer close.
+        if (Session.IsRejected()) return true;
     }
     return true;
 }
 
 bool ABridgeViewer::ReplayPhotoFrames()
 {
-    for (int32 Offset = 0; Offset < DeferredPhotoFrames.Num();)
-    {
-        const uint8* Frame = DeferredPhotoFrames.GetData() + Offset;
-        const int32 Size = int32(BridgeWire::ReadBigEndian(Frame));
-        if (!ApplyFrame(Frame + 4, Size))
-        {
-            UE_LOG(LogMinecraftBridge, Warning, TEXT("Rejected deferred bridge message type %u."), uint32(Frame[4]));
-            return false;
-        }
-        Offset += 4 + Size;
-    }
-    DeferredPhotoFrames.Empty();
-    return true;
+    return Session.Replay(
+        [this](const uint8* Data, int32 Size) { return ApplyFrame(Data, Size); },
+        [](uint8 Type) { UE_LOG(LogMinecraftBridge, Warning, TEXT("Rejected deferred bridge message type %u."), uint32(Type)); });
 }
 
 bool ABridgeViewer::ApplyFrame(const uint8* Data, int32 Size)
@@ -611,14 +754,24 @@ bool ABridgeViewer::ApplyFrame(const uint8* Data, int32 Size)
     const auto Type = static_cast<BridgeWire::EMessage>(Data[0]);
     BridgeWire::FReader Reader{Data + 1};
     --Size;
-    if (!bReady)
+    if (!Session.IsReady())
     {
-        return bSessionResetReceived
+        return Session.IsResetReceived()
             ? Type == BridgeWire::EMessage::ControlShm && ApplyControlShm(Reader, Size)
             : Type == BridgeWire::EMessage::Reset && ApplyReset(Reader, Size);
     }
+    static_assert(uint8(BridgeWire::EMessage::TerrainHeightBegin) == McPomHeight::BeginKind &&
+        uint8(BridgeWire::EMessage::TerrainHeightRows) == McPomHeight::RowsKind &&
+        uint8(BridgeWire::EMessage::TerrainHeightCommit) == McPomHeight::CommitKind &&
+        uint8(BridgeWire::EMessage::TerrainHeightAbort) == McPomHeight::AbortKind);
     switch (Type)
     {
+        case BridgeWire::EMessage::TerrainHeightBegin:
+        case BridgeWire::EMessage::TerrainHeightRows:
+        case BridgeWire::EMessage::TerrainHeightCommit:
+        case BridgeWire::EMessage::TerrainHeightAbort:
+            TerrainPom.Receive(Data[0], Data + 1, Size, SceneState.Serial());
+            return true;
         case BridgeWire::EMessage::TerrainShm: return ApplyTerrainShm(Reader, Size);
         case BridgeWire::EMessage::TerrainEditBatch: return ApplyTerrainEditBatch(Reader, Size);
         case BridgeWire::EMessage::DropChunk: return ApplyDrop(Reader, Size);
@@ -631,7 +784,8 @@ bool ABridgeViewer::ApplyFrame(const uint8* Data, int32 Size)
         case BridgeWire::EMessage::AtlasPatch: return ApplyAtlasPatch(Reader, Size);
         case BridgeWire::EMessage::EnvironmentState: return ApplyEnvironmentState(Reader, Size);
         case BridgeWire::EMessage::ChunkWaterGrid: return ApplyChunkWaterGrid(Reader, Size);
-        case BridgeWire::EMessage::WaterBodies: return ApplyWaterBodies(Reader, Size);
+        case BridgeWire::EMessage::ChunkWaterHabitat: return ApplyChunkWaterHabitat(Reader, Size);
+        case BridgeWire::EMessage::WaterBodies: return WaterInteractions.ReceiveBodies(Reader, Size, DynamicCapabilities, SceneState.Serial());
         case BridgeWire::EMessage::ChunkWaterBubbles: return ApplyChunkWaterBubbles(Reader, Size);
         case BridgeWire::EMessage::SectionGlass: return ApplySectionGlass(Reader, Size);
         case BridgeWire::EMessage::ChunkPrecipitation: return ApplyChunkPrecipitation(Reader, Size);
@@ -657,7 +811,7 @@ bool ABridgeViewer::ApplyFrame(const uint8* Data, int32 Size)
             BridgeWire::FPerfCaptureControl Control;
             if (!BridgeWire::DecodePerfCaptureControl(Reader, Size, Control)) return false;
             const UBridgeViewportClient* Viewport = InputViewport.Get();
-            if (const auto Reply = PerfCapture.Handle(Control, Viewport && Viewport->IsRenderingPhoto(), SessionNonce);
+            if (const auto Reply = PerfCapture.Handle(Control, Viewport && Viewport->IsRenderingPhoto(), Session.GetNonce());
                 Reply.IsSet() && !EnqueueAuxFrame(BridgeWire::EncodePerfCaptureResult(*Reply)))
             {
                 if (!PendingPerfResult.IsSet()) PendingPerfResult = *Reply;
@@ -675,7 +829,7 @@ bool ABridgeViewer::ApplyFrame(const uint8* Data, int32 Size)
         case BridgeWire::EMessage::BeaconBeam: return ApplyBeaconBeam(Reader, Size);
         case BridgeWire::EMessage::Close:
             if (Size != 0) return false;
-            if (bSingleWindow) RequestEngineExit(TEXT("Minecraft quit"));
+            if (WindowHandoff.IsSingleWindow()) RequestEngineExit(TEXT("Minecraft quit"));
             return true;
         default: return false;
     }
@@ -684,53 +838,32 @@ bool ABridgeViewer::ApplyFrame(const uint8* Data, int32 Size)
 bool ABridgeViewer::ApplyReset(BridgeWire::FReader Reader, int32 Size)
 {
     using namespace BridgeWire;
-    if (Size != ResetPayloadBytes || Reader.U32() != Magic)
-    {
-        return false;
-    }
-    const uint32 PeerVersion = Reader.U32();
-    const uint64 High = Reader.U32();
-    SessionNonce = (High << 32) | Reader.U32();
-    if (PeerVersion != Version)
+    uint32 PeerVersion = 0;
+    const auto Result = Session.ApplyReset(Size, [&Reader]() { return Reader.U32(); }, PeerVersion);
+    if (Result == BridgeSession::EResetResult::Invalid) return false;
+    if (Result == BridgeSession::EResetResult::VersionMismatch)
     {
         UE_LOG(LogMinecraftBridge, Error, TEXT("Minecraft bridge protocol mismatch: Fabric=%u, renderer=%u."),
             PeerVersion, Version);
-        bProtocolRejected = true;
         EncodeSessionReply();
-        return true;
     }
-    bSessionResetReceived = true;
     return true;
 }
 
 void ABridgeViewer::EncodeSessionReply()
 {
-    using namespace BridgeWire;
-    WriteBigEndian(SessionReply, 1 + ResetPayloadBytes);
-    SessionReply[4] = uint8(EMessage::Reset);
-    WriteBigEndian(SessionReply + 5, Magic);
-    WriteBigEndian(SessionReply + 9, Version);
-    WriteBigEndian(SessionReply + 13, uint32(SessionNonce >> 32));
-    WriteBigEndian(SessionReply + 17, uint32(SessionNonce));
-    SessionReplyOffset = 0;
-    bSessionReplyPending = true;
+    Session.EncodeReply();
 }
 
 bool ABridgeViewer::FlushSessionReply()
 {
-    if (!bSessionReplyPending)
+    return Session.FlushReply([this](const uint8* Bytes, int32 Size)
     {
-        return true;
-    }
-    int32 Sent = 0;
-    if (!Client->Send(SessionReply + SessionReplyOffset, int32(sizeof(SessionReply)) - SessionReplyOffset, Sent))
-    {
-        return ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->GetLastErrorCode() == SE_EWOULDBLOCK;
-    }
-    SessionReplyOffset += Sent;
-    bSessionReplyPending = SessionReplyOffset < int32(sizeof(SessionReply));
-    // An immediate close with an unread ControlShm frame can reset the socket and lose the diagnostic.
-    return !bProtocolRejected || bSessionReplyPending || Client.Socket->Shutdown(ESocketShutdownMode::Write);
+        int32 Sent = 0;
+        const bool bSuccess = SendClient(Bytes, Size, Sent);
+        return BridgeSession::FSendResult{bSuccess, Sent,
+            !bSuccess && ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->GetLastErrorCode() == SE_EWOULDBLOCK};
+    }, [this]() { return SessionSockets.ShutdownWrite(); });
 }
 
 bool ABridgeViewer::ApplyVideoSettings(BridgeWire::FReader Reader, int32 Size)
@@ -764,7 +897,7 @@ bool ABridgeViewer::ApplyVideoSettings(BridgeWire::FReader Reader, int32 Size)
     RequestedFpsLimit = Limit;
     bThrottleWhenAfk = (Flags & 2) != 0;
     bVSync = VSyncCVar->GetInt() != 0;
-    bInputDirty = true;
+    InputState.MarkDirty();
     if (TerrainFiltering != Filtering || RequestedAnisotropy != Anisotropy)
     {
         TerrainFiltering = Filtering;
@@ -807,7 +940,7 @@ void ABridgeViewer::UpdateFrameRateLimit()
     if (FpsLimit != Limit)
     {
         FpsLimit = Limit;
-        bInputDirty = true;
+        InputState.MarkDirty();
         UE_LOG(LogMinecraftBridge, Display, TEXT("UE effective frame limit: %u (0=unlimited)."), uint32(FpsLimit));
     }
 }
@@ -820,12 +953,19 @@ bool ABridgeViewer::ApplyWorld(BridgeWire::FReader Reader, int32 Size)
     const int32 NewMinY = Reader.I32();
     const int32 NewHeight = Reader.I32();
     bool bHasWorldSeed = false;
+    uint8 NewFluidMaterials = 0;
+    bool bNewTopology = false, bLinked = false, bHabitat = false;
     int64 WorldSeed = 0;
     if (Size >= 21)
     {
-        const uint8 HasSeedByte = Reader.Byte();
-        if (HasSeedByte > 1) return false;
-        bHasWorldSeed = HasSeedByte != 0;
+        const uint8 Flags = Reader.Byte();
+        bNewTopology = (Flags & 8) != 0;
+        bLinked = (Flags & 16) != 0;
+        bHabitat = (Flags & 32) != 0;
+        if (Flags > 63 || (bHabitat && (!bLinked || !(DynamicCapabilities & BridgeShm::CapFluidHabitat))) ||
+            (bLinked && (!bNewTopology || !(DynamicCapabilities & BridgeShm::CapFluidRevisions))) || (bNewTopology && !(DynamicCapabilities & BridgeShm::CapFluidTopology)) || ((Flags & 6) && !(DynamicCapabilities & BridgeShm::CapFluidAppearance))) return false;
+        NewFluidMaterials = Flags & 6;
+        bHasWorldSeed = (Flags & 1) != 0;
         WorldSeed = Reader.I64();
     }
     FString SaveDirectory, Dimension;
@@ -851,57 +991,63 @@ bool ABridgeViewer::ApplyWorld(BridgeWire::FReader Reader, int32 Size)
     {
         return false;
     }
-    SceneSerial = Serial;
-    ReadyScene = 0;
+    const BridgeSceneTransition::FRecord Transition = SceneTransitionLedger.BeginWorld(
+        {SceneState.Serial(), MinY, Height, TransitionDimension(OfflineTerrain.DimensionId()), !OfflineTerrain.SaveDirectory().IsEmpty()},
+        {Serial, NewMinY, NewHeight, TransitionDimension(Dimension), !SaveDirectory.IsEmpty(), true},
+        Size, TransitionRelation(OfflineTerrain.DimensionId(), Dimension), TransitionRelation(OfflineTerrain.SaveDirectory(), SaveDirectory), bool(SessionSockets.HasClient()));
+    SceneState.BeginWorld(Serial, NewFluidMaterials);
+    RegionalEnvelope = {};
+    LocalClouds.Reset();
+    Cyclone.Reset();
+    RegionalWorldSeed = bHasWorldSeed ? uint64(WorldSeed) : 0;
     DebugStats = {};
     DebugPanelBottom = 0;
     NextDebugSample = 0;
-    InputLook = FVector2f::ZeroVector;
-    InputEvents.Reset();
-    FileDropBytes.Reset();
-    FileDropOffset = 0;
-    bInputDirty = true;
-    bLocalLookSynced = false;
-    bLocalLookDirty = false;
-    LastAckOverrideEpoch = 0;
+    InputState.ClearLook();
+    InputState.ClearEvents();
+    OutboundTail.OnWorldChange();
+    InputState.MarkDirty();
+    LocalLook.InvalidateSync();
+    LocalLook.ResetAckEpoch();
     LastTeleportEpoch = 0;
     EyeMotion = {};
     ResetVisualEffectsState();
     RequestCameraCut();
-    bHadLocalCamera = bHasAuthoritativeCamera = false;
+    AuthoritativeCamera.ResetScene();
     PublishLocalLook(0, false);
     MinY = NewMinY;
     Height = NewHeight;
-    ClearTerrain();
+    ClearTerrain(Transition);
+    WaterGrid.BeginScene(bNewTopology, bLinked, NewMinY / 16);
+    bSceneFluidHabitat = bHabitat && Height > 0;
     bOptimizeNearBridge = CVarNearBridgeOptimizedPipeline.GetValueOnGameThread() != 0;
-    UE_LOG(LogMinecraftBridge, Display, TEXT("NearBridge OptimizedPipeline=%d scene=%u."), int32(bOptimizeNearBridge), SceneSerial);
-    OfflineSaveDirectory = MoveTemp(SaveDirectory);
-    OfflineDimension = MoveTemp(Dimension);
+    UE_LOG(LogMinecraftBridge, Display, TEXT("NearBridge OptimizedPipeline=%d scene=%u."), int32(bOptimizeNearBridge), SceneState.Serial());
+    OfflineTerrain.SetIdentity(MoveTemp(SaveDirectory), MoveTemp(Dimension));
     TArray<FString> AdditionalOrbitDimensions;
     if (GConfig)
     {
         GConfig->GetArray(TEXT("VoxGlint.Space"), TEXT("AdditionalDimensions"), AdditionalOrbitDimensions, GEngineIni);
     }
-    bDimensionAllowsOrbit = Height > 0 && BridgeScene::AllowsOrbit(OfflineDimension, AdditionalOrbitDimensions);
-    OfflineWorldEpoch = Height > 0 ? Serial : 0;
-    bTrackOfflineChunks = Height > 0;
+    bDimensionAllowsOrbit = Height > 0 && BridgeScene::AllowsOrbit(OfflineTerrain.DimensionId(), AdditionalOrbitDimensions);
+    OfflineTerrain.SetTracking(Serial, Height > 0);
     if (EndShellLod)
     {
         EndShellLod->SetWorldSeed(WorldSeed, bHasWorldSeed);
     }
-    if (PendingEnvironment && PendingEnvironment->Scene <= SceneSerial)
-    {
-        if (PendingEnvironment->Scene == SceneSerial && Height != 0)
-        {
-            PresentEnvironment(*PendingEnvironment);
-        }
-        PendingEnvironment.Reset();
-    }
+    SceneState.DrainEnvironment([this] { return Height != 0; },
+        [this](const BridgeWire::FEnvironmentState& Pending) { PresentEnvironment(Pending); });
     ResetCameraTrace();
-    CameraFrames = SectionFrames = DropFrames = SectionRebuilds = 0;
-    CameraPositionMC = CameraForwardMC = FVector::ZeroVector;
+    SectionFrames = DropFrames = SectionRebuilds = 0;
+    CameraPose.ResetFrames();
+    CameraPose.ResetPose();
     UE_LOG(LogMinecraftBridge, Display, TEXT("World %u: minY=%d height=%d hasSeed=%d seed=%lld."),
-        SceneSerial, MinY, Height, bHasWorldSeed ? 1 : 0, WorldSeed);
+        SceneState.Serial(), MinY, Height, bHasWorldSeed ? 1 : 0, WorldSeed);
+    const bool bTransitionCompleted = SceneTransitionLedger.CompleteReset(Transition);
+#if !UE_BUILD_SHIPPING
+    ObserveSceneTransition(Transition, bTransitionCompleted, GetUniqueID());
+#else
+    (void)bTransitionCompleted;
+#endif
     return true;
 }
 
@@ -914,13 +1060,26 @@ bool ABridgeViewer::ApplyControlShm(BridgeWire::FReader Reader, int32 Size)
     }
     const FGuid ControlId{Reader.U32(), Reader.U32(), Reader.U32(), Reader.U32()};
     const FGuid TerrainId{Reader.U32(), Reader.U32(), Reader.U32(), Reader.U32()};
-    if (!ControlShm.Map(ControlId, SessionNonce) || !TerrainShm.Map(TerrainId, SessionNonce))
+    if (!ControlShm.Map(ControlId, Session.GetNonce()) || !TerrainShm.Map(TerrainId, Session.GetNonce()))
     {
         UE_LOG(LogMinecraftBridge, Error, TEXT("Could not map Minecraft control and terrain shared memory (protocol %u)."),
             BridgeWire::Version);
         return false;
     }
     DynamicCapabilities = BridgeShm::CapApiLights | BridgeShm::CapExtendedDynamicLimits | BridgeShm::CapWaterBodies;
+    if (!FParse::Param(FCommandLine::Get(), TEXT("BridgeDisableFluidProfiles")))
+    {
+        DynamicCapabilities |= BridgeShm::CapFluidProfiles | BridgeShm::CapFluidAppearance;
+        if (!FParse::Param(FCommandLine::Get(), TEXT("BridgeDisableFluidTopology")))
+        {
+            DynamicCapabilities |= BridgeShm::CapFluidTopology;
+            if (!FParse::Param(FCommandLine::Get(), TEXT("BridgeDisableFluidRevisions")))
+            {
+                DynamicCapabilities |= BridgeShm::CapFluidRevisions | BridgeShm::CapWaterParticleKinds;
+                if (FBridgeFluidHabitat::Requested()) DynamicCapabilities |= BridgeShm::CapFluidHabitat;
+            }
+        }
+    }
     if (VoxelLighting) DynamicCapabilities |= BridgeShm::CapVoxelLighting;
 #if PLATFORM_WINDOWS || PLATFORM_MAC
     DynamicCapabilities |= BridgeShm::CapFrameTiming;
@@ -935,9 +1094,14 @@ bool ABridgeViewer::ApplyControlShm(BridgeWire::FReader Reader, int32 Size)
         if (bExternalLodVoxyModels) LodCapabilities |= BridgeShm::CapExternalLodVoxyModels;
     }
 #endif
-    ControlShm.AdvertiseCapabilities(DynamicCapabilities | BridgeShm::CapWaterBubbles | BridgeShm::CapCoveredFaceLights |
+    float PomDefault = 0.0f;
+    const bool bPomGraph = TerrainMaterialBases.IsValidIndex(McTerrain::Solid) &&
+        IsValid(TerrainMaterialBases[McTerrain::Solid]) &&
+        TerrainMaterialBases[McTerrain::Solid]->GetScalarParameterValue(TEXT("TerrainPomEnabled"), PomDefault);
+    ControlShm.AdvertiseCapabilities((bPomGraph ? McPomHeight::Capability : 0) | BridgeShm::CapAnimatedPbr |
+        DynamicCapabilities | BridgeShm::CapWaterBubbles | BridgeShm::CapCoveredFaceLights |
         BridgeShm::CapVegetationShading | BridgeShm::CapMaterialLights | BridgeShm::CapTextureEmission |
-        BridgeShm::CapGlassLighting | BridgeShm::CapMineralGlow | BridgeShm::CapBeaconBeams |
+        BridgeShm::CapGlassLighting | BridgeShm::CapGlassFaces | BridgeShm::CapMineralGlow | BridgeShm::CapBeaconBeams |
         (HybridLava.GetValueOnGameThread() ? (BridgeShm::CapLava | BridgeShm::CapLavaFlow) : 0) |
         BridgeShm::CapSmallEmitterFaces | BridgeShm::CapInnerFoliageFaces | BridgeShm::CapDynamicRenderStates |
         BridgeShm::CapDynamicSpecialMaterials | BridgeShm::CapTerrainEditBatch | BridgeShm::CapWorldSave |
@@ -947,7 +1111,7 @@ bool ABridgeViewer::ApplyControlShm(BridgeWire::FReader Reader, int32 Size)
         BridgeShm::CapPerfCaptureControl | BridgeShm::CapAtlasSpriteBounds | LodCapabilities |
         (ControlShm.HasSelectionOutline() ? BridgeShm::CapSelectionOutline : 0));
     EncodeSessionReply();
-    bReady = true;
+    Session.MarkReady();
     UE_LOG(LogMinecraftBridge, Display, TEXT("Minecraft session ready: protocol=%u, control/camera and terrain mappings attached."), Version);
     return true;
 }
@@ -960,7 +1124,7 @@ bool ABridgeViewer::ApplyVisualEffectsShm(BridgeWire::FReader Reader, int32 Size
     }
     const FGuid VisualId{Reader.U32(), Reader.U32(), Reader.U32(), Reader.U32()};
     const uint64 MappingBytes = Reader.U64();
-    if (!VisualEffectsShm.Map(VisualId, SessionNonce, MappingBytes))
+    if (!VisualEffectsShm.Map(VisualId, Session.GetNonce(), MappingBytes))
     {
         UE_LOG(LogMinecraftBridge, Warning, TEXT("Could not map Minecraft visual effects shared memory (%llu bytes)."), MappingBytes);
         return true; // Non-fatal: gracefully degrade to legacy camera/HUD path.
@@ -981,7 +1145,7 @@ void ABridgeViewer::ResetVisualEffectsState()
     bAllowFirstPersonLocalPlayer = false;
     bVisualHandsVisible = true;
     bVisualItemActivationActive = false;
-    VisualEffectClock = 0.0f;
+    CameraPostEffects.ResetVisualClock();
     CameraBasePosUE = FVector::ZeroVector;
     CameraBaseQuatUE = FQuat::Identity;
     bHasCameraBasePose = false;
@@ -1010,7 +1174,7 @@ void ABridgeViewer::PollVisualEffectsShm()
     {
         return;
     }
-    if (Next.WorldSerial != SceneSerial || Height == 0)
+    if (Next.WorldSerial != SceneState.Serial() || Height == 0)
     {
         bHasVisualEffects = false;
         bForceAuthoritativeCamera = false;
@@ -1081,12 +1245,7 @@ void ABridgeViewer::PollVisualEffectsShm()
 
 void ABridgeViewer::CheckExposureTeleport(const FVector& EyeMC)
 {
-    constexpr double MinTeleportDistanceBlocks = 10.0;
-    if (ExposureSim.PreviousEyeMC &&
-        FVector::DistSquared(*ExposureSim.PreviousEyeMC, EyeMC) > FMath::Square(MinTeleportDistanceBlocks))
-    {
-        ExposureSim.bResetExposureSmoothing = true;
-    }
+    ExposureSim.CheckTeleport(EyeMC);
 }
 
 void ABridgeViewer::PollControlShm()
@@ -1103,10 +1262,9 @@ void ABridgeViewer::PollControlShm()
     const double Now = FPlatformTime::Seconds();
     McState = NextState;
     bHasMcState = true;
-    if (McState.WorldSerial != SceneSerial || Height == 0)
+    if (McState.WorldSerial != SceneState.Serial() || Height == 0)
     {
-        bLocalLookSynced = false;
-        bLocalLookDirty = false;
+        LocalLook.InvalidateSync();
         EyeMotion = {};
         return;
     }
@@ -1144,46 +1302,36 @@ void ABridgeViewer::PollControlShm()
     }
 
     const bool bGameplayLook = (McState.Flags & BridgeShm::FlagGameplayLook) != 0;
-    if (!bLocalLookSynced || McState.OverrideEpoch > LastAckOverrideEpoch)
+    if (LocalLook.NeedsOverride(McState.OverrideEpoch))
     {
-        const bool bCorrection = PerfCapture.IsCapturing() && bLocalLookSynced;
-        const float PreviousYaw = LocalYawDeg;
-        const float PreviousPitch = LocalPitchDeg;
-        LocalYawDeg = FMath::IsFinite(McState.ForcedYaw) ? McState.ForcedYaw : 0.0f;
-        LocalPitchDeg = FMath::IsFinite(McState.ForcedPitch) ? FMath::Clamp(McState.ForcedPitch, -90.0f, 90.0f) : 0.0f;
+        const bool bCorrection = PerfCapture.IsCapturing() && LocalLook.IsSynced();
+        const float PreviousYaw = LocalLook.GetYaw();
+        const float PreviousPitch = LocalLook.GetPitch();
+        LocalLook.ApplyForcedOverride(McState.ForcedYaw, McState.ForcedPitch);
         if (bCorrection)
         {
-            const double YawDelta = FMath::FindDeltaAngleDegrees(PreviousYaw, LocalYawDeg);
-            const double PitchDelta = double(LocalPitchDeg) - PreviousPitch;
-            PerfCapture.Mark(FBridgePerfCommand::EStage::LookCameraCorrection, SceneSerial, McState.OverrideEpoch,
-                InputCapture, 0, FMath::Sqrt(YawDelta * YawDelta + PitchDelta * PitchDelta));
+            const double YawDelta = FMath::FindDeltaAngleDegrees(PreviousYaw, LocalLook.GetYaw());
+            const double PitchDelta = double(LocalLook.GetPitch()) - PreviousPitch;
+            PerfCapture.Mark(FBridgePerfCommand::EStage::LookCameraCorrection, SceneState.Serial(), McState.OverrideEpoch,
+                InputState.GetCapture(), 0, FMath::Sqrt(YawDelta * YawDelta + PitchDelta * PitchDelta));
         }
         PerfCapture.ResolveLocalLook(false);
-        LastAckOverrideEpoch = McState.OverrideEpoch;
-        bLocalLookSynced = true;
-        bLocalLookDirty = true;
-        if (InputCapture != 0 && bGameplayLook)
+        LocalLook.CompleteOverride(McState.OverrideEpoch);
+        if (InputState.GetCapture() != 0 && bGameplayLook)
         {
             PublishLocalLook(0, true);
         }
     }
     else if (!bGameplayLook)
     {
-        if (FMath::IsFinite(McState.ForcedYaw))
-        {
-            LocalYawDeg = McState.ForcedYaw;
-        }
-        if (FMath::IsFinite(McState.ForcedPitch))
-        {
-            LocalPitchDeg = FMath::Clamp(McState.ForcedPitch, -90.0f, 90.0f);
-        }
+        LocalLook.ObserveNonGameplayAngles(McState.ForcedYaw, McState.ForcedPitch);
     }
 }
 
 bool ABridgeViewer::IsZeroLatencyLookReady() const
 {
-    return ControlShm.IsMapped() && bHasMcState && McState.WorldSerial == SceneSerial && Height != 0 &&
-        InputCapture != 0 && bLocalLookSynced && (McState.Flags & BridgeShm::FlagGameplayLook) != 0 &&
+    return ControlShm.IsMapped() && bHasMcState && McState.WorldSerial == SceneState.Serial() && Height != 0 &&
+        InputState.GetCapture() != 0 && LocalLook.IsSynced() && (McState.Flags & BridgeShm::FlagGameplayLook) != 0 &&
         !bForceAuthoritativeCamera && McState.MouseFactor > 0.0 && FMath::IsFinite(McState.MouseFactor);
 }
 
@@ -1194,13 +1342,13 @@ void ABridgeViewer::PublishLocalLook(uint32 LookSerial, bool bActive)
         return;
     }
     BridgeShm::FUeToMcLook Look{};
-    Look.AckOverrideEpoch = LastAckOverrideEpoch;
+    Look.AckOverrideEpoch = LocalLook.GetAckEpoch();
     Look.TimestampNs = uint64(FPlatformTime::Seconds() * 1e9);
-    Look.WorldSerial = SceneSerial;
-    Look.CaptureId = InputCapture;
+    Look.WorldSerial = SceneState.Serial();
+    Look.CaptureId = InputState.GetCapture();
     Look.LookSerial = LookSerial;
-    Look.Yaw = LocalYawDeg;
-    Look.Pitch = LocalPitchDeg;
+    Look.Yaw = LocalLook.GetYaw();
+    Look.Pitch = LocalLook.GetPitch();
     Look.Flags = bActive ? BridgeShm::LookFlagActive : 0u;
     ControlShm.WriteLook(Look);
 }
@@ -1214,63 +1362,50 @@ void ABridgeViewer::PresentCamera(float DeltaSeconds)
     bool bZeroLatency = Camera && IsZeroLatencyLookReady();
     bool bNewPose = false;
     BridgeShm::FCameraSample NextPose{};
-    uint64 Sequence = LastCameraSequence;
+    uint64 Sequence = AuthoritativeCamera.GetSequence();
+    const auto ApplyPose = [this](const BridgeShm::FCameraSample& Pose, bool bApplyTransform, bool bNewSample)
+    {
+        return ApplyCamera(Pose, bApplyTransform, bNewSample);
+    };
     if (ControlShm.PollCamera(NextPose, Sequence))
     {
         const uint32 Serial = ReadBigEndian(NextPose.Bytes);
-        if (Serial == SceneSerial && Height != 0)
+        if (!AuthoritativeCamera.ObserveSample(NextPose, Sequence, Serial, SceneState.Serial(), Height, bZeroLatency, bTrace,
+            bNewPose, ApplyPose,
+            [this](uint64 Next, uint64 Previous) { CameraTiming.RecordCoalesced(Next, Previous); },
+            [this]() { return LocalPlayerView == ELocalPlayerView::World; }))
         {
-            if (!ApplyCamera(NextPose, !bZeroLatency))
-            {
-                UE_LOG(LogMinecraftBridge, Warning, TEXT("Rejected invalid shared camera pose."));
-                Disconnect();
-                return;
-            }
-            if (bTrace && bHasAuthoritativeCamera)
-            {
-                CameraCoalescedPoses += uint32((Sequence - LastCameraSequence) / 2 - 1);
-            }
-            LastAuthoritativeCamera = NextPose;
-            bHasAuthoritativeCamera = true;
-            bNewPose = !bZeroLatency || LocalPlayerView == ELocalPlayerView::World;
-        }
-        // A pose may arrive before its reliable World message. Leave it available for the next frame.
-        if (int32(Serial - SceneSerial) <= 0)
-        {
-            LastCameraSequence = Sequence;
+            UE_LOG(LogMinecraftBridge, Warning, TEXT("Rejected invalid shared camera pose."));
+            Disconnect();
+            return;
         }
     }
     bZeroLatency = bZeroLatency && LocalPlayerView != ELocalPlayerView::World;
-    if (!bZeroLatency && bHadLocalCamera && !bNewPose && bHasAuthoritativeCamera)
-    {
-        ApplyCamera(LastAuthoritativeCamera, true, false);
-        bNewPose = true;
-    }
-    bHadLocalCamera = bZeroLatency;
-    const bool bHasCamDelta = bHasVisualEffects && VisualEffects.WorldSerial == SceneSerial &&
+    AuthoritativeCamera.FinishSelection(bZeroLatency, bNewPose, ApplyPose);
+    const bool bHasCamDelta = bHasVisualEffects && VisualEffects.WorldSerial == SceneState.Serial() &&
         (VisualEffects.Flags & BridgeShm::VfxFlagCamDeltaValid) != 0;
     if (bZeroLatency)
     {
         const double Now = FPlatformTime::Seconds();
         const bool bShmEye = (McState.Flags & BridgeShm::FlagHasEyePose) != 0 &&
             FMath::IsFinite(McState.EyeX) && FMath::IsFinite(McState.EyeY) && FMath::IsFinite(McState.EyeZ);
-        const FVector PreviousPositionMC = CameraPositionMC;
+        const FVector PreviousPositionMC = CameraPose.Position();
         if (EyeMotion.HasPose())
         {
-            CameraPositionMC = EyeMotion.Sample(Now);
+            CameraPose.SetPosition(EyeMotion.Sample(Now));
             if (bHasCamDelta)
             {
-                CameraPositionMC += FVector(VisualEffects.CamPosDeltaX, VisualEffects.CamPosDeltaY, VisualEffects.CamPosDeltaZ);
+                CameraPose.AddPosition(FVector(VisualEffects.CamPosDeltaX, VisualEffects.CamPosDeltaY, VisualEffects.CamPosDeltaZ));
             }
         }
         else if (bShmEye)
         {
-            CameraPositionMC = FVector(McState.EyeX, McState.EyeY, McState.EyeZ);
+            CameraPose.SetPosition(FVector(McState.EyeX, McState.EyeY, McState.EyeZ));
         }
-        if (CameraFrames > 0 || EyeMotion.HasPose() || bShmEye)
+        if (CameraPose.Frames() > 0 || EyeMotion.HasPose() || bShmEye)
         {
             FVector ForwardMC, ForwardUE, UpUE;
-            BridgeShm::ComputeCameraVectors(LocalYawDeg, LocalPitchDeg, ForwardMC, ForwardUE, UpUE);
+            BridgeShm::ComputeCameraVectors(LocalLook.GetYaw(), LocalLook.GetPitch(), ForwardMC, ForwardUE, UpUE);
             FQuat BaseQuatUE = FRotationMatrix::MakeFromXZ(ForwardUE, UpUE).ToQuat();
             if (bHasCamDelta)
             {
@@ -1286,31 +1421,31 @@ void ABridgeViewer::PresentCamera(float DeltaSeconds)
                     BaseQuatUE = (BaseQuatUE * CamDeltaUE).GetNormalized();
                 }
             }
-            CameraForwardMC = ForwardMC;
-            CameraBasePosUE = BridgeWire::ToUnreal(CameraPositionMC.X, CameraPositionMC.Y, CameraPositionMC.Z) * BridgeWire::BlockSize;
+            CameraPose.SetForward(ForwardMC);
+            CameraBasePosUE = BridgeWire::ToUnreal(CameraPose.Position().X, CameraPose.Position().Y, CameraPose.Position().Z) * BridgeWire::BlockSize;
             CameraBaseQuatUE = BaseQuatUE;
             bHasCameraBasePose = true;
             UCameraComponent* CameraComponent = Camera->GetCameraComponent();
-            const float Aspect = bSingleWindow ? CameraComponent->AspectRatio : McState.AspectRatio;
+            const float Aspect = WindowHandoff.IsSingleWindow() ? CameraComponent->AspectRatio : McState.AspectRatio;
             if (McState.VerticalFov > 0.1f && McState.VerticalFov < 179.0f &&
-                (bSingleWindow ? Aspect > 0.0f && FMath::IsFinite(Aspect) : Aspect >= 0.1f && Aspect <= 10.0f))
+                (WindowHandoff.IsSingleWindow() ? Aspect > 0.0f && FMath::IsFinite(Aspect) : Aspect >= 0.1f && Aspect <= 10.0f))
             {
                 const double HalfHorizontalFov = FMath::Atan(
                     FMath::Tan(FMath::DegreesToRadians(McState.VerticalFov * 0.5)) * Aspect);
                 CameraComponent->SetFieldOfView(FMath::RadiansToDegrees(2.0 * HalfHorizontalFov));
-                if (!bSingleWindow)
+                if (!WindowHandoff.IsSingleWindow())
                 {
                     CameraComponent->SetAspectRatio(Aspect);
                 }
             }
-            if (CameraFrames == 0 && (EyeMotion.HasPose() || bShmEye))
+            if (CameraPose.Frames() == 0 && (EyeMotion.HasPose() || bShmEye))
             {
-                ++CameraFrames;
+                CameraPose.EnsureFirstFrame();
             }
-            if (bLocalLookDirty || !CameraPositionMC.Equals(PreviousPositionMC, 1e-6))
+            if (LocalLook.IsDirty() || !CameraPose.Position().Equals(PreviousPositionMC, 1e-6))
             {
                 bNewPose = true;
-                bLocalLookDirty = false;
+                LocalLook.ClearDirty();
             }
         }
     }
@@ -1318,7 +1453,7 @@ void ABridgeViewer::PresentCamera(float DeltaSeconds)
     {
         FVector BobPosUE = FVector::ZeroVector;
         FQuat BobQuatUE = FQuat::Identity;
-        const bool bUseBob = bHasVisualEffects && VisualEffects.WorldSerial == SceneSerial &&
+        const bool bUseBob = bHasVisualEffects && VisualEffects.WorldSerial == SceneState.Serial() &&
             (VisualEffects.Flags & BridgeShm::VfxFlagBobValid) != 0;
         if (bUseBob)
         {
@@ -1339,7 +1474,18 @@ void ABridgeViewer::PresentCamera(float DeltaSeconds)
         const FQuat InvBobQuat = BobQuatUE.Inverse();
         const FVector InvBobPos = InvBobQuat.RotateVector(-BobPosUE);
         const FQuat EffQuat = (CameraBaseQuatUE * InvBobQuat).GetNormalized();
-        const FVector EffPos = CameraBasePosUE + CameraBaseQuatUE.RotateVector(InvBobPos);
+        FVector EffPos = CameraBasePosUE + CameraBaseQuatUE.RotateVector(InvBobPos);
+#if !UE_BUILD_SHIPPING
+        if (BridgeGlassMotion::Mode() != BridgeGlassMotion::EMode::Off)
+        {
+            // Derive each pose from the unmodified input, including ticks where
+            // no new camera packet was received. Keep the renderer and LOD eye in sync.
+            const double DX = BridgeGlassMotion::Mode() == BridgeGlassMotion::EMode::Camera ? BridgeGlassMotion::OffsetX() : 0.;
+            EffPos += BridgeWire::ToUnreal(DX, 0., 0.) * BridgeWire::BlockSize;
+            const FVector Base = CameraBasePosUE / BridgeWire::BlockSize;
+            CameraPose.SetPosition(FVector(-Base.Y + DX, Base.Z, Base.X));
+        }
+#endif
         Camera->SetActorLocationAndRotation(EffPos, EffQuat);
         PerfCapture.ResolveLocalLook(bZeroLatency);
         if (HandRoot)
@@ -1358,23 +1504,17 @@ void ABridgeViewer::PresentCamera(float DeltaSeconds)
     if (LocalPlayerView != ELocalPlayerView::None)
     {
         // The camera and body use the same translation, including the locally interpolated first-person eye.
-        const FVector Feet = bZeroLatency ? CameraPositionMC + PlayerEyeOffsetMC : PlayerFeetMC;
+        const FVector Feet = bZeroLatency ? CameraPose.Position() + PlayerEyeOffsetMC : PlayerFeetMC;
         LocalPlayerRoot->SetRelativeLocation(ToUnreal(Feet.X, Feet.Y, Feet.Z) * BlockSize);
     }
-    if (bTrace && CameraFrames > 0)
+    if (bTrace && CameraPose.Frames() > 0)
     {
-        ++CameraRenderFrames;
-        CameraReuseFrames += !bNewPose;
-        const double Now = FPlatformTime::Seconds();
-        if (LastLookInputAt > 0 && Now - LastLookInputAt <= 0.1)
-        {
-            ++CameraDuringLookFrames;
-            CameraDuringLookReuseFrames += !bNewPose;
-        }
+        CameraTiming.RecordFrame(bNewPose, []() { return FPlatformTime::Seconds(); });
     }
-    if (ShotCapture && ShotCapture->ApplyCameraOverride(*this))
+    if (ShotCapture)
     {
-        bNewPose = true;
+        FShotHost Host(*this);
+        if (ShotCapture->ApplyCameraOverride(Host)) bNewPose = true;
     }
     TickBlockEffects();
 }
@@ -1385,7 +1525,7 @@ void ABridgeViewer::UpdateHandPresentation()
     {
         return;
     }
-    if (bHasVisualEffects && VisualEffects.WorldSerial == SceneSerial)
+    if (bHasVisualEffects && VisualEffects.WorldSerial == SceneState.Serial())
     {
         if (VisualEffects.HandVerticalFov > 0.1f && VisualEffects.HandVerticalFov < 179.0f)
         {
@@ -1397,9 +1537,9 @@ void ABridgeViewer::UpdateHandPresentation()
         }
         const bool bFirstPerson = LocalPlayerView == BridgeWire::ELocalPlayerView::FirstPerson;
         const bool bShowHand = ((bFirstPerson && bVisualHandsVisible) || bVisualItemActivationActive) && !IsShotHideHand();
-        for (const auto& Draw : DynamicSpaces[BridgeWire::DynamicHand].Presented)
+        for (const auto& Draw : DynamicAssets.ReadSpace(BridgeWire::DynamicHand).Presented)
         {
-            if (UProceduralMeshComponent* Component = DynamicComponents.FindRef(Draw.Key))
+            if (UProceduralMeshComponent* Component = DynamicAssets.FindDraw(Draw.Key))
             {
                 Component->SetVisibility(bShowHand);
             }
@@ -1409,7 +1549,7 @@ void ABridgeViewer::UpdateHandPresentation()
 
 bool ABridgeViewer::ShouldRender3dCrosshair() const
 {
-    return bHasVisualEffects && VisualEffects.WorldSerial == SceneSerial && Height > 0 && Camera &&
+    return bHasVisualEffects && VisualEffects.WorldSerial == SceneState.Serial() && Height > 0 && Camera &&
         (VisualEffects.Flags & BridgeShm::VfxFlagRender3dCrosshair) != 0 && !IsShotHideHud();
 }
 
@@ -1425,7 +1565,8 @@ void ABridgeViewer::CaptureShotViewportFrame(FViewport* InViewport)
 {
     if (ShotCapture)
     {
-        ShotCapture->CaptureViewportFrame(*this, InViewport);
+        FShotHost Host(*this);
+        ShotCapture->CaptureViewportFrame(Host, InViewport);
     }
 }
 
@@ -1433,7 +1574,7 @@ bool ABridgeViewer::ApplyCamera(const BridgeShm::FCameraSample& Sample, bool bAp
 {
     using namespace BridgeWire;
     FReader Reader{Sample.Bytes};
-    if (Reader.U32() != SceneSerial || Height == 0)
+    if (Reader.U32() != SceneState.Serial() || Height == 0)
     {
         return true;
     }
@@ -1457,7 +1598,7 @@ bool ABridgeViewer::ApplyCamera(const BridgeShm::FCameraSample& Sample, bool bAp
     const uint8 MovementFlags = Reader.Byte();
     const uint32 Generation = FReader{Sample.Bytes + BridgeShm::CameraViewportGenerationOffset}.U32();
     const bool bUseAspect = MatchesViewportGeneration(Generation);
-    const bool bValidAspect = bSingleWindow ? Aspect > 0.0f && FMath::IsFinite(Aspect) : Aspect >= 0.1f && Aspect <= 10.0f;
+    const bool bValidAspect = WindowHandoff.IsSingleWindow() ? Aspect > 0.0f && FMath::IsFinite(Aspect) : Aspect >= 0.1f && Aspect <= 10.0f;
     if (!FMath::IsFinite(X) || !FMath::IsFinite(Y) || !FMath::IsFinite(Z) ||
         !FMath::IsFinite(ForwardX) || !FMath::IsFinite(ForwardY) || !FMath::IsFinite(ForwardZ) ||
         !FMath::IsFinite(UpX) || !FMath::IsFinite(UpY) || !FMath::IsFinite(UpZ) ||
@@ -1488,11 +1629,11 @@ bool ABridgeViewer::ApplyCamera(const BridgeShm::FCameraSample& Sample, bool bAp
     PlayerFeetMC = FVector(FeetX, FeetY, FeetZ);
     PlayerEyeOffsetMC = PlayerFeetMC - FVector(X, Y, Z);
     UCameraComponent* CameraComponent = Camera->GetCameraComponent();
-    if (bUseAspect && (bApplyTransform || LocalPlayerView == ELocalPlayerView::World || bSingleWindow))
+    if (bUseAspect && (bApplyTransform || LocalPlayerView == ELocalPlayerView::World || WindowHandoff.IsSingleWindow()))
     {
-        UE_CLOG(bTrace && CameraAspectGeneration != Generation, LogMinecraftBridge, Display,
+        UE_CLOG(bTrace && ViewportState.GetCameraAspectGeneration() != Generation, LogMinecraftBridge, Display,
             TEXT("Minecraft camera viewport generation=%u aspect=%.6f."), Generation, Aspect);
-        CameraAspectGeneration = Generation;
+        ViewportState.RecordAspect(Generation);
         CameraComponent->SetAspectRatio(Aspect);
     }
     if (bApplyTransform || LocalPlayerView == ELocalPlayerView::World)
@@ -1503,8 +1644,7 @@ bool ABridgeViewer::ApplyCamera(const BridgeShm::FCameraSample& Sample, bool bAp
             // Raw authoritative poses also support pose-only replay and scene reloads.
             CheckExposureTeleport(EyeMC);
         }
-        CameraPositionMC = EyeMC;
-        CameraForwardMC = FVector(ForwardX, ForwardY, ForwardZ);
+        CameraPose.SetPose(EyeMC, FVector(ForwardX, ForwardY, ForwardZ));
         CameraBasePosUE = ToUnreal(X, Y, Z) * BlockSize;
         CameraBaseQuatUE = FRotationMatrix::MakeFromXZ(Forward, Up).ToQuat();
         bHasCameraBasePose = true;
@@ -1513,79 +1653,67 @@ bool ABridgeViewer::ApplyCamera(const BridgeShm::FCameraSample& Sample, bool bAp
             FMath::Tan(FMath::DegreesToRadians(VerticalFov * 0.5)) * CameraComponent->AspectRatio);
         CameraComponent->SetFieldOfView(FMath::RadiansToDegrees(2.0 * HalfHorizontalFov));
     }
-    else if (CameraFrames == 0 && !EyeMotion.HasPose())
+    else if (CameraPose.Frames() == 0 && !EyeMotion.HasPose())
     {
-        CameraPositionMC = FVector(X, Y, Z);
+        CameraPose.SetPosition(FVector(X, Y, Z));
     }
-    CameraFrames += bNewSample;
+    CameraPose.RecordSample(bNewSample);
     if ((bTrace || PerfCapture.IsCapturing()) && bNewSample)
     {
         const double Now = FPlatformTime::Seconds();
-        if (bTrace && LastCameraAppliedAt > 0)
-        {
-            CameraIntervals.Add((Now - LastCameraAppliedAt) * 1000.0);
-        }
-        LastCameraAppliedAt = Now;
-        if (LookSerial != 0 && LookCapture == InputCapture && LookSerial != LastCameraLookSerial)
-        {
-            const FLookStamp& Stamp = LookStamps[LookSerial % UE_ARRAY_COUNT(LookStamps)];
-            if (Stamp.Serial == LookSerial)
+        CameraTiming.RecordCameraSample(bTrace, Now, LookSerial, LookCapture, InputState.GetCapture(),
+            [this, LookSerial, LookCapture](double DurationMs)
             {
-                const double DurationMs = (Now - Stamp.At) * 1000.0;
-                if (bTrace) LookRoundTrips.Add(DurationMs);
-                if (PerfCapture.IsCapturing()) PerfCapture.LookAck(SceneSerial, LookSerial, DurationMs, LookCapture);
-            }
-            LastCameraLookSerial = LookSerial;
-        }
+                if (PerfCapture.IsCapturing()) PerfCapture.LookAck(SceneState.Serial(), LookSerial, DurationMs, LookCapture);
+            });
     }
     return true;
 }
 
 void ABridgeViewer::Disconnect()
 {
+    const BridgeSceneTransition::FRecord Transition = SceneTransitionLedger.BeginCleanup(
+        {SceneState.Serial(), MinY, Height, TransitionDimension(OfflineTerrain.DimensionId()), !OfflineTerrain.SaveDirectory().IsEmpty()}, bool(SessionSockets.HasClient()));
     if (ExternalLod) ExternalLod->Stop();
     ExternalLod.Reset();
     ExternalLodMappingId.Invalidate();
     bExternalLodVoxyModels = false;
     PerfCapture.CancelIfRunning();
     PendingPerfResult.Reset();
-    const bool bExpected = bPresentationDetaching;
+    const bool bExpected = WindowHandoff.IsDetaching();
     if (UBridgeViewportClient* Viewport = InputViewport.Get())
     {
         Viewport->CancelPhoto(TEXT("Minecraft disconnected"));
         Viewport->ReleaseControl(TEXT("connection closed"));
         Viewport->ResetMinecraftPresentation();
-        if (bRuntimePresentation)
+        if (WindowHandoff.IsRuntime())
         {
             Viewport->HoldMinecraftWorld(true);
         }
     }
-    UE_CLOG(Client && bExpected, LogMinecraftBridge, Display, TEXT("VoxGlint presentation session retired."));
-    UE_CLOG(Client && !bExpected, LogMinecraftBridge, Display, TEXT("Minecraft bridge disconnected."));
-    CloseSocket(Client.Socket);
+    UE_CLOG(SessionSockets.HasClient() && bExpected, LogMinecraftBridge, Display, TEXT("VoxGlint presentation session retired."));
+    UE_CLOG(SessionSockets.HasClient() && !bExpected, LogMinecraftBridge, Display, TEXT("Minecraft bridge disconnected."));
+    SessionSockets.CloseClient();
     ResetAuxOutbound();
-    bReady = bSessionResetReceived = bSessionReplyPending = bProtocolRejected = false;
+    Session.ResetHandshakeFlags();
     bReceivedClipmapSettings = false;
-    SessionNonce = LastCameraSequence = LastTerrainToken = 0;
-    ConnectionStartedAt = 0;
-    SessionReplyOffset = 0;
+    AuthoritativeCamera.ResetSequence();
+    Session.ResetNonce();
+    TerrainLeaseBook.ResetAdmission();
+    Session.ResetReplyTiming();
     TerrainShm.Unmap();
-    bHadLocalCamera = bHasAuthoritativeCamera = false;
-    bWindowReceived = bSingleWindow = false;
-    bCloseSent = false;
-    bRuntimePresentation = bPresentationGranted = bPresentationDetaching = false;
-    PresentationTransition = 0;
-    EncodedCandidateTransition = 0;
-    bCandidateEncoded = bCandidateSent = false;
-    PresentationReplyOffset = sizeof(PresentationReply);
+    AuthoritativeCamera.ResetScene();
+    WindowHandoff.ResetWindowFlags();
+    OutboundTail.OnDisconnect();
+    WindowHandoff.ResetHandoff();
     MinY = Height = 0;
-    ObservedViewportSize = FIntPoint::ZeroValue;
-    ReportedViewport = SceneSerial = ReadyScene = 0;
-    PresentingWindow = 0;
-    ReleasedUiSlots = 0;
-    PendingUiSlot = INDEX_NONE;
-    PendingUiGeneration = UiTextureGeneration = CameraAspectGeneration = 0;
-    PendingCpuHudCounter = UploadedCpuHudCounter = 0;
+    ViewportState.ResetObservation();
+    SceneState.ResetIdentity();
+    WindowHandoff.ResetPresentingWindow();
+    HudState.ResetSlots();
+    ViewportState.ResetAspect();
+    HudState.ResetGenerations();
+    HudState.ResetCounters();
     ResetGpuUi();
     PublishLocalLook(0, false);
     ControlShm.Unmap();
@@ -1593,33 +1721,27 @@ void ABridgeViewer::Disconnect()
     VisualEffectsShm.Unmap();
     ResetVisualEffectsState();
     McState = {};
-    bHasMcState = bLocalLookSynced = bLocalLookDirty = false;
-    LastAckOverrideEpoch = 0;
+    LocalLook.InvalidateSync();
+    bHasMcState = false;
+    LocalLook.ResetAckEpoch();
     LastTeleportEpoch = 0;
     EyeMotion = {};
-    LocalYawDeg = LocalPitchDeg = 0.0f;
-    if (UiMemory)
-    {
-        FPlatformMemory::UnmapNamedSharedMemoryRegion(UiMemory);
-        UiMemory = nullptr;
-    }
-    UiMemoryId.Invalidate();
-    LastTraceUiFrames = 0;
-    LastTraceAt = UiReadbackMs = UiUploadMs = 0;
-    InputMode = BridgeWire::EInputMode::Unavailable;
-    InputCapture = 0;
-    InputLook = FVector2f::ZeroVector;
-    InputEvents.Reset();
-    bInputDirty = bInputPending = bInputWriteFailed = false;
-    InputOffset = 0;
+    LocalLook.ResetAngles();
+    CpuHudResources.ResetMapping();
+    HudState.ResetMeasurements();
+    LastTraceAt = 0;
+    InputState.SetMode(BridgeWire::EInputMode::Unavailable);
+    InputState.ReleaseCapture();
+    InputState.ClearLook();
+    InputState.ClearEvents();
+    InputState.ResetTransportFlags();
+    InputState.ResetOffset();
     NextLookSerial = EncodedLookSerial = 0;
-    NextInputHeartbeat = 0;
+    InputState.ResetHeartbeat();
     DebugStats = {};
     DebugPanelBottom = 0;
     NextDebugSample = 0;
-    ReceiveBuffer.Reset();
-    DeferredPhotoFrames.Empty();
-    ReadOffset = 0;
+    Session.ResetInbox();
     if (PreviousDisplaySettings)
     {
         GEngine->SetMaxFPS(PreviousDisplaySettings->FpsLimit);
@@ -1631,72 +1753,64 @@ void ABridgeViewer::Disconnect()
     bVSync = bThrottleWhenAfk = false;
     TerrainFiltering = BridgeWire::ETerrainFiltering::Anisotropic;
     RequestedAnisotropy = 8;
-    PendingEnvironment.Reset();
-    ClearTerrain();
-    TerrainReleases.Reset();
-    EncodedTerrainReleaseCount = 0;
+    SceneState.DropPendingEnvironment();
+    ClearTerrain(Transition);
+    TerrainLeaseBook.DiscardPendingReleases();
     ResetCameraTrace();
     UiTexture = nullptr;
-    SectionFrames = DropFrames = CameraFrames = UiFrames = SectionRebuilds = 0;
-    CameraPositionMC = CameraForwardMC = FVector::ZeroVector;
+    SectionRebuilds = 0;
+    HudState.ResetFrames();
+    CameraPose.ResetFrames();
+    SectionFrames = DropFrames = 0;
+    CameraPose.ResetPose();
+    const bool bTransitionCompleted = SceneTransitionLedger.CompleteReset(Transition);
+#if !UE_BUILD_SHIPPING
+    ObserveSceneTransition(Transition, bTransitionCompleted, GetUniqueID());
+#else
+    (void)bTransitionCompleted;
+#endif
 }
 
-void ABridgeViewer::ClearTerrain()
+void ABridgeViewer::ClearTerrain(const BridgeSceneTransition::FRecord& Transition)
 {
+    SceneTransitionLedger.ObserveReset(Transition, BridgeSceneTransition::EResetStage::ClearEntered);
     TerrainWeatherBinding.Invalidate();
     bDimensionAllowsOrbit = false;
     ResetOfflineClipmap();
     ResetAtlasOffer();
     ResetBlockEffects();
     GlassLighting.Reset();
-    if (RasterFloodfill) RasterFloodfill->Reset();
-    if (RasterIndirect) RasterIndirect->Reset();
-    if (RasterVolumetrics) RasterVolumetrics->Reset();
+    BridgeQuality::SetReflectionHitLighting(false, false, false);
+    RasterGroup.Reset();
+    SceneTransitionLedger.ObserveReset(Transition, BridgeSceneTransition::EResetStage::RasterBeforeEnvironment);
     if (EndShellLod) EndShellLod->ResetWorld();
     if (WaterOptics) WaterOptics->Reset();
     if (WaterParticles) WaterParticles->Reset();
-    ResetEnvironment();
+    ResetEnvironment(Transition);
     ResetDynamicMeshes();
     ApiLights.Reset();
     ResetBeaconBeams();
-    for (const auto& Pair : TerrainRegions)
-    {
-        Pair.Value->DestroyComponent();
-    }
-    TerrainRegions.Reset();
-    bSpaceTerrainHidden = false;
-    LoadedSections = 0;
+    RegionOwner.Reset();
     TerrainColumns.Reset();
     ClearPendingSections();
-    PendingRemoval.Reset();
-    DecodingSections.Reset();
+    NearTerrainQueue.ClearActiveAndRemovals();
     PreviousNearPriorityEye.Reset();
-    for (FBridgeTerrainAtlasUpload& Atlas : TerrainAtlases)
-    {
-        Atlas = {};
-    }
+    AtlasAssets.ClearCurrent();
+    AnimatedPatchRegions = 0;
     AtlasPatchFrames = BlockAtlasPatchRegions = DynamicAtlasPatchRegions = BlockAtlasPatchMips = 0;
     AtlasPatchPixelBytes = 0;
-    bSceneMeshesReceived = false;
+    SceneState.ClearMeshes();
     TerrainMaterials.Reset();
     // The optional bounds belong to this scene, even when the GPU atlases can be reused.
-    AtlasBoundsTexture = nullptr;
-    AtlasSpriteBounds.Empty();
+    AtlasAssets.ClearBoundsTextureAndSprites();
     BridgeQuality::SetTerrainAtlasStatus(TEXT("inactive"), 0, 0, 0);
-    AtlasBoundsSize = FIntPoint::ZeroValue;
-    AtlasBoundsMips = 0;
+    AtlasAssets.ClearBoundsDimensions();
+    SceneTransitionLedger.ObserveReset(Transition, BridgeSceneTransition::EResetStage::ClearExited);
 }
 
 void ABridgeViewer::SetNearTerrainHiddenForSpace(bool bHideNearTerrain)
 {
-    if (bSpaceTerrainHidden == bHideNearTerrain)
-        return;
-
-    bSpaceTerrainHidden = bHideNearTerrain;
-    for (const auto& Pair : TerrainRegions)
-    {
-        Pair.Value->SetVisibility(!bHideNearTerrain);
-    }
+    RegionOwner.SetHiddenForSpace(bHideNearTerrain);
 }
 
 void ABridgeViewer::SampleDebugStats(double Now)
@@ -1710,14 +1824,14 @@ void ABridgeViewer::SampleDebugStats(double Now)
     const TOptional<float> PresentedFPS = BridgeFrameGeneration::GetPresentedFPS();
     DebugStats.PresentedFPS = PresentedFPS.Get(0.0f);
     const float RenderedFPS = DebugStats.FrameMs > 0 ? 1000.0f / DebugStats.FrameMs : 0.0f;
-    ControlShm.WriteOutputFps(BridgeQuality::ShowUeFps() ? SceneSerial : 0, PresentedFPS.Get(RenderedFPS));
-    DebugStats.LoadedSections = LoadedSections;
-    DebugStats.LoadedRegions = TerrainRegions.Num();
+    ControlShm.WriteOutputFps(BridgeQuality::ShowUeFps() ? SceneState.Serial() : 0, PresentedFPS.Get(RenderedFPS));
+    DebugStats.LoadedSections = RegionOwner.SectionCount();
+    DebugStats.LoadedRegions = RegionOwner.RegionCount();
     DebugStats.PendingSections = GetPendingSectionCount();
     DebugStats.ReceivedColumns = uint16(TerrainColumns.Num());
-    McTerrain::TraceRayTracingRegions(Now, SceneSerial, TerrainRegions.Num(), LoadedSections,
+    McTerrain::TraceRayTracingRegions(Now, SceneState.Serial(), RegionOwner.RegionCount(), RegionOwner.SectionCount(),
         DebugStats.PendingSections, SectionRebuilds, DropFrames);
-    bInputDirty = true;
+    InputState.MarkDirty();
 }
 
 void ABridgeViewer::SetDebugPanelBottom(uint16 Bottom)
@@ -1725,31 +1839,22 @@ void ABridgeViewer::SetDebugPanelBottom(uint16 Bottom)
     if (DebugPanelBottom != Bottom)
     {
         DebugPanelBottom = Bottom;
-        bInputDirty = true;
+        InputState.MarkDirty();
     }
 }
 
 void ABridgeViewer::ResetCameraTrace()
 {
     PerfCapture.ResetSceneTiming();
-    CameraIntervals.Reset();
-    LookRoundTrips.Reset();
-    CameraRenderFrames = CameraReuseFrames = CameraCoalescedPoses = 0;
-    CameraDuringLookFrames = CameraDuringLookReuseFrames = 0;
-    LastCameraAppliedAt = LastLookInputAt = PendingLookInputAt = EncodedLookInputAt = 0;
+    CameraTiming.ResetSceneBeforeResolve();
     PerfCapture.ResolveLocalLook(false);
-    PendingRemoteLookCounter = 0;
-    LastCameraLookSerial = 0;
-    for (FLookStamp& Stamp : LookStamps)
-    {
-        Stamp = {};
-    }
+    CameraTiming.ResetSceneAfterResolve();
 }
 
 void ABridgeViewer::Trace()
 {
     const double Now = FPlatformTime::Seconds();
-    if (!bTrace || !bReady || Now < NextTraceAt)
+    if (!bTrace || !Session.IsReady() || Now < NextTraceAt)
     {
         return;
     }
@@ -1760,44 +1865,37 @@ void ABridgeViewer::Trace()
         {
             UE_LOG(LogMinecraftBridge, Display,
                 TEXT("AtlasPatch scene=%u packets=%u blockRegions=%u dynamicRegions=%u blockMips=0x%x pixelBytes=%llu"),
-                SceneSerial, AtlasPatchFrames, BlockAtlasPatchRegions, DynamicAtlasPatchRegions, BlockAtlasPatchMips,
+                SceneState.Serial(), AtlasPatchFrames, BlockAtlasPatchRegions, DynamicAtlasPatchRegions, BlockAtlasPatchMips,
                 AtlasPatchPixelBytes);
         }
-        const auto& World = DynamicSpaces[BridgeWire::DynamicWorld];
-        const auto& Hand = DynamicSpaces[BridgeWire::DynamicHand];
-        const auto& Player = DynamicSpaces[BridgeWire::DynamicLocalPlayer];
+        const auto& World = DynamicAssets.ReadSpace(BridgeWire::DynamicWorld);
+        const auto& Hand = DynamicAssets.ReadSpace(BridgeWire::DynamicHand);
+        const auto& Player = DynamicAssets.ReadSpace(BridgeWire::DynamicLocalPlayer);
         UE_LOG(LogMinecraftBridge, Display,
             TEXT("DynamicMeshes scene=%u worldBatches=%u worldInstances=%d worldMeshes=%u handBatches=%u handInstances=%d handMeshes=%u playerBatches=%u playerInstances=%d playerMeshes=%u playerView=%u textures=%d draws=%d"),
-            SceneSerial, World.BatchFrames, World.LastInstances, World.MeshFrames,
+            SceneState.Serial(), World.BatchFrames, World.LastInstances, World.MeshFrames,
             Hand.BatchFrames, Hand.LastInstances, Hand.MeshFrames, Player.BatchFrames, Player.LastInstances, Player.MeshFrames,
-            uint8(LocalPlayerView), DynamicTextures.Num(), DynamicComponents.Num());
+            uint8(LocalPlayerView), DynamicAssets.TextureCount(), DynamicAssets.DrawCount());
     }
     TraceGpuUi(Now);
-    const double UiFps = LastTraceAt == 0 ? 0 : (UiFrames - LastTraceUiFrames) / (Now - LastTraceAt);
-    LastTraceUiFrames = UiFrames;
+    const double UiFps = HudState.SampleTraceFps(LastTraceAt, Now);
     LastTraceAt = Now;
     UE_LOG(LogMinecraftBridge, Display,
         TEXT("Live chunks=%d sections=%d drops=%d cameras=%d ui=%d uiFps=%.1f uiSize=%dx%d readbackMs=%.2f uploadPrepMs=%.2f meshes=%d regions=%d uploads=%d pending=%d pos=(%.3f,%.3f,%.3f) forward=(%.3f,%.3f,%.3f) ueFps=%.1f ueFrameMs=%.2f"),
-        TerrainColumns.Num(), SectionFrames, DropFrames, CameraFrames, UiFrames, UiFps,
-        UiTexture ? UiTexture->GetSizeX() : 0, UiTexture ? UiTexture->GetSizeY() : 0, UiReadbackMs, UiUploadMs,
-        LoadedSections, TerrainRegions.Num(), SectionRebuilds, GetPendingSectionCount(), CameraPositionMC.X, CameraPositionMC.Y, CameraPositionMC.Z,
-        CameraForwardMC.X, CameraForwardMC.Y, CameraForwardMC.Z,
+        TerrainColumns.Num(), SectionFrames, DropFrames, CameraPose.Frames(), HudState.GetFrames(), UiFps,
+        UiTexture ? UiTexture->GetSizeX() : 0, UiTexture ? UiTexture->GetSizeY() : 0, HudState.GetReadbackMs(), HudState.GetUploadMs(),
+        RegionOwner.SectionCount(), RegionOwner.RegionCount(), SectionRebuilds, GetPendingSectionCount(), CameraPose.Position().X, CameraPose.Position().Y, CameraPose.Position().Z,
+        CameraPose.Forward().X, CameraPose.Forward().Y, CameraPose.Forward().Z,
         DebugStats.FrameMs > 0 ? 1000.0 / DebugStats.FrameMs : 0, DebugStats.FrameMs);
     TraceEnvironment();
-    if (CameraRenderFrames > 0)
+    if (CameraTiming.HasFrames())
     {
-        CameraIntervals.Sort();
-        LookRoundTrips.Sort();
+        const auto Timing = CameraTiming.PrepareReport();
         UE_LOG(LogMinecraftBridge, Display,
             TEXT("CameraTiming scene=%u frames=%u reused=%u lookFrames=%u lookReused=%u coalesced=%u poseSamples=%d poseP95Ms=%.2f poseMaxMs=%.2f lookSamples=%d lookP50Ms=%.2f lookP95Ms=%.2f lookMaxMs=%.2f lastLookSerial=%u"),
-            SceneSerial, CameraRenderFrames, CameraReuseFrames, CameraDuringLookFrames, CameraDuringLookReuseFrames,
-            CameraCoalescedPoses, CameraIntervals.Num(), Percentile(CameraIntervals, 0.95),
-            CameraIntervals.IsEmpty() ? 0.0 : CameraIntervals.Last(), LookRoundTrips.Num(),
-            Percentile(LookRoundTrips, 0.50), Percentile(LookRoundTrips, 0.95),
-            LookRoundTrips.IsEmpty() ? 0.0 : LookRoundTrips.Last(), LastCameraLookSerial);
-        CameraIntervals.Reset();
-        LookRoundTrips.Reset();
-        CameraRenderFrames = CameraReuseFrames = CameraCoalescedPoses = 0;
-        CameraDuringLookFrames = CameraDuringLookReuseFrames = 0;
+            SceneState.Serial(), Timing.Frames, Timing.Reused, Timing.LookFrames, Timing.LookReused,
+            Timing.Coalesced, Timing.PoseSamples, Timing.PoseP95Ms, Timing.PoseMaxMs, Timing.LookSamples,
+            Timing.LookP50Ms, Timing.LookP95Ms, Timing.LookMaxMs, Timing.LastLookSerial);
+        CameraTiming.ResetReport();
     }
 }

@@ -35,13 +35,14 @@ public:
 
     bool Receive(const FIntVector& Section, BridgeWire::FReader Reader, int32 Size, bool bDefer);
     void BindDeferredSection(const FIntVector& Section);
-    void CommitDeferredSection(const FIntVector& Section);
+    void CommitDeferredSection(const FIntVector& Section, const FBox& WindowBounds);
     void Drop(const FIntVector& Section);
     void Reset();
     void CopySectionVolumes(const FIntVector& Section, TArray<FSectionGlassVolume>& Out) const;
 #if VOXGLINT_NATIVE_LIGHTS
     void Update(AActor& Owner, const FVector& CameraCm);
-    bool NeedsUpdate() const { return PublishedScene || (IsEnabled() && !Sections.IsEmpty()); }
+    bool NeedsTransmissionUpdate() const { return PublishedScene || (IsEnabled() && !Sections.IsEmpty()); }
+    bool NeedsUpdate() const { return NeedsTransmissionUpdate(); }
     int32 PendingHandoffCount() const { return Pending.Num() + AwaitingMesh.Num() + Staged.Num(); }
     FLocalShadowCounts LocalShadowCounts() const { return {}; }
     bool FiltersSun(const UDirectionalLightComponent*) const { return PublishedScene.IsValid(); }
@@ -49,23 +50,47 @@ public:
     void Update(AActor& Owner, const FVector& CameraCm, UDirectionalLightComponent& Sun,
         const USkyAtmosphereComponent* Atmosphere, TConstArrayView<ULocalLightComponent*> Lights,
         uint64 LocalLightsRevision, bool bHardwareShadows);
-    bool NeedsUpdate() const { return (IsEnabled() && !Sections.IsEmpty()) || !Replacements.IsEmpty() || VolumeTexture.IsValid(); }
+    bool NeedsTransmissionUpdate() const
+    {
+        return (UsesPhysical() && !Sections.IsEmpty()) || !Replacements.IsEmpty() || VolumeTexture.IsValid();
+    }
+    bool NeedsUpdate() const
+    {
+        return NeedsTransmissionUpdate() || (IsEnabled() && !Sections.IsEmpty()) || Lite.IsValid() || GlassSun.IsValid() || LocalLodQuarters != INDEX_NONE || bCubePressure;
+    }
     bool Replaces(ULightComponent& Light) const;
     int32 PendingHandoffCount() const { return PendingHandoffs; }
     FLocalShadowCounts LocalShadowCounts() const;
     void Forget(ULocalLightComponent& Light);
     void UpdateLocalIntensity(ULocalLightComponent& Light) const;
     bool FiltersSun(UDirectionalLightComponent* Sun) const;
+    TArray<FVector> ExtraGlassOrigins;
+    TArray<float> ExtraGlassRadii;
+    int32 ExtraGlassShadows = 0;
+    int32 ClusterShadowMaps = 0;
+    int32 ClusterScreenEquivalents = 0;
+    void UpdateLocalMotion(TConstArrayView<FSphere> Motion);
 #endif
     bool IsEnabled() const;
+    bool UsesPhysical() const;
+    int32 ProjectionMode() const;
+#if !VOXGLINT_NATIVE_LIGHTS
+    TArray<FSphere> ProjectedApiLights;
+#endif
     bool MayIntersect(const FBox& Bounds) const;
+    // Clear windows can have a specular surface but no absorption volume.
+    bool HasWindowSurfaces() const { return !WindowSections.IsEmpty(); }
+    bool WindowInView(const FTransform& AbsoluteView, double HorizontalFov, double Aspect);
     bool HasSections() const
     {
-        return !Sections.IsEmpty() || !Pending.IsEmpty() || !AwaitingMesh.IsEmpty() || !Staged.IsEmpty();
+        return HasWindowSurfaces() || !Sections.IsEmpty() || !Pending.IsEmpty() || !AwaitingMesh.IsEmpty() || !Staged.IsEmpty();
     }
     int32 PlanarGridCount() const { return PackedPlanes; }
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+    friend class FBridgeShadowBudgetTest;
+#endif
     struct FVolume
     {
         FVector3f Min, Max, Extinction;
@@ -104,6 +129,7 @@ private:
     {
         TArray<FEmitterSample> Samples;
         bool bSun = false;
+        bool bSingle = false;
         bool bSourceSuppressed = false;
         uint8 ChannelMask = 0;
         bool bHardwareShadows = false;
@@ -130,6 +156,8 @@ private:
     static void Release(ULightComponent& Source, FReplacement& Replacement, bool bRestore);
 #endif
 
+    TMap<FIntVector, FBox> WindowSections;
+    int32 WindowGraceFrames = 0;
     TMap<FIntVector, TArray<FVolume>> Sections;
     TMap<FIntVector, FPendingSection> Pending;
     TMap<FIntVector, TArray<FVolume>> AwaitingMesh;
@@ -139,7 +167,13 @@ private:
     FIntVector WorldOrigin = FIntVector::ZeroValue;
     TArray<FVector4f> Previous;
 #else
+    TSharedPtr<class FBridgeGlassSun, ESPMode::ThreadSafe> GlassSun;
+    FIntVector WorldOrigin = FIntVector::ZeroValue;
     TMap<ULightComponent*, FReplacement> Replacements;
+    TSharedPtr<struct FBridgeGlassLiteCache> Lite;
+    void PrepareLite(int32 Mode, const FVector& AbsoluteCamera);
+    void PublishLite(const FVector& CameraCm, const FVector& OriginCm,
+        const UDirectionalLightComponent& Sun, TConstArrayView<ULocalLightComponent*> Lights);
     TBitArray<> GridOccupancy;
     TStrongObjectPtr<UMaterialInterface> Base;
 #endif
@@ -155,6 +189,14 @@ private:
     int32 LastLocalRayShadowBudget = MAX_int32;
     bool bLocalHardwareShadows = false;
     bool bLocalUsesRayShadows = false;
+    void ApplyPageBudget(int32 ProjectedLights, const UWorld* World = nullptr);
+    void ApplyCubeBudget(int32 Lights);
+    bool bCubePressure = false;
+    bool bSuspendedShadowCache = false;
+    int32 CubeCap = 0;
+    int32 CubeHeadroomFrames = 0;
+    int32 LocalLodQuarters = INDEX_NONE;
+    int32 LocalHeadroomFrames = 0;
     bool bTriedMaterial = false;
 #endif
     int32 PackedPlanes = 0;

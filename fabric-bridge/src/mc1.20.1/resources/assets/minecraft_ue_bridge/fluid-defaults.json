@@ -1,0 +1,106 @@
+{
+  "biomesoplenty:blood": {
+    "schema": 1,
+    "id": "biomesoplenty:blood",
+    "family": "dielectric",
+    "tint": "c12220",
+    "fog": "84171a",
+    "absorptionPerMeter": [
+      0.24,
+      2.8,
+      2.5
+    ],
+    "scatteringPerMeter": [
+      0.065,
+      0.001,
+      0.002
+    ],
+    "roughness": 0.16,
+    "reflection": 0.72,
+    "motion": 0.53
+  },
+  "biomesoplenty:flowing_blood": {
+    "schema": 1,
+    "id": "biomesoplenty:flowing_blood",
+    "extends": "biomesoplenty:blood"
+  },
+  "biomesoplenty:liquid_null": {
+    "schema": 1,
+    "id": "biomesoplenty:liquid_null",
+    "family": "captured"
+  },
+  "biomesoplenty:flowing_liquid_null": {
+    "schema": 1,
+    "id": "biomesoplenty:flowing_liquid_null",
+    "extends": "biomesoplenty:liquid_null"
+  },
+  "create:honey": {
+    "schema": 1,
+    "id": "create:honey",
+    "family": "dielectric",
+    "tint": "ffac20",
+    "fog": "df8614",
+    "absorptionPerMeter": [
+      0.09,
+      0.21,
+      1.7
+    ],
+    "scatteringPerMeter": [
+      0.055,
+      0.032,
+      0.002
+    ],
+    "roughness": 0.08,
+    "reflection": 0.85,
+    "motion": 0.18
+  },
+  "create:flowing_honey": {
+    "schema": 1,
+    "id": "create:flowing_honey",
+    "extends": "create:honey"
+  },
+  "createbigcannons:molten_steel": {
+    "schema": 1,
+    "id": "createbigcannons:molten_steel",
+    "family": "molten",
+    "tint": "ffdf9e",
+    "fog": "ff6628",
+    "reflection": 0.78,
+    "emission": 1.5,
+    "motion": 0.35
+  },
+  "createbigcannons:flowing_molten_steel": {
+    "schema": 1,
+    "id": "createbigcannons:flowing_molten_steel",
+    "extends": "createbigcannons:molten_steel"
+  },
+  "modern_industrialization:crude_oil": {
+    "schema": 1,
+    "id": "modern_industrialization:crude_oil",
+    "family": "dielectric",
+    "tint": "3b2717",
+    "absorptionPerMeter": [
+      1.8,
+      2.2,
+      2.5
+    ],
+    "scatteringPerMeter": [
+      0.004,
+      0.002,
+      0.001
+    ],
+    "fog": "462517",
+    "roughness": 0.16,
+    "blockProxy": true
+  },
+  "modern_industrialization:molten_redstone": {
+    "schema": 1,
+    "id": "modern_industrialization:molten_redstone",
+    "family": "molten",
+    "tint": "ff1527",
+    "fog": "dd1016",
+    "emission": 1,
+    "reflection": 0.35,
+    "blockProxy": true
+  }
+}

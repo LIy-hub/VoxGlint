@@ -413,17 +413,19 @@ public final class RenderModeController {
             return;
         }
         long queuedAt = System.nanoTime();
-        if (!prepared.sendPresentation(PRESENTATION_GRANT, transition)) {
+        Grant next = new Grant(transition, currentScene, attemptLevel != null,
+                sample.viewportGeneration(), sample.sequence(), queuedAt);
+        if (!prepared.sendGrant(next)) {
             fail(minecraft, now, "grant-enqueue-failed");
             return;
         }
-        grantViewport = sample.viewportGeneration();
-        grant = new Grant(transition, currentScene, attemptLevel != null, grantViewport, sample.sequence(), queuedAt);
+        grantViewport = next.viewportGeneration();
+        grant = next;
         BridgePresentation.saveNativeWindow(minecraft);
         restoreMouseGrab = minecraft.mouseHandler.isMouseGrabbed();
         RemoteControls.INSTANCE.releaseForHandoff(minecraft);
         minecraft.mouseHandler.releaseMouse();
-        enter(Phase.GRANT, queuedAt, FIRST_FRAME_TIMEOUT, "grant-queued");
+        enter(Phase.GRANT, queuedAt, grant.firstFrameTimeout(), "grant-queued");
     }
 
     private void finishHandoff(Minecraft minecraft, long now, LocalTransport.Connection peer, PresentationSample sample) {

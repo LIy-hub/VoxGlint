@@ -1,0 +1,36 @@
+#pragma once
+
+// Both positions are in block units relative to the same nearby anchor.
+// A missing/unsupported pane is neutral. Never fall through to the BVH.
+float3 McGlassPlanesTransmission(float3 P, float3 Light, uint Count)
+{
+    [loop] for (uint I = 0; I < min(Count, 2u); ++I)
+    {
+        uint Row = 1u + I * 17u;
+        float4 Source = MC_GLASS_MAP.Load(int3(0, Row, 0));
+        [branch] if (any(abs(Light - Source.xyz) > .0001f)) continue;
+        float4 Window = MC_GLASS_MAP.Load(int3(1, Row, 0));
+        uint A = uint(Source.w);
+        // Strictly between source and receiver. Also rejects parallel rays
+        // before computing a reciprocal, including a light on the pane.
+        float From = Light[A] - Window.z;
+        float To = P[A] - Window.z;
+        [branch] if (From * To >= 0.f) return 1;
+        float3 Hit = lerp(Light, P, From / (From - To));
+        float2 UV = float2(Hit[(A + 1u) % 3u], Hit[(A + 2u) % 3u]) - Window.xy;
+        [branch] if (any(UV < 0.f) || any(UV >= 32.f)) return 1;
+        uint Index = uint(UV.y) * 32u + uint(UV.x);
+        float4 Cell = MC_GLASS_MAP.Load(int3(Index & 63u, Row + 1u + (Index >> 6u), 0));
+        if (Cell.w == 0.f) return 1;
+        [branch] if (Cell.w > 1.f)
+        {
+            uint Code = uint(Cell.w) - 1u;
+            float2 Lo = float2(Code & 63u, (Code >> 6u) & 63u);
+            float2 Hi = 64.f - float2((Code >> 12u) & 63u, (Code >> 18u) & 63u);
+            float2 Sub = frac(UV) * 64.f;
+            if (any(Sub < Lo) || any(Sub >= Hi)) return 1;
+        }
+        return Cell.rgb;
+    }
+    return 1;
+}

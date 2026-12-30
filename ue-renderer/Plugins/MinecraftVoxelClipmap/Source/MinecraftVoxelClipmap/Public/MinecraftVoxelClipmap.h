@@ -231,6 +231,9 @@ public:
         return GetBrickStamp(Key, Stamp, bGeometry, bOpaque) ? EPyramidBrickLookup::Ready : EPyramidBrickLookup::Unavailable;
     }
     virtual void VisitStreamingColumns(const FIntRect& Bounds, TFunctionRef<void(FIntPoint, bool)> MarkColumn) {}
+    // Only a positive identification of an empty, pre-terrain protochunk may
+    // remove a present column from the save-edge field. Unknown columns stay.
+    virtual bool HasKnownEmptyColumn(FIntPoint Chunk) const { return false; }
     virtual bool SupportsDeferredRegionBake() const { return false; }
     virtual EPyramidBrickLookup ReadPreparedStreamBrick(const FTileKey& Key, FPyramidBrick& Brick, FString& Error)
     {
@@ -239,6 +242,14 @@ public:
     virtual TArray<FIntPoint> PrepareStreamRegionBatch(TConstArrayView<FTileKey> Keys, int32 MaxColdRegions,
         int64 ScratchBudget = MAX_int64, int64* ReservedBytes = nullptr) { return {}; }
     virtual TArray<FIntPoint> TakeBootstrapRevalidation() { return {}; }
+    // After each streaming operation, return all previously queried bricks whose
+    // content changed, including dependencies and background region repairs.
+    // Sources without this capability use the conservative changed-column path.
+    virtual bool TakeStreamBrickChanges(TArray<FTileKey>& Out) { return false; }
+    // Game thread only, after BeginBuild. A source retaining region snapshots
+    // may expose their save bits (32x32 chunks, X first). The storage is stable
+    // until the reader closes. Do not probe or open an unseen region here.
+    virtual TBitArray<>* FindDeferredStreamSaves(FIntPoint Region) { return nullptr; }
     virtual int64 GetStreamingRegionScratchBytes() const { return 0; }
     virtual FSourceStats GetStreamingStats() const { return {}; }
     virtual const FString& GetPyramidDirectory() const = 0;

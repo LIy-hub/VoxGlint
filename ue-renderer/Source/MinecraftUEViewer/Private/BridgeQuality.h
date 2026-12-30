@@ -22,15 +22,47 @@ namespace BridgeQuality
     int32 StartupFrameGenerationBackend();
     void Tick();
     void SyncEndFrame();
+    int32 ActiveFrameSync();
+    bool IsRhiOverlapConfigured();
     void UpdateTravelLighting(const FVector& Position, uint32 Scene);
     bool IsTraceRequested();
     void TraceFrame(bool bSceneReady, uint32 Scene, const FTransform& Camera, int32 ActiveLights);
     uint32 Revision();
     float CloudSamples();
+    struct FCloudSampling
+    {
+        float ViewSteps;
+        float DistanceToMaxKm;
+        float NearFilter;
+        float MinSteps;
+    };
+    FCloudSampling CloudSampling();
+    struct FCloudRendering
+    {
+        bool bCachedLighting;
+        bool bShortNearTrace;
+    };
+    FCloudRendering CloudRendering(int32 LightMode, bool bPhysical);
+    int32 ActiveCloudBudgetLevel();
+    int32 ActiveNearCloudBand();
+    struct FCloudVolume
+    {
+        bool Physical = false;
+        float BottomKm = 0;
+        float HeightKm = 0;
+        float TraceKm = 0;
+        int32 LocalVolumes = 0;
+        int32 Cyclone = 0;
+        bool CachedLight = false;
+    };
+    void SetRegionalCloudVolume(bool bEnabled, float OutsideMetres, FCloudVolume Volume);
+    const FCloudVolume& RegionalCloudVolume();
+    void NotifyCloudReadback();
     int32 CloudLayers();
     bool CloudShadowsEnabled(int32 Tier);
     int32 PresetTier();
     int32 ActivePresetIndex();
+    bool AutomaticLightsEnabled();
     bool IsRasterHighPreset();
     bool HardwareLighting();
     bool SoftwareLumen();
@@ -45,6 +77,8 @@ namespace BridgeQuality
     bool HardwareGiEnabled();
     bool CaveHitLightingActive();
     void SetCaveHitLighting(bool bEnabled);
+    void SetReflectionHitLighting(bool bHasWindows, bool bHasEmitters, bool bWaterUnderside);
+    bool AutomaticWindowHitLighting();
     bool LumenReflectionsEnabled();
     bool HardwareReflectionsEnabled();
     bool TranslucencyReflectionsEnabled();

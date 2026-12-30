@@ -67,6 +67,8 @@ namespace BridgeRaster
 
         bool bScreenShadowsEnabled = true;
         bool bDirectionalSkyEnabled = true;
+        // Direct emitters must not re-inject unshadowed energy through the diffuse grid.
+        TSet<FIntVector> DirectEmitters;
         bool bAllowSunGlassFilter = true; // Disabled only when experimental mcue.Glass.Lighting replaces the sun
         float AtmosphereLook = 0.0f; // 0 = neutral physical baseline, 1 = vibrant stylized raster look
         float ColorStrength = 1.0f;  // 0..2.5 colored light & stained-glass chromatic strength (1.0 = default)

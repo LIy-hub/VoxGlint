@@ -484,6 +484,82 @@ def visual(trial, args):
     return {"probes": trial.probes, "comparisons": ratios, "failures": failures}
 
 
+def divergent(trial, args):
+    """Finite-segment queries for non-section emitters, including an indexed glass stack."""
+    if not trial.capabilities & (1 << 25):
+        raise RuntimeError("Renderer does not advertise API light support")
+    point = (8.5, 4.5, 13.5)
+
+    def api(kind, position=point):
+        # White, inverse-square, shadow-casting point/spot directed at the wall.
+        record = struct.pack(">I6B3d3f3bBH", 901, kind, 5, 255, 255, 255, 25,
+                             *position, 12000., 12., 0., 0, 0, -127, 40, 0)
+        return frame(53, struct.pack(">IH", SCENE, 1) + record)
+
+    def stack(zs, thickness):
+        boxes = [BOX.pack(x | (y << 4) | (z << 8), 0, 0., 0., 0., 1., 1., thickness)
+                 for z in zs for y in range(1, 9) for x in range(4, 12)]
+        return frame(40, HEADER.pack(SCENE, 0, 0, 0, 0, 1, 1, len(boxes)) +
+                     MATERIAL.pack(.055, .65, .11, 1.) + b"".join(boxes))
+
+    # Forty disjoint slices within one macrocell force the dense-cell BVH fallback.
+    slices = [BOX.pack(8 | (4 << 4) | (10 << 8), 0, 0., 0., i / 40, 1., 1., (i + 1) / 40)
+              for i in range(40)]
+    overflow = frame(40, HEADER.pack(SCENE, 0, 0, 0, 0, 1, 1, len(slices)) +
+                     MATERIAL.pack(.055, .65, .11, 1.) + b"".join(slices))
+    trial.begin("clear")
+    trial.capture("api-dark", WALL_VIEW, args.settle)
+    dark = trial.probes["api-dark"]["rgb"]
+    comparisons, failures = {}, []
+    for kind, source in enumerate(("point", "spot")):
+        for case, packet in (("clear", trial.data["clear"]), ("one", trial.data["green"]),
+                             ("stack", stack(range(10, 14), .25)), ("behind", stack([14, 15], 1.)),
+                             ("inside", stack([13], 1.)), ("overflow", overflow)):
+            trial.stream.sendall(packet + api(kind))
+            label = f"api-{source}-{case}"
+            trial.capture(label, WALL_VIEW, args.settle)
+            rgb = delta(trial.probes[label]["rgb"], dark)
+            if case == "clear":
+                baseline = rgb
+                if min(baseline) < .01:
+                    failures.append(f"{label} did not illuminate the receiver")
+                continue
+            expected = ray_transmittance(decode(packet).boxes, WALL_PROBE, point)
+            actual = components_ratio(rgb, baseline)
+            comparisons[label] = {"measured": actual, "expected": expected}
+            if any(v is None or abs(v - ref) > .075 for v, ref in zip(actual, expected)):
+                failures.append(f"{label} observed {actual}, expected {expected}")
+
+        # With the blocker behind the camera, the wall stays directly visible.
+        # Both lamp types must cast a real shadow and recover after removal.
+        for case, pane, blocked in (("opaque", "clear", True), ("green-opaque", "green", True),
+                                    ("restored", "clear", False)):
+            trial.stream.sendall(trial.data[pane] + mesh(trial.glass[pane], opaque=blocked) + api(kind))
+            label = f"api-{source}-{case}"
+            trial.capture(label, WALL_VIEW, args.settle)
+            actual = components_ratio(delta(trial.probes[label]["rgb"], dark), baseline)
+            expected = [0. if blocked else 1.] * 3
+            comparisons[label] = {"measured": actual, "expected": expected}
+            tolerance = .16 if blocked else .075
+            if any(v is None or abs(v - ref) > tolerance for v, ref in zip(actual, expected)):
+                failures.append(f"{label} observed {actual}, expected {expected}")
+
+    # The lamp is closer to the receiver than all the slices. Only the camera
+    # segment crosses the glass, starting partway through the last pane.
+    eye_view = ((8.5, 4.5, 12.125), WALL_PROBE, 52)
+    near = api(0, (8.5, 4.5, 9.5))
+    panes = stack(range(10, 14), .25)
+    for label, packet in (("api-eye-clear", trial.data["clear"]), ("api-eye-inside", panes)):
+        trial.stream.sendall(packet + near)
+        trial.capture(label, eye_view, args.settle)
+    expected = ray_transmittance(decode(panes).boxes, eye_view[0], WALL_PROBE)
+    actual = components_ratio(trial.probes["api-eye-inside"]["rgb"], trial.probes["api-eye-clear"]["rgb"])
+    comparisons["api-eye-inside"] = {"measured": actual, "expected": expected}
+    if any(v is None or abs(v - ref) > .075 for v, ref in zip(actual, expected)):
+        failures.append(f"api-eye-inside observed {actual}, expected {expected}")
+    return {"probes": trial.probes, "comparisons": comparisons, "failures": failures}
+
+
 def lifecycle(trial, args):
     trial.begin("clear")
     trial.capture("lifecycle-dark", WALL_VIEW, args.settle)
@@ -700,7 +776,7 @@ def write_json(path, report):
 
 
 def main():
-    single_trials = {"visual": visual, "lifecycle": lifecycle, "red-only": red_only}
+    single_trials = {"visual": visual, "lifecycle": lifecycle, "red-only": red_only, "divergent": divergent}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--renderer", required=True, type=Path, help="Windows Shipping renderer or UnrealEditor")

@@ -127,6 +127,18 @@ return ClipmapOverworldCoverage(Parameters, High, Low, Loaded, UseLoaded, Bounds
                                        default_value=0.0)
         return self.overworld
 
+    def sun_field(self):
+        def vector(name, y):
+            value = self.node("VectorParameter", -1760, y, parameter_name=name,
+                              default_value=unreal.LinearColor(0, 0, 0, 0))
+            return (value, "RGBA")
+
+        return dict(Heights=self.node("TextureObjectParameter", -1760, 400,
+                                      parameter_name="ClipmapSunHeights",
+                                      texture=unreal.load_asset("/Engine/EngineResources/Black"),
+                                      sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR),
+                    SunGridHigh=vector("ClipmapSunGridHigh", 580), SunGridLow=vector("ClipmapSunGridLow", 760))
+
     def opacity_mask(self, coverage, legacy=False, attributes=None):
         sources = dict(Coverage=coverage)
         code = "return ClipmapDitherCoverage(Parameters, Coverage);"
@@ -244,9 +256,11 @@ return ClipmapWaterbedEmission(Parameters, Receiver, Base, Packed, Light, BlockL
 
 def waterbed_outputs(graph, bed, radiance):
     # UE 5.8 marks any shading-model set containing Unlit as unlit and drops its lit inputs.
-    # A fixed ClearCoat shader can carry wet PBR and emissive dry terrain in the same draw.
+    # A fixed ClearCoat shader carries wet PBR and the dry deferred-to-distant transition.
     attributes = graph.node("MakeMaterialAttributes", 100, -390)
-    link(bed["base"], attributes, "BaseColor")
+    surface = graph.custom("Waterbed and live dry diffuse receivers",
+                           "return Bed + Dry;", 3, -140, -760, Bed=bed["base"], Dry=(radiance, "LiveBase"))
+    link(surface, attributes, "BaseColor")
     link(bed["normal"], attributes, "Normal")
     for index, (channel, name) in enumerate((("r", "Roughness"), ("g", "Metallic"), ("b", "AmbientOcclusion"))):
         link(graph.mask(bed["surface"], channel, -240, -390 - 55 * index), attributes, name)
@@ -296,31 +310,42 @@ def build_terrain(name, masked, array_fallback):
     high = graph.center_high()
     low = graph.center_low()
     bed = waterbed_material(graph, color, light, packed_material, block_light, face_uv, tex_meta)
-    terrain = graph.custom("Voxel color, Ring 0 block textures and hemispheric ambient light", """
-[branch] if (Receiver > 0.5) return ReceiverEmission;
-const float3 SurfaceColor = ClipmapSampleRing0Albedo(
+    pigment = graph.custom("Voxel color and canopy coverage at the fine ring", """
+return ClipmapSampleRing0Albedo(
     Parameters, Color.rgb, FaceUV, TexMeta, Ring0Atlas, Ring0AtlasSampler,
-    UseRing0Atlas, Ring0Fade.x, Ring0Fade.y, High, Low);
+    UseRing0Atlas, Ring0Fade, High, Low);
+""", 4, -610, -200, Color=color, FaceUV=face_uv, TexMeta=tex_meta,
+        Ring0Atlas=ring0_atlas, UseRing0Atlas=use_ring0_atlas,
+        Ring0Fade=(ring0_fade, "RGBA"), High=(high, "RGBA"), Low=(low, "RGBA"))
+    terrain = graph.custom("Deferred transition and directional terrain visibility", """
+LiveBase = 0.0;
+[branch] if (Receiver > 0.5) return ReceiverEmission;
+const float Leaf = step(1.5, Flags.y);
+const float3 SurfaceColor = Pigment.rgb * lerp(1.0, 0.68 + 0.32 * Pigment.a, Leaf);
 [branch] if (Overworld > 0.5)
 {
+    const float Visibility = ClipmapTerrainSun(Parameters, Heights, SunGridHigh, SunGridLow, LightDirection);
+    if (SunGridHigh.w > 1.5) return Visibility.xxx;
     return ClipmapOverworldSolidRadiance(Parameters, SurfaceColor, Light, PackedMaterial.x, Flags.x,
-        Sky, Sun, LightDirection, View, Join, Detail, BlockLight.x, BlockLightEnergy, MoonIlluminance, MoonDirection);
+        Sky, Sun, LightDirection, View, Join, Detail, BlockLight.x, BlockLightEnergy, MoonIlluminance, MoonDirection,
+        Visibility, Leaf, ClipmapLiveLightingShare(Parameters, Join), LiveBase);
 }
 return ClipmapSolidRadiance(Parameters, SurfaceColor, Light, PackedMaterial.x, Flags.x,
     Sky, Sun, LightDirection, View, Join, BlockLight.x, BlockLightEnergy)
     + ClipmapEndKeyRadiance(SurfaceColor, Parameters.TangentToWorld[2], EndKey, EndKeyColor);
-""", 3, -370, 0, Color=color, Light=light, PackedMaterial=packed_material, Flags=flags,
-        FaceUV=face_uv, TexMeta=tex_meta, Ring0Atlas=ring0_atlas, UseRing0Atlas=use_ring0_atlas,
-        Ring0Fade=(ring0_fade, "RGBA"), High=(high, "RGBA"), Low=(low, "RGBA"),
+""", 3, -370, 0, outputs=(("LiveBase", 3),), Pigment=pigment, Light=light, PackedMaterial=packed_material, Flags=flags,
         Sky=sky, Sun=sun, LightDirection=light_direction, View=view, Join=join, Detail=detail,
         BlockLight=block_light, BlockLightEnergy=block_energy, MoonIlluminance=(moon_illuminance, "RGB"),
         MoonDirection=(moon_direction, "RGBA"),
         EndKey=(end_key, "RGBA"), EndKeyColor=(end_key_color, "RGB"),
         Receiver=bed["receiver"], ReceiverEmission=bed["emission"],
-        Overworld=graph.overworld_mode())
+        Overworld=graph.overworld_mode(), **graph.sun_field())
     attributes = waterbed_outputs(graph, bed, terrain)
     if masked:
-        graph.opacity_mask(graph.edge_coverage(), legacy=True, attributes=attributes)
+        coverage = graph.custom("Section mask and filtered leaf cutout", """
+return Coverage * (Flags.y > 1.5 ? ClipmapCanopyCoverage(Parameters, Pigment.a) : 1.0);
+""", 1, -275, 465, Coverage=graph.edge_coverage(), Flags=flags, Pigment=pigment)
+        graph.opacity_mask(coverage, legacy=True, attributes=attributes)
     graph.save()
 
 
@@ -365,7 +390,7 @@ return ClipmapSampleVoxyProjection(Atlas, UV, Slot, Flags, Face.y, Tint.rgb, Fac
                    MoonDirection=(vector("ClipmapMoonDirection", (0, 0, 1, 0), 900), "RGBA"),
                    EndKey=(vector("ClipmapEndKey", (0, 0, 1, 0), 980), "RGBA"),
                    EndColor=(vector("ClipmapEndKeyColor", (0, 0, 0, 1), 1060), "RGB"))
-    before_radiance = ""
+    before_radiance = "float3 LiveBase = 0.0;"
     if not translucent:
         bed_uv = graph.custom("Terrain sprite orientation on immersed faces", """
 return Face.y < 2.0 ? UV : Face.y < 4.0 ? float2(UV.x, -UV.y) : float2(UV.y, -UV.x);
@@ -373,22 +398,31 @@ return Face.y < 2.0 ? UV : Face.y < 4.0 ? float2(UV.x, -UV.y) : float2(UV.y, -UV
         roughness = graph.node("Constant", -1100, -380, r=0.95)
         bed = waterbed_material(graph, native, light, roughness, block, bed_uv, coord(7, -460), keep_color=True)
         sources.update(Receiver=bed["receiver"], ReceiverEmission=bed["emission"])
-        before_radiance = "[branch] if (Receiver > 0.5) return ReceiverEmission;"
+        before_radiance = "LiveBase = 0.0; [branch] if (Receiver > 0.5) return ReceiverEmission;"
     radiance = graph.custom("Voxy color and Minecraft scene lighting", before_radiance + """
 FMaterialPixelParameters Lighting = Parameters;
 if ((uint(round(FaceFlags.y)) & 2u) == 0u) Lighting.TangentToWorld[2] = float3(0.0, 0.0, 1.0);
 [branch] if (Overworld > 0.5)
 {
+    const float Visibility = ClipmapTerrainSun(Parameters, Heights, SunGridHigh, SunGridLow, Direction);
+    if (SunGridHigh.w > 1.5) return Visibility.xxx;
+    const float Leaf = float((uint(round(FaceFlags.y)) & 8u) != 0u);
     return ClipmapOverworldSolidRadiance(Lighting, Color, Light, 0.95, 0.0, Sky, Sun, Direction,
-        Eye, Join, 0.0, BlockLight.x, BlockEnergy, Moon, MoonDirection);
+        Eye, Join, 0.0, BlockLight.x, BlockEnergy, Moon, MoonDirection, Visibility, Leaf,
+        LIVE_SHARE, LiveBase);
 }
 return ClipmapSolidRadiance(Lighting, Color, Light, 0.95, 0.0, Sky, Sun, Direction,
     Eye, Join, BlockLight.x, BlockEnergy) + ClipmapEndKeyRadiance(Color, Lighting.TangentToWorld[2], EndKey, EndColor);
-""", 3, -180, -100, **sources)
+""".replace("LIVE_SHARE", "0.0" if translucent else "ClipmapLiveLightingShare(Parameters, Join)"),
+        3, -180, -100, outputs=() if translucent else (("LiveBase", 3),), **sources, **graph.sun_field())
 
     coverage = graph.edge_coverage()
-    opacity = graph.custom("Loaded sections and Voxy model opacity", "return Coverage * ModelOpacity;", 1,
-                           -180, 400, Coverage=coverage, ModelOpacity=model_opacity)
+    opacity = graph.custom("Loaded sections and Voxy model opacity", """
+const uint Mask = uint(round(Flags.y));
+const bool LeafFace = (Mask & 8u) != 0u && (FaceSign > 0.0 || (Mask & 4u) != 0u);
+return Coverage * (LeafFace ? ClipmapCanopyCoverage(Parameters, ModelOpacity) : ModelOpacity);
+""", 1, -180, 400, Coverage=coverage, ModelOpacity=model_opacity, Flags=face_flags,
+        FaceSign=graph.node("TwoSidedSign", -1100, 1170))
     if translucent:
         output(radiance, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
         output(opacity, unreal.MaterialProperty.MP_OPACITY)
@@ -424,6 +458,7 @@ def build_water(array_fallback):
                          sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
     ready = scalar("WaterSimReady", 0.0, 320)
     wind = scalar("WindStrength", 0.18, 410)
+    smoothing = scalar("WaterSmoothing", 0.0, 950)
     water_p1 = scalar("WaterP1", 1.0, 500)
     water_p2 = scalar("WaterP2", 1.0, 590)
     water_p3 = scalar("WaterP3Enabled", 0.0, -1510)
@@ -444,6 +479,8 @@ def build_water(array_fallback):
     boundary_info = vector("WaterBoundaryInfo", (0, 0, 0, 0), -4490)
     boundary_bounds = vector("WaterBoundaryBounds", (0, 0, 0, 0), -4650)
     water_ripple = texture("WaterRipple", gray, -4820)
+    ripple_topology = texture("WaterRippleTopology", gray, -5380)
+    ripple_layers = scalar("WaterRippleLayers", 0.0, -5570)
     ripple_domain = vector("WaterRippleInfo", (0, 0, 0, 0), -5010)
     ripple_rain = scalar("WaterRippleRain", 0.0, -5190)
     water_tint = graph.custom("Near water corner colors at the committed chunk boundary", """
@@ -477,11 +514,12 @@ return 0.0;
         Domain=(ripple_domain, "RGBA"), RippleRain=ripple_rain, WaterInfo=(water_info, "RGBA"))
     ripples = graph.custom("Shared free-surface ripple at the near boundary", """
 #if PIXELSHADER
-[branch] if (Coverage > 0.0)
-    return McWaterLocalRipple(Parameters, Ripple, Domain, WaterInfo.xyz, Site).xy * Coverage;
+const float Role = Parameters.TangentToWorld[2].z > 0.5 ? 0.0 : 1.0;
+return McWaterLayeredRipple(Parameters, Ripple, Domain, WaterInfo.xyz, Site, Coverage, Role, Topology, Layers).xy;
 #endif
 return 0.0;
 """, 2, -420, -4640, includes=(WATER_REFLECTION,), Ripple=water_ripple, Domain=(ripple_domain, "RGBA"),
+        Topology=ripple_topology, Layers=ripple_layers,
         WaterInfo=(water_info, "RGBA"), Site=site, Coverage=(site, "Coverage"))
     ice = graph.custom("Damping near ice in the shared water field", """
 #if PIXELSHADER
@@ -493,11 +531,11 @@ return 0.0;
         Site=site, Coverage=(site, "Coverage"), Enabled=water_p3)
     waves = graph.custom("Shared water column weights for the three FFT bands", """
 #if PIXELSHADER
-return McWaterP1Waves(Site, Coverage, P1, 0.0, Ice);
+return McWaterP1Waves(Site, Coverage, P1, 0.0, Ice, Smoothing);
 #else
 return 1.0;
 #endif
-""", 3, -400, -2750, includes=(WATER_P1,), Site=site, Coverage=(site, "Coverage"), P1=water_p1, Ice=ice)
+""", 3, -400, -2750, includes=(WATER_P1,), Site=site, Coverage=(site, "Coverage"), P1=water_p1, Ice=ice, Smoothing=smoothing)
     depth = graph.node("SceneDepthWithoutWater", -670, -950)
     pixel_depth = graph.node("PixelDepth", -670, -850)
     bed = graph.custom("Water column depth from opaque geometry", """
@@ -508,20 +546,24 @@ return 0.0;
 #endif
 """, 1, -480, -950, SceneDepth=depth)
     surface = graph.custom("FFT wave normal and LEAN slope-variance roughness",
-                           "return ClipmapWaterSurfaceWithExposure(Parameters, Derivatives, Moments, Ready, Wind, Waves, Exposure, Ripple);",
+                           "return ClipmapWaterSurfaceWithExposure(Parameters, Derivatives, Moments, Ready, Wind, Waves, Exposure, Ripple, Smoothing);",
                            4, -600, 120, Derivatives=derivatives, Moments=moments, Ready=ready, Wind=wind, Waves=waves,
-                           Exposure=exposure, Ripple=ripples)
+                           Exposure=exposure, Ripple=ripples, Smoothing=smoothing)
     output(graph.mask(surface, "rgb", -260, 80), unreal.MaterialProperty.MP_NORMAL)
     output(graph.mask(surface, "a", -260, 180), unreal.MaterialProperty.MP_ROUGHNESS)
     output(graph.node("Constant", -260, -20, r=0.0), unreal.MaterialProperty.MP_METALLIC)
 
+    coverage = graph.edge_coverage()
     transmission = graph.custom("Atmospheric grazing reflection transmission", """
 #if PIXELSHADER
-return McWaterReflectionTransmission(Parameters, 0.0, Haze);
+// The horizon is defined by actual available columns as well as the view radius.
+// Suppress the last post-fog reflection before the surface itself dithers out.
+const float Air = McWaterReflectionTransmission(Parameters, 0.0, Haze);
+return Air * (1.0 - smoothstep(0.0, 0.9, EdgeHaze));
 #else
 return 1.0;
 #endif
-""", 1, -410, 290, includes=(WATER_REFLECTION,), Haze=reflection_haze)
+""", 1, -410, 290, includes=(WATER_REFLECTION,), Haze=reflection_haze, EdgeHaze=(coverage, "Haze"))
     output(graph.custom("Water IOR 1.333", "return 0.255 * Transmission;", 1, -240, 290,
                         Transmission=transmission), unreal.MaterialProperty.MP_SPECULAR)
     output(graph.node("Constant3Vector", -260, -140, constant=unreal.LinearColor(0.0, 0.0, 0.0, 1.0)),
@@ -529,11 +571,11 @@ return 1.0;
     output(graph.node("Constant", -260, -70, r=0.012), unreal.MaterialProperty.MP_OPACITY)
     refraction = graph.custom("Shared pixel-normal water refraction", """
 #if PIXELSHADER
-return McWaterRefraction(Parameters, Depth, SceneD, PixelD, P1, 0.0, 0.0);
+return McWaterRefraction(Parameters, Depth, SceneD, PixelD, P1, 0.0, 0.0, Smoothing);
 #else
 return 1.0;
 #endif
-""", 1, -240, -530, Depth=bed, SceneD=depth, PixelD=pixel_depth, P1=water_p1)
+""", 1, -240, -530, Depth=bed, SceneD=depth, PixelD=pixel_depth, P1=water_p1, Smoothing=smoothing)
     output(refraction, unreal.MaterialProperty.MP_REFRACTION)
     density = graph.custom("Shared water path from the connected column field", """
 #if PIXELSHADER
@@ -590,7 +632,6 @@ return 0.0;
         Relief=texture("LunarRelief", "/Game/Bridge/LunarSky/T_McMoonNormal_4K", -2930, unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL))
     output(reflection, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
 
-    coverage = graph.edge_coverage()
     graph.opacity_mask(coverage)
     graph.save()
 

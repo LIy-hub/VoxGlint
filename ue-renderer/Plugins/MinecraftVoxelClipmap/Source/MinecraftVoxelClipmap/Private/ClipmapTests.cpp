@@ -1241,6 +1241,61 @@ bool FClipmapWaterReceiverTest::RunTest(const FString&)
     }
     Source.Cells[CellIndex(FIntVector(11, 26, 8))].Water = Water;
 
+    // The reserved coarse contact code must never decode an existing slope
+    // as wet, and all sixteen original light levels must survive the marker.
+    for (uint8 Level = 0; Level < 16; ++Level)
+    {
+        for (int32 U = -1; U <= 1; ++U)
+        for (int32 V = -1; V <= 1; ++V)
+            TestFalse(TEXT("Ordinary light slopes never tag a water contact"),
+                IsClipmapCoarseWaterContact(PackClipmapFaceLight(Level, U, V)));
+        const uint8 Code = Level | ClipmapCoarseWaterContact;
+        TestTrue(TEXT("Coarse contact preserves the full light nibble"),
+            IsClipmapCoarseWaterContact(Code) && (Code & 15u) == Level);
+    }
+    {
+        FBuildResult Result;
+        Result.Settings.Backend = EClipmapBackend::PackedArena;
+        FLayout Layout;
+        Layout.MinY = 0;
+        Layout.Height = 64;
+        Layout.bUseSaveWaterSurfaces = true;
+        FWorkingTile Tile;
+        Tile.Key = {FIntVector::ZeroValue, 1};
+        Tile.Origin = FIntVector::ZeroValue;
+        DecodePyramidBrick(Source, Tile, FIntRect(0, 0, 64, 64), true, true, Result.Stats);
+        Layout.FindStreamTile = [&Tile](const FIntVector& World) -> const FWorkingTile*
+        {
+            return World.GetMin() >= 0 && World.GetMax() < 64 ? &Tile : nullptr;
+        };
+        FBuildMemoryTracker Memory{Result};
+        FMeshScratch Scratch;
+        if (!TestTrue(TEXT("Build a coarse shoreline"), MeshTile(Layout, Tile, Scratch, Memory))
+            || !TestEqual(TEXT("One shoreline tile"), Result.Tiles.Num(), 1)) return false;
+        const auto& Packed = *Result.Tiles[0].Packed;
+        int32 Wet = 0, Dry = 0;
+        for (const auto& Brick : Packed.Bricks)
+        {
+            if (Brick.Channel != EChannel::Solid) continue;
+            TestFalse(TEXT("Coarse contact cannot enable fine caustics"), Brick.bWaterReceiver);
+            if (!TestTrue(TEXT("Unlit bed carries a contact tail"), Brick.LightWordOffset != INDEX_NONE)) return false;
+            for (int32 I = 0; I < Brick.QuadCount; ++I)
+            {
+                const auto& Quad = Packed.Quads[Brick.FirstQuad + I];
+                const FIntVector P = Quad.GetPosition();
+                if (Quad.GetFace() != EFace::PositiveY || P.Y != 25 || P.Z != 4) continue;
+                const int32 Byte = (Brick.FirstQuad & 3) + I;
+                const uint32 Word = Packed.BlockLightWords[Brick.LightWordOffset + Byte / 4];
+                const uint8 Code = uint8(Word >> (8 * (Byte & 3)));
+                if (IsClipmapCoarseWaterContact(Code)) Wet += Quad.GetSpanV();
+                else Dry += Quad.GetSpanV();
+                TestEqual(TEXT("Only actual submerged tops fade"), IsClipmapCoarseWaterContact(Code), P.X < 4);
+            }
+        }
+        TestEqual(TEXT("Both wet cells retain coverage metadata"), Wet, 2);
+        TestEqual(TEXT("Dry bank and air gap remain solid"), Dry, 2);
+    }
+
     const struct { FIntVector Point; EFace Face; bool bWaterReceiver; } Probes[] =
     {
         {{5, 52, 9}, EFace::PositiveY, true}, {{7, 52, 9}, EFace::PositiveY, true},

@@ -1,10 +1,8 @@
 #pragma once
 
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS || PLATFORM_MAC
 #include "ClipmapExternalLod.h"
 #include "MinecraftVoxelClipmap.h"
-
-enum class ELodTelemetryWriteResult : uint8;
 
 struct FLodQuality
 {
@@ -116,7 +114,7 @@ public:
     bool HasEpochMismatch() const { return bEpochMismatch; }
     void Observe(FLodContractSnapshot State, double Now);
     const FLodContractSnapshot& GetSnapshot() const { return Current; }
-    bool HasCaptureFailure() const { return !bHealthy || !CaptureFailure.IsEmpty(); }
+    bool HasCaptureFailure() const { return !IsTelemetryHealthy() || !CaptureFailure.IsEmpty(); }
     FString GetFailureReason() const;
     bool BeginCapture(const FString& Name);
     bool RecordCapturedFrame(int32 ShotFrame);
@@ -130,6 +128,20 @@ public:
     const FString& GetDirectory() const { return Directory; }
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+    friend class FLodTelemetrySnapshotReader;
+    FBridgeLodContract(FString InDirectory, FString InId) : Directory(MoveTemp(InDirectory)), RunId(MoveTemp(InId)) {}
+#endif
+    struct FWriteResult
+    {
+        enum class EState : uint8 { Complete, JournalOnly, SnapshotBusy, SnapshotFailed, JournalFailed };
+        EState State;
+        FString Unpublished;
+        uint32 Error = 0;
+    };
+    static FWriteResult WriteBatch(const FString& InDirectory, const FString& InRunId, TArray<FString> Records,
+        FString Snapshot, bool bPublish, bool bFinalFlush);
+    bool IsTelemetryHealthy() const { return bJournalHealthy && !bSnapshotFailed; }
     void NoteEpochMismatch();
     void WriteRecord(const TCHAR* Event, int32 ShotFrame = INDEX_NONE, const FString& Result = {});
     void PumpWriter(bool bWait);
@@ -139,14 +151,15 @@ private:
     uint64 ContractRevision = 0, LastLayoutEpoch = 0, ActiveLayoutEpoch = 0, Sequence = 0;
     uint32 ObservedLayoutCount = 0;
     double NearStateSeenAt = 0.0, NearViewChangedAt = 0.0, WorldResetAt = 0.0, FirstCommitSeconds = 0.0, NextHeartbeat = 0.0;
-    bool bEpochMismatch = false, bHealthy = true, bRecordEveryFrame = false;
+    bool bEpochMismatch = false, bRecordEveryFrame = false;
     bool bExternalLock = false, bExternalLockLatched = false;
     FLodContractSnapshot Current, CaptureBaseline;
     FString Directory, RunId, CaptureId, CaptureName, CaptureFailure, BuildHash;
     TFuture<FString> HashTask;
-    TFuture<ELodTelemetryWriteResult> WriteTask;
+    TFuture<FWriteResult> WriteTask;
     TArray<FString> PendingRecords;
+    FString PendingSnapshot;
     double SnapshotRetryAfter = 0.0;
-    bool bSnapshotPending = false;
+    bool bJournalHealthy = true, bSnapshotFailed = false;
 };
 #endif

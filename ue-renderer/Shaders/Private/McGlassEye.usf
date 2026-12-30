@@ -1,0 +1,19 @@
+#include "/Engine/Private/Common.ush"
+#include "/MinecraftUEViewer/Private/McGlassTrace.ush"
+Texture2D GlassScene;
+Texture2D GlassDepth;
+
+float4 GlassEyePS(float4 Position : SV_Position) : SV_Target0
+{
+    int3 Pixel = int3(Position.xy, 0);
+    float4 Color = GlassScene.Load(Pixel);
+    float Depth = GlassDepth.Load(Pixel).x;
+    float3 Eye = View.TranslatedWorldCameraOrigin;
+    float3 World = SvPositionToTranslatedWorld(float4(Position.xy, Depth > 0 ? Depth : 1.f, 1.f));
+    float3 Ray = World - Eye;
+    float Distance = length(Ray);
+    // Stop at the visible opaque surface. Clear depth is the sky.
+    if (Distance > 1.e-5f)
+        Color.rgb *= McGlassTrace(Eye, Ray / Distance, Depth > 0 ? Distance : 1.e9f);
+    return Color;
+}

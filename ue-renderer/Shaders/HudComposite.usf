@@ -33,11 +33,43 @@ float4 Main(float2 UV : TEXCOORD0) : SV_Target0
 }
 
 Texture2D HudLayer;
+Texture2D PqScene;
 uint HudEncoding;
+uint HudCalibration;
 float PaperWhiteNits;
+
+bool HideHudForCalibration(float Y)
+{
+    return HudCalibration != 0 && Y >= 0.13 && Y <= 0.63;
+}
+
+float3 HudToRec2020Nits(float3 LinearSRGB)
+{
+    const float3x3 sRGBToRec2020 = mul(XYZ_2_Rec2020_MAT, sRGB_2_XYZ_MAT);
+    return mul(sRGBToRec2020, LinearSRGB) * PaperWhiteNits;
+}
+
+float4 CompositePqHud(noperspective float4 UVAndScreenPos : TEXCOORD0, float4 Position : SV_Position) : SV_Target0
+{
+    const int3 Pixel = int3(Position.xy, 0);
+    const float4 Scene = PqScene.Load(Pixel);
+    const float4 Hud = HudLayer.Load(Pixel);
+    if (Hud.a <= 0.0 || HideHudForCalibration(UVAndScreenPos.y))
+    {
+        return Scene;
+    }
+    // Canvas has already accumulated coverage in linear sRGB. Convert its
+    // premultiplied contribution to Rec.2020 nits before applying source-over.
+    const float3 Nits = HudToRec2020Nits(Hud.rgb) + (1.0 - saturate(Hud.a)) * ST2084ToLinear(Scene.rgb);
+    return float4(LinearToST2084(max(0.0, Nits)), Scene.a);
+}
 
 float4 PresentationHud(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
 {
+    if (HideHudForCalibration(UVAndScreenPos.y))
+    {
+        return 0.0;
+    }
     float4 Hud = HudLayer.SampleLevel(HudSampler, UVAndScreenPos.xy, 0);
     if (HudEncoding == 1)
     {
@@ -46,8 +78,7 @@ float4 PresentationHud(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Tar
     else if (HudEncoding == 2 && Hud.a > 0)
     {
         // Convert straight linear sRGB to display-referred PQ, then restore premultiplication.
-        const float3x3 sRGBToRec2020 = mul(XYZ_2_Rec2020_MAT, sRGB_2_XYZ_MAT);
-        const float3 Nits = mul(sRGBToRec2020, Hud.rgb / Hud.a) * PaperWhiteNits;
+        const float3 Nits = HudToRec2020Nits(Hud.rgb / Hud.a);
         Hud.rgb = LinearToST2084(max(0.0, Nits)) * Hud.a;
     }
     return Hud;

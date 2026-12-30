@@ -20,11 +20,15 @@ public final class SettingsContract {
             "\\{TEXT\\(\"([^\"]+)\"\\),\\s*[A-Za-z0-9_]+,\\s*(-?\\d+),\\s*(-?\\d+)\\}");
 
     public static void main(String[] args) throws Exception {
+        FluidProfileContract.verify();
         Path tempDir = args.length > 0 ? Path.of(args[0]) : Files.createTempDirectory("voxglint-settings-test-");
         Files.createDirectories(tempDir);
 
         verifyDomainSeparationAndPersistence(tempDir);
+        verifyHdrDisplay(tempDir);
         verifyFrameGenerationAndCloudPresetOverrides(tempDir);
+        verifyCloudSamplingReset(tempDir);
+        verifyFogGridStatus();
         verifyRenderingPathAndShadowOverrides(tempDir);
         verifySoftwareTracingMethod(tempDir);
         verifyRenderResolutionAndWindowResize(tempDir);
@@ -36,6 +40,7 @@ public final class SettingsContract {
         verifyClarityAndColorMath();
         verifyBridgeSettingsBackwardCompat(tempDir);
         verifyFarTerrainSettings(tempDir);
+        verifyFailedFarReset(tempDir);
         verifySodiumClassMatching();
         verifyCppParity();
         verifyUiCatalogCoverage();
@@ -43,14 +48,49 @@ public final class SettingsContract {
         System.out.println("SettingsContract OK (" + Setting.values().length + " graphics settings verified)");
     }
 
+    private static void verifyFailedFarReset(Path tempDir) throws IOException {
+        Path dir = tempDir.resolve("failed-far-reset");
+        Files.createDirectories(dir);
+        Path graphicsFile = dir.resolve("graphics.txt");
+        Path bridgeFile = dir.resolve("bridge.txt");
+        Path qualityFile = dir.resolve("quality.txt");
+        var graphics = BridgeGraphicsSettings.read(graphicsFile);
+        graphics.change(Setting.RENDER_SCALE, 70);
+        var original = graphics.snapshot();
+        var bridge = BridgeSettings.DEFAULT.withDisableRayTracing(true);
+        bridge.save(bridgeFile);
+        BridgeQuality.Ultra.save(qualityFile);
+
+        SettingsRestoreTransaction.save(graphics::resetAllUserSettings, () -> true,
+                () -> BridgeSettings.DEFAULT.save(bridgeFile), () -> bridge.save(bridgeFile), true,
+                () -> BridgeQuality.Startup.save(qualityFile), () -> graphics.replaceOverrides(original));
+        assertTrue(!Files.exists(qualityFile), "quality reset applied before far terrain failure");
+        assertTrue(BridgeSettings.DEFAULT.equals(BridgeSettings.read(bridgeFile)), "bridge reset applied");
+        assertEquals(FOLLOW, graphics.get(Setting.RENDER_SCALE), "graphics reset applied");
+        try {
+            // A regular file as the parent guarantees an I/O failure without host permissions tricks.
+            FarTerrainSettings.DEFAULT.save(bridgeFile.resolve("far.json"));
+            throw new AssertionError("expected far terrain write failure");
+        } catch (IOException failure) {
+            var reported = SettingsRestoreTransaction.compensate(failure, () -> BridgeQuality.Ultra.save(qualityFile),
+                    () -> bridge.save(bridgeFile), () -> graphics.replaceOverrides(original));
+            assertTrue(reported == failure && reported.getSuppressed().length == 0, "far failure preserved");
+        }
+        assertEquals(BridgeQuality.Ultra, BridgeQuality.read(qualityFile), "restore quality on disk");
+        assertEquals(bridge, BridgeSettings.read(bridgeFile), "restore bridge on disk");
+        assertEquals(original, graphics.snapshot(), "restore live graphics");
+        assertEquals(original, BridgeGraphicsSettings.read(graphicsFile).snapshot(), "restore graphics on disk");
+    }
+
     private static void verifyDomainSeparationAndPersistence(Path tempDir) throws Exception {
         Path file = tempDir.resolve("graphics-test.txt");
         Files.deleteIfExists(file);
 
         BridgeGraphicsSettings settings = BridgeGraphicsSettings.read(file);
-        assertEquals(0, settings.getOrDefault(Setting.GLASS_LIGHTING, BridgeGraphicsSettings.DEFAULT_GLASS_LIGHTING),
-                "glassLighting defaults off");
+        assertEquals(FOLLOW, settings.get(Setting.GLASS_LIGHTING), "glassLighting follows the renderer preset by default");
         assertEquals(0, settings.getOrDefault(Setting.PUDDLE_DEPRESSIONS, 0), "puddleDepressions defaults off for old settings");
+        assertEquals(FOLLOW, settings.get(Setting.NATURAL_WATER), "legacy files follow startup preset");
+        assertEquals(0, settings.getOrDefault(Setting.WATER_SMOOTHING, 0), "water smoothing defaults off");
         assertEquals(0, settings.getOrDefault(Setting.SHOW_UE_FPS, 0), "showUeFps defaults off for old settings");
         settings.changeAll(Map.of(
                 Setting.RENDER_SCALE, 70,
@@ -67,7 +107,7 @@ public final class SettingsContract {
         settings.change(Setting.PUDDLE_DEPRESSIONS, 1);
         settings.change(Setting.SHOW_UE_FPS, 1);
         settings.change(Setting.COLORED_LIGHT_STRENGTH, 175);
-        var preferenceOverrides = Map.of(Setting.END_SHELL, 0, Setting.END_AUTO_SHELL_RADIUS, 0,
+        var preferenceOverrides = Map.of(Setting.NATURAL_WATER, 0, Setting.WATER_SMOOTHING, 1, Setting.END_SHELL, 0, Setting.END_AUTO_SHELL_RADIUS, 0,
                 Setting.END_RIM_DARKENING, 0, Setting.END_LENS, 1,
                 Setting.LIGHTING_LOD, 0, Setting.END_SKY_FLASH, 0, Setting.CLOUD_BACKEND, 1, Setting.WEATHER_BACKEND, 1);
         settings.changeAll(preferenceOverrides);
@@ -105,10 +145,13 @@ public final class SettingsContract {
         assertEquals(1, afterPresetSwitch.get(Setting.PHOTO_TRIGGER), "photoTrigger kept");
         assertTrue(!afterPresetSwitch.hasQualityOrExpertOverrides(), "no quality overrides after clear");
 
-        afterPresetSwitch.change(Setting.GLASS_LIGHTING, 0);
-        afterPresetSwitch.clearQualityOverrides();
-        assertEquals(0, BridgeGraphicsSettings.read(file).get(Setting.GLASS_LIGHTING),
-                "explicit glassLighting off stays set across presets");
+        for (int mode : new int[]{0, 1, 2, 3}) {
+            afterPresetSwitch.change(Setting.GLASS_LIGHTING, mode);
+            afterPresetSwitch.clearQualityOverrides();
+            assertEquals(mode, BridgeGraphicsSettings.read(file).get(Setting.GLASS_LIGHTING),
+                    "explicit glassLighting mode " + mode + " stays set across presets");
+        }
+        assertTrue(!Setting.GLASS_LIGHTING.accepts(4), "invalid projection mode rejected");
         afterPresetSwitch.change(Setting.GLASS_LIGHTING, FOLLOW);
         afterPresetSwitch.clearQualityOverrides();
         assertEquals(FOLLOW, BridgeGraphicsSettings.read(file).get(Setting.GLASS_LIGHTING),
@@ -129,10 +172,75 @@ public final class SettingsContract {
         assertEquals(1, afterResetAll.get(Setting.PHOTO_TRIGGER), "photoTrigger preserved on resetAll");
     }
 
+    private static void verifyHdrDisplay(Path tempDir) throws IOException {
+        Path file = tempDir.resolve("hdr-display.txt");
+        String legacy = "exposureBias=27\nsaturation=107\n";
+        Files.writeString(file, legacy);
+        var graphics = BridgeGraphicsSettings.read(file);
+        assertEquals(0, graphics.getOrDefault(Setting.HDR_OUTPUT, 0), "legacy files keep SDR");
+        assertEquals(legacy, Files.readString(file), "opening an old file never adds HDR overrides");
+        Files.writeString(file, legacy + "hdrOutput=01\nhdrOutput=3\nhdrPeakNits=199\nhdrPaperWhiteNits=79\nhdrUiNits=501\n");
+        assertEquals(graphics.snapshot(), BridgeGraphicsSettings.read(file).snapshot(), "invalid HDR fields ignored");
+        assertTrue(Setting.HDR_PEAK_NITS.accepts(0) && Setting.HDR_PEAK_NITS.accepts(200)
+                && Setting.HDR_PEAK_NITS.accepts(10000) && !Setting.HDR_PEAK_NITS.accepts(1)
+                && !Setting.HDR_PEAK_NITS.accepts(10001), "automatic peak and valid manual range");
+        var hdr = Map.of(Setting.HDR_OUTPUT, 1, Setting.HDR_PEAK_NITS, 407,
+                Setting.HDR_PAPER_WHITE_NITS, 203, Setting.HDR_UI_NITS, 120);
+        graphics.changeAll(hdr);
+        graphics.change(Setting.RENDER_SCALE, 75);
+        graphics.change(Setting.HDR_CALIBRATION_REQUEST, HdrDisplay.nextRequest(0, true));
+        graphics.clearQualityOverrides();
+        var reloaded = BridgeGraphicsSettings.read(file);
+        hdr.forEach((key, value) -> assertEquals(value, reloaded.get(key), "preset keeps " + key));
+        assertEquals(1, reloaded.get(Setting.HDR_CALIBRATION_REQUEST), "preset preserves calibration ID");
+        reloaded.change(Setting.HDR_OUTPUT, 2);
+        assertEquals(2, BridgeGraphicsSettings.read(file).get(Setting.HDR_OUTPUT), "explicit HDR request");
+        reloaded.change(Setting.HDR_OUTPUT, 0);
+        assertEquals(legacy, Files.readString(file).replaceAll("(?m)^hdr.*\\n", ""), "SDR controls unchanged after HDR cycle");
+        reloaded.resetAllUserSettings();
+        assertEquals(Map.of(Setting.HDR_CALIBRATION_REQUEST, 1), BridgeGraphicsSettings.read(file).snapshot(),
+                "reset returns to SDR without replaying calibration");
+        for (int previous : new int[]{0, 1, 2, 999999, 1000000}) {
+            for (boolean show : new boolean[]{false, true}) {
+                int command = HdrDisplay.nextRequest(previous, show);
+                assertTrue(command != previous && Setting.HDR_CALIBRATION_REQUEST.accepts(command)
+                                && (command % 2 == 1) == show, "idempotent chart command and counter wrap");
+            }
+        }
+        int previous = 0;
+        for (int i = 0; i <= 1000; ++i) {
+            int nits = HdrDisplay.peakNits(i / 1000.0);
+            assertTrue(nits >= previous && Setting.HDR_PEAK_NITS.accepts(nits), "monotonic peak slider");
+            assertEquals(nits, HdrDisplay.peakNits(HdrDisplay.peakFraction(nits)), "peak slider round trip");
+            previous = nits;
+        }
+        assertEquals(200, HdrDisplay.stepPeak(0, 1), "arrow from auto to manual");
+        assertEquals(0, HdrDisplay.stepPeak(200, -1), "arrow from manual to auto");
+        assertEquals(10000, HdrDisplay.stepPeak(9997, 1), "arrow saturates at upper bound");
+        for (String format : new String[]{"HDR10", "scRGB"}) {
+            var active = Map.of("HdrReason", "Active", "HdrFormat", format);
+            assertTrue(HdrDisplay.active(active), "confirmed HDR format " + format);
+            assertEquals(format, HdrDisplay.report(active, true), "status reports the active format");
+        }
+        assertTrue(!HdrDisplay.active(Map.of("HdrOutput", "2")), "request alone is not proof of HDR");
+        assertTrue(!HdrDisplay.active(Map.of("HdrFormat", "SDR", "HdrReason", "Active")), "actual SDR blocks calibration");
+        assertTrue(!HdrDisplay.active(Map.of("HdrFormat", "scRGB", "HdrReason", "Switching")), "switch is not final");
+        var switching = Map.of("HdrFormat", "scRGB", "HdrReason", "Switching", "HdrCalibrationActive", "0");
+        assertTrue(!HdrDisplay.calibrationEnded(switching, true), "slider renegotiation must not end the chart");
+        var idle = Map.of("HdrFormat", "HDR10", "HdrReason", "Active", "HdrCalibrationActive", "0");
+        assertTrue(!HdrDisplay.calibrationEnded(idle, false), "wait for asynchronous chart acknowledgement");
+        assertTrue(HdrDisplay.calibrationEnded(idle, true), "return to the menu when UE ends the chart");
+        var noPeak = Map.of("HdrFormat", "SDR", "HdrReason", "NoPeak", "HdrCalibrationActive", "0");
+        assertTrue(HdrDisplay.calibrationEnded(noPeak, true), "leaving HDR ends calibration");
+        assertTrue(HdrDisplay.report(noPeak, true).contains("峰值"), "missing peak is actionable");
+        assertTrue(HdrDisplay.report(Map.of("HdrFormat", "SDR", "HdrReason", "Failed"), false).contains("SDR"),
+                "failure reports actual output");
+    }
+
     private static void verifyFrameGenerationAndCloudPresetOverrides(Path tempDir) throws Exception {
         Path file = tempDir.resolve("preset-overrides.txt");
         Files.deleteIfExists(file);
-        for (var override : Map.of(Setting.FRAME_GEN_MULTIPLIER, 2, Setting.CLOUD_RENDER_MODE, 1).entrySet()) {
+        for (var override : Map.of(Setting.FRAME_GEN_MULTIPLIER, 2, Setting.CLOUD_SCALE, 65).entrySet()) {
             BridgeGraphicsSettings settings = BridgeGraphicsSettings.read(file);
             settings.change(override.getKey(), override.getValue());
             BridgeGraphicsSettings reloaded = BridgeGraphicsSettings.read(file);
@@ -141,6 +249,71 @@ public final class SettingsContract {
             assertTrue(!BridgeGraphicsSettings.read(file).hasQualityOrExpertOverrides(),
                     override.getKey() + " follows the newly selected preset");
         }
+        for (int mode : new int[]{0, 1, 2}) {
+            Files.writeString(file, "cloudRenderMode=" + mode + "\n");
+            var legacy = BridgeGraphicsSettings.read(file);
+            assertEquals(mode, legacy.get(Setting.CLOUD_RENDER_MODE), "preserve the legacy value on read");
+            assertTrue(!legacy.hasQualityOrExpertOverrides() && !legacy.hasAnyUserOverrides(),
+                    "legacy cloud mode alone leaves preset and sampling at defaults");
+            legacy.change(Setting.CLOUD_SCALE, 0);
+            assertTrue(legacy.hasQualityOrExpertOverrides(), "explicit clouds off is still custom");
+            legacy.clearQualityOverrides();
+            assertTrue(BridgeGraphicsSettings.read(file).snapshot().isEmpty(), "preset clears both cloud keys");
+        }
+    }
+
+    private static void verifyFogGridStatus() {
+        var water = new HashMap<>(Map.of("NaturalWater", "1", "NaturalWaterRestart", "0",
+                "mc.Water.Habitat", "1", "VisualTier", "0"));
+        assertTrue(!VoxGlintOptionCatalog.naturalWaterRestart(water, true), "Performance does not require habitat");
+        water.put("VisualTier", "2");
+        assertTrue(VoxGlintOptionCatalog.naturalWaterRestart(water, true), "High requires a new habitat handshake");
+        assertTrue(!VoxGlintOptionCatalog.naturalWaterRestart(water, false), "negotiated habitat remains ready");
+        water.put("mc.Water.Habitat", "0");
+        assertTrue(!VoxGlintOptionCatalog.naturalWaterRestart(water, true), "explicitly disabled habitat");
+        water.put("NaturalWaterRestart", "1");
+        assertTrue(VoxGlintOptionCatalog.naturalWaterRestart(water, false), "profile change requires restart");
+
+        var effective = new HashMap<>(Map.of("QualityPreset", "RasterHigh", "HWRT", "0",
+                "LumenGi", "0", "VoxelGi", "0", "WaterP3", "0",
+                "r.VolumetricFog", "1", "r.VolumetricFog.GridPixelSize", "8"));
+        assertEquals("8 px · 局部按需", VoxGlintOptionCatalog.reportFogGrid(effective, true),
+                "raster can use low clouds without P3 or ray tracing");
+        effective.put("WaterP3", "1");
+        assertEquals("8 px · Local, as needed", VoxGlintOptionCatalog.reportFogGrid(effective, false),
+                "P3 does not imply a nearby waterfall");
+        for (String path : new String[]{"HWRT", "LumenGi", "VoxelGi"}) {
+            effective.put(path, "1");
+            assertEquals("8 px", VoxGlintOptionCatalog.reportFogGrid(effective, true), path + " supports scene fog");
+            effective.put(path, "0");
+        }
+        effective.put("r.VolumetricFog", "0");
+        assertEquals("关闭", VoxGlintOptionCatalog.reportFogGrid(effective, true), "off ignores retained grid");
+        assertEquals(null, VoxGlintOptionCatalog.reportFogGrid(Map.of(), true), "no report without renderer");
+    }
+
+    private static void verifyCloudSamplingReset(Path tempDir) throws Exception {
+        Path file = tempDir.resolve("cloud-sampling-reset.txt");
+        Files.deleteIfExists(file);
+        var settings = BridgeGraphicsSettings.read(file);
+        var keep = Map.of(Setting.CLOUD_LAYERS, 2, Setting.CLOUD_SHADOWS, 0, Setting.CLOUD_COVERAGE, 42,
+                Setting.LOCAL_CLOUDS, 0, Setting.SHARPEN, 25);
+        settings.changeAll(keep);
+        for (var pair : java.util.List.of(Map.of(Setting.CLOUD_RENDER_MODE, 2, Setting.CLOUD_SCALE, 100),
+                Map.of(Setting.CLOUD_RENDER_MODE, 1), Map.of(Setting.CLOUD_SCALE, 65))) {
+            settings.changeAll(pair);
+            settings.restoreCloudSampling();
+            var saved = BridgeGraphicsSettings.read(file);
+            assertEquals(FOLLOW, saved.get(Setting.CLOUD_RENDER_MODE), "cloud mode follows preset");
+            assertEquals(FOLLOW, saved.get(Setting.CLOUD_SCALE), "sample scale follows preset");
+            keep.forEach((key, value) -> assertEquals(value, saved.get(key), key + " retained"));
+        }
+        settings.changeAll(Map.of(Setting.CLOUD_RENDER_MODE, 2, Setting.CLOUD_SCALE, 0));
+        settings.restoreCloudSampling();
+        assertEquals(0, BridgeGraphicsSettings.read(file).get(Setting.CLOUD_SCALE), "clouds remain off");
+        assertEquals(2, BridgeGraphicsSettings.read(file).get(Setting.CLOUD_RENDER_MODE), "disabled mode retained");
+        settings.clearQualityOverrides();
+        assertEquals(0, BridgeGraphicsSettings.read(file).get(Setting.LOCAL_CLOUDS), "local clouds preference retained");
     }
 
     private static void verifyRenderingPathAndShadowOverrides(Path tempDir) throws Exception {

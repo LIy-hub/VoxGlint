@@ -206,13 +206,34 @@ class EnginePatchTest(unittest.TestCase):
             self.assertIn("MinecraftUEViewerEditor Win64 Development", self.log.read_text())
             self.assertIn("VoxGlint Dev", self.log.read_text())
 
-    @unittest.skipIf(WIN, "A .exe test double using a shell shebang requires POSIX")
     def test_fresh_dependencies_before_first_compile(self):
         (self.engine / "Engine/Binaries/Win64/UnrealEditor.exe").unlink()
-        record(self.engine / "Engine/Binaries/DotNET/GitDependencies/win-x64/GitDependencies.exe", "setup")
+        setup = self.engine / "Engine/Binaries/DotNET/GitDependencies/win-x64/GitDependencies.exe"
+        if WIN:
+            # A shebang script cannot stand in for a Windows .exe. Compile the
+            # recorder inside this disposable fixture, never in the engine tree.
+            from architecture.portable_cpp import compile_contract
+            source = setup.with_suffix(".cpp")
+            write(source, br'''
+#include <windows.h>
+#include <filesystem>
+#include <fstream>
+int main(int argc, char** argv) {
+    wchar_t path[32768];
+    DWORD n = GetEnvironmentVariableW(L"VG_TEST_LOG", path, 32768);
+    if (!n || n >= 32768 || argc != 2) return 1;
+    std::ofstream log(std::filesystem::path(path), std::ios::app);
+    log << "setup " << argv[1] << std::endl;
+    return log ? 0 : 2;
+}
+''')
+            self.assertEqual(compile_contract(source, source.parent), setup)
+        else:
+            record(setup, "setup")
         order, _ = self.powershell("./Package-Renderer.ps1", fail=True)
         self.assertEqual(order, ["setup", "ShaderCompileWorker", "UnrealEditor", "UnrealPak",
                                  "MinecraftUEViewerEditor", "uat"])
+        self.assertEqual(self.log.read_text().splitlines()[0].strip(), "setup --prompt")
         self.check_output()
 
     def test_new_file_conflict(self):

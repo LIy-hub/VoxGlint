@@ -24,6 +24,7 @@ namespace BridgeDynamic
         FBox3f Bounds{ForceInit};
         TArray<FVertex> Vertices;
         TArray<int32> Indices;
+        bool bWaterSprites = false;
     };
 
     struct FInstance

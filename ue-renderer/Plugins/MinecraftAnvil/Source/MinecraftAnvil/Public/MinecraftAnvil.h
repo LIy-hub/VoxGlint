@@ -22,7 +22,7 @@ enum class EChunkStatus : uint8
 
 struct FSurfaceVoxel
 {
-    enum : uint8 { Water = 1, Opaque = 2, Vegetation = 4, TintClassificationPresent = 8, Surface = 16 };
+    enum : uint8 { Water = 1, Opaque = 2, Vegetation = 4, TintClassificationPresent = 8, Surface = 16, Leaves = 32 };
 
     // (Y - MinY) * 256 + Z * 16 + X, in Minecraft axes.
     uint32 LocalIndex = 0;
@@ -188,6 +188,7 @@ public:
     // were byte-identical to the immutable snapshot used for the bulk read.
     virtual bool RefreshBufferedColumns(TBitArray<>& Changed) = 0;
     virtual bool LastColumnUsesDynamicMaterials() const { return false; }
+    virtual bool LastColumnIsEmptyProtochunk() const = 0;
     virtual EChunkStatus ReadColumn(FIntPoint Chunk, TArray<FSurfaceVoxel>& Voxels, int32& Decompressions,
         FColumnSkyLight* Sky = nullptr, TArray<FColumnVisualInfo>* Visuals = nullptr,
         FColumnBlockLight* Block = nullptr) = 0;

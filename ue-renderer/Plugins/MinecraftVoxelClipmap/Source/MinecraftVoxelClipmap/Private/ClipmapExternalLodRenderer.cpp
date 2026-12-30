@@ -1,4 +1,5 @@
 #include "ClipmapExternalLodRenderer.h"
+#include "Async/Async.h"
 #include "ClipmapPackedData.h"
 #include "ClipmapExternalLodData.h"
 #include "ClipmapStreamScheduler.h"
@@ -315,6 +316,55 @@ uint32 FExternalLodRenderer::PumpVoxyAtlas(AVoxelClipmapActor& Owner, FExternalL
     return Bytes;
 }
 
+void FExternalLodRenderer::GatherSunTiles(FClipmapSunOcclusion::FTiles& Out) const
+{
+    Out.Reserve(Residents.Num());
+    for (const auto& Page : Residents)
+        if (Page.Value.SunTile) Out.Add(Page.Value.SunTile);
+}
+
+FClipmapVoxyWaterField::FPtr FExternalLodRenderer::UpdateVoxyWaterEdge(FIntPoint LayoutCenter)
+{
+    check(IsInGameThread());
+    const int32 Radius = FMath::Clamp(Committed.Radius, MinRadiusChunks, MaxRadiusChunks);
+    FClipmapVoxyWaterField::FPtr Ready;
+    if (WaterEdgeWorker.IsValid() && WaterEdgeWorker.IsReady())
+    {
+        auto Field = WaterEdgeWorker.Consume();
+        // Never cross a world, source, layout or coordinate change. A newer
+        // publication in this layout leaves the next snapshot dirty instead
+        // of starving the single ordered worker during continuous streaming.
+        if (PendingWaterLayout == WaterLayout && Field->Center == LayoutCenter && Field->Radius == Radius)
+            Ready = MoveTemp(Field);
+    }
+    if (Committed.Source != EExternalLodSource::Voxy || Committed.World.Dimension != TEXT("minecraft:overworld"))
+        return {};
+    if (WaterEdgeCenter != LayoutCenter)
+    {
+        WaterEdgeCenter = LayoutCenter;
+        bWaterEdgeDirty = true;
+    }
+    const double Now = FPlatformTime::Seconds();
+    if (!bWaterEdgeDirty || WaterEdgeWorker.IsValid() || Now < NextWaterEdgeAt || !Status.WaterQuads) return Ready;
+
+    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftVoxelClipmap_SnapshotVoxyWaterEdge);
+    TArray<FClipmapVoxySurfaceTile::FPtr> Tiles;
+    Tiles.Reserve(Residents.Num());
+    // A near section hides geometry in the shader but does not remove the
+    // surface it replaces. Never seed this with loaded or known-air columns.
+    for (const auto& Pair : Residents)
+        if (Pair.Value.VoxySurface) Tiles.Add(Pair.Value.VoxySurface);
+    NextWaterEdgeAt = Now + 0.25;
+    bWaterEdgeDirty = false;
+    if (Tiles.IsEmpty()) return Ready;
+    PendingWaterLayout = WaterLayout;
+    WaterEdgeWorker = Async(EAsyncExecution::ThreadPool, [Tiles = MoveTemp(Tiles), LayoutCenter, Radius]
+    {
+        return FClipmapVoxyWaterField::Build(Tiles, LayoutCenter, Radius);
+    });
+    return Ready;
+}
+
 void FExternalLodRenderer::Append(const FExternalLodKey& Key, const FPackedTileMesh& Mesh,
     const FClipmapArenaAllocation& Allocation, FResidentPage& Page, bool bDh)
 {
@@ -371,9 +421,7 @@ void FExternalLodRenderer::CancelPending()
     PendingArena.Reset();
     Preparing.Reset();
     Batch.Reset();
-    PendingFences = 0;
-    NextPage = NextPiece = 0;
-    ArenaFailedFrames = 0;
+    UploadProgress.ResetAfterCancel();
 }
 
 void FExternalLodRenderer::RemoveActive()
@@ -381,12 +429,14 @@ void FExternalLodRenderer::RemoveActive()
     if (UClipmapRingComponent* Component = Ring.Get()) Component->DestroyComponent();
     Ring.Reset();
     Residents.Reset();
+    ++WaterLayout;
+    bWaterEdgeDirty = true;
+    NextWaterEdgeAt = 0.0;
     Coverage.ResetLayout();
     ActiveArena.Reset();
     ActiveVoxyMaterials = {};
     ActiveVoxyTexture.Reset();
-    bReportArenaReleases = false;
-    ArenaReleaseSequence = 0;
+    ArenaRelease.Reset();
     Committed = {};
     NextSlotId = 0;
     Status.CommittedEpoch = 0;
@@ -510,8 +560,11 @@ void FExternalLodRenderer::Commit(const TMap<FIntPoint, uint32>& LoadedSections)
         // Known-air and finer-masked source pages can have no allocation. Their
         // native coverage still belongs to this committed page transaction.
         Coverage.ApplyPage(Mesh.Key, Mesh.Coverage);
+        if (!New.Allocations.IsEmpty()) New.VoxySurface = Mesh.VoxySurface;
         if (FResidentPage* Previous = Residents.Find(Mesh.Key))
         {
+            if (Previous->VoxySurface != New.VoxySurface && (!Previous->VoxySurface || !New.VoxySurface
+                || *Previous->VoxySurface != *New.VoxySurface)) bWaterEdgeDirty = true;
             New.Slot = Previous->Slot;
             Status.SolidQuads -= Previous->SolidFaces;
             Status.WaterQuads -= Previous->WaterFaces;
@@ -522,6 +575,7 @@ void FExternalLodRenderer::Commit(const TMap<FIntPoint, uint32>& LoadedSections)
             Retire.Append(Previous->Allocations.GetData(), Previous->Allocations.Num());
             Residents.Remove(Mesh.Key);
         }
+        else if (New.VoxySurface) bWaterEdgeDirty = true;
         if (New.Allocations.IsEmpty())
         {
             if (New.Slot.X) Draw.Emplace(New.Slot, FClipmapStreamDrawPart{});
@@ -529,6 +583,7 @@ void FExternalLodRenderer::Commit(const TMap<FIntPoint, uint32>& LoadedSections)
         }
         if (!New.Slot.X) New.Slot = FIntPoint(++NextSlotId, 0);
         New.SolidFaces = Mesh.SolidFaces;
+        New.SunTile = Mesh.SunTile;
         New.WaterFaces = Mesh.WaterFaces;
         New.SlopedWaterFaces = Mesh.SlopedWaterFaces;
         New.UnresolvedBlocks = Mesh.UnresolvedBlocks;
@@ -571,8 +626,7 @@ void FExternalLodRenderer::Commit(const TMap<FIntPoint, uint32>& LoadedSections)
     Preparing.Reset();
     Batch.Reset();
     PendingArena.Reset();
-    NextPage = NextPiece = 0;
-    ArenaFailedFrames = 0;
+    UploadProgress.ResetAfterCommit();
 }
 
 void FExternalLodRenderer::Tick(AVoxelClipmapActor& Owner, FExternalLodStream& Stream, UMaterialInterface& Terrain,
@@ -594,9 +648,9 @@ void FExternalLodRenderer::Tick(AVoxelClipmapActor& Owner, FExternalLodStream& S
     const bool bOwnerHidden = Owner.IsHidden();
     if (bOwnerWasHidden && !bOwnerHidden) bRetestBootstrapMask = true;
     bOwnerWasHidden = bOwnerHidden;
-    if (ActiveArena && ActiveArena->Pump() && bReportArenaReleases)
+    if (ActiveArena && ActiveArena->Pump() && ArenaRelease.IsEnabled())
     {
-        Stream.ReportArenaSpaceFreed(Committed.World.Serial, Committed.Epoch, Committed.Source, ++ArenaReleaseSequence,
+        Stream.ReportArenaSpaceFreed(Committed.World.Serial, Committed.Epoch, Committed.Source, ArenaRelease.Advance(),
             {ActiveArena->GetLargestAllocatableGeometryBytes(), ActiveArena->GetLargestFreeBrickCount()});
     }
     if (PendingArena && PendingArena != ActiveArena) PendingArena->Pump();
@@ -700,25 +754,23 @@ void FExternalLodRenderer::Tick(AVoxelClipmapActor& Owner, FExternalLodStream& S
         SetFaceLut(FaceLut);
     }
 
-    for (int32 Slot = 0; Slot < ClipmapStagingSlots; ++Slot)
-        if ((PendingFences & (1u << Slot)) && PendingArena->IsStagingSlotComplete(Slot)) PendingFences &= ~(1u << Slot);
+    UploadProgress.RefreshFences(*PendingArena);
 
     const double Deadline = FPlatformTime::Seconds() + ClipmapScheduleBudgetSeconds;
-    const int32 Slot = PendingArena->FindAvailableStagingSlot(PendingFences);
+    const int32 Slot = UploadProgress.FindSlot(*PendingArena);
     const uint32 Limit = UploadBudget - FMath::Min(UploadBudget, AtlasBytesScheduled);
     uint32 BatchBytes = 0;
     TArray<FClipmapArenaUpload> Uploads;
-    while (NextPage < Batch->Meshes.Num() && FPlatformTime::Seconds() < Deadline && Uploads.Num() < FMath::Clamp(PagesPerFrame, 1, 8))
+    while (UploadProgress.Page() < Batch->Meshes.Num() && FPlatformTime::Seconds() < Deadline && Uploads.Num() < FMath::Clamp(PagesPerFrame, 1, 8))
     {
-        auto& Mesh = Batch->Meshes[NextPage];
-        if (NextPiece == Mesh.Pieces.Num())
+        auto& Mesh = Batch->Meshes[UploadProgress.Page()];
+        if (UploadProgress.Piece() == Mesh.Pieces.Num())
         {
-            ++NextPage;
-            NextPiece = 0;
+            UploadProgress.AdvancePage();
             continue;
         }
         if (Slot == INDEX_NONE) break;
-        FPackedTileMesh& Piece = Mesh.Pieces[NextPiece];
+        FPackedTileMesh& Piece = Mesh.Pieces[UploadProgress.Piece()];
         const uint32 Bytes = uint32(Piece.GetGpuBytes());
         if ((BatchBytes || AtlasBytesScheduled) && BatchBytes + Bytes > Limit) break;
         FClipmapArenaAllocation Allocation;
@@ -736,15 +788,15 @@ void FExternalLodRenderer::Tick(AVoxelClipmapActor& Owner, FExternalLodStream& S
                     Free.Bytes, Free.LargestRangeBytes, Piece.Bricks.Num(), PendingArena->GetLargestFreeBrickCount());
             }
             Status.bMemoryPressure = true;
-            if (++ArenaFailedFrames >= 8)
+            if (UploadProgress.RecordAllocationFailure())
             {
                 if (Batch->Config.Epoch != Committed.Epoch) DeferBootstrap();
                 else
                 {
-                    bReportArenaReleases = true;
+                    ArenaRelease.Enable();
                     const int64 AllocationRequired = GeometryRequired + Piece.GetBrickGpuBytes();
                     Batch->Resolve(FExternalLodBatchFeedback::EState::ArenaCapacity, AllocationRequired,
-                        FMath::Max<int64>(0, ArenaLimit - PendingArena->GetUsedBytes()), ArenaReleaseSequence,
+                        FMath::Max<int64>(0, ArenaLimit - PendingArena->GetUsedBytes()), ArenaRelease.Current(),
                         {uint32(GeometryRequired), uint32(Piece.Bricks.Num())});
                     CancelPending();
                 }
@@ -752,24 +804,24 @@ void FExternalLodRenderer::Tick(AVoxelClipmapActor& Owner, FExternalLodStream& S
             }
             break;
         }
-        ArenaFailedFrames = 0;
+        UploadProgress.RecordAllocationSuccess();
         Status.bMemoryPressure = false;
-        Append(Mesh.Key, Piece, Allocation, Preparing[NextPage],
+        Append(Mesh.Key, Piece, Allocation, Preparing[UploadProgress.Page()],
             Batch->Config.Source == EExternalLodSource::DistantHorizons);
         // Keep the first layout's CPU faces until the drawable receipt is
         // accepted, so an intervening near-mask change can defer that layout.
         if (Batch->Config.Epoch != Committed.Epoch) Uploads.Emplace(Allocation, FPackedTileMesh(Piece));
         else Uploads.Emplace(Allocation, MoveTemp(Piece));
         BatchBytes += Bytes;
-        ++NextPiece;
+        UploadProgress.AdvancePiece();
     }
     if (!Uploads.IsEmpty())
     {
         PendingArena->QueueUploads(Slot, MoveTemp(Uploads), BatchBytes);
-        PendingFences |= 1u << Slot;
+        UploadProgress.RecordQueued(Slot);
         Status.UploadBytes += BatchBytes;
     }
-    if (NextPage == Batch->Meshes.Num() && !PendingFences)
+    if (UploadProgress.IsComplete(Batch->Meshes.Num()))
     {
         if (Batch->Config.Epoch == Committed.Epoch) Commit(LoadedSections);
         else
@@ -836,10 +888,10 @@ FExternalLodStatus FExternalLodRenderer::GetStatus() const
         Result.VoxyAtlasBytes += ActiveVoxyTexture->GetAllocatedBytes();
     if (Batch)
     {
-        Result.StagingPagesRemaining = Batch->Meshes.Num() - NextPage;
+        Result.StagingPagesRemaining = Batch->Meshes.Num() - UploadProgress.Page();
         Result.PendingPages = Result.StagingPagesRemaining;
     }
-    Result.UploadFencesPending = FMath::CountBits(PendingFences);
+    Result.UploadFencesPending = UploadProgress.FenceCount();
     if (VoxyAtlas && VoxyAtlas->Receipt) ++Result.UploadFencesPending;
     if (DeferredBootstrap)
     {

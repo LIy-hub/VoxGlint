@@ -132,6 +132,12 @@ final class WeatherTransportContract {
         check(Short.toUnsignedInt(extended.getShort()) == 0, "reserved u16 must be 0");
         check(Math.abs(extended.getFloat() - 0.75f) < 1e-6f, "fireResistance float");
         check(!extended.hasRemaining(), "80-byte frame consumed");
+        var optics = new FluidRuns.Profile("lab:metal",3,0xfca531,128,0x9c07,0xdd8822);
+        check(state.encode(SCENE,false, optics).equals(state.encode(SCENE)), "no optics on legacy environment");
+        var rich = state.encode(SCENE,true,optics);
+        check(rich.remaining()==93 && rich.getInt(0)==89 && rich.getInt(85)==0x01fca531
+                && Short.toUnsignedInt(rich.getShort(89))==0x9c07 && rich.getShort(91)==0, "fluid optics extension");
+        check(rich.slice(4,81).equals(state.encode(SCENE,true).slice(4,81)), "environment prefix unchanged");
     }
 
     private static void expectBiome(Registry<Biome> biomes, ResourceKey<Biome> key, int y, int bits) {

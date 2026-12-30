@@ -1,0 +1,938 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VoxGlint · 整帧 P95 渲染瓶颈分析</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0e151b;color:#edf2f3;font:14px/1.6 system-ui,-apple-system,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1380px;margin:auto;padding:22px 3.5%}small,p,.dim{color:#96aab8}h1{font-size:26px;letter-spacing:-.4px;margin:4px 0}h2{font-size:17px;margin:0 0 8px}h3{font-size:15px;margin:14px 0 6px}header,.flex,nav,.tabs{display:flex;flex-wrap:wrap;align-items:center;gap:8px}header{justify-content:space-between;margin-bottom:8px}nav{background:#0e151bf2;padding:10px 0;position:sticky;top:0;z-index:5;border-bottom:1px solid #22323d}select,input,button{color:#edf2f3;background:#1c2a35;border:1px solid #304452;border-radius:7px;padding:7px 9px;font:inherit;max-width:240px}button,summary,select{cursor:pointer}input[type=number]{width:74px}button:hover,tr[data-k]:hover{background:#28414a}button.active{background:#24525a;border-color:#72d4c0;color:#fff}button:focus{outline:2px solid #72d4c0}strong,.mint{color:#8de4c8}.amber{color:#ffc793}.rose{color:#ff9b9b}.sky{color:#92cde8}section,details,.panel{padding:16px;background:#152029;border:1px solid #273742;border-radius:12px;margin:12px 0;overflow:auto}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:10px;margin-bottom:10px}.metric{background:#1b2833;padding:14px;border-radius:10px;border:1px solid #263845}.metric b{display:block;font-size:24px;margin:2px 0}table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}th,td{padding:6px 10px;border-bottom:1px solid #243540}th{color:#96aab8;font-weight:500;font-size:12px}th:first-child,td:first-child{text-align:left}tr[data-k]{cursor:pointer}.flow{display:flex;overflow:auto;gap:6px;padding:10px 0;align-items:center}.flow button{min-width:142px;text-align:left;border-top:2px solid #76c6b2;padding:8px 10px}.flow b{font-size:18px;display:block}.flow i{min-width:52px;text-align:center;color:#92b4cc;font:12px ui-monospace,monospace}.tag{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;border:1px solid #355060;background:#1d303c;color:#bce4ee}.tag.hot{border-color:#d98a4e;background:#3a2719;color:#ffd0a6}.tag.spike{border-color:#d16a7c;background:#381c24;color:#ffb4c0}.tag.ok{border-color:#4ea88a;background:#17332a;color:#9de8cd}.track{position:relative;height:22px;margin:2px 0;background:#223340;border-radius:4px}.track i{position:absolute;height:100%;background:#63b3ae;border-radius:3px;min-width:2px}.track i.wait{background:#e09b5e}.track i.gpu{background:#7ea5e8}.time{display:grid;grid-template-columns:200px 1fr 78px;gap:8px;align-items:center}code,pre{font:12px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}summary{color:#d7e8eb;font-weight:600}dialog{background:#14212b;color:inherit;border:1px solid #446675;width:min(1020px,95%);border-radius:14px;max-height:88vh;padding:18px}dialog::backdrop{background:#050d14c8}.pill{font-size:11px;color:#92cde8;letter-spacing:.9px}#detail>button.close{float:right}#options{max-height:420px;overflow:auto}.node{color:#8ee4c7}.tree-g{margin:6px 0;padding:8px 12px;background:#192631;border-radius:8px;border:1px solid #283a47}.bar-bg{display:inline-block;width:64px;height:6px;background:#243542;border-radius:4px;vertical-align:middle;margin-right:6px}.bar-fg{display:block;height:100%;background:#75c8bc;border-radius:4px}
+.pipe-grid{display:flex;flex-direction:column;gap:12px;margin-top:10px}
+.lane-box{background:#121c24;border:1px solid #283a47;border-radius:11px;padding:12px 14px}
+.lane-box.gpu-box{border-color:#35526b;background:#111d27}
+.lane-hd{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.lane-hd strong{font-size:14px;color:#d8eef2}
+.lane-sub{font-size:12px;color:#93adbd}
+.dag-row{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:6px;align-items:stretch;padding:4px 0}
+.dag-card{min-width:152px;max-width:210px;background:#1a2833;border:1px solid #304756;border-top:3px solid #6ec4b4;border-radius:8px;padding:8px 10px;text-align:left;cursor:pointer;display:flex;flex-direction:column;justify-content:space-between;gap:3px;color:#edf2f3}
+.dag-card:hover{background:#233745;border-color:#72d4c0}
+.dag-card.hot{border-top-color:#f09c52;background:#26211c}
+.dag-card.crit{border-top-color:#ff7888;background:#2c1c22}
+.dag-card.wait{border-top-color:#c8a45e;border-style:dashed}
+.dag-card .t{font-size:12px;color:#b8d0dd;line-height:1.3}
+.dag-card .v{font-size:17px;font-weight:700;color:#fff}
+.dag-card .m{font-size:11px;color:#8fa6b5}
+.dag-arr{display:flex;align-items:center;justify-content:center;color:#6c93ab;font:12px ui-monospace,monospace;min-width:22px;flex-shrink:0}
+.gpu-stages{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px;margin-top:6px}
+.gstage{background:#162430;border:1px solid #2b4254;border-radius:9px;padding:10px 12px}
+.gstage.hot{border-color:#c98249}
+.gstage-hd{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px;font-size:13px}
+.gstage-list{display:flex;flex-direction:column;gap:5px}
+.gpass{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;background:#1d2e3c;border-radius:6px;cursor:pointer;font-size:12px;border-left:3px solid #6ba4d9}
+.gpass:hover{background:#284052}
+.gpass.hot{border-left-color:#f09c52;background:#2a251e}
+.gpass.crit{border-left-color:#ff7888;background:#311f26}
+.diag-banner{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin:10px 0}
+.diag-card{background:#182631;border:1px solid #2c4352;border-radius:10px;padding:12px 14px}
+.chart-wrap{position:relative;background:#101a22;border:1px solid #263947;border-radius:10px;padding:10px 12px;margin:10px 0}
+.chart-wrap canvas{width:100%;height:190px;display:block;cursor:crosshair}
+.chart-leg{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:#9eb3c2;margin-bottom:6px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:middle}
+.dag-canvas-wrap{position:relative;background:#0b1218;border:1px solid #2b4254;border-radius:12px;overflow:hidden;margin:10px 0}
+.dag-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 12px;background:#131f28;border-bottom:1px solid #243847;font-size:12px}
+.dag-bar button,.dag-bar select,.dag-bar input{padding:5px 8px;font-size:12px}
+#dagCanvas{width:100%;height:680px;display:block;cursor:grab}
+#dagCanvas.dragging{cursor:grabbing}
+.dag-tip{position:absolute;pointer-events:none;background:#12202bf0;border:1px solid #4c778f;border-radius:8px;padding:8px 10px;font-size:12px;max-width:340px;display:none;z-index:10;box-shadow:0 8px 24px #0008}
+.dag-legend{display:flex;flex-wrap:wrap;gap:12px;padding:6px 12px;background:#101a22;border-top:1px solid #243847;font-size:11px;color:#95acb9}
+@media(max-width:640px){nav{position:static}.time{grid-template-columns:110px 1fr 60px}}
+</style>
+<main>
+<header>
+  <div><span class=pill>VOXGLINT　/　P95 FRAME OBSERVATORY</span><h1>整帧 P95 与渲染管线瓶颈</h1></div>
+  <div id=stamp style="text-align:right"></div>
+</header>
+<nav id=filters></nav>
+<div class=flex id=range style="margin:8px 0">
+  会话秒 <input id=from type=number min=0 value=0> 至 <input id=to type=number>
+  分位窗口 <input id=lo type=number min=0 max=99 value=94> – <input id=hi type=number min=1 max=100 value=96>
+  目标 FPS <input id=fps type=number min=1 value=60>
+  <label class=flex style="gap:4px"><input id=inferred type=checkbox> 显示推断边</label>
+  <button id=reset>恢复全场</button>
+</div>
+<div class=tabs id=viewTabs>
+  <button class=active data-tab="dag">P95 帧群 DAG</button>
+  <button data-tab="tree">层级树（时间花在哪）</button>
+  <button data-tab="timeline">多泳道时间轴（谁在并行）</button>
+  <button data-tab="compare">画质 / 会话对照与建议</button>
+</div>
+<div id=main></div>
+
+<details><summary>画质开关、事件目录与覆盖清单</summary>
+  <p>双向映射来自 <code>VoxGlintOptionCatalog</code>、<code>VoxGlintPresetPolicy</code>、<code>BridgeGraphicsSettings</code>、<code>FarTerrainSettings</code>、<code>BridgeQuality</code>、CVar 与运行时实测事件。自动发现的未分类事件保留原名。</p>
+  <div id=covBar class=flex style="margin-bottom:8px"></div>
+  <input id=query placeholder="搜索云、LOD、DDA、Lumen、CVar 或代码路径" style="width:320px;max-width:100%">
+  <div id=options></div>
+</details>
+<details><summary>Fabric、传输、JVM GC 与启动里程碑</summary><div id=fabric></div></details>
+<details><summary>会话信息、生效配置与采集器自身成本</summary><pre id=meta></pre></details>
+<details><summary>历史入口分项（CSV / BridgePerf / LOD · 不作同帧归属）</summary><div id=old></div></details>
+<p class=dim>统计口径：各组独立按整帧基础间隔排序，使用最近排名法 ⌈p × n⌉ 计算分位数，边界并列帧全部保留，禁止平均各段 P95 或拼接各节点 P95 成假帧。游戏阶段保留流式加载与卡顿，与启动、加载、菜单、后台分离。GT 路径仅覆盖已观测同步调用，推断边默认排除。GPU 图形区间含空洞，不等同于设备利用率。重新打开此 HTML 可查看最近一次后台增量更新。</p>
+</main>
+<dialog id=detail></dialog>
+<script>
+const D=/*PAYLOAD*/;
+const $=id=>document.getElementById(id),esc=x=>String(x??'—').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const fmt=x=>Number.isFinite(x)?x.toFixed(2):'—',pct=(a,b)=>b?(100*a/b).toFixed(1)+'%':'—',avg=v=>v.length?v.reduce((a,b)=>a+b,0)/v.length:null;
+const sort=a=>a.filter(Number.isFinite).sort((a,b)=>a-b),q=(v,p)=>v.length?v[Math.max(0,Math.ceil(p*v.length/100)-1)]:null,med=v=>q(sort(v),50),vals=(a,k)=>a.map(f=>f.v[k]).filter(Number.isFinite),name=k=>D.cat[k]?.[0]||k;
+function table(head,rows){return '<table><thead><tr>'+head.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr'+(r.key?' data-k="'+esc(r.key)+'"':'')+'>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table>'}
+const keyed=(r,k)=>Object.assign(r,{key:k}),unique=a=>[...new Set(a)];
+
+// Decode compact columnar frame rows preserving 100% of base frames.
+const all=(()=>{
+  const C=D.compact,d=C.dicts,vk=C.vKeys;
+  return C.rows.map(r=>{
+    const v={};const vp=r[22];
+    for(let i=0;i<vp.length;i+=2) v[vk[vp[i]]]=vp[i+1];
+    return {
+      id:r[0],t:r[1],ms:r[2],
+      phase:d.phase[r[3]],scene:d.scene[r[4]],motion:d.motion[r[5]]||null,
+      weather:d.weather[r[6]]||null,backend:d.backend[r[7]]||null,preset:d.preset[r[8]]||null,
+      cfg:d.cfg[r[9]],budget:d.budget[r[10]]||null,state:d.state[r[11]]||null,
+      edit:r[12]?true:false,top:r[13],pending:r[14],sections:r[15],gap:r[16],
+      submitDelay:r[17],rtTail:r[18],rtOverlap:r[19],draws:r[20],prims:r[21],xyz:r[23],speed:r[24],ctx:r[25],bars:r[26],overlap:r[27],age:r[28],lamps:r[29],effective:r[30]??d.cfg[r[9]],v
+    };
+  });
+})();
+
+/*INSPECTOR*/
+all.forEach(tagFrame);
+const cols={place:'机位',cell:'区格 XYZ',glass:'彩玻',lightBand:'发光格',pointBand:'近景点光',material:'主要方块',combo:'画质组合',phase:'阶段',scene:'场景',motion:'运动',weather:'天气',backend:'后端',preset:'预设',cfg:'配置',budget:'云预算',state:'状态',edit:'方块编辑'};
+let pool=[],cuts=[[],[],[]],stats=[],activeTab='dag';
+
+$('stamp').innerHTML='<strong>'+esc(D.summary.id)+'</strong><br><span class=dim>'+esc(D.summary.meta.status||D.summary.meta.source)+' · '+esc(D.summary.meta.gpu||D.summary.meta.platform||'')+' · '+new Date(D.generated*1000).toLocaleString()+'</span>';
+$('filters').innerHTML=Object.entries(cols).map(([k,t])=>{
+  let v=unique(all.map(r=>r[k]).filter(x=>x!=null&&x!==''));
+  return v.length?'<select title="'+t+'" id="f'+k+'"><option value="">全部'+t+'</option>'+v.map(x=>'<option value="'+esc(x)+'">'+t+' · '+esc(x)+'</option>').join('')+'</select>':'';
+}).join('');
+
+function reset(){
+  document.querySelectorAll('#filters select').forEach(s=>s.selectedIndex=0);
+  if($('fphase')) $('fphase').value=D.summary.game?'游戏':all.some(f=>f.phase==='回放')?'回放':'';
+  $('to').value=Math.ceil((all.at(-1)?.t||0)+1);
+  $('lo').value=94;$('hi').value=96;$('from').value=0;
+  draw();
+}
+function cut(a,b){
+  let v=sort(pool.map(f=>f.ms)),x=q(v,a),y=q(v,b);
+  return pool.filter(f=>f.ms>=x&&f.ms<=y);
+}
+const metric=(k,x,s)=>'<div class=metric><small>'+k+'</small><b>'+x+'</b><small>'+s+'</small></div>';
+const sample=(a,k)=>med(a.map(f=>f[k]).filter(Number.isFinite));
+function costTag(x,slowLen){
+  const tr=slowLen?x.s.length/slowLen:0, cp=slowLen?x.hits.length/slowLen:0;
+  if((x.delta||0)>=0.5&&cp>=0.4) return '<span class="tag hot">高频阻塞增量</span>';
+  if(tr<0.3&&med(x.s)>=1.0) return '<span class="tag spike">偶发尖峰</span>';
+  if(tr>=0.7&&(med(x.b)||0)>=1.0) return '<span class="tag">常驻成本</span>';
+  return '<span class="tag ok">常规开销</span>';
+}
+
+function draw(){
+  pool=all.filter(r=>r.t>=+$('from').value&&r.t<=+$('to').value&&Object.keys(cols).every(k=>!$('f'+k)?.value||String(r[k])===$('f'+k).value));
+  if(!pool.length||+$('lo').value>+$('hi').value){
+    $('main').innerHTML='<section><p>当前筛选条件没有可用基础帧，请调整时段或筛选条件。</p></section>';return;
+  }
+  const v=sort(pool.map(f=>f.ms)),p50=q(v,50),p95=q(v,95),p99=q(v,99),n=v.length,budget=1000/Math.max(1,+$('fps').value);
+  const g=vals(pool,'gpuLight').length, gp=pool.filter(f=>Object.keys(f.v).some(k=>k.startsWith('gpuPass.'))).length;
+  cuts=[cut(+$('lo').value,+$('hi').value),cut(49,51),cut(95,100)];
+  let [slow,typ,tail]=cuts;
+  const loV=sort(slow.map(f=>f.ms));
+
+  let html='<div class=metrics>'+
+    metric('所选整帧 P95',fmt(p95)+' ms','全场游戏 '+fmt(D.summary.p95)+' ms · 越低越好')+
+    metric('预算差额 ('+$('fps').value+' FPS)',(p95>budget?'+':'')+fmt(p95-budget)+' ms',pct(v.filter(x=>x>budget).length,n)+' 帧超预算')+
+    metric('基础帧样本',n,'P50 '+fmt(p50)+' · P99 '+fmt(p99)+' ms')+
+    metric('GPU 源帧覆盖',pct(g,n),g+' 帧粗分 · '+gp+' 帧细 Pass')+
+    metric('CPU 忙碌 P95',fmt(q(sort(pool.map(f=>Math.max(f.v['eng.game']||0,f.v['eng.render']||0,f.v['eng.rhi']||0)).filter(x=>x>0)),95))+' ms','GT '+fmt(q(sort(vals(pool,'eng.game')),95))+' · RT '+fmt(q(sort(vals(pool,'eng.render')),95))+' · RHI '+fmt(q(sort(vals(pool,'eng.rhi')),95)))+
+    metric('GPU 帧时 P95',fmt(q(sort(vals(pool,'eng.gpuFrame')),95))+' ms','与 CPU 忙碌对照，不把 RT 跨度当成 CPU 占用')+
+    metric('吞吐 / 覆盖率',fmt(1000/avg(v))+' FPS','帧号覆盖 '+pct(all.length,all.at(-1).id-all[0].id+1))+
+    '</div>';
+  if(D.summary.ambiguousGpuFrames) html+='<p class="amber">本次采集中有 '+D.summary.ambiguousGpuFrames+' 帧对应多组 GPU 时间戳。已保留整帧和 CPU 数据，这些帧不参与 GPU 四阶段统计。</p>';
+  html+='<p>阶段 <strong>'+esc(unique(pool.map(f=>f.phase)).join('/'))+'</strong> · 时段 '+fmt(pool[0].t)+' – '+fmt(pool.at(-1).t)+' s · P'+$('lo').value+'–P'+$('hi').value+' 窗口实际范围 '+fmt(loV[0])+'–'+fmt(loV.at(-1))+' ms（'+slow.length+' 帧，边界并列保留）'+
+    (slow.length<20?' <span class=amber>⚠ 分位窗口不足 20 帧，结果易波动</span>':'')+'</p>';
+
+  if(activeTab==='dag')html+=peakCard(pool);
+  html+='<div class=chart-wrap><div class=chart-leg>'+
+    '<span><i class=dot style="background:#7dd3fc"></i>整帧 ms</span>'+
+    '<span><i class=dot style="background:#f59e0b"></i>GPU ms</span>'+
+    '<span><i class=dot style="background:#f472b6"></i>RT CPU ms</span>'+
+    '<span><i class=dot style="background:#4ade80"></i>GT CPU ms</span>'+
+    '<span id=chartTip class=dim style="margin-left:auto">悬停查看单帧 CPU/GPU，点击可定位该帧拆解</span></div>'+
+    '<canvas id=frameChart height=190></canvas></div>';
+
+  let keys=unique(pool.flatMap(f=>Object.keys(f.v)));
+  stats=keys.map(k=>{
+    let a=sort(vals(pool,k)),s=vals(slow,k),b=vals(typ,k),c=vals(tail,k),delta=s.length&&b.length?med(s)-med(b):null;
+    let hits=slow.filter(f=>D.paths[f.top].includes(k)),occ=hits.length?avg(hits.map(f=>f.v[k]))*hits.length/slow.length:null;
+    return {k,a,s,b,c,delta,hits,occ,score:(delta||0)*Math.max(hits.length/slow.length,(k.startsWith('gpu')||k.startsWith('fx.')||k.startsWith('eng.')||k==='rtSpan'||k==='rt_wait')?0.5:0.1)};
+  }).sort((a,b)=>b.score-a.score||(med(b.s)||0)-(med(a.s)||0));
+
+  if(activeTab==='dag') html+=incidents(tail)+routeTable()+renderDag(slow,typ,tail);
+  else if(activeTab==='tree') html+=renderTree(slow);
+  else if(activeTab==='timeline') html+=renderTimeline(cuts);
+  else html+=renderCompare(slow,budget);
+
+  $('main').innerHTML=html;
+  drawFrameChart(pool,p95,budget);
+  if(activeTab==='dag') initDagCanvas(slow,typ);
+  const wp=$('walkPick');
+  if(wp){fillWalkthrough(wp.value);wp.onchange=()=>fillWalkthrough(wp.value);}
+  options();
+}
+
+function drawFrameChart(list,p95Val,budgetVal){
+  const cv=$('frameChart');if(!cv||!list.length)return;
+  const dpr=window.devicePixelRatio||1,W=cv.clientWidth||900,H=190;
+  cv.width=Math.floor(W*dpr);cv.height=Math.floor(H*dpr);
+  const ctx=cv.getContext('2d');ctx.scale(dpr,dpr);
+  const padL=44,padR=12,padT=10,padB=20,pw=W-padL-padR,ph=H-padT-padB;
+  const maxY=Math.max(budgetVal*1.5,p95Val*1.6,Math.min(300,Math.max(...list.map(f=>f.ms))));
+  const yOf=v=>padT+ph*(1-Math.min(v,maxY)/maxY);
+  const xOf=i=>padL+(list.length>1?pw*i/(list.length-1):pw/2);
+  ctx.strokeStyle='#1f303d';ctx.lineWidth=1;
+  for(let k=0;k<=4;k++){
+    const y=padT+ph*k/4,val=maxY*(1-k/4);
+    ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(W-padR,y);ctx.stroke();
+    ctx.fillStyle='#7c95a6';ctx.font='11px ui-monospace,monospace';ctx.fillText(val.toFixed(0),4,y+4);
+  }
+  const step=Math.max(1,Math.floor(list.length/900));
+  const series=[
+    ['ms','#7dd3fc',f=>f.ms],
+    ['gpu','#f59e0b',f=>f.v['eng.gpuFrame']],
+    ['rt','#f472b6',f=>f.v['eng.render']],
+    ['gt','#4ade80',f=>f.v['eng.game']],
+  ];
+  for(const [,col,fn] of series){
+    ctx.strokeStyle=col;ctx.lineWidth=1.3;ctx.beginPath();let started=false;
+    for(let i=0;i<list.length;i+=step){
+      const val=fn(list[i]);if(!Number.isFinite(val))continue;
+      const x=xOf(i),y=yOf(val);
+      if(!started){ctx.moveTo(x,y);started=true;}else ctx.lineTo(x,y);
+    }
+    ctx.stroke();
+  }
+  ctx.setLineDash([4,4]);
+  for(const [val,col,lbl] of [[p95Val,'#fb923c','P95 '+p95Val.toFixed(1)],[budgetVal,'#34d399','目标 '+budgetVal.toFixed(1)]]){
+    const y=yOf(val);ctx.strokeStyle=col;ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(W-padR,y);ctx.stroke();
+    ctx.fillStyle=col;ctx.fillText(lbl,W-padR-72,Math.max(padT+10,y-3));
+  }
+  ctx.setLineDash([]);
+  cv.onmousemove=e=>{
+    const rect=cv.getBoundingClientRect(),rx=e.clientX-rect.left;
+    const idx=Math.max(0,Math.min(list.length-1,Math.round((rx-padL)/pw*(list.length-1))));
+    const f=list[idx];
+    $('chartTip').textContent='#'+f.id+' ('+f.t.toFixed(1)+'s) 整帧 '+fmt(f.ms)+'ms · GT '+fmt(f.v['eng.game'])+' · RT '+fmt(f.v['eng.render'])+' · GPU '+fmt(f.v['eng.gpuFrame'])+' · 运动 '+(f.motion||'—')+' · 积压 '+f.pending;
+  };
+  cv.onclick=e=>{
+    const rect=cv.getBoundingClientRect(),rx=e.clientX-rect.left;
+    const idx=Math.max(0,Math.min(list.length-1,Math.round((rx-padL)/pw*(list.length-1))));
+    const f=list[idx];
+    if($('focusFrame')){focusIncident(f.id);return;}
+    if(D.samples[f.id]){const wp=$('walkPick');if(wp){if(![...wp.options].some(o=>+o.value===f.id)){const op=document.createElement('option');op.value=f.id;op.text='#'+f.id+' · '+fmt(f.ms)+' ms';wp.add(op);}wp.value=f.id;fillWalkthrough(f.id);wp.scrollIntoView({behavior:'smooth',block:'center'});}}
+  };
+}
+
+const DAG_CLUSTERS=[
+  {id:'world',title:'01 · 启动、进世界与资源',color:'#5b9bd5',match:(k,g)=>g.includes('world')},
+  {id:'fabric',title:'02 · Minecraft & Fabric (CPU)',color:'#6bc4a6',match:(k,g)=>g.includes('fabric')||k.startsWith('fabric')||['effects','waterGrid','precipitation','lightning','beacons','terrain'].includes(k)},
+  {id:'bridge',title:'03 · 桥接传输与 UE 接收 (GT)',color:'#74b9d9',match:(k,g)=>['control','receive','atlas','limit','ui','nearPlan','nearUpload','nearFinish','outbound'].includes(k)||g.includes('bridge')},
+  {id:'lod',title:'04 · 地形与远景 LOD (GT)',color:'#82b366',match:(k,g)=>k.startsWith('clip')||g.includes('lod')},
+  {id:'gt',title:'05 · UE GameThread 场景与逻辑 (CPU)',color:'#4ade80',match:(k,g)=>['camera','environment','status','entities','emitters','light','light_lava','light_lumen_proxy','light_voxel','light_select','glass','raster','gt_post_tick','ue_gc','draw','rt_wait','eng.game','eng.gtWait'].includes(k)},
+  {id:'rt',title:'06 · UE RenderThread & RHI (CPU)',color:'#e879b9',match:(k,g)=>k.startsWith('rt_')||k==='rtSpan'||k==='eng.render'||k==='eng.rhi'},
+  {id:'gpu_base',title:'07 · GPU 阶段 A/B · Setup / BasePass / PBR',color:'#60a5fa',match:(k,g)=>['gpuSetup','gpuBase'].includes(k)||/GPUScene|Prepass|HZB|Basepass|DistanceField|LumenScene|Velocit|Occlusion|BuildRendering|Visibility/i.test(k)||g.includes('base')},
+  {id:'gpu_light',title:'08 · GPU 阶段 C1 · 直射光 / 阴影 / DDA / Lumen',color:'#f59e0b',match:(k,g)=>k==='gpuLight'||k.startsWith('fx.shadow')||k.startsWith('fx.lumen')||k.startsWith('fx.mega')||k==='fx.other'||/DeferredLighting|Lights|Shadow|Lumen|Voxel|MegaLight|SSR|Reflection|Floodfill|Ssilvb/i.test(k)||g.includes('light')||g.includes('voxel')||g.includes('gi')},
+  {id:'gpu_env',title:'09 · GPU 阶段 C2 · 天空 / 云 / 雾 / 水体 / 透明',color:'#38bdf8',match:(k,g)=>k.startsWith('fx.cloud')||k.startsWith('fx.water')||k.startsWith('fx.sky')||/Cloud|Fog|Sky|Water|Transluc|Distortion|Shaft|Rain|Snow|Weather/i.test(k)||g.includes('sky')||g.includes('water')},
+  {id:'gpu_post',title:'10 · GPU 阶段 D · 后处理 / 超分 / Present',color:'#c084fc',match:(k,g)=>k==='gpuPost'||k==='eng.gpuFrame'||k==='eng.present'||/Postprocess|TSR|TemporalSuper|TAA|Queue Total|FrameRenderFinish|Bloom|Tone|Swap|Present/i.test(k)||g.includes('post')},
+];
+
+let dagCollapsed=new Set(), dagCam={x:24,y:24,z:0.72};
+
+function initDagCanvas(slow,typ){
+  const cv=$('dagCanvas'),tip=$('dagTip'),stEl=$('dagStats');
+  if(!cv)return;
+  const scopeSel=$('dagScope'),searchEl=$('dagSearch');
+  const stMap=new Map(stats.map(x=>[x.k,x]));
+  let layout=null, hoverNode=null, hoverCluster=null, dragging=false, dragStart=null, moved=false;
+
+  function buildLayout(){
+    const mode=scopeSel?scopeSel.value:'all';
+    const qStr=(searchEl?searchEl.value:'').trim().toLowerCase();
+    const buckets=DAG_CLUSTERS.map(c=>({...c,nodes:[]}));
+    const allKeys=unique([...Object.keys(D.cat),...stats.map(x=>x.k)]);
+    for(const k of allKeys){
+      const cat=D.cat[k]||[k,['other'],'自动发现','直接计时'];
+      const st=stMap.get(k);
+      const isMeasured=!!(st&&st.s.length);
+      const isScope=k.startsWith('scope/');
+      if(mode==='measured'&&!isMeasured) continue;
+      if(mode==='code'&&!isMeasured&&!isScope) continue;
+      const g=cat[1]||[];
+      let target=buckets.find(b=>b.match(k,g))||buckets[6];
+      const sMed=isMeasured?med(st.s):null;
+      const bMed=isMeasured?med(st.b):null;
+      const delta=st?st.delta:null;
+      const ownP95=isMeasured?q(st.a,95):null;
+      const trig=isMeasured?st.s.length/Math.max(1,slow.length):0;
+      const label=cat[0]||k;
+      const matched=!qStr||label.toLowerCase().includes(qStr)||k.toLowerCase().includes(qStr)||(cat[2]||'').toLowerCase().includes(qStr);
+      target.nodes.push({k,label,src:cat[2]||'',cov:cat[3]||'',isMeasured,isScope,sMed,bMed,delta,ownP95,trig,matched});
+    }
+    // Sort nodes inside each cluster: measured (by P95 delta then P95 med) -> source scopes -> catalog sub-items
+    for(const b of buckets){
+      b.nodes.sort((a,c)=>(c.isMeasured-a.isMeasured)||((c.delta||-999)-(a.delta||-999))||((c.sMed||-1)-(a.sMed||-1))||(c.isScope-a.isScope)||a.label.localeCompare(c.label));
+    }
+    const NW=178,NH=52,GX=14,GY=10,PAD=14,HDR=38,COL_GAP=46;
+    let curX=24, maxH=0;
+    const nodePos=new Map(), clusterBoxes=[], edges=[];
+    for(let ci=0;ci<buckets.length;ci++){
+      const b=buckets[ci];
+      const collapsed=dagCollapsed.has(b.id);
+      const mCount=b.nodes.filter(n=>n.isMeasured).length;
+      const maxNode=b.nodes.find(n=>n.isMeasured);
+      let bw,bh;
+      if(collapsed||!b.nodes.length){
+        bw=230;bh=92;
+      }else{
+        const cols=b.nodes.length<=10?1:b.nodes.length<=28?2:b.nodes.length<=60?3:4;
+        const rows=Math.ceil(b.nodes.length/cols);
+        bw=PAD*2+cols*NW+(cols-1)*GX;
+        bh=HDR+PAD+rows*NH+(rows-1)*GY+PAD;
+        b.nodes.forEach((n,idx)=>{
+          const col=idx%cols,row=Math.floor(idx/cols);
+          const nx=curX+PAD+col*(NW+GX), ny=24+HDR+PAD+row*(NH+GY);
+          n.x=nx;n.y=ny;n.w=NW;n.h=NH;n.ci=ci;
+          nodePos.set(n.k,n);
+        });
+      }
+      const box={id:b.id,title:b.title,color:b.color,x:curX,y:24,w:bw,h:bh,collapsed,total:b.nodes.length,measured:mCount,topNode:maxNode,nodes:b.nodes};
+      clusterBoxes.push(box);
+      maxH=Math.max(maxH,bh+48);
+      curX+=bw+COL_GAP;
+    }
+    // Never infer dependencies from catalog order or from ranking by elapsed time.
+    const witness=slow.find(f=>D.samples[f.id]?.[3]?.length);
+    for(const edge of D.samples[witness?.id]?.[3]||[]){
+      const u=nodePos.get(edge.a),v=nodePos.get(edge.b);
+      if(u&&v&&!edge.inferred&&edge.kind==='schedule')
+        edges.push({x1:u.x+u.w,y1:u.y+u.h/2,x2:v.x,y2:v.y+v.h/2,kind:'intra',color:'#4a7a8c'});
+    }
+    const totalNodes=buckets.reduce((s,b)=>s+b.nodes.length,0);
+    const totalMeasured=buckets.reduce((s,b)=>s+b.nodes.filter(n=>n.isMeasured).length,0);
+    if(stEl) stEl.textContent='共 '+totalNodes+' 个管线步骤（实测 '+totalMeasured+'）· '+edges.length+' 条同轨顺序边（样本 #'+(witness?.id??'—')+'） · '+clusterBoxes.length+' 个分组群';
+    layout={clusterBoxes,nodePos,edges,worldW:curX+24,worldH:maxH+40};
+  }
+
+  function fit(){
+    if(!layout)return;
+    const W=cv.clientWidth||1000,H=680;
+    const s=Math.max(0.18,Math.min(1.0,Math.min((W-32)/layout.worldW,(H-32)/layout.worldH)));
+    dagCam={x:(W-layout.worldW*s)/2,y:Math.max(16,(H-layout.worldH*s)/2),z:s};
+    render();
+  }
+
+  function rr(ctx,x,y,w,h,r){
+    ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();
+  }
+
+  function render(){
+    if(!layout)return;
+    const dpr=window.devicePixelRatio||1,W=cv.clientWidth||1000,H=680;
+    if(cv.width!==Math.floor(W*dpr)||cv.height!==Math.floor(H*dpr)){cv.width=Math.floor(W*dpr);cv.height=Math.floor(H*dpr);}
+    const ctx=cv.getContext('2d');
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.fillStyle='#0b1218';ctx.fillRect(0,0,W,H);
+    // Subtle dot grid
+    const step=32*dagCam.z;
+    if(step>=8){
+      ctx.fillStyle='#16232e';
+      const ox=((dagCam.x%step)+step)%step,oy=((dagCam.y%step)+step)%step;
+      for(let x=ox;x<W;x+=step) for(let y=oy;y<H;y+=step) ctx.fillRect(x,y,1.5,1.5);
+    }
+    ctx.save();
+    ctx.translate(dagCam.x,dagCam.y);
+    ctx.scale(dagCam.z,dagCam.z);
+
+    // Draw edges
+    for(const e of layout.edges){
+      ctx.save();
+      ctx.strokeStyle=e.color;
+      ctx.lineWidth=e.kind==='stage'?2.4:e.kind==='back'?1.8:1.1;
+      ctx.globalAlpha=e.kind==='intra'?0.45:0.85;
+      if(e.kind==='back') ctx.setLineDash([6,5]);
+      ctx.beginPath();
+      if(e.kind==='back'){
+        const cy=Math.min(e.y1,e.y2)-46;
+        ctx.moveTo(e.x1,e.y1);ctx.bezierCurveTo(e.x1,cy,e.x2,cy,e.x2,e.y2);
+      }else{
+        const dx=Math.max(24,Math.abs(e.x2-e.x1)*0.45);
+        ctx.moveTo(e.x1,e.y1);ctx.bezierCurveTo(e.x1+dx,e.y1,e.x2-dx,e.y2,e.x2,e.y2);
+      }
+      ctx.stroke();
+      // Arrowhead
+      const ang=e.kind==='back'?Math.PI/2:0;
+      ctx.fillStyle=e.color;ctx.beginPath();
+      ctx.moveTo(e.x2,e.y2);
+      ctx.lineTo(e.x2-8*Math.cos(ang-0.45),e.y2-8*Math.sin(ang-0.45));
+      ctx.lineTo(e.x2-8*Math.cos(ang+0.45),e.y2-8*Math.sin(ang+0.45));
+      ctx.closePath();ctx.fill();
+      if(e.label&&dagCam.z>0.3){
+        ctx.setLineDash([]);ctx.fillStyle=e.color;ctx.font='600 12px system-ui';
+        ctx.fillText(e.label,(e.x1+e.x2)/2-36,Math.min(e.y1,e.y2)-36);
+      }
+      ctx.restore();
+    }
+
+    // Viewport bounds in world coords for culling
+    const vx0=-dagCam.x/dagCam.z-40, vy0=-dagCam.y/dagCam.z-40, vx1=(W-dagCam.x)/dagCam.z+40, vy1=(H-dagCam.y)/dagCam.z+40;
+
+    for(const box of layout.clusterBoxes){
+      if(box.x+box.w<vx0||box.x>vx1||box.y+box.h<vy0||box.y>vy1) continue;
+      // Cluster container
+      rr(ctx,box.x,box.y,box.w,box.h,10);
+      ctx.fillStyle='#121d26';ctx.fill();
+      ctx.lineWidth=hoverCluster===box?2.2:1.3;
+      ctx.strokeStyle=hoverCluster===box?'#8de4c8':box.color+'88';ctx.stroke();
+      // Header bar
+      rr(ctx,box.x,box.y,box.w,36,10);
+      ctx.fillStyle='#182835';ctx.fill();
+      ctx.fillStyle=box.color;ctx.fillRect(box.x,box.y,4,36);
+      ctx.fillStyle='#e8f4f8';ctx.font='600 13px system-ui';
+      ctx.fillText((box.collapsed?'[+] ':'[-] ')+box.title,box.x+12,box.y+23);
+      ctx.fillStyle='#8fa9b8';ctx.font='11px ui-monospace,monospace';
+      ctx.fillText(box.measured+'/'+box.total,box.x+box.w-52,box.y+22);
+
+      if(box.collapsed){
+        ctx.fillStyle='#a8c0cf';ctx.font='12px system-ui';
+        const topStr=box.topNode?('主导: '+box.topNode.label+' ('+fmt(box.topNode.sMed)+' ms)'):'点击标题展开全部 '+box.total+' 项';
+        ctx.fillText(topStr.slice(0,28),box.x+12,box.y+64);
+        continue;
+      }
+      // Draw visible nodes inside cluster
+      for(const n of box.nodes){
+        if(n.x+n.w<vx0||n.x>vx1||n.y+n.h<vy0||n.y>vy1) continue;
+        ctx.save();
+        if(!n.matched) ctx.globalAlpha=0.18;
+        const isHot=n.isMeasured&&n.delta>=0.5, isCrit=n.isMeasured&&n.delta>=5;
+        const border=hoverNode===n?'#ffffff':isCrit?'#ff6b7d':isHot?'#f59e0b':n.isMeasured?'#4ecdc4':n.isScope?'#5b8ec9':'#475866';
+        const fill=isCrit?'#321b22':isHot?'#2c2219':n.isMeasured?'#192b35':n.isScope?'#15212d':'#131b22';
+        rr(ctx,n.x,n.y,n.w,n.h,7);
+        ctx.fillStyle=fill;ctx.fill();
+        if(!n.isMeasured) ctx.setLineDash([3,3]);
+        ctx.lineWidth=hoverNode===n?2.2:(isCrit||isHot?1.8:1);
+        ctx.strokeStyle=border;ctx.stroke();
+        ctx.setLineDash([]);
+        // Left accent strip
+        ctx.fillStyle=border;ctx.fillRect(n.x,n.y+4,3,n.h-8);
+        if(dagCam.z>=0.26){
+          ctx.fillStyle=n.isMeasured?'#f1f7fa':'#9eb3c2';
+          ctx.font=(n.isMeasured?'600 ':'')+'11.5px system-ui';
+          const lbl=n.label.length>19?n.label.slice(0,18)+'…':n.label;
+          ctx.fillText(lbl,n.x+9,n.y+19);
+          ctx.font='11px ui-monospace,monospace';
+          if(n.isMeasured){
+            ctx.fillStyle=isCrit?'#ff9ba7':isHot?'#ffd08a':'#8de4c8';
+            const dTxt=Number.isFinite(n.delta)?(' Δ'+(n.delta>=0?'+':'')+n.delta.toFixed(2)):'';
+            ctx.fillText(fmt(n.sMed)+' ms'+dTxt,n.x+9,n.y+38);
+          }else{
+            ctx.fillStyle='#6c8291';
+            ctx.fillText(n.isScope?'源码作用域':'管线目录项',n.x+9,n.y+38);
+          }
+        }
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  function toWorld(ev){
+    const r=cv.getBoundingClientRect();
+    return {x:(ev.clientX-r.left-dagCam.x)/dagCam.z,y:(ev.clientY-r.top-dagCam.y)/dagCam.z,sx:ev.clientX-r.left,sy:ev.clientY-r.top};
+  }
+  function hitTest(wx,wy){
+    let hN=null,hC=null;
+    if(!layout)return{hN,hC};
+    for(const box of layout.clusterBoxes){
+      if(wx>=box.x&&wx<=box.x+box.w&&wy>=box.y&&wy<=box.y+36){hC=box;break;}
+      if(!box.collapsed&&wx>=box.x&&wx<=box.x+box.w&&wy>=box.y&&wy<=box.y+box.h){
+        for(const n of box.nodes){
+          if(wx>=n.x&&wx<=n.x+n.w&&wy>=n.y&&wy<=n.y+n.h){hN=n;break;}
+        }
+      }
+    }
+    return{hN,hC};
+  }
+
+  cv.onmousedown=e=>{dragging=true;moved=false;dragStart={x:e.clientX-dagCam.x,y:e.clientY-dagCam.y};cv.classList.add('dragging');};
+  window.onmouseup=()=>{dragging=false;cv.classList.remove('dragging');};
+  cv.onmousemove=e=>{
+    if(dragging){
+      moved=true;dagCam.x=e.clientX-dragStart.x;dagCam.y=e.clientY-dragStart.y;tip.style.display='none';render();return;
+    }
+    const p=toWorld(e),{hN,hC}=hitTest(p.x,p.y);
+    if(hN!==hoverNode||hC!==hoverCluster){hoverNode=hN;hoverCluster=hC;render();}
+    if(hN){
+      tip.style.display='block';
+      tip.style.left=Math.min((cv.clientWidth||900)-350,p.sx+14)+'px';
+      tip.style.top=Math.max(44,p.sy+14)+'px';
+      tip.innerHTML='<strong>'+esc(hN.label)+'</strong><br><code>'+esc(hN.k)+'</code><br>'+
+        (hN.isMeasured?('P95 窗口中位: <strong>'+fmt(hN.sMed)+' ms</strong> · 典型: '+fmt(hN.bMed)+' ms · 增量: '+(Number.isFinite(hN.delta)?(hN.delta>=0?'+':'')+fmt(hN.delta)+' ms':'—')+'<br>自身 P95: '+fmt(hN.ownP95)+' ms · 触发率: '+(hN.trig*100).toFixed(1)+'%'):('状态: '+esc(hN.cov)))+
+        '<br><small class=dim>'+esc(hN.src)+' · 点击打开详情与 What-If</small>';
+    }else if(hC){
+      tip.style.display='block';tip.style.left=(p.sx+14)+'px';tip.style.top=(p.sy+14)+'px';
+      tip.innerHTML='<strong>'+esc(hC.title)+'</strong><br>点击标题'+(hC.collapsed?'展开':'折叠')+'该群（'+hC.measured+' 实测 / '+hC.total+' 总步骤）';
+    }else tip.style.display='none';
+  };
+  cv.onclick=e=>{
+    if(moved)return;
+    const p=toWorld(e),{hN,hC}=hitTest(p.x,p.y);
+    if(hC){if(dagCollapsed.has(hC.id))dagCollapsed.delete(hC.id);else dagCollapsed.add(hC.id);buildLayout();render();}
+    else if(hN){detail(hN.k);}
+  };
+  cv.onwheel=e=>{
+    e.preventDefault();
+    const r=cv.getBoundingClientRect(),mx=e.clientX-r.left,my=e.clientY-r.top;
+    const factor=e.deltaY<0?1.15:1/1.15;
+    const nz=Math.max(0.15,Math.min(2.5,dagCam.z*factor));
+    dagCam.x=mx-(mx-dagCam.x)*(nz/dagCam.z);
+    dagCam.y=my-(my-dagCam.y)*(nz/dagCam.z);
+    dagCam.z=nz;render();
+  };
+  if(scopeSel) scopeSel.onchange=()=>{buildLayout();fit();};
+  if(searchEl){
+    searchEl.oninput=()=>{buildLayout();render();};
+    searchEl.onkeydown=e=>{
+      if(e.key==='Enter'&&layout){
+        const hit=[...layout.nodePos.values()].find(n=>n.matched);
+        if(hit){dagCam.z=Math.max(dagCam.z,0.85);dagCam.x=(cv.clientWidth||900)/2-(hit.x+hit.w/2)*dagCam.z;dagCam.y=340-(hit.y+hit.h/2)*dagCam.z;render();}
+      }
+    };
+  }
+  $('dagExpandAll').onclick=()=>{dagCollapsed.clear();buildLayout();fit();};
+  $('dagCollapseAll').onclick=()=>{DAG_CLUSTERS.forEach(c=>dagCollapsed.add(c.id));buildLayout();fit();};
+  $('dagFit').onclick=fit;
+  $('dagZoomIn').onclick=()=>{dagCam.z=Math.min(2.5,dagCam.z*1.25);render();};
+  $('dagZoomOut').onclick=()=>{dagCam.z=Math.max(0.15,dagCam.z/1.25);render();};
+
+  buildLayout();fit();
+}
+
+function statOf(k){return stats.find(x=>x.k===k)}
+function cardHtml(k,label,extraCls='',subOverride=null){
+  const st=statOf(k);
+  const sMed=st?med(st.s):null, bMed=st?med(st.b):null, d=st?st.delta:null;
+  const cls=extraCls||(d>=5?'crit':d>=0.5?'hot':'');
+  const dStr=Number.isFinite(d)?((d>=0?'+':'')+fmt(d)+' ms'):'—';
+  const sub=subOverride||(Number.isFinite(bMed)?'典型 '+fmt(bMed)+' → P95 '+fmt(sMed)+' (Δ '+dStr+')':'P95 '+fmt(sMed)+' ms');
+  return '<button class="dag-card '+cls+'" data-k="'+esc(k)+'"><span class=t>'+esc(label||name(k))+'</span><span class=v>'+fmt(sMed)+' ms</span><span class=m>'+esc(sub)+'</span></button>';
+}
+function passItemHtml(k,label){
+  const st=statOf(k);if(!st||!st.s.length)return '';
+  const sMed=med(st.s),bMed=med(st.b),d=st.delta;
+  const cls=d>=5?'crit':d>=0.5?'hot':'';
+  const dStr=Number.isFinite(d)?((d>=0?'+':'')+fmt(d)):'—';
+  return '<div class="gpass '+cls+'" data-k="'+esc(k)+'"><span>'+esc(label||name(k))+'</span><span><strong>'+fmt(sMed)+'</strong> ms <small class=dim>('+(Number.isFinite(bMed)?fmt(bMed)+'→':'')+'Δ'+dStr+')</small></span></div>';
+}
+
+function renderSingleFrameWalkthrough(slow){
+  const cands=slow.filter(f=>D.samples[f.id]&&('gpuLight' in f.v || 'eng.game' in f.v));
+  const pickList=cands.length?cands:slow.filter(f=>D.samples[f.id]);
+  if(!pickList.length) return '';
+  const defId=pickList[Math.floor(pickList.length/2)].id;
+  return '<details open style="margin-top:12px"><summary>真实单帧对照拆解（默认取当前 P95 帧群代表帧 #'+defId+' · 可切换）</summary>'+
+    '<div class=flex style="margin:8px 0">选择 P95 样本帧 <select id=walkPick>'+
+    pickList.slice(0,40).map(f=>'<option value="'+f.id+'"'+(f.id===defId?' selected':'')+'>#'+f.id+' · '+fmt(f.ms)+' ms ('+esc(f.backend)+', 积压 '+f.pending+')</option>').join('')+
+    '</select></div><div id=walkBody></div></details>';
+}
+
+function fillWalkthrough(fid){
+  const el=$('walkBody');if(!el)return;
+  const f=pool.find(x=>x.id===+fid);const rec=D.samples[fid];
+  if(!f||!rec){el.innerHTML='<p class=dim>该帧无详细时间轴记录。</p>';return;}
+  const [,,nodes]=rec;
+  const gtNodes=nodes.filter(x=>x.lane==='GT');
+  const rtNode=nodes.find(x=>x.id==='rtSpan');
+  const gpuStage=k=>nodes.find(x=>x.id===k);
+  const gtDesc=gtNodes.filter(x=>(x.end-x.start)>=0.02).map(x=>name(x.id)+' '+fmt(x.end-x.start)+'ms').join(' → ')||'均 <0.02ms';
+  const topPasses=Object.entries(f.v).filter(([k])=>k.startsWith('gpuPass.')&&!k.includes('Queue Total')).sort((a,b)=>b[1]-a[1]).slice(0,10);
+  const rowsW=[
+    ['UE GameThread (CPU)', gtNodes.length?fmt(gtNodes[0].start)+' → '+fmt(gtNodes.at(-1).end)+' ms':'—', fmt(f.v['eng.game']), '帧尾同步空等 ~'+fmt(f.v['eng.gtWait']??f.gap)+' ms', gtDesc],
+    ['UE RenderThread (CPU)', rtNode?fmt(rtNode.start)+' → '+fmt(rtNode.end)+' ms':'—', fmt(f.v['eng.render']), '占用跨度 '+fmt(f.v.rtSpan)+' ms (入队延迟 '+fmt(f.submitDelay)+' ms)', '构建 RDG / 剔除 / 阴影与 Lumen 命令；跨度远大于自身 CPU 耗时说明受 GPU 队列背压'],
+    ['UE RHIThread (CPU)', '与 RT 流水线并行', fmt(f.v['eng.rhi']), '—', '将 RDG 命令翻译为图形 API (Metal/DX12) CommandBuffer'],
+  ];
+  for(const [k,title] of [['gpuSetup','GPU · 阶段 A Setup'],['gpuBase','GPU · 阶段 B BasePass/场景更新'],['gpuLight','GPU · 阶段 C 光照/云雾/水体'],['gpuPost','GPU · 阶段 D 后处理/超分']]){
+    const n=gpuStage(k);
+    if(n) rowsW.push([title, 'GPU '+fmt(n.start)+' → '+fmt(n.end)+' ms', fmt(n.end-n.start)+' ms', '—', k==='gpuLight'&&topPasses.length?'主要 Pass：'+topPasses.slice(0,5).map(([pk,pv])=>name(pk)+' '+fmt(pv)+'ms').join(' + '):'']);
+  }
+  rowsW.push(['Present / 帧尾同步', '—', fmt(f.v['eng.present']), '整帧总耗时 '+fmt(f.ms)+' ms', 'Swapchain 提交并释放队列槽位，解锁下一帧']);
+  let out=table(['泳道 / 阶段','起止时间','实际工作耗时','跨度 / 等待','本帧具体执行内容'],rowsW.map(r=>r.map(esc)));
+  if(topPasses.length){
+    out+='<p class=dim>本帧 Top 10 GPU 细分 Pass：'+topPasses.map(([k,v])=>'<button style="margin:2px;padding:3px 7px;font-size:12px" data-k="'+esc(k)+'">'+esc(name(k))+' <b>'+fmt(v)+' ms</b></button>').join('')+'</p>';
+  }
+  el.innerHTML=out;
+}
+
+function renderDag(slow,typ,tail){
+  const gtMed=med(vals(slow,'eng.game')), rtMed=med(vals(slow,'eng.render')), rhiMed=med(vals(slow,'eng.rhi')), gpuMed=med(vals(slow,'eng.gpuFrame'))||med(vals(slow,'gpuPass.Graphics0_Queue Total'));
+  const gtTyp=med(vals(typ,'eng.game')), rtTyp=med(vals(typ,'eng.render')), rhiTyp=med(vals(typ,'eng.rhi')), gpuTyp=med(vals(typ,'eng.gpuFrame'))||med(vals(typ,'gpuPass.Graphics0_Queue Total'));
+  const pendSlow=sample(slow,'pending'), pendTyp=sample(typ,'pending');
+  const verdict=[gtMed,rtMed,gpuMed].every(Number.isFinite)?
+    ['优先查看 GT','优先查看 RT','优先查看 GPU'][[gtMed,rtMed,gpuMed].indexOf(Math.max(gtMed,rtMed,gpuMed))]+' · 引擎计数可能滞后':'分轨计数不足';
+  const topDeltas=stats.filter(x=>!x.k.includes('Queue Total')&&!x.k.startsWith('eng.')&&x.k!=='rtSpan'&&(x.delta||0)>=0.3).slice(0,4);
+  const topResident=stats.filter(x=>!x.k.includes('Queue Total')&&!x.k.startsWith('eng.')&&x.k!=='rtSpan'&&(med(x.b)||0)>=1.0&&Math.abs(x.delta||0)<1.0).sort((a,b)=>(med(b.s)||0)-(med(a.s)||0)).slice(0,4);
+
+  let h='<section><h2>完整渲染管线交互画布 DAG（全量步骤 · 支持分组折叠、拖拽、滚轮缩放与搜索）</h2>';
+  h+='<div class=diag-banner>'+
+    '<div class=diag-card><small class=sky>瓶颈定性 (CPU vs GPU)</small><div><strong>'+esc(verdict)+'</strong></div><small class=dim>GT '+fmt(gtMed)+' · RT '+fmt(rtMed)+' · RHI '+fmt(rhiMed)+' · GPU '+fmt(gpuMed)+' ms</small></div>'+
+    '<div class=diag-card><small class=amber>P95 同期增量候选</small><div>'+(topDeltas.map(x=>'<strong>'+esc(name(x.k))+'</strong> <span class=amber>(+'+fmt(x.delta)+' ms)</span>').join(' · ')||'暂无显著增量')+'</div></div>'+
+    '<div class=diag-card><small class=mint>常驻基础开销（决定底盘帧率）</small><div>'+(topResident.map(x=>esc(name(x.k))+' ('+fmt(med(x.s))+' ms)').join(' · ')||'—')+'</div></div>'+
+    '</div>';
+
+  h+='<div class=dag-canvas-wrap>'+
+    '<div class=dag-bar>'+
+      '<select id=dagScope><option value="all" selected>完整管线（全部步骤 · 含源码与目录）</option><option value="code">实测 + 源码作用域</option><option value="measured">仅本次实测节点</option></select>'+
+      '<input id=dagSearch placeholder="画布内搜索高亮节点 (如 Lights / Lumen / Clipmap)" style="width:240px">'+
+      '<button id=dagExpandAll>全展开群</button>'+
+      '<button id=dagCollapseAll>全折叠群</button>'+
+      '<button id=dagFit>自适应视图 (Fit)</button>'+
+      '<button id=dagZoomIn>放大 +</button>'+
+      '<button id=dagZoomOut>缩小 -</button>'+
+      '<span id=dagStats class=dim style="margin-left:auto"></span>'+
+    '</div>'+
+    '<canvas id=dagCanvas height=680></canvas>'+
+    '<div id=dagTip class=dag-tip></div>'+
+    '<div class=dag-legend>'+
+      '<span><i class=dot style="background:#ff6b7d"></i>P95 严重增量 (Δ ≥ 5ms)</span>'+
+      '<span><i class=dot style="background:#f59e0b"></i>P95 显著增量 (Δ ≥ 0.5ms)</span>'+
+      '<span><i class=dot style="background:#4ecdc4"></i>已实测常驻/常规</span>'+
+      '<span><i class=dot style="background:#5b8ec9"></i>源码作用域 (未独立计时)</span>'+
+      '<span><i class=dot style="background:#5a6b78"></i>管线目录子项 (待独立证据)</span>'+
+      '<span style="margin-left:auto">操作：左键拖拽平移 · 滚轮缩放 · 点击群标题折叠/展开 · 点击节点查看详情与 What-If</span>'+
+    '</div>'+
+  '</div>';
+
+  h+='<details><summary>展开精简 4 泳道卡片摘要视图</summary><div class=pipe-grid>';
+  const mcMs=D.mc?.stats?.['MC帧间隔'];
+  h+='<div class=lane-box><div class=lane-hd><strong>1. Minecraft / Fabric 进程（CPU 异步并行推送）</strong><span class=lane-sub>通过共享内存 + Socket 异步送入 UE · 近景待上传积压 pending: '+fmt(pendTyp)+' → '+fmt(pendSlow)+' 块 · JVM GC: '+(D.mc?.gc?.count??0)+' 次 ('+(D.mc?.gc?.ms??0)+' ms)</span></div><div class=dag-row>'+
+    '<div class=dag-card><span class=t>MC 客户端帧间隔</span><span class=v>'+(mcMs?fmt(mcMs[2])+' ms':'—')+'</span><span class=m>'+(mcMs?'P50 '+fmt(mcMs[1])+' · 最大 '+fmt(mcMs[3]):'无 MC 样本')+'</span></div>'+
+    '<div class=dag-arr>→</div>'+
+    '<div class=dag-card><span class=t>区块 / 流体 / 特效采集</span><span class=v>'+(D.mc?.stats?.fabricTick?fmt(D.mc.stats.fabricTick[2])+' ms':'—')+'</span><span class=m>fabricTick P95 · 异步推送至 UE</span></div>'+
+    '<div class=dag-arr>⇢</div>'+
+    '<div class="dag-card '+(pendSlow>10?'hot':'')+'"><span class=t>待上传区段积压 (pending)</span><span class=v>'+fmt(pendSlow)+' 块</span><span class=m>典型帧 '+fmt(pendTyp)+' 块 · 流式加载触发下游更新</span></div>'+
+    '</div></div>';
+
+  h+='<div class=lane-box><div class=lane-hd><strong>2. UE GameThread（CPU 主线程）</strong><span class=lane-sub>实际 CPU 工作 '+fmt(gtTyp)+' → '+fmt(gtMed)+' ms（Δ '+(Number.isFinite(gtMed-gtTyp)?((gtMed-gtTyp>=0?'+':'')+fmt(gtMed-gtTyp)):'—')+' ms）· 其余时间在帧尾同步等待 RT/GPU</span></div><div class=dag-row>'+
+    cardHtml('receive','receive 桥接接收')+'<div class=dag-arr>→</div>'+
+    cardHtml('nearUpload','nearUpload 近景上传')+'<div class=dag-arr>→</div>'+
+    cardHtml('environment','environment 天气/环境')+'<div class=dag-arr>→</div>'+
+    cardHtml('light','light 光源/Lumen代理')+'<div class=dag-arr>→</div>'+
+    cardHtml('gt_post_tick','UE 引擎内部 (EndOfFrame/GC)')+'<div class=dag-arr>→</div>'+
+    cardHtml('draw','draw 视口入队')+'<div class=dag-arr>→</div>'+
+    cardHtml('eng.gtWait','GT 帧尾等待 (等 RT/GPU)','wait')+
+    '</div></div>';
+
+  const rtSubs=['rt_scene_proxy','rt_cull_setup','rt_basepass','rt_lighting','rt_post','rt_rdg_exec'].filter(k=>vals(slow,k).length>0);
+  h+='<div class=lane-box><div class=lane-hd><strong>3. UE RenderThread & RHIThread（CPU 渲染提交线程）</strong><span class=lane-sub>GT→RT 提交延迟 '+fmt(sample(slow,'submitDelay'))+' ms · RT 自身 CPU '+fmt(rtTyp)+' → '+fmt(rtMed)+' ms · RHI 翻译 '+fmt(rhiTyp)+' → '+fmt(rhiMed)+' ms · RT 占用跨度因 GPU 背压被拉长至 '+fmt(med(vals(slow,'rtSpan')))+' ms</span></div><div class=dag-row>'+
+    cardHtml('eng.render','RenderThread CPU 计算')+'<div class=dag-arr>→</div>'+
+    (rtSubs.length?rtSubs.map(k=>cardHtml(k)).join('<div class=dag-arr>→</div>')+'<div class=dag-arr>→</div>':'')+
+    cardHtml('eng.rhi','RHIThread 命令翻译')+'<div class=dag-arr>→</div>'+
+    cardHtml('rtSpan','RT 完整跨度 (可含等待)',med(vals(slow,'rtSpan'))>25?'hot':'')+
+    '</div></div>';
+
+  const stageGroups=[
+    {id:'gpuSetup',title:'阶段 A · Setup 与可见性',passes:['gpuPass.Graphics0_GPUSceneUpdate','gpuPass.Graphics0_BuildRenderingCommandsDeferred','gpuPass.Graphics0_DistanceFields','gpuPass.Graphics0_GlobalDistanceFieldUpdate','gpuPass.Graphics0_Prepass','gpuPass.Graphics0_HZB','gpuPass.Graphics0_LightGrid','gpuPass.Graphics0_SkyAtmosphereLUTs']},
+    {id:'gpuBase',title:'阶段 B · BasePass 与场景更新',passes:['gpuPass.Graphics0_Basepass','gpuPass.Graphics0_LumenSceneUpdate','gpuPass.Graphics0_LumenSceneLighting','gpuPass.Graphics0_Shadow Depths','gpuPass.Graphics0_ShadowDepths']},
+    {id:'gpuLight',title:'阶段 C · 光照 / 云雾 / 水体 / 透明',passes:['gpuPass.Graphics0_RenderDeferredLighting','gpuPass.Graphics0_Lights','gpuPass.Graphics0_Shadow Projection','gpuPass.Graphics0_ShadowProjection','gpuPass.Graphics0_LumenScreenProbeGather','gpuPass.Graphics0_LumenReflections','gpuPass.Graphics0_MegaLights','gpuPass.Graphics0_MinecraftVoxelLighting','gpuPass.Graphics0_MinecraftVoxelTrace','gpuPass.Graphics0_VolumetricCloud','gpuPass.Graphics0_VolumetricCloudShadow','gpuPass.Graphics0_VolumetricFog','gpuPass.Graphics0_SingleLayerWater','gpuPass.Graphics0_Translucency','gpuPass.Graphics0_Translucent Lighting','gpuPass.Graphics0_Distortion','gpuPass.Graphics0_SkyAtmosphere','fx.shadow','fx.lumen','fx.cloudFog','fx.waterTrans','fx.other']},
+    {id:'gpuPost',title:'阶段 D · 后处理与超分',passes:['gpuPass.Graphics0_Postprocessing','gpuPass.Graphics0_TemporalSuperResolution','gpuPass.Graphics0_TAA']},
+  ];
+  const listed=new Set(stageGroups.flatMap(g=>g.passes));
+  const extraPasses=stats.filter(x=>x.k.startsWith('gpuPass.')&&!x.k.includes('Queue Total')&&!listed.has(x.k)&&(med(x.s)||0)>=0.2).slice(0,6).map(x=>x.k);
+  if(extraPasses.length) stageGroups[2].passes.push(...extraPasses);
+
+  h+='<div class="lane-box gpu-box"><div class=lane-hd><strong>4. UE GPU 图形/计算队列（按真实渲染管线先后执行）</strong><span class=lane-sub>GPU 总帧时 '+fmt(gpuTyp)+' → '+fmt(gpuMed)+' ms（Δ '+(Number.isFinite(gpuMed-gpuTyp)?((gpuMed-gpuTyp>=0?'+':'')+fmt(gpuMed-gpuTyp)):'—')+' ms）· 完成后释放 Swapchain 槽位并反向解锁 RT 与 GT</span></div><div class=gpu-stages>';
+  for(const sg of stageGroups){
+    const st=statOf(sg.id);
+    const sMed=st?med(st.s):null, bMed=st?med(st.b):null, d=st?st.delta:null;
+    const items=sg.passes.map(pk=>passItemHtml(pk)).filter(Boolean);
+    h+='<div class="gstage '+(d>=2?'hot':'')+'"><div class=gstage-hd><strong class=node data-k="'+sg.id+'" style="cursor:pointer">'+sg.title+'</strong><span><b>'+fmt(sMed)+' ms</b> <small class=dim>('+(Number.isFinite(bMed)?fmt(bMed)+'→':'')+'Δ'+(Number.isFinite(d)?(d>=0?'+':'')+fmt(d):'—')+')</small></span></div><div class=gstage-list>'+(items.join('')||'<small class=dim>本会话无该阶段细分 Pass 样本</small>')+'</div></div>';
+  }
+  h+='</div></div></div></details>';
+  h+=renderSingleFrameWalkthrough(slow);
+  h+='</section>';
+
+  // CPU Spike & Fast-Flight Diagnostics Panel
+  const cpuSpikes=pool.filter(f=>(f.v['eng.game']||0)>=15||(f.v['eng.render']||0)>=25||(f.v['eng.rhi']||0)>=15||(f.v['gt_post_tick']||0)>=15)
+    .sort((a,b)=>Math.max(b.v['eng.game']||0,b.v['eng.render']||0)-Math.max(a.v['eng.game']||0,a.v['eng.render']||0));
+  const spikeCause=f=>{
+    const rt=f.v['eng.render']||0,gt=f.v['eng.game']||0,pt=f.v['gt_post_tick']||0,gc=f.v['ue_gc']||0,lt=(f.v['light']||0)+(f.v['light_lumen_proxy']||0)+(f.v['light_select']||0),rc=f.v['receive']||0;
+    if(gc>=5) return 'UE 垃圾回收 (GC '+fmt(gc)+'ms)';
+    if(rt>=gt&&rt>=25) return 'RenderThread 暴涨 (流式加载/代理重建/PSO)';
+    if(pt>=10) return 'UE GT 引擎间隙 (EndOfFrame更新/GC)';
+    if(lt>=5) return '光源 / Lumen 代理更新 ('+fmt(lt)+'ms)';
+    if(rc>=5) return '桥接接收阻塞 ('+fmt(rc)+'ms)';
+    return 'CPU 综合尖峰';
+  };
+  h+='<section><h2>CPU 尖峰与远飞卡顿专项排查（共检出 '+cpuSpikes.length+' 帧 CPU ≥15ms/RT ≥25ms 尖峰）</h2>';
+  h+=table(['运动状态','帧数','整帧 P95','GT CPU P95','RT CPU P95','RHI CPU P95','GPU P95','积压区段 P95'],
+    ['静止','移动','高速移动'].map(m=>{
+      const sub=pool.filter(f=>f.motion===m);if(!sub.length)return null;
+      return [m,sub.length,fmt(q(sort(sub.map(f=>f.ms)),95)),fmt(q(sort(vals(sub,'eng.game')),95)),fmt(q(sort(vals(sub,'eng.render')),95)),fmt(q(sort(vals(sub,'eng.rhi')),95)),fmt(q(sort(vals(sub,'eng.gpuFrame')),95)),fmt(q(sort(sub.map(f=>f.pending)),95))];
+    }).filter(Boolean)
+  );
+  if(cpuSpikes.length){
+    h+='<h3>Top 12 CPU 尖峰帧（点击查看归因）</h3>'+table(
+      ['帧号','整帧 ms','GT CPU','RT CPU','GPU ms','速度','积压区段','GT 引擎间隙','首要归因'],
+      cpuSpikes.slice(0,12).map(f=>['#'+f.id,fmt(f.ms),fmt(f.v['eng.game']),fmt(f.v['eng.render']),fmt(f.v['eng.gpuFrame']),f.motion||'—',f.pending,fmt(f.v['gt_post_tick']),'<span class="tag hot">'+esc(spikeCause(f))+'</span>'])
+    );
+  }
+  h+='</section>';
+
+  const cpuBusy=slow.filter(f=>Number.isFinite(f.v['eng.game'])||Number.isFinite(f.v['eng.render']));
+  const cpuWins=cpuBusy.filter(f=>Math.max(f.v['eng.game']||0,f.v['eng.render']||0,f.v['eng.rhi']||0)>(f.v['eng.gpuFrame']||0)+0.5).length;
+  h+='<section><h2>P95 帧群 CPU / GPU 对照</h2><p>CPU 忙碌取引擎计数器 GGameThreadTime / GRenderThreadTime / GRHIThreadTime。渲染线程标记跨度含等待，不能当成 CPU 占用。Minecraft 帧间隔与 Fabric Tick 是另一进程的 CPU 时间。</p>'+table(
+    ['项目','P95 窗口 P50','典型 P50','自身全程 P95','说明'],
+    [
+      ['整帧间隔',fmt(med(slow.map(f=>f.ms))),fmt(med(typ.map(f=>f.ms))),fmt(q(sort(pool.map(f=>f.ms)),95)),'主指标'],
+      ['游戏线程忙碌',fmt(med(vals(slow,'eng.game'))),fmt(med(vals(typ,'eng.game'))),fmt(q(sort(vals(pool,'eng.game')),95)),'CPU · GT'],
+      ['渲染线程忙碌',fmt(med(vals(slow,'eng.render'))),fmt(med(vals(typ,'eng.render'))),fmt(q(sort(vals(pool,'eng.render')),95)),'CPU · RT'],
+      ['RHI 线程忙碌',fmt(med(vals(slow,'eng.rhi'))),fmt(med(vals(typ,'eng.rhi'))),fmt(q(sort(vals(pool,'eng.rhi')),95)),'CPU · RHI'],
+      ['渲染线程标记跨度',fmt(med(vals(slow,'rtSpan'))),fmt(med(vals(typ,'rtSpan'))),fmt(q(sort(vals(pool,'rtSpan')),95)),'跨度，含 GPU 等待'],
+      ['GPU 总帧时',fmt(med(vals(slow,'eng.gpuFrame'))),fmt(med(vals(typ,'eng.gpuFrame'))),fmt(q(sort(vals(pool,'eng.gpuFrame')),95)),'GPU'],
+      ['GT 已观测作用域并集缺口',fmt(sample(slow,'gap')),fmt(sample(typ,'gap')),fmt(q(sort(pool.map(f=>f.gap).filter(Number.isFinite)),95)),'含等待与未标记 GT 时间'],
+      ['Minecraft 帧间隔',fmt(D.mc?.stats?.['MC帧间隔']?.[1]),'—',fmt(D.mc?.stats?.['MC帧间隔']?.[2]),'Fabric 进程'],
+      ['Fabric Tick',fmt(D.mc?.stats?.fabricTick?.[1]),'—',fmt(D.mc?.stats?.fabricTick?.[2]),'Fabric 进程']
+    ]
+  )+'<p>P95 窗口内 CPU 忙碌高于 GPU 的帧：'+cpuWins+' / '+cpuBusy.length+'。</p></section>';
+
+  let freq=new Map();for(let f of slow) freq.set(f.top,(freq.get(f.top)||0)+1);
+  let paths=[...freq].sort((a,b)=>b[1]-a[1]);
+  h+='<details><summary>GT 同步调用拓扑分组（'+paths.length+' 种实际执行路径）</summary>';
+  for(let [id,count] of paths.slice(0,5)){
+    let a=slow.filter(f=>f.top===id),path=D.paths[id];
+    if(!path.length)continue;
+    h+='<p class=dim>拓扑 #'+id+' · 占比 '+pct(count,slow.length)+' ('+count+' / '+slow.length+' 帧)</p><div class=flow>'+path.map((k,i)=>{
+      let hits=slow.filter(f=>{let p=D.paths[f.top];return p.indexOf(k)>0&&p[p.indexOf(k)-1]===path[i-1]});
+      return (i?'<i>'+pct(hits.length,slow.length)+' →</i>':'')+'<button data-k="'+esc(k)+'">'+esc(name(k))+'<b>'+fmt(med(vals(a,k)))+' ms</b></button>';
+    }).join('')+'</div>';
+  }
+  h+='</details>';
+
+  const groupKeys=[['motion','运动'],['weather','天气'],['backend','后端'],['preset','预设'],['state','状态']];
+  h+='<section><h2>分组整帧 P95（各组按自身分布重算，禁止平均各段 P95）</h2>'+table(
+    ['分组','取值','帧数','P50 ms','P95 ms','P99 ms','相对全场游戏 P95'],
+    groupKeys.flatMap(([k,label])=>unique(pool.map(f=>f[k]).filter(x=>x!=null&&x!=='')).map(val=>{
+      let a=pool.filter(f=>String(f[k])===String(val)),v=sort(a.map(f=>f.ms)),gp=q(v,95);
+      return [label,esc(val),a.length,fmt(q(v,50)),fmt(gp),fmt(q(v,99)),fmt(gp-(D.summary.p95||gp))];
+    }))
+  )+'<p class=dim>全场游戏总体 P95 为 '+fmt(D.summary.p95)+' ms。筛选某一组后，上方分位窗口按该组整帧分布重新选样。</p></section>';
+
+  h+='<section><h2>同一批真实帧群对照：P95 附近 vs 典型 (P49–51) vs 最慢 5%</h2>'+table(
+    ['帧群','样本','整帧范围 ms','GT 忙碌','RT 忙碌','RHI 忙碌','GPU 帧时','GPU 跨度','RT 跨度','RT/GT 重叠','DrawCalls','积压区段','GT 未解释'],
+    cuts.map((a,i)=>{
+      let t=sort(a.map(f=>f.ms));
+      let gpuSum=med(a.map(f=>f.v.gpuSetup+f.v.gpuBase+f.v.gpuLight+f.v.gpuPost).filter(Number.isFinite));
+      return [['P'+$('lo').value+'–P'+$('hi').value,'P49–51 (典型)','最慢 5%'][i],a.length,fmt(t[0])+' – '+fmt(t.at(-1)),
+        fmt(med(vals(a,'eng.game'))),fmt(med(vals(a,'eng.render'))),fmt(med(vals(a,'eng.rhi'))),
+        fmt(med(vals(a,'eng.gpuFrame'))),fmt(gpuSum),fmt(med(vals(a,'rtSpan'))),
+        fmt(sample(a,'rtOverlap')),fmt(sample(a,'draws')),fmt(sample(a,'pending')),fmt(sample(a,'gap'))];
+    })
+  )+'</section>';
+
+  let best=stats.filter(x=>(x.delta||0)>0.2).slice(0,4);
+  h+='<section><h2>分项耗时排序（区分“整帧 P95 时耗时”与“自身全程 P95”）</h2><p>优先排查：'+(best.map(x=>'<strong>'+esc(name(x.k))+'</strong> (+'+fmt(x.delta)+' ms)').join('、')||'暂无显著增量')+'。点击任意行查看详细分布、场景敏感度、代码位置与 What-If 模拟。</p>'+table(
+    ['节点','性质','窗口 P50','典型 P50','相对典型增量','最慢 5% P50','自身全程 P95','触发率 (分母)','关键路径命中','关键路径均摊'],
+    stats.map(x=>keyed([
+      '<span class=node>'+esc(name(x.k))+'</span>',costTag(x,slow.length),fmt(med(x.s)),fmt(med(x.b)),
+      (x.delta>0?'<span class=amber>+':'<span>')+fmt(x.delta)+'</span>',fmt(med(x.c)),fmt(q(x.a,95)),
+      pct(x.s.length,slow.length)+' ('+x.s.length+'/'+slow.length+')',
+      x.hits.length?pct(x.hits.length,slow.length):'—',fmt(x.occ)
+    ],x.k))
+  )+'</section>';
+  return h;
+}
+
+function renderTree(slow){
+  let byGroup={};
+  for(let g of Object.keys(D.groups)) byGroup[g]=[];
+  for(let x of stats){
+    let gs=D.cat[x.k]?.[1]||['other'];
+    for(let g of gs) (byGroup[g]=byGroup[g]||[]).push(x);
+  }
+  let h='<section><h2>层级树 · 时间花在哪（按 11 大功能域展开）</h2><p>共享同一批事件实例，区分实测计时、区间跨度、引擎计数器与未触发项。点击子项进入详情与关联设置。</p>';
+  for(let [gid,gname] of Object.entries(D.groups)){
+    let items=(byGroup[gid]||[]).sort((a,b)=>(med(b.s)||0)-(med(a.s)||0));
+    if(!items.length) continue;
+    let maxVal=Math.max(0.1,...items.map(x=>med(x.s)||0));
+    h+='<details class=tree-g open><summary>'+esc(gname)+' · '+items.length+' 项已观测</summary>'+table(
+      ['分项','性质','证据类型','P95 窗口 P50','相对典型增量','自身 P95','触发率'],
+      items.map(x=>keyed([
+        '<span class=bar-bg><span class=bar-fg style="width:'+Math.min(100,100*(med(x.s)||0)/maxVal)+'%"></span></span><span class=node>'+esc(name(x.k))+'</span>',
+        costTag(x,slow.length),esc(D.cat[x.k]?.[3]||'—'),fmt(med(x.s)),fmt(x.delta),fmt(q(x.a,95)),pct(x.s.length,slow.length)
+      ],x.k))
+    )+'</details>';
+  }
+  return h+'</section>';
+}
+
+function renderTimeline(cuts){
+  let ids=unique(cuts.flat().filter(f=>D.samples[f.id]).map(f=>f.id));
+  let h='<section><h2>多泳道时间轴核查（分层抽样保留窗口）</h2><p>原始时间轴仅用于核查并发重叠、队列空洞与同步等待，不要求从单帧开始分析。共保留 '+ids.length+' 个相关窗口。</p><div class=flex style="margin-bottom:10px">'+
+    ids.slice(0,80).map(i=>{
+      let f=pool.find(x=>x.id===i);
+      return '<button data-id="'+i+'">#'+i+' ('+fmt(f?.ms)+'ms)</button>';
+    }).join('')+'</div><div id=time><p class=dim>点击上方帧号查看该帧的 GT / RT / Graphics 泳道与因果边。</p></div></section>';
+  return h;
+}
+
+function renderCompare(slow,budget){
+  let h='<section><h2>配置区间与自然对照</h2>'+table(
+    ['配置 ID','预设','后端','RHI','帧数','P50 ms','P95 ms','GPU 采样'],
+    unique(pool.map(f=>f.cfg)).map(c=>{
+      let a=pool.filter(f=>f.cfg===c),v=sort(a.map(f=>f.ms));
+      return [esc(c),esc(D.configs[c]?.QualityPreset||'—'),esc(a[0].backend),esc(D.configs[c]?.RHI||'—'),a.length,fmt(q(v,50)),fmt(q(v,95)),vals(a,'gpuLight').length];
+    })
+  )+'<p class=dim>'+(D.pairs.length?'下方为同设备、同提交、同场景稳态自然匹配区间差异（候选减基线），多项联动仅报告组合差异。':'当前会话缺少同场景稳态切档样本，真实切档收益标为“未知”。')+'</p>';
+  if(D.pairs.length){
+    h+=table(['基线配置','候选配置','基线 n','候选 n','整帧 P95 差值 (ms)','证据类型'],
+      D.pairs.map(a=>[esc(a[0]),esc(a[1]),a[2],a[3],fmt(a[4]),'<span class="tag ok">实测支持 · 自然对照</span>']));
+  }
+  h+='</section>';
+
+  // Candidate recommendations without summing gains
+  let top=stats.filter(x=>(med(x.s)||0)>=0.5).slice(0,6);
+  h+='<section><h2>面向 '+$('fps').value+' FPS ('+fmt(budget)+' ms) 的候选排查项与画质取舍</h2><p class=amber>说明：严禁把各项耗时直接相加当成总收益，也不会自动修改用户设置。以下仅列出与当前 P95 瓶颈关联的画质选项及证据等级。</p>'+table(
+    ['瓶颈节点','P95 窗口 P50','相对典型增量','关联画质选项（候选）','证据等级'],
+    top.map(x=>{
+      let gs=D.cat[x.k]?.[1]||[];
+      let rel=Object.entries(D.opts).filter(([,o])=>o[2].some(g=>gs.includes(g)&&g!=='other')).slice(0,4).map(([k,o])=>o[0]||k).join('、')||'无直接画质开关';
+      return keyed([
+        '<span class=node>'+esc(name(x.k))+'</span>',fmt(med(x.s))+' ms',fmt(x.delta)+' ms',esc(rel),
+        D.pairs.length?'<span class="tag ok">实测对照可用</span>':'<span class="tag">值得尝试 · 切档收益未知</span>'
+      ],x.k);
+    })
+  )+'</section>';
+
+  if(D.sessions&&D.sessions.length){
+    h+='<section><h2>跨会话 / 跨设备 / 跨版本横向对照（本地 SQLite 汇总）</h2>'+table(
+      ['会话 ID','来源','设备','GPU','后端','预设','游戏帧','P50 ms','P95 ms','P99 ms','主要瓶颈'],
+      D.sessions.map(s=>[
+        esc(s.id),esc(s.source),esc(s.device||'—'),esc(s.gpu||s.platform||'—'),esc(s.backend),esc(s.preset),
+        s.game??s.n,fmt(s.p50),fmt(s.p95),fmt(s.p99),esc((s.top||[]).join(' / '))
+      ])
+    )+'</section>';
+  }
+  return h;
+}
+
+function showTime(id){
+  let rec=D.samples[id];if(!rec)return;
+  let [g,w,n,e]=rec,showInf=$('inferred').checked;
+  let edges=e.filter(x=>showInf||!x.inferred);
+  let s='<p><strong>#'+id+'</strong> · 抽样层 '+esc(g)+' · 逆抽样权重 '+fmt(w)+'（统计指标仍使用全部基础帧）。各时钟域独立归零。</p>';
+  for(let clock of unique(n.map(x=>x.clock))){
+    let a=n.filter(x=>x.clock===clock),mx=Math.max(1,...a.map(x=>x.end));
+    s+='<h3>时钟域 · '+esc(clock)+'（跨度 '+fmt(mx)+' ms）</h3>'+a.map(x=>{
+      let cls=x.wait?'wait':clock==='GPU'?'gpu':'';
+      return '<div class=time><span data-k="'+esc(x.id)+'" style="cursor:pointer" class=node>'+esc(x.lane+' · '+name(x.id))+'</span><div class=track><i class="'+cls+'" style="left:'+100*x.start/mx+'%;width:'+Math.max(.5,100*(x.end-x.start)/mx)+'%"></i></div><span>'+fmt(x.end-x.start)+' ms</span></div>';
+    }).join('');
+  }
+  s+='<details><summary>本帧因果边 ('+edges.length+' 条)</summary><pre>'+esc(JSON.stringify(edges,null,2))+'</pre></details>';
+  $('time').innerHTML=s;
+}
+
+function whatIf(k,scale){
+  // Fixed-schedule simulation on sampled P95 frames containing k
+  let sampleIds=cuts[0].map(f=>f.id).filter(id=>D.samples[id]&&D.samples[id][2].some(x=>x.id===k));
+  if(!sampleIds.length) return '当前保留的详细样本中未包含该节点的因果图，无法模拟。';
+  let deltas=[],switched=0;
+  for(let id of sampleIds){
+    let [,,nodes,edges]=D.samples[id];
+    let by=Object.fromEntries(nodes.map(x=>[x.id,x]));
+    let valid=edges.filter(e=>!e.inferred&&by[e.a]&&by[e.b]);
+    let w=Object.fromEntries(nodes.map(x=>[x.id,Math.max(0,x.end-x.start)]));
+    let w2={...w,[k]:w[k]*scale};
+    const calc=weights=>{
+      let fin={},prv={};
+      for(let x of nodes){
+        let ps=valid.filter(e=>e.b===x.id).map(e=>e.a);
+        let best=ps.reduce((acc,p)=>(fin[p]||0)>(fin[acc]||-1)?p:acc,null);
+        prv[x.id]=best;fin[x.id]=weights[x.id]+(best?fin[best]:0);
+      }
+      let sink=nodes.filter(x=>x.lane==='GT').at(-1)?.id;
+      if(!sink) return [0,[]];
+      let p=[],c=sink;while(c){p.push(c);c=prv[c]}
+      return [fin[sink],p.reverse()];
+    };
+    let [bMs,bP]=calc(w),[aMs,aP]=calc(w2);
+    deltas.push(bMs-aMs);
+    if(bP.join(',')!==aP.join(',')) switched++;
+  }
+  return '若将该节点缩短至 '+Math.round(scale*100)+'%：在 '+sampleIds.length+' 个 P95 详细样本中，GT 局部关键路径中位缩短 <strong>'+fmt(med(deltas))+' ms</strong>（'+switched+' 帧发生分支切换）。<span class=amber>⚠ 固定调度假设下的估算，实际整帧收益须以配对实验为准。</span>';
+}
+
+function detail(k){
+  let x=stats.find(x=>x.k===k),c=D.cat[k]||[k,[],'未定位','未知'],a=x?.a||[],maxF=pool.find(f=>a.length&&f.v[k]===a.at(-1));
+  let rel=Object.entries(D.opts).filter(([,o])=>o[2].some(g=>c[1].includes(g)&&g!=='other'));
+  $('detail').innerHTML='<button class=close onclick="this.parentElement.close()">关闭</button>'+
+    '<h2>'+esc(c[0])+'</h2><code>'+esc(k+' · '+c[2]+' · '+c[3])+'</code>'+
+    '<p>有效样本 '+a.length+' / '+pool.length+'（触发率 '+pct(a.length,pool.length)+'） · 中位 '+fmt(q(a,50))+' · 自身 P95 '+fmt(q(a,95))+' · P99 '+fmt(q(a,99))+' · 最大 '+fmt(a.at(-1))+' ms (#'+(maxF?.id??'—')+') · 触发帧均值 '+fmt(avg(a))+' · 全帧摊销 '+fmt(a.length?a.reduce((u,v)=>u+v,0)/pool.length:null)+' ms</p>'+
+    '<div class=panel><strong>What-If 缩短模拟（固定调度假设）</strong> <button id=wi50>模拟减半 (50%)</button> <button id=wi0>模拟归零 (0%)</button><p id=wiOut class=dim>点击按钮重算并行分支后的局部关键路径变化。</p></div>'+
+    '<h3>各场景下的组内 P95 表现</h3>'+table(['场景','总帧数','组内 P95 帧群','条件 P50','相对典型增量','关键路径命中'],
+      unique(pool.map(f=>f.scene)).map(scene=>{
+        let b=pool.filter(f=>f.scene===scene),v=sort(b.map(f=>f.ms));
+        let slowS=b.filter(f=>f.ms>=q(v,94)&&f.ms<=q(v,96)),typS=b.filter(f=>f.ms>=q(v,49)&&f.ms<=q(v,51));
+        let sm=med(vals(slowS,k)),tm=med(vals(typS,k));
+        return [esc(scene),b.length,slowS.length,fmt(sm),Number.isFinite(sm)&&Number.isFinite(tm)?fmt(sm-tm):'—',
+          x?.hits.length?pct(slowS.filter(f=>D.paths[f.top].includes(k)).length,slowS.length):'—'];
+      })
+    )+
+    '<h3>同类子项与并行分支</h3><div class=flex>'+Object.entries(D.cat).filter(([i,o])=>i!==k&&o[1].some(g=>c[1].includes(g))).slice(0,30).map(([i,o])=>'<button data-k="'+esc(i)+'">'+esc(o[0])+'</button>').join('')+'</div>'+
+    '<h3>关联画质开关与 CVar 候选（需核对实际执行）</h3>'+optRows(rel);
+  $('wi50').onclick=()=>$('wiOut').innerHTML=whatIf(k,0.5);
+  $('wi0').onclick=()=>$('wiOut').innerHTML=whatIf(k,0.0);
+  if(!$('detail').open) $('detail').showModal();
+  $('detail').scrollTop=0;
+}
+
+function optRows(list){
+  let c=D.configs[pool.at(-1)?.cfg]||{};
+  return table(['名称','请求键 / ID','生效键','最近读值','代码与条件'],
+    list.map(([k,a])=>[esc(a[0]),esc(k),esc(a[1]),esc(c[a[1]]),esc(a[3]+' '+a[4])]));
+}
+function options(){
+  let text=($('query').value||'').toLowerCase(),match=x=>JSON.stringify(x).toLowerCase().includes(text);
+  $('covBar').innerHTML=Object.entries(D.coverage||{}).map(([k,v])=>'<span class=tag>'+esc(k)+' · '+v+'</span>').join('');
+  $('options').innerHTML=table(['节点','稳定 ID','类别','覆盖状态'],
+    Object.entries(D.cat).filter(match).map(([k,a])=>keyed([esc(a[0]),esc(k),esc(a[1].map(g=>D.groups[g]).join(' / ')),esc(a[3])],k))
+  )+optRows(Object.entries(D.opts).filter(match));
+}
+
+document.addEventListener('click',e=>{
+  let tab=e.target.closest('[data-tab]');
+  if(tab){
+    activeTab=tab.dataset.tab;
+    document.querySelectorAll('#viewTabs button').forEach(b=>b.classList.toggle('active',b===tab));
+    draw();return;
+  }
+  let t=e.target.closest('[data-k],[data-id]');
+  if(t) t.dataset.k?detail(t.dataset.k):showTime(t.dataset.id);
+});
+$('filters').onchange=$('range').onchange=draw;
+$('reset').onclick=reset;
+$('query').oninput=options;
+
+$('fabric').innerHTML=table(['MC 工作量 / 阶段','样本 n','P50','P95','最大'],
+  Object.entries(D.mc.stats||{}).map(([k,v])=>[esc(name(k)),...v.map(fmt)]))
+  +(D.milestones&&D.milestones.length?'<h3>启动里程碑</h3>'+table(['里程碑','帧号','会话相对秒'],D.milestones.map(m=>[esc(m.name),m.frame,fmt(m.t)])):'')
+  +'<pre>'+esc(JSON.stringify({counts:D.mc.counts,gc:D.mc.gc,clock:D.mc.clock,loss:D.mc.loss},null,2))+'</pre>'
+  +'<p class=dim>静止后近景积压清零恢复时间（秒）：'+esc((D.recover||[]).slice(-20).join(', ')||'无记录')+'</p>';
+
+$('meta').textContent=JSON.stringify({summary:D.summary,overhead:D.overhead},null,2)+'\n\nConfigs:\n'+JSON.stringify(D.configs,null,2);
+$('old').innerHTML=Object.keys(D.marginal||{}).length?table(['原始计时名','样本','P50','P95','P99','最大'],
+  Object.entries(D.marginal).map(([k,v])=>[esc(k),...v.map(fmt)])):'<p class=dim>本次会话无历史边际数据。</p>';
+reset();
+</script></html>

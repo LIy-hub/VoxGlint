@@ -31,10 +31,17 @@ namespace
             Format != PF_R8_SINT && Format != PF_R16_SINT && Format != PF_R32_SINT;
     }
 
+    bool WantsAirVolume(const BridgeRaster::FFrameContext& Frame)
+    {
+        // Zero is the explicit Off setting. Other dimensions have their own
+        // minimum haze and the debug view still needs the volume.
+        return Frame.bVolumetricsEnabled && (Frame.Dimension != 0 || Frame.FogDensityScale > 0.0f);
+    }
+
     bool ShouldRunExtension(const BridgeRaster::FFrameContext& Frame)
     {
         return Frame.bRasterModeActive &&
-            (Frame.bVolumetricsEnabled || Frame.AtmosphereLook > 0.001f || Frame.DebugView == 5);
+            (WantsAirVolume(Frame) || Frame.AtmosphereLook > 0.001f || Frame.DebugView == 5);
     }
 
     DECLARE_GPU_STAT_NAMED(McRasterVolumetricsRaymarch, TEXT("MinecraftRasterVolumetricsRaymarch"));
@@ -239,7 +246,7 @@ private:
         const float WaterSuppress = Frame.bHasWaterP2 ? 1.0f : 0.82f;
         const float AirMediaWeight = FMath::Clamp(1.0f - Frame.InWaterWeight * WaterSuppress, 0.0f, 1.0f)
             * FMath::Clamp(1.0f - Frame.InLavaWeight, 0.0f, 1.0f);
-        const bool bRunRaymarch = (Frame.bVolumetricsEnabled && AirMediaWeight > 0.001f) || Frame.DebugView == 5;
+        const bool bRunRaymarch = (WantsAirVolume(Frame) && AirMediaWeight > 0.001f) || Frame.DebugView == 5;
         if (!bRunRaymarch && Frame.AtmosphereLook <= 0.001f)
         {
             return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
@@ -469,7 +476,7 @@ void FBridgeRasterVolumetrics::ComputeLogStepInterval(int32 StepIndex, int32 Ste
 #if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeRasterConfigAndVolumetricsTest,
     "MinecraftUEViewer.NearBridge.RasterConfigAndVolumetrics",
-    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
 
 bool FBridgeRasterConfigAndVolumetricsTest::RunTest(const FString&)
 {
@@ -502,6 +509,25 @@ bool FBridgeRasterConfigAndVolumetricsTest::RunTest(const FString&)
             if (Var) Var->SetWithCurrentPriority(Prev);
         }
     };
+
+    {
+        BridgeRaster::FFrameContext Frame;
+        Frame.bRasterModeActive = true;
+        Frame.AtmosphereLook = 0.0f;
+        Frame.FogDensityScale = 0.0f;
+        TestFalse(TEXT("Overworld fog off skips the volume pass"), ShouldRunExtension(Frame));
+        Frame.AtmosphereLook = 1.0f;
+        TestTrue(TEXT("Keep atmosphere grading without raymarch"), ShouldRunExtension(Frame) && !WantsAirVolume(Frame));
+        Frame.AtmosphereLook = 0.0f;
+        Frame.DebugView = 5;
+        TestTrue(TEXT("Volume debug still works"), ShouldRunExtension(Frame));
+        Frame.DebugView = 0;
+        Frame.Dimension = 1;
+        TestTrue(TEXT("Nether retains its minimum haze"), WantsAirVolume(Frame));
+        Frame.Dimension = 0;
+        Frame.FogDensityScale = 0.05f;
+        TestTrue(TEXT("Positive density re-enables fog"), WantsAirVolume(Frame));
+    }
 
     // 1. Validate BridgeRaster::FloodfillSize normalization (<= 80 -> 64, else 128).
     {

@@ -1,0 +1,141 @@
+#ifndef MC_FLUID_FALLS
+#define MC_FLUID_FALLS
+
+// P1 already supplies the two distances measured on the compilation snapshot.
+// All enhancement stays on the original SLW interface (no second water sheet,
+// no deformation across glass, hidden sides or a block contact).
+struct FMcFallFilm
+{
+    float3 Motion;
+    float Air;
+    float Foam;
+    float2 FilmUV;
+    float Footprint;
+};
+
+// Return two independent channels from one advected lattice. Wrap the lattice
+// indices, not the displacements. This keeps the value and slope continuous
+// across the large-world fold, including negative X/Z and the two face sides.
+float2 McFallSample(int2 Cell, int Period)
+{
+    uint U = uint((Cell.x % Period + Period) % Period);
+    uint H = U * 0x9e3779b9u + asuint(Cell.y) * 0x85ebca6bu;
+    H = (H ^ (H >> 16)) * 0x7feb352du;
+    H = (H ^ (H >> 15)) * 0x846ca68bu;
+    H ^= H >> 16;
+    return float2(H & 65535u, H >> 16) * (2.0 / 65535.0) - 1.0;
+}
+
+float2 McFallField(float Across, float Travel, int Period, float Warp)
+{
+    float2 P = float2(Across * float(Period) + Warp, Travel);
+    int2 I = int2(floor(P));
+    float2 V = frac(P);
+    float2 F = V * V * (3.0 - 2.0 * V);
+    return lerp(lerp(McFallSample(I, Period), McFallSample(I + int2(1,0), Period), F.x),
+                lerp(McFallSample(I + int2(0,1), Period), McFallSample(I + int2(1,1), Period), F.x), F.y);
+}
+
+FMcFallFilm McFluidFallsFilm(FMaterialPixelParameters P, float2 Strength, float Clock)
+{
+    const float Z = McWaterRelativeMC(P, 0).z;
+    const float S = Strength.x + 1.0 - frac(Z);
+    const float Toe = Strength.y + frac(Z);
+    // v0=1.6 m/s, a=8 m/s^2, cap=15 m/s before the first truncated halo.
+    // t(s)=2s/(v+v0) until the cap, then linear. Subtract the nonlinear
+    // correction from WORLD height / vMax. After the cap this correction is
+    // constant, even when adjacent sections disagree on the distance to lip.
+    const float Accel = min(S, (225.0 - 2.56) / 16.0);
+    // The exposed lip above the falling span has a negative travel
+    // distance. Extend its release coordinate upstream at the launch speed.
+    const float Speed = sqrt(2.56 + 16.0 * max(0., Accel));
+    const float Time = Clock + (Z + Accel) / 15.0 - (2.0 * Accel) / (Speed + 1.6);
+    const float Thickness = sqrt(max(0.5, 1.6 / Speed));
+    const float3 Position = GetTranslatedWorldPosition_NoMaterialOffsets(P);
+    const float Footprint = max(length(ddx(Position)), length(ddy(Position))) * 0.01;
+    const float Coarse = 1.0 - smoothstep(0.08,0.32,Footprint);
+    const float Fine = 1.0 - smoothstep(0.018,0.075,Footprint);
+
+    const float3 N = P.TangentToWorld[2];
+    const float2 Axis = abs(N.x) > abs(N.y) ? float2(0,1) : float2(1,0);
+    const FDFVector3 World = WSToDF(GetWorldPosition_NoMaterialOffsets(P));
+    const float Across = dot(Axis, McWaterUV(World,32.0,0));
+
+    // Travel is the release time at the lip, not height scrolling at a
+    // constant velocity. Coarse folds carry faster, aerated fibres with them.
+    const float Stretch = smoothstep(-.61, 1.08, S);
+    const float Breakup = smoothstep(.29, 4.85, S);
+    const float2 Fold = McFallField(Across, Time * 1.73, 27, 0.);
+    const float2 Stream = McFallField(Across, Time * 4.63 + .45 * Fold.y, 87, .69 * Fold.x);
+    const float Edge = Toe + .28 * Fold.x + .23 * Stream.y;
+    const float FoamZone = smoothstep(.55, 4.2, S) * (1. - smoothstep(-.04, 1.63, Edge));
+    // Length increases with velocity. Preserve long translucent lanes between
+    // the thicker folds and let short fragments break off near the receiver.
+    const float Warp = .127 * Fold.x + .068 * Stream.y + (.085 * FoamZone) * Stream.x;
+    const float2 Fibres = McFallField(Across, Time * 7.4 + .47 * Stream.x, 281, 8.78125 * Warp);
+    const float Bend = Warp + (.018 + .017 * Breakup) * Fibres.x;
+    const float2 Thread = McFallField(Across, Time * 13.65 + .49 * Fibres.y,
+        719, 22.46875 * Bend);
+    const float2 Spray = McFallField(Across, Time * 38. + .60 * Thread.x,
+        1289, 40.28125 * Bend + .33 * Thread.y);
+    const float Resolved = 1. - smoothstep(.006, .042, Footprint);
+    const float Strand = .51 * Fibres.x * Fine + .42 * Thread.y * Resolved;
+    const float Channel = .36 * Fold.y + .47 * Stream.x * Coarse;
+    const float MixAir = saturate(.53 + Channel + .47 * Strand + .17 * Spray.x * Resolved);
+    const float Plume = smoothstep(.02, .92, MixAir + .17 * Strand);
+    const float3 Side = float3(Axis,0);
+    const float3 Down = float3(0,0,-1);
+    FMcFallFilm Result;
+    Result.Motion = Side * (.085 * Fold.x + .20 * Stream.y * Coarse + .32 * Strand)
+        + Down * (.062 * Stream.x * Coarse + (.042 + .113 * Breakup) * (Fibres.y * Fine + Spray.y * Resolved));
+    Result.Motion *= (.69 + .61 * Stretch + .43 * FoamZone) * Thickness;
+    Result.Air = Stretch * (5. + 25. * MixAir) + Breakup * (7. + 25. * Plume)
+        + FoamZone * (14. + 21. * Plume);
+    const float SprayOpacity = saturate(.48 + Strand + (.42 + .33 * FoamZone) * Spray.x * Resolved);
+    Result.Foam = saturate(Stretch * (.028 + .22 * Plume + .115 * SprayOpacity)
+        + Breakup * (.065 + .24 * Plume + .138 * SprayOpacity)
+        + FoamZone * (.23 + .16 * SprayOpacity));
+    Result.FilmUV = float2(49. * Across + 1.53125 * Bend + .012 * Thread.x,
+        Time * .62 + .019 * Fibres.x + .018 * Stream.x);
+    Result.Footprint = Footprint;
+    return Result;
+}
+
+float3 McFluidFallsMotion(FMaterialPixelParameters P, float2 Strength, float Clock)
+{
+    return McFluidFallsFilm(P, Strength, Clock).Motion;
+}
+
+float McFluidFallsAir(FMaterialPixelParameters P, float2 Strength, float Clock)
+{
+    return McFluidFallsFilm(P, Strength, Clock).Air;
+}
+
+float McFluidFallsFoam(FMaterialPixelParameters P, float2 Strength, float Clock, Texture2D Lace, Texture2D Micro)
+{
+    FMcFallFilm Film = McFluidFallsFilm(P, Strength, Clock);
+    // Sample a narrow erosion detail along the falling fibres. Cellular
+    // surface foam would make a closed net if projected onto the curtain.
+    float Mip = log2(max(1., 180. * Film.Footprint));
+    float Speck = Micro.SampleLevel(GlobalTrilinearWrappedSampler, Film.FilmUV, Mip).r;
+    float Dust = Lace.SampleLevel(GlobalTrilinearWrappedSampler,
+        Film.FilmUV * float2(3., 5.8) + .31, Mip + 1.42).r;
+    float Weight = 1. - smoothstep(.007, .044, Film.Footprint);
+    return saturate(Film.Foam * (1. + Weight * (.19 * Speck + .12 * Dust - .08)));
+}
+
+float3 McFluidFallsLip(FMaterialPixelParameters P, float2 Flow, float Strength, float Drop, float Clock)
+{
+    // A stationary suspended source never gets a synthetic horizontal launch.
+    const float Speed = 0.42 + 0.83*saturate(Strength);
+    const FDFVector3 World = WSToDF(GetWorldPosition_NoMaterialOffsets(P));
+    const float2 UV = McWaterUV(World,4.0,-Flow * (100.0*Speed*Clock));
+    const float3 Position = GetTranslatedWorldPosition_NoMaterialOffsets(P);
+    const float Footprint = max(length(ddx(Position)),length(ddy(Position))) * 0.01;
+    const float Fade = 1.0 - smoothstep(0.04,0.16,Footprint);
+    const float2 Crest = sin(6.28318530718 * UV * 5.0);
+    const float Cue = dot(Crest,abs(Flow));
+    return float3(Flow * (0.028 + 0.014*Cue) * Fade * smoothstep(0.0,3.0,Drop),0);
+}
+
+#endif

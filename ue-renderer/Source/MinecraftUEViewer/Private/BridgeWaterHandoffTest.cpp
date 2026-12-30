@@ -1,5 +1,6 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "ClipmapShaderPlatform.h"
 #include "GlobalShader.h"
 #include "Misc/AutomationTest.h"
 #include "RenderGraphBuilder.h"
@@ -10,6 +11,12 @@
 
 namespace
 {
+bool SupportsHandoffTest(EShaderPlatform Platform)
+{
+    return MinecraftVoxelClipmap::SupportsBuiltinClipmap(Platform)
+        || IsFeatureLevelSupported(Platform, ERHIFeatureLevel::SM6);
+}
+
 class FWaterHandoffTestCS : public FGlobalShader
 {
     DECLARE_GLOBAL_SHADER(FWaterHandoffTestCS);
@@ -24,7 +31,7 @@ class FWaterHandoffTestCS : public FGlobalShader
 
     static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
     {
-        return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM6);
+        return SupportsHandoffTest(Parameters.Platform);
     }
 };
 
@@ -36,9 +43,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWaterHandoffTest, "MinecraftUEViewer.Wat
 
 bool FBridgeWaterHandoffTest::RunTest(const FString&)
 {
-    if (GUsingNullRHI || GMaxRHIFeatureLevel < ERHIFeatureLevel::SM6)
+    if (GUsingNullRHI || !SupportsHandoffTest(GMaxRHIShaderPlatform))
     {
-        AddInfo(TEXT("The handoff shader probe requires an SM6 render device."));
+        AddInfo(TEXT("The handoff shader probe requires desktop Metal or an SM6 render device."));
         return true;
     }
 

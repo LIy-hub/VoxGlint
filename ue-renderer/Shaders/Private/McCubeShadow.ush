@@ -1,0 +1,69 @@
+#pragma once
+
+// Conservative test for UE 5.8.4's 29-tap point-light filter. Only a decision
+// shared by *every* texel and reference depth in the footprint is final. On a
+// mixed footprint or a cube seam the caller runs the original kernel unmodified.
+bool McUniformCubePCF(TextureCube Depth, SamplerComparisonState Compare, float3 D, int Face,
+    float InvSize, float Receiver, float Bias, out float Visibility)
+{
+    Visibility = 0.f;
+    // For a unit sample direction D and a tangent offset t with |t| <=
+    // 2.51 / N, the change of the face coordinate u = D_i / |D_major|
+    // is bounded by |t| * sqrt(1+u^2) / (|D_major|-|t|). Convert to
+    // texels with N/2. Leave room for numerical error in the PCF footprint.
+    float M = max(abs(D.x),max(abs(D.y),abs(D.z)));
+    int Axis = Face >> 1;
+    float2 U = (Axis == 0 ? D.yz : Axis == 1 ? D.xz : D.xy) / M;
+    float Margin = M - 2.51f * InvSize;
+    float Umax = max(abs(U.x), abs(U.y));
+    [branch] if (InvSize <= 0.f || Margin <= 0.f ||
+        1.26f * sqrt(1.f + Umax * Umax) >= 1.99f * Margin) return false;
+
+    // Each bilinear comparison is exactly between four adjacent texels.
+    // Face rotations and sign flips preserve this 2x2 partition.
+    float N = rcp(InvSize);
+    float2 Base = floor((U * .5f + .5f) * N - .5f);
+    [branch] if (any(Base < 2.f) || any(Base + 3.f >= N)) return false;
+
+    // SCF_Less and reversed Z. The reference depth is Receiver - Bias * r
+    // for 0.647 < r <= 2.501 in the stock disc. A lower reference is a
+    // stricter test for a fully lit kernel, a higher one for a full shadow.
+    bool Dark = Depth.SampleCmpLevelZero(Compare, D, Receiver - Bias) > .5f;
+    float A = Receiver - Bias * .60f;
+    float B = Receiver - Bias * 2.51f;
+    float Ref = Dark ? max(A,B) : min(A,B);
+    float Sign = (Face & 1) == 0 ? 1.f : -1.f;
+    float Sum = 0.f;
+    [unroll] for (int Y = 0; Y < 3; ++Y)
+    {
+        [unroll] for (int X = 0; X < 3; ++X)
+        {
+            float2 P = ((Base - 1.f) + 2.f * float2(X,Y)) * (2.f * InvSize) - 1.f;
+            float3 V = Axis == 0 ? float3(Sign,P) : Axis == 1 ? float3(P.x,Sign,P.y) : float3(P,Sign);
+            Sum += Depth.SampleCmpLevelZero(Compare, V, Ref);
+        }
+    }
+    Visibility = Dark ? 0.f : 1.f;
+    return Dark ? Sum == 9.f : Sum == 0.f;
+}
+
+// Keep the original angular filter width at a smaller size. Compensate
+// for the larger angular support of bilinear reconstruction.
+// The shader applies a separate constant receiver bias scaled by 1 / resolution.
+float McCompactCubePCF(TextureCube Depth, SamplerComparisonState Compare, float3 D,
+    float3 Side, float3 Up, float Receiver, float Bias, float Ratio)
+{
+    static const float2 Disc[12] =
+    {
+        float2(0,2.5), float2(1.767767,1.767767), float2(2.5,0), float2(1.767767,-1.767767),
+        float2(0,-2.5), float2(-1.767767,-1.767767), float2(-2.5,0), float2(-1.767767,1.767767),
+        float2(-1,-.414214), float2(1,.414214), float2(.414214,-1), float2(-.414214,1)
+    };
+    float Sum = 0.f;
+    [unroll] for (int I = 0; I < 12; ++I)
+    {
+        float3 P = D + (1.04f * Ratio - .08f) * (Disc[I].x * Side + Disc[I].y * Up);
+        Sum += Depth.SampleCmpLevelZero(Compare, P, Receiver - Bias * length(Disc[I]));
+    }
+    return 1.f - Sum * (1.f / 12.f);
+}

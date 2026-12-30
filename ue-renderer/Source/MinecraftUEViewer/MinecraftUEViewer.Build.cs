@@ -8,6 +8,7 @@ public class MinecraftUEViewer : ModuleRules
     public MinecraftUEViewer(ReadOnlyTargetRules Target) : base(Target)
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL");
         bUseUnity = false; // Bridge implementation files have translation-unit-local helpers and namespace imports.
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
         PrivateDependencyModuleNames.AddRange(new[]

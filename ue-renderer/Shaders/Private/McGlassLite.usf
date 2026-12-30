@@ -1,0 +1,45 @@
+#include "/Engine/Private/Common.ush"
+
+StructuredBuffer<float4> GlassBoxes;
+float4 GlassAxisU;
+float4 GlassAxisV;
+float3 GlassSunDir;
+
+struct FLiteVertex
+{
+    float4 Clip : SV_POSITION;
+    float4 ColorDepth : TEXCOORD0;
+};
+
+// Only the three sun-facing sides of each box can be nearest. Orthographic
+// projection keeps depth linear, including at sunrise and sunset.
+FLiteVertex ProjectVS(uint ID : SV_VertexID)
+{
+    static const uint Corners[] = {0, 1, 3, 0, 3, 2};
+    uint Box = ID / 18u * 3u;
+    uint A = (ID / 6u) % 3u;
+    uint Corner = Corners[ID % 6u];
+    float3 Side = 0;
+    Side[A] = GlassSunDir[A] > 0.f ? 1.f : 0.f;
+    Side[(A + 1u) % 3u] = float(Corner & 1u);
+    Side[(A + 2u) % 3u] = float(Corner >> 1u);
+    float4 P = float4(lerp(GlassBoxes[Box].xyz, GlassBoxes[Box+1].xyz, Side), 1);
+    float Z = dot(P.xyz, GlassSunDir);
+    FLiteVertex Out;
+    Out.Clip = float4(2.f * dot(P, GlassAxisU), -2.f * dot(P, GlassAxisV), .5f + Z / 256.f, 1);
+    Out.ColorDepth = float4(GlassBoxes[Box+2].xyz, Z);
+    return Out;
+}
+
+float4 ProjectPS(FLiteVertex In) : SV_Target0
+{
+    return In.ColorDepth;
+}
+
+StructuredBuffer<float4> HeaderInput;
+RWTexture2D<float4> HeaderOutput;
+[numthreads(66,1,1)]
+void HeaderCS(uint3 Id : SV_DispatchThreadID)
+{
+    HeaderOutput[Id.xy] = HeaderInput[Id.y * 66u + Id.x];
+}

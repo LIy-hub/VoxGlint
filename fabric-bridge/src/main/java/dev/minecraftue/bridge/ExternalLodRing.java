@@ -16,6 +16,11 @@ final class ExternalLodRing implements AutoCloseable {
     static final int PUBLISHED = 64;
     static final int CONSUMED = 128;
     static final int VIEWER_STATUS = 136;
+    static final int VOXY_RAW_SPACE = 144;
+    // 32^3 spans, at most two material keys per span, plus the columns,
+    // allocator rounding, page, pending metadata and coverage snapshot.
+    static final long VOXY_PAGE_RESERVE = 2L * SLOT_BYTES;
+    enum VoxyFlow { CONFIGURING, LEGACY, READY, DIRTY_ONLY, DRAINING, RAW_LIMIT }
     static final long MAPPED = 1L;
     static final long VOXY_APPLIED = 1L << 1;
     static final long DH_APPLIED = 1L << 2;
@@ -30,6 +35,10 @@ final class ExternalLodRing implements AutoCloseable {
     private long published;
     private long bytes;
     private long fullPolls;
+    private long configuredAt;
+    private boolean seenVoxyFeedback;
+    private long rawFree;
+    private long rawAvailable;
 
     ExternalLodRing(long nonce) {
         this(UUID.randomUUID(), nonce);
@@ -84,6 +93,30 @@ final class ExternalLodRing implements AutoCloseable {
         return (long) SharedWords.LONG.getAcquire(segment, VIEWER_STATUS);
     }
 
+    VoxyFlow voxyFlow(int epoch) {
+        // The consumer writes free space before releasing each consumed
+        // record. Reading in this order can only double-charge a racing
+        // admission, never return its credit twice.
+        long read = consumed();
+        if (read < configuredAt) return VoxyFlow.CONFIGURING;
+        long word = (long) SharedWords.LONG.getAcquire(segment, VOXY_RAW_SPACE);
+        if (word == 0 && !seenVoxyFeedback) return VoxyFlow.LEGACY;
+        if (epoch == 0 || (int) (word >>> 32) != epoch) return VoxyFlow.CONFIGURING;
+        seenVoxyFeedback = true;
+        rawFree = word & 0xffffffffL;
+        rawAvailable = rawFree - (published - read) * VOXY_PAGE_RESERVE;
+        if (rawFree < VOXY_PAGE_RESERVE) return VoxyFlow.RAW_LIMIT;
+        if (rawAvailable < VOXY_PAGE_RESERVE) return VoxyFlow.DRAINING;
+        // Keep one worst-case replacement available after admitting a new
+        // page. Updates still debit the whole page until the UE transaction
+        // releases the old copy, even when both versions have equal size.
+        return rawAvailable < 2 * VOXY_PAGE_RESERVE ? VoxyFlow.DIRTY_ONLY : VoxyFlow.READY;
+    }
+
+    // Read only after a matching voxyFlow sample, on the producer thread.
+    long rawFree() { return rawFree; }
+    long rawAvailable() { return rawAvailable; }
+
     ByteBuffer claim() {
         long occupancy = published - consumed();
         if (occupancy < 0 || occupancy > SLOT_COUNT) {
@@ -103,6 +136,7 @@ final class ExternalLodRing implements AutoCloseable {
             throw new IllegalArgumentException("Invalid external LOD publication");
         }
         bytes += length;
+        if (slot.get(4) == ExternalLodEncoder.CONFIGURE) configuredAt = published + 1;
         SharedWords.LONG.setRelease(segment, PUBLISHED, ++published);
     }
 

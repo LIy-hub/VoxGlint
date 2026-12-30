@@ -611,9 +611,11 @@ bool FBridgeClipmapTextureRegistry::BuildAtlasArray(
                     ++OpaqueCount;
                 }
             }
-            const float FillR = OpaqueCount > 0 ? float((SumR / double(OpaqueCount)) * 0.50) : 0.0f;
-            const float FillG = OpaqueCount > 0 ? float((SumG / double(OpaqueCount)) * 0.50) : 0.0f;
-            const float FillB = OpaqueCount > 0 ? float((SumB / double(OpaqueCount)) * 0.50) : 0.0f;
+            // Extend pigment into empty texels for filtering, but retain the
+            // original alpha through every mip. The material controls coverage.
+            const float FillR = OpaqueCount > 0 ? float(SumR / double(OpaqueCount)) : 0.0f;
+            const float FillG = OpaqueCount > 0 ? float(SumG / double(OpaqueCount)) : 0.0f;
+            const float FillB = OpaqueCount > 0 ? float(SumB / double(OpaqueCount)) : 0.0f;
             const uint8 FillB8 = LinearToSrgbByte(FillB);
             const uint8 FillG8 = LinearToSrgbByte(FillG);
             const uint8 FillR8 = LinearToSrgbByte(FillR);
@@ -622,21 +624,14 @@ bool FBridgeClipmapTextureRegistry::BuildAtlasArray(
             {
                 FLinearTexel& Texel = CurrentMip[PixelIdx];
                 uint8* DstPx = Mip0SliceDst + PixelIdx * 4;
-                if (Texel.A < AlphaCutoff)
+                if (Texel.A == 0.0f)
                 {
                     Texel.R = FillR;
                     Texel.G = FillG;
                     Texel.B = FillB;
-                    Texel.A = 1.0f;
                     DstPx[0] = FillB8;
                     DstPx[1] = FillG8;
                     DstPx[2] = FillR8;
-                    DstPx[3] = 255;
-                }
-                else
-                {
-                    Texel.A = 1.0f;
-                    DstPx[3] = 255;
                 }
             }
         }

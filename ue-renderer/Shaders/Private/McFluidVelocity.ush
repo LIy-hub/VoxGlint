@@ -1,0 +1,29 @@
+#ifndef MC_FLUID_VELOCITY
+#define MC_FLUID_VELOCITY
+
+// A valid height is encoded as 1 + (height64 - 1) + (links << 16).
+// The signed lanes are stored in MC X,Z and measured in blocks per second.
+uint McFlowHeight(float Payload)
+{
+    return Payload>0 ? 1u+((uint(Payload)-1u)&65535u) : 0u;
+}
+
+float4 McFlowUnpack(float Packed)
+{
+    uint V = (uint)round(Packed);
+    return (float4(V & 63u, (V >> 6) & 63u, (V >> 12) & 63u, (V >> 18) & 63u) - 31.0) / 31.0;
+}
+
+float4 McFlowBasis(float2 T)
+{
+    float2 W=4*T*(1-T);
+    return float4((1-T.x)*W.y,T.x*W.y,(1-T.y)*W.x,T.y*W.x)/max(.14,W.x+W.y);
+}
+
+float2 McFlowSample(float2 T,float4 X,float4 Z)
+{
+    float4 Basis=McFlowBasis(T);
+    return float2(dot(Basis,X),dot(Basis,Z));
+}
+
+#endif

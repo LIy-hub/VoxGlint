@@ -62,6 +62,7 @@ final class ExternalLodContract {
         var segment = ByteBuffer.allocateDirect(ExternalLodRing.TOTAL_BYTES + 64)
                 .alignedSlice(64).slice(0, ExternalLodRing.TOTAL_BYTES);
         checkHeader(segment);
+        checkVoxyRawFeedback(segment);
         checkFluidCornerNegotiation(segment);
         checkVoxyModelNegotiation(segment);
         checkVoxy(segment, false);
@@ -78,6 +79,14 @@ final class ExternalLodContract {
         checkVoxyProjectionAccumulation();
         checkVoxyStrictRange();
         checkVoxyStrictScheduling();
+        checkVoxyVisibleScheduling();
+        checkVoxyCoverageScheduling();
+        checkVoxyBasePriority();
+        checkVoxyDirtyAdmission();
+        checkVoxyFlight();
+        checkVoxyResidency();
+        checkVoxySoftChanges();
+        checkVoxySpillPromotion();
         checkDhReadOrder();
         checkDhStrictReadOrder();
         checkDhCompletedReadOrder();
@@ -310,6 +319,377 @@ final class ExternalLodContract {
         strict.discover(index, sent, 32);
         require(strict.pending.size() == 1 && strict.pending.firstLong() == nativeChild,
                 "A newly observed native descendant must wake discovery in a missing strict branch");
+    }
+
+    private static void checkVoxyVisibleScheduling() {
+        var view = voxyView(0, 48, 0);
+        var index = new VoxyLodIndex();
+        var sent = new LongOpenHashSet();
+        var visible = new VoxyVisiblePages(view, 1);
+        var projection = new VoxyLodProjection(camera(0, 160, 0, 0, 70, 1600, 900), 64);
+        long near = VoxyLodProvider.position(0, 2, 5, 0);
+        long far = VoxyLodProvider.position(0, 5, 5, 0);
+        long below = VoxyLodProvider.position(0, 4, 2, 0);
+        long behind = VoxyLodProvider.position(0, -4, 5, 0);
+        long outside = VoxyLodProvider.position(0, 7, 5, 0);
+        long published = VoxyLodProvider.position(0, 1, 5, 0);
+        sent.add(published);
+        for (long key : new long[]{far, below, behind, outside, near, published}) index.add(key, true);
+        visible.restart(projection);
+        require(visible.discover(index, sent, 1) == 1 && visible.pending.isEmpty(),
+                "A visible search must obey a single-node work budget");
+        visible.discover(index, sent, 64);
+        require(visible.pending.size() == 1 && visible.pending.firstLong() == near && visible.discover(index, sent, 64) == 0,
+                "Nearest visible unsent leaf must cross missing parent levels and respect the queue bound");
+        require(!visible.prefersVisible(false), "Keep the initial preview eligible before promoting leaves");
+        for (int i = 0; i < 3; ++i) {
+            require(visible.prefersVisible(true), "Promote the visible cut while the background FIFO is full");
+            visible.choseVisible();
+        }
+        require(!visible.prefersVisible(true), "Reserve a turn for background pages during sustained refinement");
+        visible.choseRegular();
+        require(visible.prefersVisible(true), "Background progress restores near priority");
+        for (long expected : new long[]{near, below, far}) {
+            require(visible.pending.size() == 1 && visible.pending.removeFirstLong() == expected,
+                    "Visible priority must include height and resume rather than restart at the closest root");
+            sent.add(expected);
+            visible.discover(index, sent, 64);
+        }
+        require(visible.pending.isEmpty(), "Back-facing pages and the movement halo belong to the ordinary walk");
+        long inserted = VoxyLodProvider.position(0, 3, 5, 0);
+        index.add(inserted, false);
+        visible.requestDiscovery();
+        visible.discover(index, sent, 64);
+        require(visible.pending.contains(inserted), "A live import must wake a finished walk");
+        visible.restart(new VoxyLodProjection(yaw(projection.camera(), 180, 0), 64));
+        visible.discover(index, sent, 64);
+        require(visible.pending.size() == 1 && visible.pending.firstLong() == behind,
+                "A camera turn must preempt stale visible work without forgetting published pages");
+    }
+
+    private static void checkVoxyCoverageScheduling() {
+        var view = voxyView(0, 48, 0);
+        var index = new VoxyLodIndex();
+        var sent = new LongOpenHashSet();
+        long near = VoxyLodProvider.position(4, 0, 0, 0);
+        long far = VoxyLodProvider.position(4, 1, 0, 0);
+        long child = VoxyLodIndex.child(near, 0);
+        long orphan = VoxyLodProvider.position(3, -2, 0, 0);
+        for (int x = 0; x < 16; ++x)
+            for (int z = 0; z < 16; ++z) index.add(VoxyLodProvider.position(0, x, 0, z), true);
+        for (long key : new long[]{far, child, orphan, near}) index.add(key, true);
+        var coverage = new VoxyCoveragePages(1);
+        require(coverage.discover(view, null, index, sent, 1) == 1, "Honor the coarse discovery budget");
+        coverage.discover(view, null, index, sent, 32);
+        require(coverage.pending.firstLong() == near && coverage.prefersCoverage(),
+                "The nearest stored root starts coverage even when a branch has many leaves");
+        coverage.choseCoverage();
+        require(!coverage.prefersCoverage(), "Let visible and background refinement progress between previews");
+        coverage.choseRefinement();
+        require(coverage.prefersCoverage(), "A refinement must restore coarse priority");
+        for (int i = 0; i < 4; ++i) {
+            require(coverage.pending.size() == 1, "Bound and resume breadth-first previews");
+            long key = coverage.pending.removeFirstLong();
+            require((i == 0 && key == near) || (i == 1 && key == far) || (i >= 2 && (key == child || key == orphan)),
+                    "Every stored root precedes tier 3, including children with no parent record");
+            require(sent.add(key), "No duplicate preview");
+            coverage.discover(view, null, index, sent, 32);
+        }
+        coverage.restart();
+        coverage.discover(view, null, index, sent, 64);
+        require(coverage.pending.isEmpty(), "A rescan must skip retained records");
+    }
+
+    private static void checkVoxyBasePriority() {
+        var view = voxyView(0, 48, 0);
+        var index = new VoxyLodIndex();
+        var sent = new LongOpenHashSet();
+        long first = VoxyLodProvider.position(0, -1, 5, 0);
+        long last = VoxyLodProvider.position(0, 6, 5, 0);
+        long projected = VoxyLodProvider.position(0, 13, 5, 0);
+        long margin = VoxyLodProvider.position(0, 8, 5, 0);
+        long behind = VoxyLodProvider.position(0, -9, 5, 0);
+        long outer = VoxyLodProvider.position(3, 3, 0, 1);
+        for (long key : new long[]{behind, first, last, projected, margin, outer}) index.add(key, true);
+        var projection = new VoxyLodProjection(camera(0, 160, 0, 0, 70, 1920, 1080), 1);
+        var coverage = new VoxyCoveragePages(8);
+        coverage.discover(view, projection, index, sent, 128);
+        require(coverage.pending.isEmpty(), "An outer-band preview cannot overtake the requested tiers");
+        var base = new VoxyBasePages(1, 1);
+        for (int i = 0; i < 256 && !base.prefetchReady(); i++) {
+            base.discover(view, projection, index, sent, null, 1, true);
+            if (!base.initial.isEmpty()) {
+                long key = base.initial.removeFirstLong();
+                require((key == first || key == last) && sent.add(key), "A margin page displaced a nominal leaf");
+            }
+            if (!base.extra.isEmpty()) {
+                long key = base.extra.removeFirstLong();
+                require(key == projected && sent.add(key), "Keep the independent projected page quota");
+            }
+        }
+        require(sent.size() == 3 && base.prefetchReady(), "Nominal and projected work must complete before prefetch");
+        for (int i = 0; i < 256 && base.prefetch.isEmpty(); i++)
+            base.discover(view, projection, index, sent, null, 1, true);
+        require(base.prefetch.size() == 1, "The margin still advances with a one-page queue");
+        long added = VoxyLodProvider.position(0, 2, 5, 0);
+        index.add(added, true);
+        base.requestDiscovery();
+        require(!base.prefetchReady(), "A new request immediately preempts the movement pass");
+        base.discover(view, projection, index, sent, null, 128, false);
+        require(base.initial.size() == 1 && base.initial.firstLong() == added,
+                "The full margin queue cannot stall a later requested branch");
+        sent.add(base.initial.removeFirstLong());
+        for (int i = 0; i < 256 && sent.size() < 7; i++) {
+            base.discover(view, projection, index, sent, null, 2, false);
+            if (base.prefetchReady() && !base.prefetch.isEmpty())
+                require(sent.add(base.prefetch.removeFirstLong()), "Duplicate margin read");
+        }
+        require(sent.contains(margin) && sent.contains(behind) && sent.contains(outer),
+                "Retain both sides of the movement band even when projected capacity runs out");
+    }
+
+    private static void checkVoxyDirtyAdmission() {
+        var updates = new VoxyLodProvider.DirtyPages();
+        for (int i = 0; i < 8192; i++) updates.offer(i, false, false);
+        updates.offer(9000, false, true);
+        updates.offer(9001, true, false);
+        updates.offer(9002, true, false);
+        updates.offer(9001, true, false);
+        require(updates.size() == 8195 && updates.sentCount() == 2
+                        && updates.admitted(true, false).firstLong() == 9001,
+                "A full import must not hide or reorder already published updates");
+        require(updates.remove(9001) && updates.admitted(true, false).firstLong() == 9002,
+                "The next refresh remains available without rotating new pages");
+        require(!updates.beginRead(9002, true) && updates.admitted(true, false).firstLong() == 9002,
+                "A queued eviction must preserve a resident refresh until the remove is published");
+        require(updates.beginRead(9002, false) && updates.admitted(true, false).isEmpty() && updates.size() == 8193,
+                "A cancelled eviction must refresh the retained page without waiting for regular capacity");
+        for (int i = 0; i < 8192; i++) {
+            require(updates.admitted(false, true).firstLong() == i && updates.remove(i),
+                    "Resume every unsent key in order");
+        }
+        require(updates.admitted(false, false).isEmpty()
+                        && updates.admitted(false, true).firstLong() == 9000,
+                "New dirty margin pages also wait for requested work");
+        updates.offer(9000, false, false);
+        require(updates.size() == 1 && updates.admitted(false, false).firstLong() == 9000,
+                "Promote a movement-band update exactly once when it enters the requested area");
+        updates.remove(9000);
+        long evicting = VoxyLodProvider.position(0, -200, 0, 0);
+        updates.offer(evicting, true, false);
+        updates.offer(VoxyLodProvider.position(0, -199, 0, 0), false, true);
+        updates.offer(VoxyLodProvider.position(0, -198, 0, 0), false, false);
+        updates.offer(VoxyLodProvider.position(0, 1, 0, 0), false, true);
+        updates.trim(new VoxyLodIndex.Scope(0, 0, 2048, -64, 320));
+        require(updates.size() == 2 && !updates.beginRead(evicting, true)
+                        && updates.remove(evicting) && updates.sentCount() == 0 && updates.size() == 1,
+                "Trim old unsent work only, keeping an out-of-scope published refresh through its eviction");
+    }
+
+    private static void checkVoxyFlight() {
+        var view = voxyView(0, 48, 0);
+        var index = new VoxyLodIndex();
+        var sent = new LongOpenHashSet();
+        var near = new VoxyVisiblePages(view, 1);
+        var mid = new VoxyVisiblePages(view, 2, 1);
+        var base = new VoxyBasePages(16, 4);
+        long leaf = VoxyLodProvider.position(0, 4, 5, 0);
+        long tree = VoxyLodProvider.position(1, 4, 2, 0);
+        long behind = VoxyLodProvider.position(0, -4, 5, 0);
+        long ahead = VoxyLodProvider.position(0, 8, 5, 0);
+        for (long key : new long[]{leaf, tree, behind, ahead}) index.add(key, true);
+        var first = new VoxyLodProjection(camera(0, 160, 0, 0, 70, 1600, 900), 1);
+        near.move(first);
+        mid.move(first);
+        // With one node per camera update, restarting the walk at every
+        // accepted projection never reaches a single leaf.
+        int visited = 0;
+        for (int i = 0; i < 12 && near.pending.isEmpty(); i++) {
+            var next = new VoxyLodProjection(camera(4 * i, 160, 0, 0, 70, 1600, 900), 1);
+            require(!near.move(next), "Small movement threw away an unfinished visible search");
+            visited += near.discover(index, sent, 1, base);
+        }
+        require(visited <= 12 && near.pending.contains(leaf), "Native leaf starved on a moving camera");
+        mid.discover(index, sent, 64);
+        require(mid.pending.size() == 1 && mid.pending.contains(tree), "A full leaf queue blocked visible d1");
+        near.pending.clear();
+        sent.add(leaf);
+        sent.add(tree);
+        sent.add(behind);
+        near.discover(index, sent, 64, base);
+        require(base.prefetch.contains(ahead) && near.pending.isEmpty() && !base.prefetchReady(),
+                "The forward band must use existing optional capacity and respect ordinary priority");
+        for (int i = 0; i < 64 && !base.prefetchReady(); i++) {
+            base.viewChanged();
+            base.discover(view, first, index, sent, null, 1, true);
+        }
+        require(base.prefetchReady(), "Coalesced camera changes must leave a front prefetch opportunity");
+        sent.remove(behind);
+        var reverse = new VoxyLodProjection(yaw(first.camera(), 180, 0), 1);
+        require(near.move(reverse), "A reversal must rebase visible priority");
+        base.changedFront();
+        near.discover(index, sent, 64, base);
+        require(near.pending.contains(behind) && !base.prefetch.contains(ahead), "Turn retained the old front");
+        require(near.move(new VoxyLodProjection(yaw(first.camera(), 180, 1), 1)) && near.pending.isEmpty(),
+                "Teleport retained work from the old eye");
+        for (int i = 0; i < 3; i++) {
+            require(near.prefersVisible(true, true), "d1 needs to borrow empty d0 read opportunities");
+            near.choseVisible();
+        }
+        require(!near.prefersVisible(true, true), "The two visible queues must share one background fairness bound");
+        var priority = new VoxyVisiblePages(view, 1);
+        var branches = new VoxyLodIndex();
+        long underEye = VoxyLodProvider.position(0, 0, 5, 0);
+        long transition = VoxyLodProvider.position(0, 2, 5, 0);
+        for (long key : new long[]{underEye, transition, leaf}) branches.add(key, true);
+        var published = new LongOpenHashSet();
+        priority.move(first);
+        priority.discover(branches, published, 64);
+        require(priority.pending.removeFirstLong() == transition, "The near boundary must have an early opportunity");
+        priority = new VoxyVisiblePages(view, 1);
+        priority.move(first);
+        priority.move(new VoxyLodProjection(camera(4, 160, 0, 0, 70, 1600, 900), 1));
+        priority.discover(branches, published, 64);
+        require(priority.pending.removeFirstLong() == leaf, "Forward motion should lead only within the same tier");
+        published.add(leaf);
+        published.add(transition);
+        priority.discover(branches, published, 64);
+        require(priority.pending.contains(underEye), "Focus ordering must not assume actual near-mask coverage");
+        System.out.println("Voxy moving single-node walk reached native d0 after " + visited + " nodes. Independent d1 and reversal passed.");
+    }
+
+    private static void checkVoxyResidency() {
+        long r = ExternalLodRing.VOXY_PAGE_RESERVE;
+        var needed = new LongOpenHashSet();
+        var cache = new VoxyResidency(needed::contains);
+        cache.admission(ExternalLodRing.VoxyFlow.LEGACY, 0, 0);
+        require(cache.prefetch && cache.free == -1, "Older viewers do not report zero raw headroom");
+        cache.admission(ExternalLodRing.VoxyFlow.DRAINING, 16 * r, 0);
+        require(!cache.prefetch && cache.keepMargin() == 256, "In-flight debit caused a residency purge");
+        cache.admission(ExternalLodRing.VoxyFlow.READY, 12 * r, 10 * r - 1);
+        require(!cache.prefetch, "Optional work spent the flight reserve");
+        cache.admission(ExternalLodRing.VoxyFlow.READY, 12 * r, 10 * r);
+        require(cache.prefetch, "Optional work never resumed after credit returned");
+        for (int i = 0; i < 8192; i++) cache.sent.add(i);
+        cache.admission(ExternalLodRing.VoxyFlow.RAW_LIMIT, 0, 0);
+        require(!cache.prefetch && cache.keepMargin() == 64, "Actual pressure did not release stale pages");
+        for (int i = 0; i < 64; i++) {
+            cache.move(i * 32, 0);
+            cache.scan(128, i);
+            require(cache.removals.size() == (i + 1) * 128, "Repeated motion skipped or overran the bounded scan");
+        }
+        long back = cache.removals.removeFirstLong();
+        needed.add(back);
+        require(!cache.valid(back) && cache.cancelled == 1 && cache.sent.contains(back),
+                "Reversal must cancel an unpublished removal");
+        cache.admission(ExternalLodRing.VoxyFlow.READY, 7 * r, 2 * r);
+        require(cache.keepMargin() == 64, "No hysteresis in the return band");
+        cache.admission(ExternalLodRing.VoxyFlow.READY, 8 * r, 2 * r);
+        require(cache.keepMargin() == 256 && !cache.prefetch, "Return band did not recover independently of prefetch");
+        for (int radius : new int[]{48, 128}) {
+            var index = new VoxyLodIndex();
+            var trail = new LongOpenHashSet();
+            int peak = 0;
+            for (int i = -128; i <= 128; i++) {
+                int x = 32 * i;
+                var view = voxyView(x, radius, 0);
+                var eye = new VoxyLodProjection(camera(x, 160, 0, 0, 70, 1600, 900), 64);
+                long forward = VoxyLodProvider.position(0, i + 18, 5, 0);
+                long rear = VoxyLodProvider.position(0, i - 18, 5, 0);
+                require(VoxyLodProvider.retain(view, eye, index, forward, false, 64)
+                                && VoxyLodProvider.retain(view, eye, index, rear, true, 64)
+                                && !VoxyLodProvider.retain(view, eye, index, rear, false, 64),
+                        "Protect visible or projected native detail without retaining a far-radius ordinary trail");
+                trail.add(VoxyLodProvider.position(0, i, 5, 0));
+                for (var it = trail.iterator(); it.hasNext();) {
+                    if (!VoxyLodProvider.retain(view, eye, index, it.nextLong(), false, 64)) it.remove();
+                }
+                peak = Math.max(peak, trail.size());
+            }
+            require(peak <= 10, "Ordinary leaf retention scaled with configured far radius");
+            System.out.println("Voxy " + radius + " chunks, 8192-block forward flight, retained native trail peak " + peak);
+        }
+    }
+
+    private static void checkVoxySoftChanges() {
+        var view = voxyView(0, 48, 0);
+        var index = new VoxyLodIndex();
+        long edge = VoxyLodProvider.position(0, 10, 5, 12);
+        var eye = camera(0, 160, 0, 0, 70, 1600, 900);
+        var front = new VoxyLodProjection(eye, 64);
+        var turn = new VoxyLodProjection(yaw(eye, -10, 0), 64);
+        var zoom = new VoxyLodProjection(camera(0, 160, 0, 0, 63, 1600, 900), 64);
+        var visible = new VoxyVisiblePages(view, 1);
+        visible.move(front);
+        var live = new VoxyLodProjection[]{front};
+        var cache = new VoxyResidency(key -> VoxyLodProvider.retain(view, live[0], index, key, false, 64));
+        cache.sent.add(edge);
+        long free = 2 * ExternalLodRing.VOXY_PAGE_RESERVE - 1;
+        cache.admission(ExternalLodRing.VoxyFlow.DIRTY_ONLY, free, free);
+        cache.scan(128, 1);
+        require(cache.removals.isEmpty(), "Visible fine child lacks a parent acknowledgement");
+        require(!visible.move(turn), "A ten degree yaw should not reset visible discovery");
+        live[0] = turn;
+        cache.viewChanged();
+        cache.scan(128, 2);
+        require(cache.removals.remove(edge), "Soft yaw left a releasable child stranded");
+        live[0] = front;
+        require(!cache.valid(edge), "A cancelled soft removal must not discard a resident refresh");
+        for (int i = 0; i < 180; i += 5) {
+            live[0] = new VoxyLodProjection(yaw(eye, i, 0), 64);
+            cache.viewChanged();
+            cache.scan(128, 3 + i * 1_000_000L);
+        }
+        require(cache.checked == 2, "Frequent soft changes started redundant scans");
+        cache.scan(128, 201_000_000L);
+        require(cache.removals.remove(edge), "The final turn was never serviced once movement stopped");
+        visible.move(front);
+        require(!visible.move(zoom), "Minor FOV change should not reset the walk");
+        live[0] = zoom;
+        cache.viewChanged();
+        cache.scan(128, 402_000_000L);
+        require(cache.removals.contains(edge), "A zoom that changes retention needs an independent rescan");
+        cache.scan(128, 900_000_000L);
+        require(cache.checked == 4, "A stable view must stop scanning");
+        var updates = new VoxyLodProvider.DirtyPages();
+        for (int i = 0; i < 8192; i++) updates.offer(i, false, false);
+        require(updates.deferNew(edge) && !updates.deferNew(1), "Bound unseen dirty updates independently of residents");
+        index.add(edge, false);
+        index.deferDirty(edge);
+        var disk = new VoxyLodIndex();
+        disk.add(edge, true);
+        index.merge(disk);
+        require(index.takeDirty(edge) && !index.takeDirty(edge), "Cold index merge lost or repeated a deferred change");
+        index.deferDirty(edge);
+        index.forget(edge);
+        require(!index.takeDirty(edge), "A deleted section inherited a deferred change");
+    }
+
+    private static void checkVoxySpillPromotion() {
+        var view = voxyView(0, 48, 0);
+        var index = new VoxyLodIndex();
+        var base = new VoxyBasePages(2, 2);
+        var sent = new LongOpenHashSet();
+        long first = VoxyLodProvider.position(0, 1, 0, 0);
+        long tail = VoxyLodProvider.position(0, 2, 0, 0);
+        long spill = VoxyLodProvider.position(0, 3, 0, 0);
+        for (long key : new long[]{first, tail, spill}) index.add(key, false);
+        index.deferDirty(tail);
+        base.discover(view, null, index, sent, null, 256, true);
+        require(base.initial.size() == 2 && base.initial.lastLong() == tail, "Expected a full ordinary queue");
+        base.prefetch.add(spill);
+        base.extra.add(spill);
+        base.promoteDeferred(spill);
+        base.promoteDeferred(spill);
+        require(base.prefetch.isEmpty() && base.extra.isEmpty() && base.initial.size() == 2
+                && base.initial.removeFirstLong() == spill && base.initial.removeFirstLong() == first,
+                "Spill priority must keep the cap, deduplicate and preserve older work");
+        sent.add(first);
+        sent.add(spill);
+        for (int i = 0; i < 3 && !base.initial.contains(tail); ++i)
+            base.discover(view, null, index, sent, null, 256, true);
+        require(base.initial.contains(tail) && index.takeDirty(tail) && !index.takeDirty(tail),
+                "The displaced tail needs rediscovery and exactly one dirty read");
     }
 
     private static void checkDhReadOrder() {
@@ -629,6 +1009,65 @@ final class ExternalLodContract {
             require(ExternalLodRing.TOTAL_BYTES == 17_826_048, "Wrong mapping size");
             for (int i = 28; i < header.limit(); i++) require(header.get(i) == 0, "Reserved ring header not cleared");
             require(ring.viewerStatus() == 0L && ring.consumed() == 0L && ring.published() == 0L, "Nonzero ring cursors");
+        }
+    }
+
+    private static void checkVoxyRawFeedback(ByteBuffer segment) {
+        try (var ring = new ExternalLodRing(segment.duplicate(), NONCE)) {
+            var encoder = new ExternalLodEncoder(EXTERNAL_LOD);
+            int epoch = 7;
+            long tag = (long) epoch << 32;
+            long reserve = ExternalLodRing.VOXY_PAGE_RESERVE;
+            encoder.beginEpoch(7, epoch, ExternalLodEncoder.VOXY);
+            require(encoder.configure(ring, "minecraft:overworld", -64, 384, 48), "Configure before raw credit");
+            require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.CONFIGURING, "Wait for the Config lease");
+            LONG.setRelease(segment, ExternalLodRing.CONSUMED, ring.published());
+            require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.LEGACY, "Zero padding on an older viewer is supported");
+            LONG.setRelease(segment, 144, tag | (192L << 20));
+            for (int i = 0; i < ExternalLodRing.SLOT_COUNT; ++i) {
+                require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.READY,
+                        "Normal capacity must allow all sixteen slots");
+                encoder.startPage(ExternalLodEncoder.UPSERT, 0, 0, i * 32, 0, 0, 32, 32, 32, 0);
+                for (int col = 0; col < 1024; ++col) { encoder.startColumn(); encoder.endColumn(true); }
+                encoder.finishPage();
+                require(encoder.publishPage(ring), "Admission lost an ordinary slot");
+            }
+            LONG.setRelease(segment, 144, tag | (reserve * 16));
+            require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.DRAINING, "Debit every outstanding page");
+            LONG.setRelease(segment, 144, tag);
+            LONG.setRelease(segment, ExternalLodRing.CONSUMED, ring.published());
+            require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.RAW_LIMIT,
+                    "Tagged exhaustion must not be mistaken for an older viewer");
+            for (int i = 0; i < 4; ++i) {
+                encoder.startPage(ExternalLodEncoder.REMOVE, 0, 0, i * 32, 0, 0, 32, 32, 32, 0);
+                encoder.finishPage();
+                require(encoder.publishPage(ring), "Movement removals cannot require upsert credit");
+                LONG.setRelease(segment, 144, tag | (reserve * (i + 1) / 4));
+                LONG.setRelease(segment, ExternalLodRing.CONSUMED, ring.published());
+                require(ring.voxyFlow(epoch) == (i == 3 ? ExternalLodRing.VoxyFlow.DIRTY_ONLY : ExternalLodRing.VoxyFlow.RAW_LIMIT),
+                        "After one full page of actual releases only a replacement may resume");
+            }
+            encoder.startPage(ExternalLodEncoder.UPSERT, 0, ExternalLodEncoder.DIRTY, 128, 0, 0, 32, 32, 32, 0);
+            for (int col = 0; col < 1024; ++col) { encoder.startColumn(); encoder.endColumn(true); }
+            encoder.finishPage();
+            require(encoder.publishPage(ring) && ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.DRAINING,
+                    "An in-flight update spends the reserved credit exactly once");
+            LONG.setRelease(segment, 144, tag | (2 * reserve - 1));
+            LONG.setRelease(segment, ExternalLodRing.CONSUMED, ring.published());
+            require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.DIRTY_ONLY,
+                    "One byte below two worst-case pages must still protect a replacement");
+            LONG.setRelease(segment, 144, tag | (2 * reserve));
+            require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.READY, "Fresh pages resume on actual headroom");
+            LONG.setRelease(segment, 144, tag);
+            encoder.beginEpoch(8, ++epoch, ExternalLodEncoder.VOXY);
+            require(encoder.configure(ring, "minecraft:overworld", -64, 384, 48), "Raw limits cannot block a new world");
+            LONG.setRelease(segment, ExternalLodRing.CONSUMED, ring.published());
+            for (long stale : new long[]{tag | (192L << 20), 0L}) {
+                LONG.setRelease(segment, 144, stale);
+                require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.CONFIGURING, "Ignore stale and reset feedback");
+            }
+            LONG.setRelease(segment, 144, ((long) epoch << 32) | (2 * reserve));
+            require(ring.voxyFlow(epoch) == ExternalLodRing.VoxyFlow.READY, "The matching epoch can resume");
         }
     }
 

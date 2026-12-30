@@ -1,0 +1,23 @@
+#include "/Engine/Private/Common.ush"
+#include "/Plugin/MinecraftVoxelClipmap/Private/ClipmapSunOcclusion.ush"
+
+Texture2D Heights;
+RWStructuredBuffer<float> Visibility;
+
+[numthreads(1, 1, 1)]
+void ProbeClipmapSun(uint3 Id : SV_DispatchThreadID)
+{
+    const float3 Receiver = float3(1, 1, 64);
+    const float3 East = normalize(float3(1, 0, 0.5));
+    const float3 West = normalize(float3(-1, 0, 0.5));
+    Visibility[0] = ClipmapSunVisibility(Heights, Receiver, East, 8);
+    Visibility[1] = ClipmapSunVisibility(Heights, Receiver, West, 8);
+    Visibility[2] = ClipmapSunVisibility(Heights, Receiver, -West, 8);
+    Visibility[3] = ClipmapSunVisibility(Heights, Receiver, float3(1, 0, 0), 8);
+    Visibility[4] = ClipmapSunVisibility(Heights, float3(1, 17, 64), East, 8);
+    Visibility[5] = ClipmapSunVisibility(Heights, float3(1, 41, -40), East, 8);
+    Visibility[6] = ClipmapSunVisibility(Heights, Receiver, float3(0, 0, 1), 8);
+    Visibility[7] = ClipmapSunVisibility(Heights, float3(1, 1, 88), East, 8);
+    Visibility[8] = ClipmapSunVisibility(Heights, float3(604, 4, 64), East, 8);
+    Visibility[9] = ClipmapSunVisibility(Heights, float3(604, 4, 64), West, 8);
+}

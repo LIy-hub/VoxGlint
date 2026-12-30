@@ -19,9 +19,11 @@ final class AtlasPatchStream extends AtlasPatchCodec {
     private final LinkedHashSet<Atlas> dirty = new LinkedHashSet<>();
     private Atlas pending;
     private ByteBuffer packet;
+    private List<ByteBuffer> aux = List.of();
 
     void reset() {
         packet = null;
+        aux = List.of();
         pending = null;
         dirty.clear();
         atlases.clear();
@@ -50,7 +52,12 @@ final class AtlasPatchStream extends AtlasPatchCodec {
             var patches = regions(sprite.getX(), sprite.getY(), contents.width(), contents.height(), 0,
                     Math.max(1, size.width() >> scaleShift), Math.max(1, size.height() >> scaleShift),
                     uploaded.images().length, mipCount, scaleShift);
-            if (!patches.isEmpty()) atlas.slots.add(new Slot(sprite, patches));
+            if (!patches.isEmpty()) {
+                var slot = new Slot(sprite, patches);
+                atlas.slots.add(slot);
+                if (id == DYNAMIC_BLOCK_ATLAS)
+                    atlas.aux.track(sprite, patches, scaleShift, () -> slot.uploaded.y() / 16, false);
+            }
         }
         if (atlas.slots.isEmpty()) return;
         atlases.put(id, atlas);
@@ -87,13 +94,16 @@ final class AtlasPatchStream extends AtlasPatchCodec {
             }
             if (count == 0) throw new IllegalStateException("Unsplittable animated atlas patch");
             ByteBuffer frame = begin(scene, atlas.id, count, bytes);
+            var selected = new ArrayList<Region>(count);
             var it = atlas.changed.entrySet().iterator();
             for (int i = 0; i < count; i++) {
                 var e = it.next();
                 e.getValue().write(frame, e.getKey());
+                selected.add(e.getKey());
                 it.remove();
             }
             if (!atlas.changed.isEmpty()) dirty.add(atlas);
+            aux = atlas.aux.snapshot(scene, selected);
             pending = atlas;
             packet = frame.flip();
         }
@@ -101,7 +111,8 @@ final class AtlasPatchStream extends AtlasPatchCodec {
 
     boolean publish(LocalTransport.Connection connection) {
         if (pending == null || !pending.current()
-                || !connection.sendDynamic(DYNAMIC_TEXTURE_TRANSFER, List.of(packet))) return false;
+                || !connection.sendDynamic(DYNAMIC_TEXTURE_TRANSFER, AnimatedPbr.group(packet, aux,
+                        connection.controlShm.peerCapabilities()))) return false;
         pending = null;
         packet = null;
         return true;
@@ -110,6 +121,7 @@ final class AtlasPatchStream extends AtlasPatchCodec {
     private static final class Atlas {
         final int id;
         final TextureAtlas source;
+        final AnimatedPbr aux = new AnimatedPbr();
         final Object generation;
         final List<Slot> slots = new ArrayList<>();
         final LinkedHashMap<Region, Slot> changed = new LinkedHashMap<>();

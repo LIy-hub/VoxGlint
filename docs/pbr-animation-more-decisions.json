@@ -1,0 +1,644 @@
+{
+  "previous_vgf1_entries_preserved": 3,
+  "additional_candidates": 28,
+  "delta_inventory_remaining_at_start": 45,
+  "limits": "No runtime consumer; separate VGF1 delta. Animated emissive state only has auxiliary material substrate, unchanged live emission; foliage exact frame timing and alpha, no actual atlas mip proof. Original RGB never serialized.",
+  "decisions": {
+    "block/blast_furnace_front_on": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/blast_furnace_front_on.png",
+      "size": [
+        16,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "blast_furnace"
+      ]
+    },
+    "block/campfire_fire": {
+      "decision": "defer_flame_or_glow",
+      "reason": "Animated fire geometry / emissive alpha needs dedicated frame and blend handling.",
+      "source": "assets/minecraft/textures/block/campfire_fire.png",
+      "size": [
+        16,
+        128
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "campfire"
+      ]
+    },
+    "block/campfire_log_lit": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/campfire_log_lit.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "campfire"
+      ]
+    },
+    "block/chain_command_block_back": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/chain_command_block_back.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "chain_command_block"
+      ]
+    },
+    "block/chain_command_block_conditional": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/chain_command_block_conditional.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "chain_command_block"
+      ]
+    },
+    "block/chain_command_block_front": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/chain_command_block_front.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "chain_command_block"
+      ]
+    },
+    "block/chain_command_block_side": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/chain_command_block_side.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "chain_command_block"
+      ]
+    },
+    "block/command_block_back": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/command_block_back.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "command_block"
+      ]
+    },
+    "block/command_block_conditional": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/command_block_conditional.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "command_block"
+      ]
+    },
+    "block/command_block_front": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/command_block_front.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "command_block"
+      ]
+    },
+    "block/command_block_side": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/command_block_side.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "command_block"
+      ]
+    },
+    "block/copper_lantern": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/copper_lantern.png",
+      "size": [
+        16,
+        48
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "copper_lantern",
+        "waxed_copper_lantern"
+      ]
+    },
+    "block/exposed_copper_lantern": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/exposed_copper_lantern.png",
+      "size": [
+        16,
+        48
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "exposed_copper_lantern",
+        "waxed_exposed_copper_lantern"
+      ]
+    },
+    "block/fire_0": {
+      "decision": "defer_flame_or_glow",
+      "reason": "Animated fire geometry / emissive alpha needs dedicated frame and blend handling.",
+      "source": "assets/minecraft/textures/block/fire_0.png",
+      "size": [
+        16,
+        512
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "fire"
+      ]
+    },
+    "block/fire_1": {
+      "decision": "defer_flame_or_glow",
+      "reason": "Animated fire geometry / emissive alpha needs dedicated frame and blend handling.",
+      "source": "assets/minecraft/textures/block/fire_1.png",
+      "size": [
+        16,
+        512
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "fire"
+      ]
+    },
+    "block/firefly_bush_emissive": {
+      "decision": "defer_flame_or_glow",
+      "reason": "Animated fire geometry / emissive alpha needs dedicated frame and blend handling.",
+      "source": "assets/minecraft/textures/block/firefly_bush_emissive.png",
+      "size": [
+        16,
+        160
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "firefly_bush"
+      ]
+    },
+    "block/kelp": {
+      "decision": "admit_vgf1_delta_cutout_per_frame",
+      "reason": "Frame-local binary alpha preserved, no cross-invisible derivatives, no runtime filtering proof.",
+      "source": "assets/minecraft/textures/block/kelp.png",
+      "size": [
+        16,
+        320
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "kelp"
+      ]
+    },
+    "block/kelp_plant": {
+      "decision": "admit_vgf1_delta_cutout_per_frame",
+      "reason": "Frame-local binary alpha preserved, no cross-invisible derivatives, no runtime filtering proof.",
+      "source": "assets/minecraft/textures/block/kelp_plant.png",
+      "size": [
+        16,
+        320
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "kelp_plant"
+      ]
+    },
+    "block/lantern": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/lantern.png",
+      "size": [
+        16,
+        48
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "lantern"
+      ]
+    },
+    "block/oxidized_copper_lantern": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/oxidized_copper_lantern.png",
+      "size": [
+        16,
+        48
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "oxidized_copper_lantern",
+        "waxed_oxidized_copper_lantern"
+      ]
+    },
+    "block/repeating_command_block_back": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/repeating_command_block_back.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "repeating_command_block"
+      ]
+    },
+    "block/repeating_command_block_conditional": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/repeating_command_block_conditional.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "repeating_command_block"
+      ]
+    },
+    "block/repeating_command_block_front": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/repeating_command_block_front.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "repeating_command_block"
+      ]
+    },
+    "block/repeating_command_block_side": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/repeating_command_block_side.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "repeating_command_block"
+      ]
+    },
+    "block/respawn_anchor_top": {
+      "decision": "defer_powered_state",
+      "reason": "Animated powered furnace, smoker or anchor need live emission and state transition contract.",
+      "source": "assets/minecraft/textures/block/respawn_anchor_top.png",
+      "size": [
+        16,
+        512
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "respawn_anchor"
+      ]
+    },
+    "block/sculk": {
+      "decision": "defer_sculk_family",
+      "reason": "Movement/bloom or animated biome material and emission/mip behavior require complete family qualification.",
+      "source": "assets/minecraft/textures/block/sculk.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "sculk"
+      ]
+    },
+    "block/sculk_catalyst_side_bloom": {
+      "decision": "defer_sculk_family",
+      "reason": "Movement/bloom or animated biome material and emission/mip behavior require complete family qualification.",
+      "source": "assets/minecraft/textures/block/sculk_catalyst_side_bloom.png",
+      "size": [
+        16,
+        128
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "sculk_catalyst"
+      ]
+    },
+    "block/sculk_catalyst_top_bloom": {
+      "decision": "defer_sculk_family",
+      "reason": "Movement/bloom or animated biome material and emission/mip behavior require complete family qualification.",
+      "source": "assets/minecraft/textures/block/sculk_catalyst_top_bloom.png",
+      "size": [
+        16,
+        128
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "sculk_catalyst"
+      ]
+    },
+    "block/sculk_sensor_tendril_active": {
+      "decision": "defer_sculk_family",
+      "reason": "Movement/bloom or animated biome material and emission/mip behavior require complete family qualification.",
+      "source": "assets/minecraft/textures/block/sculk_sensor_tendril_active.png",
+      "size": [
+        16,
+        256
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "calibrated_sculk_sensor",
+        "sculk_sensor"
+      ]
+    },
+    "block/sculk_sensor_tendril_inactive": {
+      "decision": "defer_sculk_family",
+      "reason": "Movement/bloom or animated biome material and emission/mip behavior require complete family qualification.",
+      "source": "assets/minecraft/textures/block/sculk_sensor_tendril_inactive.png",
+      "size": [
+        16,
+        256
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "calibrated_sculk_sensor",
+        "sculk_sensor"
+      ]
+    },
+    "block/sculk_shrieker_can_summon_inner_top": {
+      "decision": "defer_sculk_family",
+      "reason": "Movement/bloom or animated biome material and emission/mip behavior require complete family qualification.",
+      "source": "assets/minecraft/textures/block/sculk_shrieker_can_summon_inner_top.png",
+      "size": [
+        16,
+        160
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "sculk_shrieker"
+      ]
+    },
+    "block/sculk_shrieker_inner_top": {
+      "decision": "defer_sculk_family",
+      "reason": "Movement/bloom or animated biome material and emission/mip behavior require complete family qualification.",
+      "source": "assets/minecraft/textures/block/sculk_shrieker_inner_top.png",
+      "size": [
+        16,
+        160
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "sculk_shrieker"
+      ]
+    },
+    "block/sculk_vein": {
+      "decision": "defer_sculk_family",
+      "reason": "Movement/bloom or animated biome material and emission/mip behavior require complete family qualification.",
+      "source": "assets/minecraft/textures/block/sculk_vein.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "sculk_vein"
+      ]
+    },
+    "block/sea_lantern": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/sea_lantern.png",
+      "size": [
+        16,
+        80
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "sea_lantern"
+      ]
+    },
+    "block/seagrass": {
+      "decision": "admit_vgf1_delta_cutout_per_frame",
+      "reason": "Frame-local binary alpha preserved, no cross-invisible derivatives, no runtime filtering proof.",
+      "source": "assets/minecraft/textures/block/seagrass.png",
+      "size": [
+        16,
+        288
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "seagrass"
+      ]
+    },
+    "block/smoker_front_on": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/smoker_front_on.png",
+      "size": [
+        16,
+        48
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "smoker"
+      ]
+    },
+    "block/soul_campfire_fire": {
+      "decision": "defer_flame_or_glow",
+      "reason": "Animated fire geometry / emissive alpha needs dedicated frame and blend handling.",
+      "source": "assets/minecraft/textures/block/soul_campfire_fire.png",
+      "size": [
+        16,
+        128
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "soul_campfire"
+      ]
+    },
+    "block/soul_campfire_log_lit": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/soul_campfire_log_lit.png",
+      "size": [
+        16,
+        64
+      ],
+      "alpha": "opaque",
+      "animated": true,
+      "face_blocks": [
+        "soul_campfire"
+      ]
+    },
+    "block/soul_fire_0": {
+      "decision": "defer_flame_or_glow",
+      "reason": "Animated fire geometry / emissive alpha needs dedicated frame and blend handling.",
+      "source": "assets/minecraft/textures/block/soul_fire_0.png",
+      "size": [
+        16,
+        512
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "soul_fire"
+      ]
+    },
+    "block/soul_fire_1": {
+      "decision": "defer_flame_or_glow",
+      "reason": "Animated fire geometry / emissive alpha needs dedicated frame and blend handling.",
+      "source": "assets/minecraft/textures/block/soul_fire_1.png",
+      "size": [
+        16,
+        512
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "soul_fire"
+      ]
+    },
+    "block/soul_lantern": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/soul_lantern.png",
+      "size": [
+        16,
+        48
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "soul_lantern"
+      ]
+    },
+    "block/stonecutter_saw": {
+      "decision": "defer_animated_cutout_machine",
+      "reason": "Actual saw motion, transparent edges and render layer are not qualified.",
+      "source": "assets/minecraft/textures/block/stonecutter_saw.png",
+      "size": [
+        16,
+        48
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "stonecutter"
+      ]
+    },
+    "block/tall_seagrass_bottom": {
+      "decision": "admit_vgf1_delta_cutout_per_frame",
+      "reason": "Frame-local binary alpha preserved, no cross-invisible derivatives, no runtime filtering proof.",
+      "source": "assets/minecraft/textures/block/tall_seagrass_bottom.png",
+      "size": [
+        16,
+        304
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "tall_seagrass"
+      ]
+    },
+    "block/tall_seagrass_top": {
+      "decision": "admit_vgf1_delta_cutout_per_frame",
+      "reason": "Frame-local binary alpha preserved, no cross-invisible derivatives, no runtime filtering proof.",
+      "source": "assets/minecraft/textures/block/tall_seagrass_top.png",
+      "size": [
+        16,
+        304
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "tall_seagrass"
+      ]
+    },
+    "block/weathered_copper_lantern": {
+      "decision": "admit_vgf1_delta_stable_substrate",
+      "reason": "Identical auxiliary substrate across animation, no new emissive channel or runtime proof.",
+      "source": "assets/minecraft/textures/block/weathered_copper_lantern.png",
+      "size": [
+        16,
+        48
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": [
+        "waxed_weathered_copper_lantern",
+        "weathered_copper_lantern"
+      ]
+    }
+  }
+}

@@ -31,6 +31,7 @@ public:
         float PostMs = 0;
         TOptional<FFsrStages> Fsr;
         TOptional<FLighting> Lighting;
+        uint64 SessionFrame = 0;
     };
 
     struct FSample
@@ -90,6 +91,11 @@ private:
     uint32 BaseEndScope = 0;
     uint32 LightingSample = 0;
     uint32 LightingCounters = 0;
+    uint64 SourceFrame = 0;
+    const FSceneViewFamily* RtFamily = nullptr;
+    const FRDGBuilder* RtGraph = nullptr;
+    uint64 RtFrame = 0;
+    double RtPreView = 0, RtPreBase = 0, RtPostBase = 0, RtPrePost = 0;
     double NextGpuSampleAt = 0;
     bool bMeasuringFsr = false;
     uint64 FsrSetupStartCycles = 0;

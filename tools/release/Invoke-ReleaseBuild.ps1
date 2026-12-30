@@ -91,20 +91,6 @@ try {
     $gradle = Join-Path $source 'fabric-bridge\gradlew.bat'
     $gradleOptions = @('--no-daemon', '--console=plain', "-Pminecraft_version=$MinecraftVersion")
     if ($Offline) { $gradleOptions += '--offline' }
-    Push-Location -LiteralPath (Join-Path $source 'fabric-bridge')
-    try {
-        Invoke-Logged 'gradle-clean' $gradle ($gradleOptions + @('clean'))
-        Invoke-Logged 'gradle-release' $gradle ($gradleOptions + @('build', 'apiJar', 'verifyNativeWeatherWorld'))
-    } finally { Pop-Location }
-    $suffix = if ($MinecraftVersion -eq '26.2') { '' } else { "-mc$MinecraftVersion" }
-    $libs = Join-Path $source "fabric-bridge\build$suffix\libs"
-    $jarName = "voxglint$suffix-$version.jar"
-    $builtJar = Join-Path $libs $jarName
-    if (!(Test-Path -LiteralPath $builtJar -PathType Leaf)) { throw "Release JAR missing: $builtJar" }
-    Copy-Item -LiteralPath $builtJar -Destination $candidate
-
-    $apiName = "voxglint$suffix-$version-api.jar"
-    Copy-Item -LiteralPath (Join-Path $libs $apiName) -Destination $candidate
     $symbolsPath = Join-Path $symbols "VoxGlint-Renderer-v$rendererVersion-Windows-x64-symbols.zip"
     $archive = Join-Path $candidate "VoxGlint-Renderer-v$rendererVersion-Windows-x64.zip"
     if ($plan.Reuse) {
@@ -169,6 +155,26 @@ try {
         $manifestSha256 = (Get-Content -LiteralPath (Join-Path $logs 'renderer-archive.json') -Raw | ConvertFrom-Json).manifestSha256
     }
 
+    # Bind the actual renderer manifest before building or testing any player JAR.
+    # The reuse path already pins it in renderer-release.properties.
+    if (!$plan.Reuse) {
+        if ($manifestSha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid renderer manifest digest.' }
+        $gradleOptions += "-PbridgeRendererManifestSha256=$manifestSha256"
+    }
+    Push-Location -LiteralPath (Join-Path $source 'fabric-bridge')
+    try {
+        Invoke-Logged 'gradle-clean' $gradle ($gradleOptions + @('clean'))
+        Invoke-Logged 'gradle-release' $gradle ($gradleOptions + @('build', 'apiJar', 'verifyNativeWeatherWorld'))
+    } finally { Pop-Location }
+    $suffix = if ($MinecraftVersion -eq '26.2') { '' } else { "-mc$MinecraftVersion" }
+    $libs = Join-Path $source "fabric-bridge\build$suffix\libs"
+    $jarName = "voxglint$suffix-$version.jar"
+    $builtJar = Join-Path $libs $jarName
+    if (!(Test-Path -LiteralPath $builtJar -PathType Leaf)) { throw "Release JAR missing: $builtJar" }
+    Copy-Item -LiteralPath $builtJar -Destination $candidate
+
+    $apiName = "voxglint$suffix-$version-api.jar"
+    Copy-Item -LiteralPath (Join-Path $libs $apiName) -Destination $candidate
     $game = Join-Path $work 'clean-instance'
     Push-Location -LiteralPath (Join-Path $source 'fabric-bridge')
     try {

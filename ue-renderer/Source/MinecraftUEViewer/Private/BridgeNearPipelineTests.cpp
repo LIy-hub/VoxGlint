@@ -115,13 +115,13 @@ bool FNearBridgeQueuedMaskTest::RunTest(const FString& Parameters)
         const FIntPoint Column(Section.X, Section.Z);
         Viewer->MinY = -64;
         Viewer->Height = 384;
-        Viewer->bTrackOfflineChunks = true;
+        Viewer->OfflineTerrain.SetTracking(Viewer->OfflineTerrain.Epoch(), true);
         Viewer->TerrainColumns.Add(Column);
-        Viewer->PendingSections.Add(Section, {1, 0, 0, 0, false, 0.0, {}});
+        Viewer->NearTerrainQueue.AddPending(Section, {1, 0, 0, 0, false, 0.0, {}});
         Viewer->RefreshOfflineClipmapColumn(Column);
         TestEqual(TEXT("The queued section has not committed"), Viewer->GetPendingSectionCount(), 1);
-        TestFalse(TEXT("Queueing keeps the far column eligible"), Viewer->OfflineLoadedChunks.Contains(Column));
-        TestFalse(TEXT("Queueing emits no mask delta"), Viewer->OfflineMaskDelta.Contains(Column));
+        TestFalse(TEXT("Queueing keeps the far column eligible"), Viewer->OfflineTerrain.HasDrawnColumn(Column));
+        TestFalse(TEXT("Queueing emits no mask delta"), Viewer->OfflineTerrain.HasMaskDelta(Column));
         Viewer->CancelPendingSection(Section);
         TestEqual(TEXT("Unload cancels the queue entry"), Viewer->GetPendingSectionCount(), 0);
     }

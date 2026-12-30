@@ -57,9 +57,9 @@ def lights(z, *records):
     return frame(25, body)
 
 
-def camera_frame(player_view=0, feet=(0, 0, 0)):
+def camera_frame(player_view=0, feet=(0, 0, 0), *, eye=(7.5, 9.0, -16.5)):
     tilt = 0.23
-    return frame(5, struct.pack(">I3d8fIB3d", 1, 7.5, 9.0, -16.5, 0, -math.sin(tilt), math.cos(tilt),
+    return frame(5, struct.pack(">I3d8fIB3d", 1, *eye, 0, -math.sin(tilt), math.cos(tilt),
                                 0, math.cos(tilt), math.sin(tilt), 68, 16 / 9, 0, player_view, *feet))
 
 

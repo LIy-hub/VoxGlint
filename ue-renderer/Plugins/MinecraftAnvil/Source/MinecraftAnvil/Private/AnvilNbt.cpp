@@ -226,6 +226,18 @@ private:
     FBytes Remaining;
 };
 
+void FChunkDecoder::AddPaletteBlock(FAnsiStringView Name, TArrayView<FStateProperty> State)
+{
+    const int32 Index = BlockPalette.Add(Materials.ResolveBlock(Name, State));
+    const FBlockMaterial& Material = BlockPalette[Index];
+    // Keep block identity independently of the optional visual/tint lookup. Untinted
+    // cherry leaves are foliage, while biome-tinted grass blocks are solid ground.
+    const bool bLeaves = !Material.bIsWater && !Material.bIsOpaque && Material.Emissive == 0 && Name.EndsWith("_leaves");
+    BlockWords.Add(Material.bIsAir ? 0 : uint16(Index | BlockPresent
+        | (Material.bIsOpaque && !Material.bIsWater ? BlockOccludes : 0)
+        | (Material.bIsWater ? BlockWater : 0) | (bLeaves ? BlockLeaves : 0)));
+}
+
 bool FChunkDecoder::ReadBlock(FReader& Reader)
 {
     FAnsiStringView BlockName;
@@ -239,7 +251,7 @@ bool FChunkDecoder::ReadBlock(FReader& Reader)
         if (Tag == ETag::End)
         {
             if (BlockName.IsEmpty()) { return false; }
-            BlockPalette.Add(Materials.ResolveBlock(BlockName, Properties));
+            AddPaletteBlock(BlockName, Properties);
             return true;
         }
         // Heterogeneous NBT lists wrap a bare string in a compound under the empty key.
@@ -275,6 +287,7 @@ bool FChunkDecoder::ReadBlock(FReader& Reader)
 bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray<TInlineAllocator<8>>& Seen, bool bLegacy)
 {
     BlockPalette.Reset();
+    BlockWords.Reset();
     BiomePalette.Reset();
     FBytes BlockData;
     FBytes BiomeData;
@@ -322,7 +335,7 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
                     // 26.4 can store the entire palette as a homogeneous list of block IDs.
                     FAnsiStringView Id;
                     if (Element != ETag::String || !Reader.ReadString(Id) || Id.IsEmpty() || Id.Len() > 512) { return false; }
-                    BlockPalette.Add(Materials.ResolveBlock(Id, {}));
+                    AddPaletteBlock(Id, {});
                     return true;
                 }))
             {
@@ -401,11 +414,8 @@ bool FChunkDecoder::ReadSection(FReader& Reader, FDecodedChunk& Chunk, TBitArray
     uint16* SectionBlocks = Chunk.Blocks.GetData() + SectionIndex * SectionVoxels;
     if (!Unpack(BlockData, BlockPalette.Num(), 4, SectionVoxels, [this, &Section, SectionBlocks](int32 Index, int32 Value)
         {
-            const FBlockMaterial& Material = BlockPalette[Value];
-            const bool bOccludes = Material.bIsOpaque && !Material.bIsWater;
-            SectionBlocks[Index] = Material.bIsAir ? 0 : uint16(Value | BlockPresent
-                | (bOccludes ? BlockOccludes : 0) | (Material.bIsWater ? BlockWater : 0));
-            Section.bHasBlocks |= !Material.bIsAir;
+            SectionBlocks[Index] = BlockWords[Value];
+            Section.bHasBlocks |= SectionBlocks[Index] != 0;
         })) { return false; }
     Section.BlockPalette = BlockPalette;
     return true;
@@ -421,6 +431,7 @@ bool FChunkDecoder::Decode(FBytes Nbt, FIntPoint ExpectedChunk, FDecodedChunk& C
 
     FMemory::Memzero(Chunk.Blocks.GetData(), Chunk.Blocks.Num() * sizeof(uint16));
     Chunk.DataVersion = 0;
+    Chunk.bBeforeTerrain = false;
     for (FDecodedSection& Section : Chunk.Sections)
     {
         Section.bHasBlocks = false;
@@ -445,11 +456,21 @@ bool FChunkDecoder::ReadChunkTags(FReader& Reader, FIntPoint ExpectedChunk, FDec
         if (Tag == ETag::End)
         {
             if (!LegacyBiomes.IsEmpty()) { ApplyLegacyBiomes(LegacyBiomes, Chunk); }
-            return bHasSections;
+            return bHasSections || (Chunk.bBeforeTerrain && bHasX && bHasZ);
         }
         if (!bLegacy && Name == "DataVersion")
         {
             if (Tag != ETag::Int || !Reader.ReadInt(Chunk.DataVersion)) { return false; }
+        }
+        else if (Tag == ETag::String && (Name == "Status" || Name == "status"))
+        {
+            FAnsiStringView Generation;
+            if (!Reader.ReadString(Generation)) return false;
+            if (Generation.StartsWith("minecraft:")) Generation = Generation.RightChop(10);
+            // Only recognized stages before terrain generation. A fully generated
+            // air column (e.g. a void dimension) still belongs to the saved world.
+            Chunk.bBeforeTerrain = Generation == "empty" || Generation == "structure_starts"
+                || Generation == "structure_references" || Generation == "biomes";
         }
         else if (!bLegacy && Name == "Level")
         {

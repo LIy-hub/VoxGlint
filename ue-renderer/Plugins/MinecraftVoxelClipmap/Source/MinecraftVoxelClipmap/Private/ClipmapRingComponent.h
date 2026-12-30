@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ClipmapArena.h"
+#include "ClipmapHeightMorph.h"
 #include "Components/PrimitiveComponent.h"
 #include "ClipmapRingComponent.generated.h"
 
@@ -57,6 +58,8 @@ struct FClipmapRingTile
     int32 FirstBrick;
     int32 NumBricks;
     int32 HzbCluster = INDEX_NONE;
+    FClipmapHeightMask::FPtr HeightMask;
+    FClipmapHeightMorph Morph;
 };
 
 struct FClipmapRingGeometry
@@ -102,6 +105,12 @@ struct FClipmapStreamDrawPart
 {
     FClipmapRingGeometry Geometry;
     TArray<FClipmapRingRoute> Routes;
+#if !UE_BUILD_SHIPPING
+    // Only a submitted parent/child replacement carries these first-frame
+    // tags. They never participate in visibility or material selection.
+    uint64 HandoffSequence = 0, HandoffFrame = 0;
+    TArray<int8> Changes;
+#endif
 };
 
 FIntPoint GetClipmapRingProxyLifetimeCounts();

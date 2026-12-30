@@ -165,6 +165,7 @@ float4 LocalRadiance[4];
 int2 PixelMin;
 int2 PixelMax;
 float3 WaterTint;
+uint FluidOptics;
 float2 WaterOpticalScale;
 float3 AmbientRadiance;
 float Clock;
@@ -223,7 +224,14 @@ float4 VolumePS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInp
     float3 Ray = normalize(PointFromDepth(float4(float2(ScreenPixel) + 0.5, 1.0, 1.0), 1.0));
     float3 Absorption, Scattering;
     float G;
-    McWaterOpticalPreset(WaterTint, Absorption, Scattering, G);
+    if (FluidOptics != 0)
+    {
+        float3 Scatter = float3(FluidOptics & 7, (FluidOptics >> 3) & 7, (FluidOptics >> 6) & 7) / 7.0;
+        Absorption = -log(max(WaterTint, 1.0 / 255.0));
+        Scattering = Scatter * Scatter * 0.2;
+        G = 0.48;
+    }
+    else McWaterOpticalPreset(WaterTint, Absorption, Scattering, G);
     McWaterApplyOpticalScale(WaterOpticalScale, Absorption, Scattering);
     float3 Extinction = Absorption + Scattering;
     G = VolumeSteps > 10 ? max(G, 0.76) : G;
@@ -306,7 +314,14 @@ float4 CompositePS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPS
     float4 Segment = WaterSegment.Load(int3(Pixel, 0));
     float3 Absorption, Scattering;
     float G;
-    McWaterOpticalPreset(WaterTint, Absorption, Scattering, G);
+    if (FluidOptics != 0)
+    {
+        float3 Scatter = float3(FluidOptics & 7, (FluidOptics >> 3) & 7, (FluidOptics >> 6) & 7) / 7.0;
+        Absorption = -log(max(WaterTint, 1.0 / 255.0));
+        Scattering = Scatter * Scatter * 0.2;
+        G = 0.48;
+    }
+    else McWaterOpticalPreset(WaterTint, Absorption, Scattering, G);
     McWaterApplyOpticalScale(WaterOpticalScale, Absorption, Scattering);
     float3 Extinction = Absorption + Scattering;
     float Path = Segment.y - Segment.x;

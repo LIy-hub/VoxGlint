@@ -47,6 +47,9 @@ final class TerrainAtlasContract {
         testAtlasPatch();
         testAtlasSpriteBounds();
         testNetherMaterials();
+        testVanillaPbr(Path.of(args[0]).resolve("vanilla-pbr"));
+        if ("26.3".equals(System.getProperty("minecraftue.pbrContractTarget", "26.3")))
+            SpecialPbrContract.run(Path.of(args[0]).resolve("special-pbr"));
         testExtendedAndOversizedAtlases(Path.of(args[0]).resolve("extended-oversized"));
         testQuirkyResourcePacks(Path.of(args[0]).resolve("quirky-packs"));
         testSidecarMipAlignment();
@@ -99,8 +102,149 @@ final class TerrainAtlasContract {
         check(ImageIO.write(image, "PNG", path.toFile()), "PNG writer available");
     }
 
+    private static void testVanillaPbr(Path folder) throws Exception {
+        String target = System.getProperty("minecraftue.pbrContractTarget", "26.3");
+        // Expected exceptions are pinned from SHA-1 verified official client assets.
+        // For every other entry the expected result is a matching baked mask.
+        List<String> missing = switch (target) {
+            case "26.2" -> List.of(
+                    "poplar_planks", "poplar_log", "poplar_log_top", "stripped_poplar_log", "stripped_poplar_log_top",
+                    "poplar_door_bottom");
+            case "26.3" -> List.of();
+            case "26.4.1" -> List.of();
+            case "1.20.1" -> List.of(
+                    "pale_oak_planks", "pale_oak_log", "pale_oak_log_top", "stripped_pale_oak_log",
+                    "stripped_pale_oak_log_top", "poplar_planks", "poplar_log", "poplar_log_top", "stripped_poplar_log",
+                    "stripped_poplar_log_top", "polished_tuff", "tuff_bricks", "quartz_pillar_side",
+                    "purpur_pillar_side", "chiseled_copper", "exposed_chiseled_copper", "weathered_chiseled_copper",
+                    "oxidized_chiseled_copper", "chiseled_tuff", "chiseled_tuff_top", "chiseled_tuff_bricks",
+                    "chiseled_tuff_bricks_top", "chiseled_cinnabar", "chiseled_sulfur", "chiseled_resin_bricks",
+                    "cinnabar_bricks", "sulfur_bricks", "resin_bricks", "cinnabar", "sulfur", "polished_cinnabar",
+                    "polished_sulfur", "resin_block", "copper_door_bottom", "exposed_copper_door_bottom",
+                    "weathered_copper_door_bottom", "oxidized_copper_door_bottom", "white_bed_foot_up",
+                    "white_bed_head_up", "orange_bed_foot_up", "orange_bed_head_up", "magenta_bed_foot_up",
+                    "magenta_bed_head_up", "light_blue_bed_foot_up", "light_blue_bed_head_up", "yellow_bed_foot_up",
+                    "yellow_bed_head_up", "lime_bed_foot_up", "lime_bed_head_up", "pink_bed_foot_up",
+                    "pink_bed_head_up", "gray_bed_foot_up", "gray_bed_head_up", "light_gray_bed_foot_up",
+                    "light_gray_bed_head_up", "cyan_bed_foot_up", "cyan_bed_head_up", "purple_bed_foot_up",
+                    "purple_bed_head_up", "blue_bed_foot_up", "blue_bed_head_up", "brown_bed_foot_up",
+                    "brown_bed_head_up", "green_bed_foot_up", "green_bed_head_up", "red_bed_foot_up", "red_bed_head_up",
+                    "black_bed_foot_up", "black_bed_head_up", "pale_moss_block", "pale_oak_door_bottom",
+                    "pale_oak_door_top", "pale_oak_trapdoor", "poplar_door_bottom", "crafter_bottom", "crafter_east",
+                    "crafter_north", "crafter_south", "crafter_top", "crafter_west", "bed_down");
+            case "1.21.1" -> List.of(
+                    "pale_oak_planks", "pale_oak_log", "pale_oak_log_top", "stripped_pale_oak_log",
+                    "stripped_pale_oak_log_top", "poplar_planks", "poplar_log", "poplar_log_top", "stripped_poplar_log",
+                    "stripped_poplar_log_top", "quartz_pillar_side", "purpur_pillar_side", "chiseled_cinnabar",
+                    "chiseled_sulfur", "chiseled_resin_bricks", "cinnabar_bricks", "sulfur_bricks", "resin_bricks",
+                    "cinnabar", "sulfur", "polished_cinnabar", "polished_sulfur", "resin_block", "white_bed_foot_up",
+                    "white_bed_head_up", "orange_bed_foot_up", "orange_bed_head_up", "magenta_bed_foot_up",
+                    "magenta_bed_head_up", "light_blue_bed_foot_up", "light_blue_bed_head_up", "yellow_bed_foot_up",
+                    "yellow_bed_head_up", "lime_bed_foot_up", "lime_bed_head_up", "pink_bed_foot_up",
+                    "pink_bed_head_up", "gray_bed_foot_up", "gray_bed_head_up", "light_gray_bed_foot_up",
+                    "light_gray_bed_head_up", "cyan_bed_foot_up", "cyan_bed_head_up", "purple_bed_foot_up",
+                    "purple_bed_head_up", "blue_bed_foot_up", "blue_bed_head_up", "brown_bed_foot_up",
+                    "brown_bed_head_up", "green_bed_foot_up", "green_bed_head_up", "red_bed_foot_up", "red_bed_head_up",
+                    "black_bed_foot_up", "black_bed_head_up", "pale_moss_block", "pale_oak_door_bottom",
+                    "pale_oak_door_top", "pale_oak_trapdoor", "poplar_door_bottom", "bed_down");
+            default -> throw new IllegalArgumentException("Unknown PBR contract target " + target);
+        };
+        List<String> mismatched = switch (target) {
+            case "26.2" -> List.of(
+                    "hay_block_side");
+            case "26.3" -> List.of();
+            case "26.4.1" -> List.of(
+                    "jukebox_side", "jukebox_top");
+            case "1.20.1" -> List.of(
+                    "stripped_spruce_log_top", "nether_bricks", "cracked_nether_bricks", "red_nether_bricks",
+                    "chiseled_nether_bricks", "hay_block_side");
+            case "1.21.1" -> List.of(
+                    "stripped_spruce_log_top", "nether_bricks", "cracked_nether_bricks", "red_nether_bricks",
+                    "chiseled_nether_bricks", "hay_block_side");
+            default -> throw new IllegalArgumentException("Unknown PBR contract target " + target);
+        };
+        int tested = 0, absent = 0, fallback = 0;
+        int n = BridgeWire.NORMAL_ATLAS_ROWS, p = BridgeWire.PBR_ATLAS_ROWS;
+        try (var empty = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of())) {
+            for (String name : MaterialGallery.NAMES) {
+                var id = McResources.vanilla("block/" + name);
+                try (var input = TerrainAtlasContract.class.getResourceAsStream("/assets/minecraft/textures/block/" + name + ".png")) {
+                    if (missing.contains(name)) {
+                        check(input == null, "Expected absent vanilla texture changed " + target + ": " + name);
+                        absent++;
+                        continue;
+                    }
+                    check(input != null, "Unexpected absent vanilla texture " + target + ": " + name);
+                    try (var image = NativeImage.read(input)) {
+                        if (mismatched.contains(name)) {
+                            check(VanillaPbr.match(id, image) == null, "Mismatched mask must not apply " + target + ": " + name);
+                            fallback++;
+                            continue;
+                        }
+                        check(VanillaPbr.match(id, image) != null, "missing built-in " + name);
+                        tested++;
+                        if (name.equals("magma")) {
+                            TestTextures.pixel(image, 0, 16, 0);
+                            check(VanillaPbr.match(id, image) == null, "second frame mismatch");
+                            continue;
+                        }
+                        try (var expanded = VanillaPbr.expand(image)) {
+                            var sprite = new TerrainAtlas.Sprite(id, new NativeImage[]{expanded}, 0, 0, 64, 64, 0, 0, 0);
+                            check(VanillaPbr.match(sprite) != null, "expanded " + name);
+                            try (var maps = new TerrainMaterialAtlas(List.of(sprite), empty, 5, RELIEF)) {
+                                var normal = maps.tile(n, 0);
+                                var packed = maps.tile(p, 0);
+                                boolean slopes = false, roughness = false;
+                                for (int i = 1; i < 4096; i++) {
+                                    slopes |= (normal.sample(0, i) & 0xffffff) != (normal.sample(0, 0) & 0xffffff);
+                                    roughness |= ((packed.sample(0, i) ^ packed.sample(0, 0)) & 0xff0000) != 0;
+                                }
+                                check(slopes && roughness, "varying normal and roughness " + name);
+                                check((normal.sample(4, 0) & 255) > 128, "normalized mip " + name);
+                            }
+                            TestTextures.pixel(expanded, 1, 1, 0xffff00ff);
+                            check(VanillaPbr.match(sprite) == null, "custom subpixel " + name);
+                        }
+                        TestTextures.pixel(image, 0, 0, 0xffff00ff);
+                        check(VanillaPbr.match(id, image) == null, "same-size resource pack " + name);
+                    }
+                }
+            }
+        }
+        check(absent == missing.size() && fallback == mismatched.size()
+                && tested + absent + fallback == MaterialGallery.NAMES.length, "PBR coverage accounting " + target);
+        System.out.println("Built-in PBR match " + target + ": " + tested + ", absent " + absent + ", fingerprint fallback " + fallback);
+        var stoneId = McResources.vanilla("block/stone");
+        var base = new TestSidecar(stoneId, new FrameSize(16, 16), vanillaAlbedo("stone"));
+        var stitched = TerrainMipAlignment.align(List.of(base), 4);
+        try (var replacement = stitched.get(0)) {
+            check(base.closes == 1 && replacement.width() == 64, "static PBR tile at stitch");
+        }
+        for (boolean normalOnly : new boolean[]{true, false}) {
+            Path root = folder.resolve(normalOnly ? "normal" : "specular");
+            writeRect(root, normalOnly ? "stone_n" : "stone_s", 16, 16, 0xff80ee40);
+            try (var packs = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack(root)));
+                 var image = vanillaAlbedo("stone")) {
+                var sprite = new TerrainAtlas.Sprite(stoneId, new NativeImage[]{image}, 0, 0, 16, 16, 0, 0, 0);
+                try (var maps = new TerrainMaterialAtlas(List.of(sprite), packs, 1, RELIEF);
+                     var ref = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of());
+                     var builtin = new TerrainMaterialAtlas(List.of(sprite), ref, 1, RELIEF)) {
+                    int normal = maps.tile(n, 0).sample(0, 0), packed = maps.tile(p, 0).sample(0, 0);
+                    int expectedN = builtin.tile(n, 0).sample(0, 0), expectedP = builtin.tile(p, 0).sample(0, 0);
+                    if (normalOnly) {
+                        check(normal == LabPbr.decodeNormal(0xff80ee40, expectedN >>> 24)
+                                && packed == LabPbr.withOcclusion(expectedP, 64), "normal pack owns AO");
+                    } else {
+                        check(packed == LabPbr.decodeSpecular(0xff80ee40, expectedP >>> 24)
+                                && normal == LabPbr.withPorosity(expectedN, 255), "specular pack owns porosity");
+                    }
+                }
+            }
+        }
+    }
+
     private static void testNetherMaterials() {
-        check(TerrainMaterialAtlas.MATERIAL_REVISION == 15, "LabPBR box filter invalidates old atlas cache keys");
+        check(TerrainMaterialAtlas.MATERIAL_REVISION == 18, "Vanilla PBR invalidates old atlas cache keys");
         var materials = TerrainMaterials.load();
         checkMaterial(materials, "block/sculk_vein", 0.74, 0.0, 0.0, 0.25);
         checkMaterial(materials, "block/short_grass", 0.98, 0.0, 0.0, 0.65);
@@ -123,6 +267,9 @@ final class TerrainAtlasContract {
         checkMaterial(materials, "block/chiseled_polished_blackstone", 0.32, 0.0, 0.0, 0.12);
         checkMaterial(materials, "block/polished_basalt_side", 0.32, 0.0, 0.0, 0.12);
         checkMaterial(materials, "block/smooth_basalt", 0.32, 0.0, 0.0, 0.12);
+        checkMaterial(materials, "block/glass", 0.008, 0.0, 0.0, 0.0);
+        checkMaterial(materials, "block/lime_stained_glass", 0.008, 0.0, 0.0, 0.0);
+        checkMaterial(materials, "block/yellow_stained_glass_pane_top", 0.008, 0.0, 0.0, 0.0);
         checkMaterial(materials, "block/blackstone", 0.48, 0.0, 0.0, 0.22);
         checkMaterial(materials, "block/basalt_side", 0.48, 0.0, 0.0, 0.22);
         checkMaterial(materials, "block/nether_bricks", 0.48, 0.0, 0.0, 0.22);

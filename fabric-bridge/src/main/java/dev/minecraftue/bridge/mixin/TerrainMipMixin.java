@@ -17,11 +17,12 @@ import java.util.concurrent.Executor;
 @Mixin(SpriteLoader.class)
 abstract class TerrainMipMixin {
     @Shadow @Final private Identifier location;
+    @Shadow @Final private int maxSupportedTextureSize;
 
     @ModifyVariable(method = "stitch", at = @At("HEAD"), argsOnly = true, ordinal = 0)
     private List<SpriteContents> minecraftUe$alignSidecars(List<SpriteContents> sprites,
             List<SpriteContents> original, int mipLevel, Executor executor) {
         return TextureAtlas.LOCATION_BLOCKS.equals(location)
-                ? TerrainMipAlignment.align(sprites, mipLevel) : sprites;
+                ? TerrainMipAlignment.align(sprites, mipLevel, maxSupportedTextureSize) : sprites;
     }
 }

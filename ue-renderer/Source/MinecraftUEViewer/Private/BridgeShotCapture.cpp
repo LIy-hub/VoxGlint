@@ -1,18 +1,14 @@
 #include "BridgeShotCapture.h"
 
-#include "BridgeLodContract.h"
+#include "BridgeDisplayCapture.h"
+#include "BridgeShotLodPreflight.h"
 #include "BridgeQuality.h"
-#include "BridgeShmProtocol.h"
-#include "BridgeViewer.h"
-#include "BridgeViewportClient.h"
-#include "BridgeWaterSim.h"
-#include "BridgeWire.h"
-#include "Camera/CameraActor.h"
-#include "Camera/CameraComponent.h"
 #include "Engine/Engine.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformFileManager.h"
+#include "HAL/PlatformMisc.h"
+#include "HAL/PlatformTime.h"
 #include "ImageCore.h"
 #include "ImageUtils.h"
 #include "Misc/App.h"
@@ -22,8 +18,7 @@
 #include "Misc/Paths.h"
 #include "ProfilingDebugging/CsvProfiler.h"
 #include "UnrealClient.h"
-#if PLATFORM_WINDOWS
-#include "VoxelClipmapActor.h"
+#if PLATFORM_WINDOWS || PLATFORM_MAC
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
 #endif
@@ -50,18 +45,7 @@ namespace
         }
     }
 
-#if PLATFORM_WINDOWS
-    MinecraftVoxelClipmap::ELodFallbackFlags GetConclusivePreflightFlags(const FLodContractSnapshot& Snapshot)
-    {
-        using namespace MinecraftVoxelClipmap;
-        // Native source negotiation and asynchronous reads can still fill missing source data before capture.
-        ELodFallbackFlags Flags = Snapshot.FallbackFlags;
-        if (!Snapshot.External.bStreamError) Flags &= ~ELodFallbackFlags::SourceDataMissing;
-        // The integrated server may report its startup radius before applying the requested view.
-        if (!Snapshot.bNearViewStable) Flags &= ~ELodFallbackFlags::ClientViewMismatch;
-        return Flags;
-    }
-#endif
+
 }
 
 TUniquePtr<FBridgeShotCapture> FBridgeShotCapture::CreateFromCommandLine()
@@ -126,6 +110,8 @@ bool FBridgeShotCapture::LoadConfig(const FString& ConfigPath)
         else if (Key.Equals(TEXT("BaseClock"), ESearchCase::IgnoreCase)) BaseClock = FCString::Atof(*Val);
         else if (Key.Equals(TEXT("Passes"), ESearchCase::IgnoreCase)) PassesStr = Val;
         else if (Key.Equals(TEXT("VoxelModes"), ESearchCase::IgnoreCase)) Val.ParseIntoArray(VoxelModes, TEXT(","), true);
+        else if (Key.Equals(TEXT("CloudModes"), ESearchCase::IgnoreCase)) Val.ParseIntoArray(CloudModes, TEXT(","), true);
+        else if (Key.Equals(TEXT("RequireLocalVolume"), ESearchCase::IgnoreCase)) bRequireLocalVolume = FCString::Atoi(*Val) != 0;
         else if (Key.Equals(TEXT("RequireClipmap"), ESearchCase::IgnoreCase)) bRequireClipmap = FCString::Atoi(*Val) != 0;
         else if (Key.Equals(TEXT("LodPreflightTimeoutSeconds"), ESearchCase::IgnoreCase)) LodPreflightTimeout = FMath::Clamp(FCString::Atod(*Val), 1.0, 3600.0);
         else if (Key.Equals(TEXT("WriteRaw"), ESearchCase::IgnoreCase)) bWriteRaw = FCString::Atoi(*Val) != 0;
@@ -166,6 +152,23 @@ bool FBridgeShotCapture::LoadConfig(const FString& ConfigPath)
         Passes.Add({TEXT("clean"), true, true});
     }
 
+    if (!CloudModes.IsEmpty() && (CloudModes.Num() != Passes.Num() || !VoxelModes.IsEmpty()))
+    {
+        UE_LOG(LogBridgeShotCapture, Error, TEXT("CloudModes needs one mode per pass and a fixed lighting backend."));
+        return false;
+    }
+    for (FString& Mode : CloudModes)
+    {
+        Mode.TrimStartAndEndInline();
+        if (Mode != TEXT("auto") && Mode != TEXT("trace") && Mode != TEXT("off") &&
+            Mode != TEXT("serial") && Mode != TEXT("local") && Mode != TEXT("fixed") &&
+            Mode != TEXT("noice") && Mode != TEXT("fullmap") && Mode != TEXT("preview") &&
+            Mode != TEXT("saved") && Mode != TEXT("rhi"))
+        {
+            UE_LOG(LogBridgeShotCapture, Error, TEXT("Unknown CloudModes entry '%s'."), *Mode);
+            return false;
+        }
+    }
     if (!VoxelModes.IsEmpty() && VoxelModes.Num() != Passes.Num())
     {
         UE_LOG(LogBridgeShotCapture, Error, TEXT("VoxelModes needs one method per pass."));
@@ -282,7 +285,8 @@ void FBridgeShotCapture::ApplyRowCVars(const FShotRow& Row)
 {
     SetCVarFloat(TEXT("mcue.Clouds.Coverage"), Row.CloudCoverage);
     SetCVarFloat(TEXT("mcue.Clouds.MidLayer"), Row.CloudMid);
-    SetCVarFloat(TEXT("mcue.Clouds.Cirrus"), Row.CloudCirrus);
+    const bool bNoIce = CloudModes.IsValidIndex(PassIndex) && CloudModes[PassIndex] == TEXT("noice");
+    SetCVarFloat(TEXT("mcue.Clouds.Cirrus"), bNoIce ? 0.f : Row.CloudCirrus);
     SetCVarFloat(TEXT("mcue.Space.HideTerrainY"), Row.HideTerrainY);
     SetCVarFloat(TEXT("mcue.Space.FullPlanetY"), Row.FullPlanetY);
     SetCVarFloat(TEXT("mcue.Space.TargetOrbitKm"), Row.TargetOrbitKm);
@@ -291,12 +295,12 @@ void FBridgeShotCapture::ApplyRowCVars(const FShotRow& Row)
     SetCVarFloat(TEXT("mcue.Sun.DiskLuminanceScale"), Row.SunDiskScale);
 }
 
-bool FBridgeShotCapture::StartPass(ABridgeViewer& Viewer, int32 NextPassIndex)
+bool FBridgeShotCapture::StartPass(IBridgeShotHost& Host, int32 NextPassIndex)
 {
-#if PLATFORM_WINDOWS
-    if (bStrictLod && (!Viewer.LodContract || !Viewer.LodContract->BeginCapture(Passes[NextPassIndex].Name)))
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    if (bStrictLod && !Host.BeginLodCapture(Passes[NextPassIndex].Name))
     {
-        Abort(Viewer, TEXT("Strict LOD pre-flight could not hold the ready layout"));
+        Abort(Host, TEXT("Strict LOD pre-flight could not hold the ready layout"));
         return false;
     }
 #endif
@@ -311,6 +315,30 @@ bool FBridgeShotCapture::StartPass(ABridgeViewer& Viewer, int32 NextPassIndex)
     PassStartTime = FPlatformTime::Seconds();
 
     const FPassSpec& Spec = Passes[PassIndex];
+    if (!CloudModes.IsEmpty())
+    {
+        // An isolated shot process only. Use the same public controls as
+        // live gameplay, so BridgeQuality still owns all renderer settings.
+        const FString& Mode = CloudModes[PassIndex];
+        const TCHAR* Command = Mode == TEXT("off") ? TEXT("mcue.Weather.Select cloud clear") :
+            TEXT("mcue.Weather.Select cloud auto");
+        if (!IConsoleManager::Get().ProcessUserConsoleInput(Command, *GLog, nullptr))
+        {
+            Abort(Host, TEXT("Regional weather command unavailable"));
+            return false;
+        }
+        SetCVarInt(TEXT("mcue.Clouds.Local"), Mode == TEXT("local"));
+        SetCVarInt(TEXT("mcue.Clouds.Adaptive"), Mode == TEXT("preview") ? 2 : int32(Mode != TEXT("fixed")));
+        SetCVarInt(TEXT("mcue.Clouds.LightMode"), Mode == TEXT("trace") ? 0 : -1);
+        SetCVarInt(TEXT("mcue.Clouds.AsyncCompute"), Mode != TEXT("serial"));
+        SetCVarInt(TEXT("mcue.Clouds.MapBudget"), Mode != TEXT("fullmap"));
+        if (CloudModes.Contains(TEXT("rhi")))
+        {
+            // The private comparison requests overlap in its graphics file.
+            // Keep the RT fence in SyncEndFrame and never fall back to a queued frame.
+            SetCVarInt(TEXT("r.OneFrameThreadLag"), Mode == TEXT("rhi") && BridgeQuality::IsRhiOverlapConfigured());
+        }
+    }
     if (!VoxelModes.IsEmpty())
     {
         // Keep camera, terrain, time and renderer identical for paired GPU and visual comparisons.
@@ -326,9 +354,14 @@ bool FBridgeShotCapture::StartPass(ABridgeViewer& Viewer, int32 NextPassIndex)
             SetCVarInt(TEXT("mcue.VoxelGI.Debug"), Mode == TEXT("diffuseview") ? 5 : Mode == TEXT("nobounceview") ? 6 : 0);
         if (VoxelModes.Contains(TEXT("fixed")))
             SetCVarFloat(TEXT("mcue.Lumen.TravelTargetMs"), Mode == TEXT("fixed") ? 0.f : 33.33f);
+        const bool bFixedCloudTrace = VoxelModes.ContainsByPredicate(
+            [](const FString& Value) { return Value.StartsWith(TEXT("cloud")); });
+        // The legacy A/B sweep owns the sample caps for its entire run.
+        if (bFixedCloudTrace || VoxelModes.Contains(TEXT("fullclouds")))
+            SetCVarInt(TEXT("mcue.Clouds.Adaptive"), 0);
         if (VoxelModes.Contains(TEXT("fullclouds")))
             SetCVarInt(TEXT("mcue.Lumen.TravelClouds"), Mode != TEXT("fullclouds"));
-        if (VoxelModes.ContainsByPredicate([](const FString& Value) { return Value.StartsWith(TEXT("cloud")); }))
+        if (bFixedCloudTrace)
         {
             // Controlled High-only cloud test. Leave resolution, layers, fog and shadows on.
             const int32 ViewSamples = Mode == TEXT("cloud144") ? 144 : Mode.StartsWith(TEXT("cloud192")) ? 192 : 256;
@@ -353,7 +386,7 @@ bool FBridgeShotCapture::StartPass(ABridgeViewer& Viewer, int32 NextPassIndex)
         RawFile.Reset(FPlatformFileManager::Get().GetPlatformFile().OpenWrite(*RawPath));
         if (!RawFile)
         {
-            Abort(Viewer, FString::Printf(TEXT("Failed to open raw output file: %s"), *RawPath));
+            Abort(Host, FString::Printf(TEXT("Failed to open raw output file: %s"), *RawPath));
             return false;
         }
     }
@@ -364,16 +397,7 @@ bool FBridgeShotCapture::StartPass(ABridgeViewer& Viewer, int32 NextPassIndex)
 
     // Deterministic reset for identical waves, clouds, granulation and exposure across passes.
     CurrentClock = BaseClock - float(WarmupFrames) / float(FixedFps);
-    Viewer.WeatherSim.Clock = CurrentClock;
-    Viewer.ExposureSim.bResetExposureSmoothing = true;
-    if (Viewer.WaterSim)
-    {
-        Viewer.WaterSim->Reset();
-    }
-    if (Viewer.Aurora)
-    {
-        Viewer.Aurora->Reset();
-    }
+    Host.ResetEnvironmentForPass(CurrentClock);
 
     State = EState::Warmup;
     UE_LOG(LogBridgeShotCapture, Display,
@@ -383,11 +407,11 @@ bool FBridgeShotCapture::StartPass(ABridgeViewer& Viewer, int32 NextPassIndex)
     return true;
 }
 
-bool FBridgeShotCapture::FinishPass(ABridgeViewer& Viewer)
+bool FBridgeShotCapture::FinishPass(IBridgeShotHost& Host)
 {
     if ((bStrictLod && ExpectedFrameCount == 0) || SavedFrameCount != ExpectedFrameCount)
     {
-        Abort(Viewer, FString::Printf(TEXT("Capture produced %d/%d frames"), SavedFrameCount, ExpectedFrameCount));
+        Abort(Host, FString::Printf(TEXT("Capture produced %d/%d frames"), SavedFrameCount, ExpectedFrameCount));
         return false;
     }
     const FPassSpec& Spec = Passes[PassIndex];
@@ -395,7 +419,7 @@ bool FBridgeShotCapture::FinishPass(ABridgeViewer& Viewer)
     {
         if (!RawFile->Flush(true))
         {
-            Abort(Viewer, TEXT("Failed to flush raw capture"));
+            Abort(Host, TEXT("Failed to flush raw capture"));
             return false;
         }
         RawFile.Reset();
@@ -405,19 +429,20 @@ bool FBridgeShotCapture::FinishPass(ABridgeViewer& Viewer)
     FString Meta = FString::Printf(
         TEXT("pass=%s\nwidth=%d\nheight=%d\nfps=%.6f\nframes=%d\nelapsed_sec=%.2f\n"),
         *Spec.Name, CapturedWidth, CapturedHeight, FixedFps, SavedFrameCount, Elapsed);
-#if PLATFORM_WINDOWS
-    if (bStrictLod && Viewer.LodContract)
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    if (bStrictLod)
     {
-        Meta += FString::Printf(TEXT("lod_telemetry_dir=%s\n"), *Viewer.LodContract->GetDirectory());
+        if (const TOptional<FString> Directory = Host.LodDirectory())
+            Meta += FString::Printf(TEXT("lod_telemetry_dir=%s\n"), **Directory);
     }
 #endif
     if (!FFileHelper::SaveStringToFile(Meta, *MetaPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
     {
-        Abort(Viewer, TEXT("Failed to write pass metadata"));
+        Abort(Host, TEXT("Failed to write pass metadata"));
         return false;
     }
-#if PLATFORM_WINDOWS
-    if (bStrictLod && Viewer.LodContract) Viewer.LodContract->EndCapture(true);
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    if (bStrictLod) Host.EndLodCapture(true);
 #endif
     UE_LOG(LogBridgeShotCapture, Display,
         TEXT("Finished pass '%s': %d frames (%dx%d) in %.1fs"),
@@ -425,17 +450,17 @@ bool FBridgeShotCapture::FinishPass(ABridgeViewer& Viewer)
     return true;
 }
 
-void FBridgeShotCapture::Abort(ABridgeViewer& Viewer, const FString& Reason)
+void FBridgeShotCapture::Abort(IBridgeShotHost& Host, const FString& Reason)
 {
     State = EState::Finished;
     bCaptureThisDraw = false;
     RawFile.Reset();
     FApp::SetUseFixedTimeStep(false);
-#if PLATFORM_WINDOWS
-    if (Viewer.LodContract && bStrictLod)
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    if (bStrictLod)
     {
-        Viewer.LodContract->EndCapture(false, Reason);
-        Viewer.LodContract->Flush();
+        Host.EndLodCapture(false, Reason);
+        Host.FlushLodCapture();
     }
 #endif
     FFileHelper::SaveStringToFile(TEXT("INVALID\n") + Reason + TEXT("\n"), *(OutputDir / TEXT("INVALID.txt")),
@@ -444,7 +469,7 @@ void FBridgeShotCapture::Abort(ABridgeViewer& Viewer, const FString& Reason)
     FPlatformMisc::RequestExitWithStatus(false, 1, TEXT("BridgeShotCaptureInvalid"));
 }
 
-void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
+void FBridgeShotCapture::PreFrameTick(IBridgeShotHost& Host)
 {
     if (!bEnabled || State == EState::Finished)
     {
@@ -454,40 +479,37 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
     if (State == EState::WaitingForScene)
     {
         const double Now = FPlatformTime::Seconds();
-        const bool bTerrainReady = Viewer.Height > 0 && Viewer.Environment.IsSet() && Viewer.CameraFrames > 0
-            && !Viewer.bUiOpaque && Viewer.ReadyScene == Viewer.SceneSerial && Viewer.LoadedSections > 0
-            && Viewer.GetPendingSectionCount() == 0 && Viewer.DecodeJobs.IsEmpty();
+        const bool bTerrainReady = Host.IsTerrainReady();
         if (!bTerrainReady)
         {
             WaitStartTime = Now;
         }
         const double Waited = Now - WaitStartTime;
         const bool bHudRequired = Passes.ContainsByPredicate([](const FPassSpec& Pass) { return !Pass.bHideHud; });
-        const bool bHudReady = !bHudRequired || Viewer.HasGpuUi() || (Viewer.UiTexture && Viewer.UiTexture->GetResource() != nullptr);
+        const bool bHudReady = !bHudRequired || Host.IsHudReady();
         const bool bHandRequired = Passes.ContainsByPredicate([](const FPassSpec& Pass) { return !Pass.bHideHand; });
-        const bool bHandReady = !bHandRequired || Viewer.DynamicSpaces[BridgeWire::DynamicHand].LastInstances > 0
+        const bool bHandReady = !bHandRequired || Host.HasHand()
             || (bTerrainReady && Waited > 25.0);
 
         bStrictLod = bRequireClipmap;
         bool bClipmapReady = !bStrictLod;
         FString LodReason;
         bool bConclusiveFailure = false;
-#if PLATFORM_WINDOWS
-        if (const FBridgeLodContract* Contract = Viewer.LodContract.Get())
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+        const IBridgeShotHost::FLodPreflight Snapshot = Host.ReadLodPreflight(bStrictLod);
+        if (Snapshot.bContractExists)
         {
-            using namespace MinecraftVoxelClipmap;
-            const FLodContractSnapshot& Snapshot = Contract->GetSnapshot();
-            bStrictLod |= Snapshot.Policy == ELodExecutionPolicy::StrictCaptureMode;
+            bStrictLod |= Snapshot.bStrictMode;
             if (bStrictLod)
             {
-                bClipmapReady = Snapshot.Policy == ELodExecutionPolicy::StrictCaptureMode && Snapshot.bContractSatisfied;
-                LodReason = Contract->GetFailureReason();
-                if (Snapshot.WorldEpoch != 0 && Snapshot.Policy != ELodExecutionPolicy::StrictCaptureMode)
+                bClipmapReady = Snapshot.bStrictMode && Snapshot.bSatisfied;
+                LodReason = Snapshot.Reason;
+                if (Snapshot.WorldEpoch != 0 && !Snapshot.bStrictMode)
                 {
                     LodReason = TEXT("StrictCaptureModeRequired");
                     bConclusiveFailure = true;
                 }
-                bConclusiveFailure |= GetConclusivePreflightFlags(Snapshot) != ELodFallbackFlags::None
+                bConclusiveFailure |= Snapshot.bConclusiveFailure
                     || LodReason == TEXT("InvalidCaptureOptions") || LodReason == TEXT("ClipmapDisabled")
                     || LodReason == TEXT("ExternalLodVoxyAtlasFailed")
                     || LodReason == TEXT("ExplicitNearRequestRequired") || LodReason == TEXT("TelemetryWriteFailed");
@@ -497,7 +519,7 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
         if (bStrictLod && (bConclusiveFailure || Now >= LodPreflightDeadline))
         {
             if (LodReason.IsEmpty()) LodReason = TEXT("Scene, HUD or hand unavailable before deadline");
-            Abort(Viewer, TEXT("LOD pre-flight: ") + LodReason);
+            Abort(Host, TEXT("LOD pre-flight: ") + LodReason);
             return;
         }
 
@@ -505,18 +527,15 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
         {
             NextWaitLog = Now + 3.0;
             int32 ClipVis = 0, ClipStaged = 0, ClipPend = 0;
-#if PLATFORM_WINDOWS
-            if (const AVoxelClipmapActor* Actor = Viewer.OfflineClipmap.Get())
-            {
-                const auto Status = Actor->GetStreamingStatus();
-                ClipVis = Status.VisibleTiles;
-                ClipStaged = Status.StagedTiles;
-                ClipPend = Status.PendingUploads;
-            }
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+            const auto Clipmap = Host.ReadClipmapStats();
+            ClipVis = Clipmap.Visible;
+            ClipStaged = Clipmap.Staged;
+            ClipPend = Clipmap.Pending;
 #endif
             UE_LOG(LogBridgeShotCapture, Display,
                 TEXT("WaitingForScene (%.1fs): terrain=%d(sec=%u pend=%d) hud=%d hand=%d clipmap=%d(vis=%d stg=%d pnd=%d) %s"),
-                Waited, int32(bTerrainReady), Viewer.LoadedSections, Viewer.GetPendingSectionCount(),
+                Waited, int32(bTerrainReady), Host.LoadedSectionCount(), Host.PendingSectionCount(),
                 int32(bHudReady), int32(bHandReady), int32(bClipmapReady), ClipVis, ClipStaged, ClipPend, *LodReason);
         }
 
@@ -528,13 +547,13 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
                 FCsvProfiler* Profiler = FCsvProfiler::Get();
                 if (Profiler->IsCapturing() || Profiler->IsWritingFile())
                 {
-                    Abort(Viewer, TEXT("Cannot start shot profiler during another CSV capture"));
+                    Abort(Host, TEXT("Cannot start shot profiler during another CSV capture"));
                     return;
                 }
                 SetCVarInt(TEXT("r.GPUCsvStatsEnabled"), 1);
                 Profiler->BeginCapture(-1, OutputDir, TEXT("frames.csv"));
 #else
-                Abort(Viewer, TEXT("ProfileGpu requires CSV_PROFILER"));
+                Abort(Host, TEXT("ProfileGpu requires CSV_PROFILER"));
                 return;
 #endif
             }
@@ -547,16 +566,19 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
             }
             FApp::SetUseFixedTimeStep(true);
             FApp::SetFixedDeltaTime(1.0 / FixedFps);
-            StartPass(Viewer, 0);
+            StartPass(Host, 0);
         }
         return;
     }
 
-#if PLATFORM_WINDOWS
-    if (bStrictLod && Viewer.LodContract && Viewer.LodContract->HasCaptureFailure())
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    if (bStrictLod)
     {
-        Abort(Viewer, Viewer.LodContract->GetFailureReason());
-        return;
+        if (const TOptional<FString> Failure = Host.LodCaptureFailure())
+        {
+            Abort(Host, *Failure);
+            return;
+        }
     }
 #endif
     if (State == EState::Warmup)
@@ -568,13 +590,23 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
         ApplyRowCVars(First);
         bCaptureThisDraw = false;
 
+        // A cold UE shader cache may need several seconds before the local
+        // hull can enter the scene. Keep drawing the first pose without
+        // advancing the weather or consuming the temporal settling window.
+        if ((bRequireLocalVolume || (CloudModes.IsValidIndex(PassIndex) && CloudModes[PassIndex] == TEXT("local"))) &&
+            BridgeQuality::RegionalCloudVolume().LocalVolumes == 0)
+        {
+            if (FPlatformTime::Seconds() - PassStartTime > 120.)
+                Abort(Host, TEXT("Missing local cloud fixture. Check the material, volumetric fog and camera."));
+            return;
+        }
         ++WarmupCounter;
         if (WarmupCounter >= WarmupFrames)
         {
             if (!VoxelModes.IsEmpty() && (VoxelModes[PassIndex] == TEXT("lumen") ?
                 !BridgeQuality::LumenGiEnabled() : !BridgeQuality::VoxelGiEnabled()))
             {
-                Abort(Viewer, TEXT("Requested GI path did not become active"));
+                Abort(Host, TEXT("Requested GI path did not become active"));
                 return;
             }
             State = EState::Capturing;
@@ -596,32 +628,32 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
                 if (!ProfileWrite.IsReady()) return;
                 if (IFileManager::Get().FileSize(*ProfileWrite.Get()) <= 0)
                 {
-                    Abort(Viewer, TEXT("Missing GPU profiling output"));
+                    Abort(Host, TEXT("Missing GPU profiling output"));
                     return;
                 }
             }
 #endif
-            if (!FinishPass(Viewer)) return;
+            if (!FinishPass(Host)) return;
             if (PassIndex + 1 < Passes.Num())
             {
-                StartPass(Viewer, PassIndex + 1);
+                StartPass(Host, PassIndex + 1);
             }
             else
             {
                 State = EState::Finished;
                 bCaptureThisDraw = false;
                 FApp::SetUseFixedTimeStep(false);
-#if PLATFORM_WINDOWS
-                if (bStrictLod && Viewer.LodContract && !Viewer.LodContract->Flush())
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+                if (bStrictLod && !Host.FlushLodCapture())
                 {
-                    Abort(Viewer, TEXT("TelemetryWriteFailed"));
+                    Abort(Host, TEXT("TelemetryWriteFailed"));
                     return;
                 }
 #endif
                 if (!FFileHelper::SaveStringToFile(TEXT("OK\n"), *(OutputDir / TEXT("DONE.txt")),
                     FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
                 {
-                    Abort(Viewer, TEXT("Failed to write capture completion marker"));
+                    Abort(Host, TEXT("Failed to write capture completion marker"));
                     return;
                 }
                 UE_LOG(LogBridgeShotCapture, Display, TEXT("All capture passes complete. Exiting UE cleanly."));
@@ -635,27 +667,51 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
         {
             CSV_CUSTOM_STAT(McShot, Index, RowIndex + 1, ECsvCustomStatOp::Set);
             CSV_CUSTOM_STAT(McShot, Pass, PassIndex + 1, ECsvCustomStatOp::Set);
-            CSV_CUSTOM_STAT(McShot, Sections, int32(Viewer.LoadedSections), ECsvCustomStatOp::Set);
-            CSV_CUSTOM_STAT(McShot, Pending, Viewer.GetPendingSectionCount(), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, Sections, int32(Host.LoadedSectionCount()), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, Pending, Host.PendingSectionCount(), ECsvCustomStatOp::Set);
             CSV_CUSTOM_STAT(McShot, VoxelGI, int32(BridgeQuality::VoxelGiEnabled()), ECsvCustomStatOp::Set);
             CSV_CUSTOM_STAT(McShot, LumenGI, int32(BridgeQuality::LumenGiEnabled()), ECsvCustomStatOp::Set);
             static auto* WaterSky = IConsoleManager::Get().FindConsoleVariable(TEXT("mcue.Water.VoxelSkyOcclusion"));
             CSV_CUSTOM_STAT(McShot, WaterSky, WaterSky ? WaterSky->GetInt() : -1, ECsvCustomStatOp::Set);
             CSV_CUSTOM_STAT(McShot, PureRaster, int32(BridgeQuality::IsPureRasterMode()), ECsvCustomStatOp::Set);
-            CSV_CUSTOM_STAT(McShot, VisualEffects, int32(Viewer.bHasVisualEffects), ECsvCustomStatOp::Set);
-            CSV_CUSTOM_STAT(McShot, VisualSequence, int32(Viewer.LastVisualEffectsSequence & 0xFFFFFF), ECsvCustomStatOp::Set);
-            CSV_CUSTOM_STAT(McShot, WorldTimed, int32(Viewer.DynamicSpaces[BridgeWire::DynamicWorld].Playback.bTimed), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, VisualEffects, int32(Host.HasVisualEffects()), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, VisualSequence, int32(Host.VisualSequence() & 0xFFFFFF), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, WorldTimed, int32(Host.IsWorldTimed()), ECsvCustomStatOp::Set);
             CSV_CUSTOM_STAT(McShot, Travel, int32(BridgeQuality::TravelLimited()), ECsvCustomStatOp::Set);
             static IConsoleVariable* CloudView = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricCloud.ViewRaySampleMaxCount"));
             static IConsoleVariable* CloudShadow = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricCloud.Shadow.ViewRaySampleMaxCount"));
             static IConsoleVariable* CloudStep = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricCloud.StepSizeOnZeroConservativeDensity"));
+            static IConsoleVariable* CloudMode = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricRenderTarget.Mode"));
+            static IConsoleVariable* CloudDistance = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricCloud.DistanceToSampleMaxCount"));
             CSV_CUSTOM_STAT(McShot, CloudView, CloudView ? CloudView->GetInt() : 0, ECsvCustomStatOp::Set);
             CSV_CUSTOM_STAT(McShot, CloudShadow, CloudShadow ? CloudShadow->GetInt() : 0, ECsvCustomStatOp::Set);
             CSV_CUSTOM_STAT(McShot, CloudStep, CloudStep ? CloudStep->GetInt() : 0, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudMode, CloudMode ? CloudMode->GetInt() : -1, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudBudgetLevel, BridgeQuality::ActiveCloudBudgetLevel(), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudNearBand, BridgeQuality::ActiveNearCloudBand(), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, FrameSyncMode, BridgeQuality::ActiveFrameSync(), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, RhiOverlapConfigured, int32(BridgeQuality::IsRhiOverlapConfigured()), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudDistance, CloudDistance ? CloudDistance->GetFloat() : 0.f, ECsvCustomStatOp::Set);
+            static const auto* Map = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricCloud.ShadowMap.MaxResolution"));
+            static const auto* SkyAO = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricCloud.SkyAO.MaxResolution"));
+            static const auto* Async = IConsoleManager::Get().FindConsoleVariable(TEXT("mcue.Clouds.AsyncCompute"));
+            static const auto* Preferred = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricRenderTarget.PreferAsyncCompute"));
+            CSV_CUSTOM_STAT(McShot, CloudMapMax, Map ? Map->GetInt() : 0, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudSkyAOMax, SkyAO ? SkyAO->GetInt() : 0, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudAsyncAllowed, Async ? Async->GetInt() : 0, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudAsyncPreferred, Preferred ? Preferred->GetInt() : 0, ECsvCustomStatOp::Set);
+            const auto& Volume = BridgeQuality::RegionalCloudVolume();
+            CSV_CUSTOM_STAT(McShot, CloudHeightKm, Volume.HeightKm, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudTraceKm, Volume.TraceKm, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudCachedLight, int32(Volume.CachedLight), ECsvCustomStatOp::Set);
+            static const auto* Ice = IConsoleManager::Get().FindConsoleVariable(TEXT("mcue.Clouds.Cirrus"));
+            CSV_CUSTOM_STAT(McShot, CloudIce, Ice ? Ice->GetFloat() : -1.f, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudLocalVolumes, Volume.LocalVolumes, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, CloudCyclone, Volume.Cyclone, ECsvCustomStatOp::Set);
             CSV_CUSTOM_STAT(McShot, Readback, int32(Row.bCapture), ECsvCustomStatOp::Set);
-            CSV_CUSTOM_STAT(McShot, Indoor, Viewer.ExposureSim.IndoorMetering, ECsvCustomStatOp::Set);
-            CSV_CUSTOM_STAT(McShot, MinEV, Viewer.ExposureSim.AutoBoundsEV.X, ECsvCustomStatOp::Set);
-            CSV_CUSTOM_STAT(McShot, MaxEV, Viewer.ExposureSim.AutoBoundsEV.Y, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, Indoor, Host.IndoorMetering(), ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, MinEV, Host.AutoExposureBounds().X, ECsvCustomStatOp::Set);
+            CSV_CUSTOM_STAT(McShot, MaxEV, Host.AutoExposureBounds().Y, ECsvCustomStatOp::Set);
         }
         CurrentClock = BaseClock + float(Row.TimeSec);
         CurrentSunDir = Row.SunDir;
@@ -673,69 +729,34 @@ void FBridgeShotCapture::PreFrameTick(ABridgeViewer& Viewer)
     }
 }
 
-bool FBridgeShotCapture::ApplyCameraOverride(ABridgeViewer& Viewer)
+bool FBridgeShotCapture::ApplyCameraOverride(IBridgeShotHost& Host)
 {
-    if (!HasCameraOverride() || !Viewer.Camera)
+    if (!HasCameraOverride() || !Host.HasCamera())
     {
         return false;
     }
     const int32 ActiveIdx = (State == EState::Warmup) ? 0 : FMath::Clamp(RowIndex - 1, 0, Rows.Num() - 1);
     const FShotRow& Row = Rows[ActiveIdx];
-
-    FVector ForwardMC, ForwardUE, UpUE;
-    BridgeShm::ComputeCameraVectors(float(Row.YawDeg), float(Row.PitchDeg), ForwardMC, ForwardUE, UpUE);
-    if (Viewer.ExposureSim.PreviousEyeMC &&
-        FVector::DistSquared(*Viewer.ExposureSim.PreviousEyeMC, Row.PosMC) > FMath::Square(10.0))
-    {
-        Viewer.RequestCameraCut();
-        Viewer.CheckExposureTeleport(Row.PosMC);
-    }
-    Viewer.CameraPositionMC = Row.PosMC;
-    Viewer.CameraForwardMC = ForwardMC;
-    Viewer.Camera->SetActorLocationAndRotation(
-        BridgeWire::ToUnreal(Row.PosMC.X, Row.PosMC.Y, Row.PosMC.Z) * BridgeWire::BlockSize,
-        FRotationMatrix::MakeFromXZ(ForwardUE, UpUE).Rotator());
-
-    UCameraComponent* CameraComponent = Viewer.Camera->GetCameraComponent();
-    double Aspect = 16.0 / 9.0;
-    if (const UBridgeViewportClient* Viewport = Viewer.InputViewport.Get())
-    {
-        const FIntPoint Size = Viewport->GetBridgeViewportSize();
-        if (Size.X > 0 && Size.Y > 0)
-        {
-            Aspect = double(Size.X) / double(Size.Y);
-        }
-    }
-    CameraComponent->SetAspectRatio(float(Aspect));
-    const double HalfHorizontalFov = FMath::Atan(FMath::Tan(FMath::DegreesToRadians(Row.VerticalFov * 0.5)) * Aspect);
-    CameraComponent->SetFieldOfView(FMath::RadiansToDegrees(2.0 * HalfHorizontalFov));
-
-    if (Viewer.LocalPlayerView != BridgeWire::ELocalPlayerView::None && Viewer.LocalPlayerRoot)
-    {
-        const FVector Feet = Row.PosMC + Viewer.PlayerEyeOffsetMC;
-        Viewer.LocalPlayerRoot->SetRelativeLocation(
-            BridgeWire::ToUnreal(Feet.X, Feet.Y, Feet.Z) * BridgeWire::BlockSize);
-    }
-    if (Viewer.CameraFrames == 0)
-    {
-        ++Viewer.CameraFrames;
-    }
-    return true;
+    return Host.ApplyCamera({Row.PosMC, Row.YawDeg, Row.PitchDeg, Row.VerticalFov});
 }
 
-void FBridgeShotCapture::CaptureViewportFrame(ABridgeViewer& Viewer, FViewport* InViewport)
+void FBridgeShotCapture::CaptureViewportFrame(IBridgeShotHost& Host, FViewport* InViewport)
 {
     if (!bEnabled || !bCaptureThisDraw || !InViewport)
     {
         return;
     }
     bCaptureThisDraw = false;
+    BridgeQuality::NotifyCloudReadback();
 
-#if PLATFORM_WINDOWS
-    if (bStrictLod && Viewer.LodContract && Viewer.LodContract->HasCaptureFailure())
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    if (bStrictLod)
     {
-        Abort(Viewer, Viewer.LodContract->GetFailureReason());
-        return;
+        if (const TOptional<FString> Failure = Host.LodCaptureFailure())
+        {
+            Abort(Host, *Failure);
+            return;
+        }
     }
 #endif
 
@@ -745,9 +766,9 @@ void FBridgeShotCapture::CaptureViewportFrame(ABridgeViewer& Viewer, FViewport* 
         return;
     }
     PixelBuffer.Reset();
-    if (!InViewport->ReadPixels(PixelBuffer))
+    if (!BridgeDisplayCapture::ReadSdrFrame(*InViewport, PixelBuffer))
     {
-        UE_LOG(LogBridgeShotCapture, Warning, TEXT("ReadPixels failed on frame %d"), PendingCaptureFrameId);
+        UE_LOG(LogBridgeShotCapture, Warning, TEXT("Viewport readback failed on frame %d"), PendingCaptureFrameId);
         return;
     }
     if (PixelBuffer.Num() != Size.X * Size.Y)
@@ -767,7 +788,7 @@ void FBridgeShotCapture::CaptureViewportFrame(ABridgeViewer& Viewer, FViewport* 
     if (bWriteRaw && !RawFile->Write(reinterpret_cast<const uint8*>(PixelBuffer.GetData()),
         int64(PixelBuffer.Num()) * int64(sizeof(FColor))))
     {
-        Abort(Viewer, TEXT("Failed to write raw frame"));
+        Abort(Host, TEXT("Failed to write raw frame"));
         return;
     }
     if (bWritePng && PassIndex >= 0 && PassIndex < Passes.Num())
@@ -777,21 +798,24 @@ void FBridgeShotCapture::CaptureViewportFrame(ABridgeViewer& Viewer, FViewport* 
         FImageView View(PixelBuffer.GetData(), Size.X, Size.Y, ERawImageFormat::BGRA8);
         if (!FImageUtils::SaveImageByExtension(*PngPath, View))
         {
-            Abort(Viewer, TEXT("Failed to write PNG frame"));
+            Abort(Host, TEXT("Failed to write PNG frame"));
             return;
         }
     }
-#if PLATFORM_WINDOWS
-    if (bStrictLod && (!Viewer.LodContract || !Viewer.LodContract->RecordCapturedFrame(PendingCaptureFrameId)))
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    if (bStrictLod)
     {
-        Abort(Viewer, Viewer.LodContract ? Viewer.LodContract->GetFailureReason() : TEXT("Missing LOD telemetry"));
-        return;
+        if (const TOptional<FString> Failure = Host.RecordLodFrameFailure(PendingCaptureFrameId))
+        {
+            Abort(Host, *Failure);
+            return;
+        }
     }
 #endif
     ++SavedFrameCount;
 }
 
-#if PLATFORM_WINDOWS && WITH_DEV_AUTOMATION_TESTS
+#if (PLATFORM_WINDOWS || PLATFORM_MAC) && WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeShotPreflightFlagsTest, "MinecraftUEViewer.Clipmap.ShotPreflightFlags",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
 
@@ -800,17 +824,17 @@ bool FBridgeShotPreflightFlagsTest::RunTest(const FString& Parameters)
     using namespace MinecraftVoxelClipmap;
     FLodContractSnapshot Snapshot;
     Snapshot.FallbackFlags = ELodFallbackFlags::SourceDataMissing | ELodFallbackFlags::ClientViewMismatch;
-    TestTrue(TEXT("Wait for source and near view during startup"), GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::None);
+    TestTrue(TEXT("Wait for source and near view during startup"), BridgeShotLod::GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::None);
     Snapshot.bNearViewStable = true;
-    TestTrue(TEXT("Conclude a stable near view mismatch"), GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::ClientViewMismatch);
+    TestTrue(TEXT("Conclude a stable near view mismatch"), BridgeShotLod::GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::ClientViewMismatch);
     Snapshot.FallbackFlags = ELodFallbackFlags::SourceDataMissing;
-    TestTrue(TEXT("Allow source updates until the preflight deadline"), GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::None);
+    TestTrue(TEXT("Allow source updates until the preflight deadline"), BridgeShotLod::GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::None);
     Snapshot.External.bStreamError = true;
-    TestTrue(TEXT("Conclude a fatal native stream error"), GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::SourceDataMissing);
+    TestTrue(TEXT("Conclude a fatal native stream error"), BridgeShotLod::GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::SourceDataMissing);
     Snapshot.External.bStreamError = false;
     Snapshot.FallbackFlags |= ELodFallbackFlags::WorldEpochMismatch;
     TestTrue(TEXT("Conclude an epoch mismatch even while source data is pending"),
-        GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::WorldEpochMismatch);
+        BridgeShotLod::GetConclusivePreflightFlags(Snapshot) == ELodFallbackFlags::WorldEpochMismatch);
     return true;
 }
 #endif

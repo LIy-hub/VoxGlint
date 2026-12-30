@@ -3,7 +3,7 @@
   "package": "dev.minecraftue.bridge.mixin",
   "compatibilityLevel": "JAVA_${javaVersion}",
   "client": [
-    "MinecraftMixin",
+    "MinecraftMixin", "ParticleLightingMixin",
     "WindowMixin",
     "InputConstantsMixin",
     "ItemInHandRendererMixin",

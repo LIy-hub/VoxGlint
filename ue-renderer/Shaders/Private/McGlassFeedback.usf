@@ -1,0 +1,14 @@
+#include "/Engine/Private/Common.ush"
+Texture2D GlassDepth;
+RWStructuredBuffer<float4> GlassSamples;
+float3 RelativeEye;
+int4 GlassRect;
+
+[numthreads(8,6,1)]
+void GatherCS(uint3 T : SV_DispatchThreadID)
+{
+    int2 Pixel = GlassRect.xy + int2((T.xy + .5f) * GlassRect.zw / float2(32,18));
+    float D = GlassDepth.Load(int3(Pixel,0)).x;
+    float3 World = SvPositionToTranslatedWorld(float4(Pixel + .5f, max(1.e-8f,D), 1));
+    GlassSamples[T.x + 32*T.y] = float4(RelativeEye + (World-View.TranslatedWorldCameraOrigin)*.01f, D > 0 ? 1 : 0);
+}

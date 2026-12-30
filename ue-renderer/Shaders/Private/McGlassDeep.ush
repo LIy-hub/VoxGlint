@@ -1,0 +1,82 @@
+#pragma once
+#include "/MinecraftUEViewer/Private/McGlassDeepAddress.ush"
+
+bool McGlassReadDeep(float3 P, float3 Light, out float3 Result)
+{
+    Result = 1;
+    uint Width, Height;
+    MC_GLASS_MAP.GetDimensions(Width,Height);
+    [branch] if (Height <= 1026 || Width < 512) return false;
+    float4 Meta = MC_GLASS_MAP.Load(int3(7,1024,0));
+    bool Sparse = Meta.w == 2;
+    if (Meta.z != Width || Meta.y <= 0 || (Sparse ? Meta.y > 64 : (Meta.w != 1 || Meta.y > 16))) return false;
+    float4 High = MC_GLASS_MAP.Load(int3(2,1024,0));
+    float3 Low = MC_GLASS_MAP.Load(int3(3,1024,0)).xyz;
+    float3 Anchor = DFFastToTranslatedWorld(MakeDFVector3(High.xyz,Low), ResolveView().PreViewTranslation);
+    float3 Origin = (Light - Anchor) * High.w;
+    uint Slot = uint(Meta.y);
+    [branch] if (Sparse)
+    {
+        // Hash misses (including rounding differences at boundaries) are exact fallbacks.
+        uint3 Key = asuint(int3(floor(Origin*2+.5f)));
+        uint H = (Key.x*73856093u ^ Key.y*19349663u ^ Key.z*83492791u) & 255u;
+        [loop] for (uint I = 0; I <= uint(Meta.y); ++I)
+        {
+            float4 Record = MC_GLASS_MAP.Load(int3((H+I)&255u,1025,0));
+            if (Record.w <= 0) return false;
+            if (all(abs(Origin-Record.xyz) < .00005f))
+            {
+                Slot = uint(Record.w)-1;
+                break;
+            }
+        }
+    }
+    else [loop] for (Slot = 0; Slot < uint(Meta.y); ++Slot)
+    {
+        float3 Candidate = MC_GLASS_MAP.Load(int3(8+Slot,1024,0)).xyz;
+        if (all(abs(Origin-Candidate) < .00005f)) break;
+    }
+    if (Slot == uint(Meta.y)) return false;
+    float3 Segment = (P-Light) * High.w;
+    float Distance = length(Segment);
+    if (Distance <= 1.e-7f) return true;
+    float Axial;
+    uint3 Cell = McGlassDirection(Segment,uint(Meta.x),Axial);
+    uint2 Coord;
+    [branch] if (Sparse)
+    {
+        uint4 Rect = uint4(MC_GLASS_MAP.Load(int3(72 + 6*Slot + Cell.z,1024,0)));
+        if (!McGlassSparseAddress(Cell.xy, Rect, Coord)) return false;
+    }
+    else Coord = McGlassDeepAddress(Cell,Slot,uint(Meta.x),Width);
+    float4 Total = MC_GLASS_MAP.Load(int3(Coord,0));
+    float Scale = Distance / Axial;
+    float3 Optical = Total.xyz * Scale;
+    if (Total.w < -1.e19f) return false;
+    [branch] if (Total.w < 0)
+    {
+        if (Axial < -Total.w-1.f) return false;
+        float4 Edges = MC_GLASS_MAP.Load(int3(Coord+uint2(1,0),0));
+        float3 D = -Segment / Distance;
+        bool3 Parallel = abs(D) < 1.e-8f;
+        float3 Inv = rcp(select(Parallel,1.f,D));
+        float3 O = (P-Anchor)*High.w;
+        [loop] for (uint I=0; I<4; ++I)
+        {
+            if (Edges[I] <= 0) break;
+            uint Unused;
+            Optical += McGlassVisit(uint(Edges[I])-1,O,D,Inv,Parallel,Optical,float2(0,Distance),Unused);
+            if (McGlassExtinguished(Optical)) break;
+        }
+    }
+    else if (Axial < Total.w)
+    {
+        float4 First = MC_GLASS_MAP.Load(int3(Coord+uint2(1,0),0));
+        if (Axial >= First.w) return false;
+        if (Axial <= First.x) return true;
+        float3 Sigma = McGlassLoad(View.AtmosphereTransmittanceTexture,3*uint(First.z)+2).xyz;
+        Optical = McGlassDepth(Sigma, (min(Axial,First.y)-First.x)*Scale);
+    }
+    Result = McGlassExtinguished(Optical) ? 0 : exp2(-Optical);
+    return true;
+}

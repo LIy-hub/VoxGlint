@@ -146,17 +146,17 @@ void FBridgeWaterBoundaryTint::Reset()
     Texture.Reset();
     Info = Bounds = FLinearColor(0, 0, 0, 0);
     ActiveEdges = 0;
-    ++Scene;
+    BuildTicket.Invalidate();
     ++Revision;
     NextBuild = 0.0;
 }
 
 FBridgeWaterBoundaryTint::FAtlas FBridgeWaterBoundaryTint::Build(TMap<FIntVector, FEdges> AllEdges,
-    TMap<FIntPoint, uint32> NearMasks, FIntPoint Origin, int32 MinY, uint64 Scene)
+    TMap<FIntPoint, uint32> NearMasks, FIntPoint Origin, int32 MinY, uint64 BuildReceipt)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_BuildWaterTintBoundary);
     FAtlas Atlas;
-    Atlas.Scene = Scene;
+    Atlas.BuildReceipt = BuildReceipt;
     TArray<const FBridgeWaterTintEdge*> Visible;
     FIntPoint Min(MAX_int32), Max(MIN_int32);
     for (const auto& Section : AllEdges)
@@ -229,7 +229,7 @@ void FBridgeWaterBoundaryTint::Update(const TMap<FIntPoint, uint32>& NearMasks, 
         if (!Building.IsReady()) return;
         FAtlas Atlas = Building.Get();
         Building = {};
-        if (Atlas.Scene == Scene)
+        if (BuildTicket.Complete(Atlas.BuildReceipt))
         {
             Info = Atlas.Info;
             Bounds = Atlas.Bounds;
@@ -267,10 +267,12 @@ void FBridgeWaterBoundaryTint::Update(const TMap<FIntPoint, uint32>& NearMasks, 
         ActiveEdges = 0;
         return;
     }
+    const uint64 BuildReceipt = BuildTicket.Begin();
+    if (BuildReceipt == 0) return; // no reusable receipt; never publish unowned data
     NextBuild = Now + 0.1;
     Building = Async(EAsyncExecution::ThreadPool, [SectionsCopy = Sections, MasksCopy = NearMasks,
-        Origin, MinY, Scene = Scene]() mutable
+        Origin, MinY, BuildReceipt]() mutable
     {
-        return Build(MoveTemp(SectionsCopy), MoveTemp(MasksCopy), Origin, MinY, Scene);
+        return Build(MoveTemp(SectionsCopy), MoveTemp(MasksCopy), Origin, MinY, BuildReceipt);
     });
 }

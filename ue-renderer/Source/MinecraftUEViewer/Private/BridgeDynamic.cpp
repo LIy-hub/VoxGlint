@@ -4,6 +4,7 @@
 #include "BridgeQuality.h"
 #include "BridgeShmProtocol.h"
 #include "BridgeViewer.h"
+#include "BridgeWaterParticles.h"
 
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
@@ -11,6 +12,9 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "ProceduralMeshComponent.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogMinecraftDynamic, Log, All);
 
@@ -119,6 +123,45 @@ namespace
             (Blend & BlendAlpha) == 0 && (Blend & DynamicNoShadow) == 0;
     }
 
+    enum class EDynamicReflection : uint8 { None, Source, MaskedCopy };
+
+    EDynamicReflection DynamicReflection(uint64 Key)
+    {
+        const uint32 Space = SpaceId(Key);
+        if (Space != DynamicWorld && Space != DynamicLocalPlayer) return EDynamicReflection::None;
+        const uint8 Shader = ShaderKindId(Key);
+        const uint8 Blend = BlendFlags(Key);
+        if ((Blend & DynamicTextSurface) || (Shader != DynamicShaderStandard &&
+            Shader != DynamicShaderSubmergedItem && Shader != DynamicShaderUnlit))
+            return EDynamicReflection::None;
+        if (!(Blend & BlendAlpha)) return EDynamicReflection::Source;
+
+        // Opaque Lumen rays skip the translucent eye/energy overlay. Retain the original
+        // UVs, alpha and emission in a masked hit material. Avoid turning arbitrary
+        // translucent objects (e.g. invisible mobs) into solid silhouettes.
+        const bool bEmitter = ((Blend >> 1) & 7u) != 0 || Shader == DynamicShaderUnlit;
+        const bool bPlayerEquipment = Space == DynamicLocalPlayer && !(Blend & DynamicNoShadow);
+        return bEmitter || bPlayerEquipment ? EDynamicReflection::MaskedCopy : EDynamicReflection::None;
+    }
+
+    bool CanTraceDynamicPart(bool bHardware, bool bReflections, bool bCastShadow, EDynamicReflection Reflection,
+        int32 Range, int32 Parts, int32 Budget)
+    {
+        return bHardware && Range > 0 && Parts < Budget &&
+            (bCastShadow || (bReflections && Reflection != EDynamicReflection::None));
+    }
+
+    void SelectReflectionInstances(const TArray<FInstance>& Instances, const FVector& Eye, double RangeSquared,
+        TArray<FInstance>& Selected)
+    {
+        Selected.Reset();
+        for (const FInstance& Instance : Instances)
+        {
+            if (FVector::DistSquared(Instance.Position, Eye) <= RangeSquared)
+                Selected.Add(Instance);
+        }
+    }
+
     int32 DynamicSortPriority(int32 Space, uint8 Blend)
     {
         if (Space == DynamicParticles)
@@ -168,8 +211,37 @@ namespace
         }
     }
 
+    // The particle stream can contain unrelated single bubbles, fishing
+    // particles and other atlases. Hold only a co-located, paired emission.
+    struct FWaterBirthBurst
+    {
+        FBridgeWaterArrival Arrival;
+        int32 Splashes = 0;
+        int32 Bubbles = 0;
+
+        bool Contains(const FVector& P) const
+        {
+            const FVector D = P - Arrival.Center;
+            // Column heights and native fluid heights use different quantization.
+            return FMath::Abs(D.Z) <= BridgeWire::BlockSize / 32.0 &&
+                FMath::Max(FMath::Abs(D.X), FMath::Abs(D.Y)) <= Arrival.HalfWidth;
+        }
+
+        void Observe(const FVector& P, bool bBubble)
+        {
+            if (Contains(P)) ++(bBubble ? Bubbles : Splashes);
+        }
+
+        bool Waiting(const FVector& P) const
+        {
+            return Splashes >= 2 && Bubbles >= 2 && Contains(P);
+        }
+    };
+
     void UpdateComponent(UProceduralMeshComponent& Component, const FSpace& Space, const TArray<FInstance>& Instances,
-        const FVector& Origin, bool bSetOrigin = true)
+        const FVector& Origin, bool bSetOrigin = true,
+        TFunctionRef<bool(const FVector&, bool)> ReplacesParticle = [](const FVector&, bool) { return false; },
+        TConstArrayView<FBridgeWaterArrival> Arrivals = {})
     {
         TArray<FVector> Positions;
         TArray<FVector> Normals;
@@ -215,14 +287,64 @@ namespace
                 Glint.Emplace(Vertex.Glint / 255.0, 0.0);
                 Colors.Add(Vertex.Color);
             }
-            for (int32 Index : Mesh.Indices)
+            if (!Mesh.bWaterSprites)
             {
-                Indices.Add(Base + Index);
+                for (int32 Index : Mesh.Indices) Indices.Add(Base + Index);
+                continue;
+            }
+            // The particle snapshot may interleave atlas sprites of many types.
+            // Keep ordering and vertex attributes intact for all surviving quads.
+            check(Mesh.Indices.Num() == Mesh.Vertices.Num() / 4 * 6);
+            const auto WaterMark = [&](int32 I) -> uint8
+            {
+                const uint8 Mark = Mesh.Vertices[I].Overlay;
+                return (Mark == BridgeShm::SplashParticle || Mark == BridgeShm::BubbleParticle) &&
+                    Mesh.Vertices[I + 1].Overlay == Mark && Mesh.Vertices[I + 2].Overlay == Mark &&
+                    Mesh.Vertices[I + 3].Overlay == Mark ? Mark : 0;
+            };
+            const auto QuadCenter = [&](int32 I) -> FVector
+            {
+                const int32 J = Base + I;
+                return Origin + .25 * (Positions[J] + Positions[J + 1] + Positions[J + 2] + Positions[J + 3]);
+            };
+            TArray<FWaterBirthBurst, TInlineAllocator<4>> Bursts;
+            if (!Arrivals.IsEmpty())
+            {
+                for (const FBridgeWaterArrival& Arrival : Arrivals) Bursts.Add({Arrival});
+                for (int32 I = 0; I < Mesh.Vertices.Num(); I += 4)
+                {
+                    const uint8 Mark = WaterMark(I);
+                    if (!Mark) continue;
+                    const FVector Center = QuadCenter(I);
+                    for (FWaterBirthBurst& Burst : Bursts) Burst.Observe(Center, Mark == BridgeShm::BubbleParticle);
+                }
+            }
+            for (int32 I = 0; I < Mesh.Vertices.Num(); I += 4)
+            {
+                if (const uint8 Mark = WaterMark(I))
+                {
+                    const FVector Center = QuadCenter(I);
+                    const bool bCull = ReplacesParticle(Center, Mark == BridgeShm::BubbleParticle);
+                    const bool bWait = !bCull && Bursts.ContainsByPredicate(
+                        [&Center](const FWaterBirthBurst& B) { return B.Waiting(Center); });
+#if !UE_BUILD_SHIPPING
+                    static const bool bAuditSprites = FParse::Param(FCommandLine::Get(), TEXT("BridgeWaterSpriteTrace"));
+                    UE_CLOG(bAuditSprites, LogMinecraftDynamic, Display, TEXT("WaterSprite kind=%u center=%s replaced=%d waiting=%d"),
+                        uint32(Mark), *Center.ToString(), int32(bCull), int32(bWait));
+#endif
+                    if (bCull || bWait) continue;
+                }
+                for (int32 K = 0; K < 6; ++K) Indices.Add(Base + Mesh.Indices[I / 4 * 6 + K]);
             }
         }
         if (bSetOrigin)
         {
             Component.SetRelativeLocation(Origin);
+        }
+        if (Indices.IsEmpty())
+        {
+            Component.ClearMeshSection(0);
+            return;
         }
         const FProcMeshSection* Existing = Component.GetProcMeshSection(0);
         if (Existing && Existing->ProcVertexBuffer.Num() == Positions.Num() &&
@@ -308,7 +430,9 @@ BridgeDynamic::FInstance BridgeDynamic::FRigidMotion::Sample(double Now) const
     return Result;
 }
 
-void ABridgeViewer::LoadDynamicMaterials()
+void ABridgeViewer::LoadDynamicMaterials() { DynamicAssets.LoadMaterials(); }
+
+void FBridgeDynamicAssets::LoadMaterials()
 {
     static const TCHAR* Paths[] = {
         TEXT("/Game/Bridge/M_McDynamicMasked.M_McDynamicMasked"),
@@ -382,7 +506,7 @@ bool ABridgeViewer::ApplyDynamicTextureRows(BridgeWire::FReader Reader, int32 Si
     {
         return false;
     }
-    if (Reader.U32() != SceneSerial || Height == 0)
+    if (Reader.U32() != SceneState.Serial() || Height == 0)
     {
         return true;
     }
@@ -395,15 +519,9 @@ bool ABridgeViewer::ApplyDynamicTextureRows(BridgeWire::FReader Reader, int32 Si
     {
         return false;
     }
-    auto& Pending = DynamicTextureUpload;
     if (Size == DynamicTextureHeaderBytes && Width == 0 && TexHeight == 0 && First == 0 && Rows == 0)
     {
-        if (Pending.Id != 0 && Pending.Id != Id)
-        {
-            return false;
-        }
-        Pending = {};
-        return true;
+        return DynamicAssets.AbortTexture(Id);
     }
     const int64 PixelCount = int64(Width) * TexHeight;
     const int64 RowBytes = int64(Width) * Rows * 4;
@@ -414,74 +532,24 @@ bool ABridgeViewer::ApplyDynamicTextureRows(BridgeWire::FReader Reader, int32 Si
     {
         return false;
     }
-    UTexture2D* Existing = DynamicTextures.FindRef(Id);
-    const int64 OldPixels = Existing ? int64(Existing->GetSizeX()) * Existing->GetSizeY() : 0;
-    if (First == 0)
-    {
-        if (Pending.Id != 0 || DynamicTexturePixels - OldPixels + PixelCount > MaxDynamicScenePixels)
+    return DynamicAssets.ApplyTextureRows(Id, Width, TexHeight, First, Rows, RowBytes, Reader.Data,
+        [Id](uint64 Key, UMaterialInstanceDynamic* Material, UTexture2D* Texture)
         {
-            return false;
-        }
-        Pending.Id = Id;
-        Pending.Width = Width;
-        Pending.Height = TexHeight;
-        Pending.NextRow = 0;
-        Pending.Pixels.SetNumUninitialized(int32(PixelCount * 4));
-    }
-    if (Id != Pending.Id || Width != Pending.Width || TexHeight != Pending.Height || First != Pending.NextRow)
-    {
-        return false;
-    }
-    FMemory::Memcpy(Pending.Pixels.GetData() + int64(First) * Width * 4, Reader.Data, RowBytes);
-    Pending.NextRow += Rows;
-    if (Pending.NextRow == TexHeight)
-    {
-        if (Existing && Width == Existing->GetSizeX() && TexHeight == Existing->GetSizeY())
-        {
-            struct FTextureUpdate
+            const uint8 Kind = ShaderKindId(Key);
+            if (TextureId(Key) == Id)
             {
-                TArray<uint8> Pixels;
-                FUpdateTextureRegion2D Region;
-            };
-            auto Update = MakeShared<FTextureUpdate>(FTextureUpdate{MoveTemp(Pending.Pixels),
-                FUpdateTextureRegion2D(0, 0, 0, 0, Width, TexHeight)});
-            Existing->UpdateTextureRegions(0, 1, &Update->Region, Width * 4, 4, Update->Pixels.GetData(),
-                [Update](uint8*, const FUpdateTextureRegion2D*) {});
-            Pending = {};
-            return true;
-        }
-        auto* Texture = UTexture2D::CreateTransient(Width, TexHeight, PF_B8G8R8A8, NAME_None,
-            TConstArrayView64<uint8>(Pending.Pixels.GetData(), Pending.Pixels.Num()));
-        if (!Texture)
-        {
-            return false;
-        }
-        Texture->SRGB = true;
-        Texture->Filter = TF_Nearest;
-        Texture->AddressX = TA_Wrap;
-        Texture->AddressY = TA_Wrap;
-        Texture->NeverStream = true;
-        Texture->UpdateResource();
-        DynamicTextures.Add(Id, Texture);
-        DynamicTexturePixels += PixelCount - OldPixels;
-        for (auto& Pair : DynamicMaterials)
-        {
-            const uint8 Kind = ShaderKindId(Pair.Key);
-            if (TextureId(Pair.Key) == Id)
-            {
-                Pair.Value->SetTextureParameterValue(
+                Material->SetTextureParameterValue(
                     IsEndPortalShader(Kind) ? TEXT("EndSkyTexture") : TEXT("DynamicTexture"), Texture);
             }
-            if (SecondaryTextureId(Pair.Key) == Id && IsEndPortalShader(Kind))
+            if (SecondaryTextureId(Key) == Id && IsEndPortalShader(Kind))
             {
-                Pair.Value->SetTextureParameterValue(TEXT("EndPortalTexture"), Texture);
+                Material->SetTextureParameterValue(TEXT("EndPortalTexture"), Texture);
             }
-        }
-        Pending = {};
-        UE_CLOG(bTrace, LogMinecraftDynamic, Verbose, TEXT("Dynamic texture scene=%u id=%u %dx%d."),
-            SceneSerial, Id, Width, TexHeight);
-    }
-    return true;
+        }, [this, Id, Width, TexHeight]()
+        {
+            UE_CLOG(bTrace, LogMinecraftDynamic, Verbose, TEXT("Dynamic texture scene=%u id=%u %dx%d."),
+                SceneState.Serial(), Id, Width, TexHeight);
+        });
 }
 
 bool ABridgeViewer::ApplyDynamicTextureEvict(BridgeWire::FReader Reader, int32 Size)
@@ -491,7 +559,7 @@ bool ABridgeViewer::ApplyDynamicTextureEvict(BridgeWire::FReader Reader, int32 S
     {
         return false;
     }
-    if (Reader.U32() != SceneSerial || Height == 0)
+    if (Reader.U32() != SceneState.Serial() || Height == 0)
     {
         return true;
     }
@@ -500,67 +568,11 @@ bool ABridgeViewer::ApplyDynamicTextureEvict(BridgeWire::FReader Reader, int32 S
     {
         return false;
     }
-    for (const auto& State : DynamicSpaces)
-    {
-        for (const auto& Mesh : State.Meshes)
+    return DynamicAssets.EvictTexture(Id, UsesTexture, SpaceId, [this, Id]()
         {
-            // This includes the current snapshot and meshes waiting for their batch.
-            if (UsesTexture(Mesh.Value.MaterialKey, Id))
-            {
-                return false;
-            }
-        }
-    }
-    if (DynamicTextureUpload.Id == Id)
-    {
-        DynamicTextureUpload = {};
-    }
-
-    // Socket polling can accept a replacement batch and this eviction in the same tick.
-    // Remove the old components before a new texture with the same ID can be applied.
-    for (auto It = DynamicComponents.CreateIterator(); It; ++It)
-    {
-        if (UsesTexture(It.Key(), Id))
-        {
-            It.Value()->SetMaterial(0, nullptr);
-            It.Value()->DestroyComponent();
-            DynamicSpaces[SpaceId(It.Key())].Presented.Remove(It.Key());
-            It.RemoveCurrent();
-        }
-    }
-    auto& World = DynamicSpaces[DynamicWorld];
-    for (auto It = World.Rigid.CreateIterator(); It; ++It)
-    {
-        if (UsesTexture(It.Value().MaterialKey, Id))
-        {
-            if (UProceduralMeshComponent* Component = RigidDynamicComponents.FindRef(It.Key()))
-            {
-                Component->SetMaterial(0, nullptr);
-                Component->DestroyComponent();
-                BridgeAdoptionTrace::Record(World.PresentedScene, TEXT("part"), It.Key(), TEXT("evict"));
-                RigidDynamicComponents.Remove(It.Key());
-            }
-            World.PartOrder.RemoveSingle(It.Key());
-            It.RemoveCurrent();
-        }
-    }
-    for (auto It = DynamicMaterials.CreateIterator(); It; ++It)
-    {
-        if (UsesTexture(It.Key(), Id))
-        {
-            It.Value()->ClearParameterValues();
-            It.RemoveCurrent();
-        }
-    }
-    if (UTexture2D* Texture = DynamicTextures.FindRef(Id))
-    {
-        DynamicTexturePixels -= int64(Texture->GetSizeX()) * Texture->GetSizeY();
-        Texture->ReleaseResource();
-        DynamicTextures.Remove(Id);
-        UE_CLOG(bTrace, LogMinecraftDynamic, Verbose, TEXT("Dynamic texture evicted scene=%u id=%u pixels=%lld."),
-            SceneSerial, Id, DynamicTexturePixels);
-    }
-    return true;
+            UE_CLOG(bTrace, LogMinecraftDynamic, Verbose, TEXT("Dynamic texture evicted scene=%u id=%u pixels=%lld."),
+                SceneState.Serial(), Id, DynamicAssets.TexturePixels());
+        });
 }
 
 bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
@@ -570,7 +582,7 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
     {
         return false;
     }
-    if (Reader.U32() != SceneSerial || Height == 0)
+    if (Reader.U32() != SceneState.Serial() || Height == 0)
     {
         return true;
     }
@@ -578,12 +590,16 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
     const uint32 Id = Reader.U32();
     const uint32 Texture = Reader.U32();
     const uint8 Blend = Reader.Byte();
-    const uint8 Topology = Reader.Byte();
+    const uint8 WireTopology = Reader.Byte();
+    const bool bParticleKinds = WireTopology == BridgeShm::ParticleKindQuads;
+    if (bParticleKinds && (Space != DynamicParticles || !(DynamicCapabilities & BridgeShm::CapWaterParticleKinds)))
+        return false;
+    const uint8 Topology = bParticleKinds ? 4 : WireTopology;
     const uint32 Count = Reader.U32();
     if (Space >= DynamicSpaceCount || Id == 0 || Topology < 3 || Topology > 6 || !ValidBlend(Space, Blend) ||
         Count < 3 || Count > MaxDynamicPartVertices || (Topology <= 4 && Count % Topology != 0) ||
-        (Texture == DynamicBlockAtlas && !TerrainAtlases[int32(ETerrainAtlas::Albedo)].IsComplete()) ||
-        (Texture > DynamicBlockAtlas && !DynamicTextures.Contains(Texture)))
+        (Texture == DynamicBlockAtlas && !AtlasAssets.Read(int32(ETerrainAtlas::Albedo)).IsComplete()) ||
+        (Texture > DynamicBlockAtlas && !DynamicAssets.HasTexture(Texture)))
     {
         return false;
     }
@@ -602,16 +618,14 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
         if (Space == DynamicParticles || ShaderKind > DynamicShaderMax ||
             (ShaderKind == DynamicShaderSubmergedItem && (Space != DynamicWorld || (Blend & BlendAlpha) != 0 ||
                 SecondaryTexture != DynamicWhite || !(DynamicCapabilities & BridgeShm::CapWaterBodies))) ||
-            (SecondaryTexture == DynamicBlockAtlas && !TerrainAtlases[int32(ETerrainAtlas::Albedo)].IsComplete()) ||
-            (SecondaryTexture > DynamicBlockAtlas && !DynamicTextures.Contains(SecondaryTexture)))
+            (SecondaryTexture == DynamicBlockAtlas && !AtlasAssets.Read(int32(ETerrainAtlas::Albedo)).IsComplete()) ||
+            (SecondaryTexture > DynamicBlockAtlas && !DynamicAssets.HasTexture(SecondaryTexture)))
         {
             return false;
         }
     }
-    auto& State = DynamicSpaces[Space];
     const auto Limits = BridgeDynamic::Limits(Space, DynamicCapabilities);
-    if (State.Meshes.Contains(Id) || State.Meshes.Num() >= 2 * Limits.Instances ||
-        State.ResidentVertices + int32(Count) > 2 * Limits.Vertices)
+    if (!DynamicAssets.CanAddMesh(Space, Id, int32(Count), Limits.Instances, Limits.Vertices))
     {
         return false;
     }
@@ -635,6 +649,8 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
         const int8 Nz = int8(Reader.Byte());
         const uint8 Light = Reader.Byte();
         const uint8 Overlay = Reader.Byte();
+        if (bParticleKinds && (Overlay == BridgeShm::SplashParticle || Overlay == BridgeShm::BubbleParticle))
+            Mesh.bWaterSprites = true;
         const uint8 Glint = Reader.Byte();
         if (!Within(X, PositionLimit) || !Within(Y, PositionLimit) || !Within(Z, PositionLimit) ||
             !Within(U, 1024) || !Within(V, 1024))
@@ -647,9 +663,7 @@ bool ABridgeViewer::ApplyDynamicMesh(BridgeWire::FReader Reader, int32 Size)
         Mesh.Vertices.Add({Position, FVector3f(Normal), FVector2f(U, V), FColor(R, G, B, A), Light, Overlay, Glint});
     }
     BuildIndices(Mesh.Indices, Topology, Count);
-    State.Meshes.Add(Id, MoveTemp(Mesh));
-    State.ResidentVertices += Count;
-    ++State.MeshFrames;
+    DynamicAssets.AddMesh(Space, Id, MoveTemp(Mesh), int32(Count));
     return true;
 }
 
@@ -660,7 +674,7 @@ bool ABridgeViewer::ApplyInstanceBatch(BridgeWire::FReader Reader, int32 Size)
     {
         return false;
     }
-    if (Reader.U32() != SceneSerial || Height == 0)
+    if (Reader.U32() != SceneState.Serial() || Height == 0)
     {
         return true;
     }
@@ -676,7 +690,7 @@ bool ABridgeViewer::ApplyInstanceBatch(BridgeWire::FReader Reader, int32 Size)
     {
         return false;
     }
-    auto& State = DynamicSpaces[Space];
+    const auto& State = DynamicAssets.ReadSpace(Space);
     BridgeDynamic::FBatch Batch;
     Batch.VerticalFov = Fov;
     Batch.ReceivedAt = FPlatformTime::Seconds();
@@ -721,27 +735,22 @@ bool ABridgeViewer::ApplyInstanceBatch(BridgeWire::FReader Reader, int32 Size)
         Referenced.Add(Id);
     }
     if (bTimed) Batch.CaptureStamp = PerfCapture.ReadStamp(Reader, Space == DynamicWorld ? &Batch.SampleAt : nullptr);
-    // Only a complete snapshot advances visibility and retires meshes from the previous snapshot.
-    for (auto It = State.Meshes.CreateIterator(); It; ++It)
-    {
-        if (!Referenced.Contains(It.Key()))
+    DynamicAssets.ReplaceBatch(Space, MoveTemp(Batch), Referenced,
+        [this, Space, Count](const BridgeDynamic::FBatch& Incoming, const BridgeDynamic::FBatch* Previous)
         {
-            State.ResidentVertices -= It.Value().Vertices.Num();
-            It.RemoveCurrent();
-        }
-    }
-    if (Space == DynamicWorld && PerfCapture.Tracks(Batch.CaptureStamp))
-        PerfCapture.Mark(FBridgePerfCommand::EStage::WorldReceived, SceneSerial, Batch.CaptureStamp.Counter, Count);
-    if (Space == DynamicWorld && State.Pending && PerfCapture.Tracks(State.Pending->CaptureStamp))
-        PerfCapture.Mark(FBridgePerfCommand::EStage::WorldReplaced, SceneSerial, State.Pending->CaptureStamp.Counter, Batch.CaptureStamp.Counter);
-    State.Pending.Emplace(MoveTemp(Batch));
-    ++State.BatchFrames;
+            if (Space == BridgeWire::DynamicWorld && PerfCapture.Tracks(Incoming.CaptureStamp))
+                PerfCapture.Mark(FBridgePerfCommand::EStage::WorldReceived, SceneState.Serial(), Incoming.CaptureStamp.Counter, Count);
+            if (Space == BridgeWire::DynamicWorld && Previous && PerfCapture.Tracks(Previous->CaptureStamp))
+                PerfCapture.Mark(FBridgePerfCommand::EStage::WorldReplaced, SceneState.Serial(), Previous->CaptureStamp.Counter, Incoming.CaptureStamp.Counter);
+        });
     return true;
 }
 
-UMaterialInstanceDynamic* ABridgeViewer::GetDynamicMaterial(uint64 Key)
+UMaterialInstanceDynamic* FBridgeDynamicAssets::GetDynamicMaterial(AActor& Host, uint64 Key,
+    TFunctionRef<UTexture2D*()> BlockAtlas, TFunctionRef<float()> PortalClock,
+    TFunctionRef<void(UMaterialInstanceDynamic&,bool)> ApplyLightFallback)
 {
-    if (UMaterialInstanceDynamic* Existing = DynamicMaterials.FindRef(Key))
+    if (UMaterialInstanceDynamic* Existing = FindMaterial(Key))
     {
         return Existing;
     }
@@ -800,16 +809,16 @@ UMaterialInstanceDynamic* ABridgeViewer::GetDynamicMaterial(uint64 Key)
     {
         return nullptr;
     }
-    auto* Material = UMaterialInstanceDynamic::Create(MaterialBase, this);
-    auto ResolveTexture = [this](uint32 Id) -> UTexture2D*
+    auto* Material = UMaterialInstanceDynamic::Create(MaterialBase, &Host);
+    auto ResolveTexture = [this, &BlockAtlas](uint32 Id) -> UTexture2D*
     {
         if (Id == BridgeWire::DynamicWhite)
         {
             return nullptr;
         }
         return Id == BridgeWire::DynamicBlockAtlas
-            ? TerrainAtlases[int32(BridgeWire::ETerrainAtlas::Albedo)].Texture.Get()
-            : DynamicTextures.FindRef(Id).Get();
+            ? BlockAtlas()
+            : FindTexture(Id);
     };
     const uint32 Id = TextureId(Key);
     const uint32 SecondaryId = SecondaryTextureId(Key);
@@ -825,8 +834,8 @@ UMaterialInstanceDynamic* ABridgeViewer::GetDynamicMaterial(uint64 Key)
         }
         Material->SetScalarParameterValue(TEXT("PortalLayers"),
             ShaderKind == DynamicShaderEndGateway ? 16.0f : 15.0f);
-        Material->SetScalarParameterValue(TEXT("PortalTime"), WeatherSim.Clock);
-        DynamicMaterials.Add(Key, Material);
+        Material->SetScalarParameterValue(TEXT("PortalTime"), PortalClock());
+        AddMaterial(Key, Material);
         return Material;
     }
     if (ShaderKind == DynamicShaderStandard || ShaderKind == DynamicShaderSubmergedItem)
@@ -849,20 +858,28 @@ UMaterialInstanceDynamic* ABridgeViewer::GetDynamicMaterial(uint64 Key)
             Material->SetScalarParameterValue(TEXT("PointSampleBlockAtlas"), 1.0f);
         }
     }
-    DynamicMaterials.Add(Key, Material);
+    AddMaterial(Key, Material);
     return Material;
 }
 
 void ABridgeViewer::UpdateDynamicLighting()
 {
-    for (const auto& Pair : DynamicMaterials)
+    DynamicAssets.UpdateLighting([this](UMaterialInstanceDynamic& Material, bool Packed)
     {
-        const uint8 Shader = ShaderKindId(Pair.Key);
+        ApplyLightFallback(Material, Packed);
+    });
+}
+
+void FBridgeDynamicAssets::UpdateLighting(TFunctionRef<void(UMaterialInstanceDynamic&,bool)> ApplyLightFallback)
+{
+    VisitMaterials([&ApplyLightFallback](uint64 Key, UMaterialInstanceDynamic* Material)
+    {
+        const uint8 Shader = ShaderKindId(Key);
         if (Shader == BridgeWire::DynamicShaderStandard || Shader == BridgeWire::DynamicShaderSubmergedItem)
         {
-            ApplyLightFallback(*Pair.Value, SpaceId(Pair.Key) == BridgeWire::DynamicParticles);
+            ApplyLightFallback(*Material, SpaceId(Key) == BridgeWire::DynamicParticles);
         }
-    }
+    });
 }
 
 void ABridgeViewer::PresentDynamicMeshes()
@@ -870,17 +887,56 @@ void ABridgeViewer::PresentDynamicMeshes()
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftDynamicMeshes);
     using namespace BridgeWire;
     using namespace BridgeDynamic;
-    if (!Camera || CameraFrames == 0)
+    if (!Camera || CameraPose.Frames() == 0)
     {
         return;
     }
-    for (const auto& Pair : DynamicMaterials)
-    {
-        if (IsEndPortalShader(ShaderKindId(Pair.Key)))
+    DynamicAssets.UpdatePortalTime([this]() { return WeatherSim.Climate.Clock(); });
+    DynamicAssets.PresentMeshes(*this, *Camera, LocalPlayerView, HandVerticalFov, PerfCapture, bTrace,
+        [this]() { return SceneState.Serial(); },
+        [this]() { return AtlasAssets.Texture(int32(BridgeWire::ETerrainAtlas::Albedo)); },
+        [this]() { return WeatherSim.Climate.Clock(); },
+        [this](UMaterialInstanceDynamic& Material, bool Packed) { ApplyLightFallback(Material, Packed); },
+        [this]() { return HandRoot ? HandRoot.Get() : static_cast<USceneComponent*>(Camera->GetCameraComponent()); },
+        [this]() { return LocalPlayerRoot.Get(); },
+        [this](bool bFirstPerson)
         {
-            Pair.Value->SetScalarParameterValue(TEXT("PortalTime"), WeatherSim.Clock);
+            return ((bFirstPerson && (!bHasVisualEffects || bVisualHandsVisible)) ||
+                bVisualItemActivationActive) && !IsShotHideHand();
+        },
+        [this](bool bFirstPerson) { return bFirstPerson && !bAllowFirstPersonLocalPlayer; },
+        [this](const FVector& Center, bool bBubble)
+        {
+            return WaterParticles && WaterParticles->ReplacesParticle(Center, bBubble);
+        }, WaterParticles ? WaterParticles->Arrivals() : TConstArrayView<FBridgeWaterArrival>());
+}
+
+void FBridgeDynamicAssets::UpdatePortalTime(TFunctionRef<float()> PortalClock)
+{
+    VisitMaterials([&PortalClock](uint64 Key, UMaterialInstanceDynamic* Material)
+    {
+        if (IsEndPortalShader(ShaderKindId(Key)))
+        {
+            Material->SetScalarParameterValue(TEXT("PortalTime"), PortalClock());
         }
-    }
+    });
+}
+
+#include "BridgeParticleReflections.inl"
+
+void FBridgeDynamicAssets::PresentMeshes(AActor& Host, ACameraActor& Camera, BridgeWire::ELocalPlayerView LocalPlayerView,
+    float& HandVerticalFov, FBridgePerfCommand& PerfCapture, const bool& bTrace,
+    TFunctionRef<uint32()> SceneSerial,
+    TFunctionRef<UTexture2D*()> BlockAtlas, TFunctionRef<float()> PortalClock,
+    TFunctionRef<void(UMaterialInstanceDynamic&,bool)> ApplyLightFallback,
+    TFunctionRef<USceneComponent*()> GetHandParent,
+    TFunctionRef<USceneComponent*()> GetLocalPlayerRoot,
+    TFunctionRef<bool(bool)> ShowHand, TFunctionRef<bool(bool)> HideLocalPlayer,
+    TFunctionRef<bool(const FVector&, bool)> ReplacesWaterParticle,
+    TConstArrayView<FBridgeWaterArrival> Arrivals)
+{
+    using namespace BridgeWire;
+    using namespace BridgeDynamic;
     const double Now = FPlatformTime::Seconds();
     const bool bHardware = BridgeQuality::HardwareLighting();
     const bool bPlayerPresent = LocalPlayerView != ELocalPlayerView::None;
@@ -889,14 +945,14 @@ void ABridgeViewer::PresentDynamicMeshes()
     int32 RigidTransformUpdates = 0;
     for (int32 Space = 0; Space < DynamicSpaceCount; ++Space)
     {
-        auto& State = DynamicSpaces[Space];
+        auto& State = Scene.PresentSpace(Space);
         if (!State.Pending)
         {
             continue;
         }
         if (Space == DynamicWorld && PerfCapture.IsCapturing())
         {
-            PerfCapture.PresentWorld(SceneSerial, State.BatchFrames, State.Pending->CaptureStamp);
+            PerfCapture.PresentWorld(SceneSerial(), State.BatchFrames, State.Pending->CaptureStamp);
         }
         const bool bHand = Space == DynamicHand;
         const bool bLocalPlayer = Space == DynamicLocalPlayer;
@@ -911,7 +967,7 @@ void ABridgeViewer::PresentDynamicMeshes()
         const bool bContinuous = Space == DynamicWorld &&
             State.Playback.Advance(State.Pending->SampleAt, State.Pending->ReceivedAt, Now);
         State.LastBatchAt = State.Pending->ReceivedAt;
-        State.PresentedScene = SceneSerial;
+        State.PresentedScene = SceneSerial();
         for (const FInstance& Instance : State.Pending->Instances)
         {
             const uint64 Key = State.Meshes.FindChecked(Instance.Mesh).MaterialKey;
@@ -921,7 +977,7 @@ void ABridgeViewer::PresentDynamicMeshes()
                 continue;
             }
             const uint32 Part = Instance.PartId;
-            UProceduralMeshComponent* Component = RigidDynamicComponents.FindRef(Part);
+            UProceduralMeshComponent* Component = FindRigid(Part);
             const bool bNew = !Component;
             const uint8 RawBlend = BlendFlags(Key);
             const uint8 ShaderKind = ShaderKindId(Key);
@@ -929,13 +985,13 @@ void ABridgeViewer::PresentDynamicMeshes()
             const int32 SortPriority = DynamicSortPriority(Space, RawBlend);
             if (bNew)
             {
-                UMaterialInstanceDynamic* Material = GetDynamicMaterial(Key);
+                UMaterialInstanceDynamic* Material = GetDynamicMaterial(Host, Key, BlockAtlas, PortalClock, ApplyLightFallback);
                 if (!Material)
                 {
                     continue;
                 }
-                Component = NewObject<UProceduralMeshComponent>(this);
-                Component->SetupAttachment(GetRootComponent());
+                Component = NewObject<UProceduralMeshComponent>(&Host);
+                Component->SetupAttachment(Host.GetRootComponent());
                 Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
                 Component->SetCastShadow(bCastShadow);
                 Component->bCastContactShadow = bCastShadow;
@@ -949,7 +1005,7 @@ void ABridgeViewer::PresentDynamicMeshes()
                     Component->SetTranslucentSortPriority(SortPriority);
                 }
                 Component->SetMaterial(0, Material);
-                RigidDynamicComponents.Add(Part, Component);
+                AddRigid(Part, Component);
             }
             ReferencedRigid.Add(Part);
             State.PartOrder.Add(Part);
@@ -963,7 +1019,7 @@ void ABridgeViewer::PresentDynamicMeshes()
                 Component->bCastContactShadow = bCastShadow;
                 Component->SetReceivesDecals(ShaderKind == DynamicShaderStandard);
                 Component->SetTranslucentSortPriority(SortPriority);
-                Component->SetMaterial(0, GetDynamicMaterial(Key));
+                Component->SetMaterial(0, GetDynamicMaterial(Host, Key, BlockAtlas, PortalClock, ApplyLightFallback));
                 ++RigidUploads;
             }
             const bool bDisplaced = Existing &&
@@ -977,30 +1033,22 @@ void ABridgeViewer::PresentDynamicMeshes()
             {
                 Component->SetRelativeTransform(FTransform(Instance.Rotation, Instance.Position, FVector(Instance.Scale)));
                 Component->RegisterComponent();
-                BridgeAdoptionTrace::Record(SceneSerial, TEXT("part"), Part, TEXT("add"));
+                BridgeAdoptionTrace::Record(SceneSerial(), TEXT("part"), Part, TEXT("add"));
             }
         }
         if (Space == DynamicWorld)
         {
-            for (auto It = RigidDynamicComponents.CreateIterator(); It; ++It)
-            {
-                if (!ReferencedRigid.Contains(It.Key()))
-                {
-                    It.Value()->DestroyComponent();
-                    BridgeAdoptionTrace::Record(SceneSerial, TEXT("part"), It.Key(), TEXT("remove"));
-                    State.Rigid.Remove(It.Key());
-                    It.RemoveCurrent();
-                }
-            }
+            RemoveUnreferencedRigid(ReferencedRigid, SceneSerial());
         }
         for (const auto& Previous : State.Presented)
         {
             if (!Draws.Contains(Previous.Key))
             {
-                if (UProceduralMeshComponent* Component = DynamicComponents.FindRef(Previous.Key))
+                if (UProceduralMeshComponent* Component = FindDraw(Previous.Key))
                 {
+                    RemoveReflectionMesh(Component);
                     Component->DestroyComponent();
-                    DynamicComponents.Remove(Previous.Key);
+                    RemoveDraw(Previous.Key);
                 }
             }
         }
@@ -1011,10 +1059,10 @@ void ABridgeViewer::PresentDynamicMeshes()
             {
                 continue;
             }
-            UProceduralMeshComponent* Component = DynamicComponents.FindRef(Draw.Key);
+            UProceduralMeshComponent* Component = FindDraw(Draw.Key);
             if (!Component)
             {
-                UMaterialInstanceDynamic* Material = GetDynamicMaterial(Draw.Key);
+                UMaterialInstanceDynamic* Material = GetDynamicMaterial(Host, Draw.Key, BlockAtlas, PortalClock, ApplyLightFallback);
                 if (!Material)
                 {
                     continue;
@@ -1023,10 +1071,10 @@ void ABridgeViewer::PresentDynamicMeshes()
                 const uint8 DrawShader = ShaderKindId(Draw.Key);
                 const bool bCastShadow = ShouldCastDynamicShadow(Space, DrawBlend, DrawShader);
                 const int32 SortPriority = DynamicSortPriority(Space, DrawBlend);
-                Component = NewObject<UProceduralMeshComponent>(this);
-                USceneComponent* HandParent = HandRoot ? HandRoot.Get() : static_cast<USceneComponent*>(Camera->GetCameraComponent());
-                USceneComponent* Parent = bHand ? HandParent : GetRootComponent();
-                Component->SetupAttachment(bLocalPlayer ? LocalPlayerRoot.Get() : Parent);
+                Component = NewObject<UProceduralMeshComponent>(&Host);
+                USceneComponent* HandParent = GetHandParent();
+                USceneComponent* Parent = bHand ? HandParent : Host.GetRootComponent();
+                Component->SetupAttachment(bLocalPlayer ? GetLocalPlayerRoot() : Parent);
                 Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
                 Component->SetCastShadow(bCastShadow);
                 Component->bCastContactShadow = bCastShadow;
@@ -1042,38 +1090,37 @@ void ABridgeViewer::PresentDynamicMeshes()
                 }
                 if (bHand)
                 {
-                    const bool bShowHand = ((bFirstPerson && (!bHasVisualEffects || bVisualHandsVisible)) ||
-                        bVisualItemActivationActive) && !IsShotHideHand();
+                    const bool bShowHand = ShowHand(bFirstPerson);
                     Component->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
                     Component->SetBoundsScale(3.0f);
                     Component->SetVisibility(bShowHand);
                 }
                 if (bLocalPlayer)
                 {
-                    const bool bHideLocalPlayer = bFirstPerson && !bAllowFirstPersonLocalPlayer;
+                    const bool bHideLocalPlayer = HideLocalPlayer(bFirstPerson);
                     Component->SetCastHiddenShadow(bHideLocalPlayer && Component->CastShadow);
                     Component->SetHiddenInGame(bHideLocalPlayer);
                     Component->SetVisibility(bPlayerPresent);
                 }
                 Component->RegisterComponent();
-                DynamicComponents.Add(Draw.Key, Component);
+                AddDraw(Draw.Key, Component);
             }
             const FVector Origin = Space == DynamicWorld || bParticles
                 ? Draw.Value[0].Position.GridSnap(16.0 * BlockSize) : FVector::ZeroVector;
-            UpdateComponent(*Component, State, Draw.Value, Origin);
+            UpdateComponent(*Component, State, Draw.Value, Origin, true, ReplacesWaterParticle, Arrivals);
         }
         const int32 InstanceCount = State.Pending->Instances.Num();
         if (Space == DynamicWorld && PerfCapture.Tracks(State.Pending->CaptureStamp))
         {
             const uint64 CaptureCounter = State.Pending->CaptureStamp.Counter;
-            PerfCapture.Mark(FBridgePerfCommand::EStage::WorldApplied, SceneSerial, CaptureCounter, InstanceCount);
+            PerfCapture.Mark(FBridgePerfCommand::EStage::WorldApplied, SceneSerial(), CaptureCounter, InstanceCount);
             for (int32 Index = 0; Index < FMath::Min(InstanceCount, 8); ++Index)
             {
                 const FInstance& Instance = State.Pending->Instances[Index];
                 const bool bAdopted = Instance.PartId ? ReferencedRigid.Contains(Instance.PartId) :
-                    DynamicComponents.Contains(State.Meshes.FindChecked(Instance.Mesh).MaterialKey);
+                    HasDraw(State.Meshes.FindChecked(Instance.Mesh).MaterialKey);
                 PerfCapture.Mark(bAdopted ? FBridgePerfCommand::EStage::WorldInstanceAdopted :
-                    FBridgePerfCommand::EStage::WorldInstanceMissing, SceneSerial, CaptureCounter, Index);
+                    FBridgePerfCommand::EStage::WorldInstanceMissing, SceneSerial(), CaptureCounter, Index);
             }
         }
         if (bParticles && bTrace && ((InstanceCount == 0) != (State.LastInstances == 0) ||
@@ -1081,46 +1128,102 @@ void ABridgeViewer::PresentDynamicMeshes()
         {
             UE_LOG(LogMinecraftDynamic, Display,
                 TEXT("ParticleBatch scene=%u draws=%d meshes=%d vertices=%d snapshot=%u."),
-                SceneSerial, Draws.Num(), InstanceCount, State.ResidentVertices, State.BatchFrames);
+                SceneSerial(), Draws.Num(), InstanceCount, State.ResidentVertices, State.BatchFrames);
             State.NextRigidTrace = Now + 1.0;
         }
         State.LastInstances = InstanceCount;
         State.Pending.Reset();
         State.Presented = MoveTemp(Draws);
     }
-    auto& World = DynamicSpaces[DynamicWorld];
+    auto& World = Scene.PresentSpace(DynamicWorld);
     int32 RayTracingParts = 0;
     const int32 BaseTraceRange = BridgeQuality::DynamicRayRange();
     const int32 RayTracingBudget = BridgeQuality::DynamicRayBudget();
-    const bool bHideLocalPlayer = bFirstPerson && !bAllowFirstPersonLocalPlayer;
-    for (const auto& Draw : DynamicSpaces[DynamicLocalPlayer].Presented)
+    const bool bHardwareReflections = bHardware && BridgeQuality::HardwareReflectionsEnabled();
+    const FVector Eye = Camera.GetActorLocation();
+    bReflectedEmission = false;
+    const auto PresentTrace = [&](UProceduralMeshComponent* Source, uint64 Key, EDynamicReflection Mode,
+        const TArray<FInstance>& Instances, const FVector& Origin)
     {
-        if (UProceduralMeshComponent* Component = DynamicComponents.FindRef(Draw.Key))
+        bReflectedEmission |= bHardwareReflections && Mode != EDynamicReflection::None &&
+            (((BlendFlags(Key) >> 1) & 7u) != 0 || ShaderKindId(Key) == DynamicShaderUnlit);
+        Source->SetVisibleInRayTracing(Mode == EDynamicReflection::Source);
+        if (Mode != EDynamicReflection::MaskedCopy)
         {
-            // Use the world shadow pass for the player's procedural mesh in both camera modes.
-            Component->SetCastHiddenShadow(bHideLocalPlayer && Component->CastShadow);
+            RemoveReflectionMesh(Source);
+            return Mode == EDynamicReflection::Source;
+        }
+
+        // Use the ordinary dynamic material cache so texture replacement, light
+        // updates and eviction see exactly the same texture IDs as the visible mesh.
+        const uint64 MaskedKey = Key & ~uint64(BlendAlpha);
+        UMaterialInstanceDynamic* Material = GetDynamicMaterial(Host, MaskedKey, BlockAtlas, PortalClock, ApplyLightFallback);
+        if (!ensureMsgf(Material, TEXT("Missing masked dynamic reflection material for key %llu"), MaskedKey))
+        {
+            RemoveReflectionMesh(Source);
+            return false;
+        }
+        FBridgeDynamicReflectionMesh& Entry = ReflectionMeshes.FindOrAdd(Source);
+        const bool bCreate = !Entry.Mesh;
+        if (bCreate)
+        {
+            Entry.Mesh = NewObject<UProceduralMeshComponent>(&Host);
+            Entry.Mesh->SetupAttachment(Source);
+            Entry.Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+            Entry.Mesh->SetCastShadow(false);
+            Entry.Mesh->SetReceivesDecals(false);
+            Entry.Mesh->SetHiddenInGame(true);
+            Entry.Mesh->SetAffectIndirectLightingWhileHidden(true);
+            Entry.Mesh->SetVisibleInRayTracing(true);
+        }
+        Entry.Mesh->SetMaterial(0, Material);
+        if (bCreate || Entry.Origin != Origin || Entry.Instances != Instances)
+        {
+            UpdateComponent(*Entry.Mesh, ReadSpace(SpaceId(Key)), Instances, Origin, false);
+            Entry.Instances = Instances;
+            Entry.Origin = Origin;
+        }
+        if (bCreate) Entry.Mesh->RegisterComponent();
+        return true;
+    };
+
+    const bool bHideLocalPlayer = HideLocalPlayer(bFirstPerson);
+    // Keep world shadow casters first when the camera is inside the player.
+    // The FOV-scaled DynamicHand view model never enters the ray tracing scene.
+    for (bool bShadowPass : { true, false })
+    {
+        for (const auto& Draw : ReadSpace(DynamicLocalPlayer).Presented)
+        {
+            UProceduralMeshComponent* Component = FindDraw(Draw.Key);
+            if (!Component || bool(Component->CastShadow) != bShadowPass) continue;
+            Component->SetCastHiddenShadow(bHideLocalPlayer && bShadowPass);
             Component->SetHiddenInGame(bHideLocalPlayer);
             Component->SetVisibility(bPlayerPresent);
-            const bool bTracePlayer = bPlayerPresent && bHardware && Component->CastShadow &&
-                BaseTraceRange > 0 && RayTracingParts < RayTracingBudget;
-            Component->SetVisibleInRayTracing(bTracePlayer);
-            RayTracingParts += bTracePlayer;
+            const EDynamicReflection Representation = DynamicReflection(Draw.Key);
+            const bool bTracePlayer = bPlayerPresent && CanTraceDynamicPart(bHardware, bHardwareReflections,
+                bShadowPass, Representation, BaseTraceRange, RayTracingParts, RayTracingBudget);
+            const EDynamicReflection Mode = bTracePlayer ? Representation : EDynamicReflection::None;
+            // UE's hidden-shadow bit only permits shadow rays. Hidden geometry
+            // also needs indirect visibility to receive the reflection ray mask.
+            Component->SetAffectIndirectLightingWhileHidden(bHideLocalPlayer && bHardwareReflections &&
+                Mode == EDynamicReflection::Source);
+            RayTracingParts += PresentTrace(Component, Draw.Key, Mode, Draw.Value, FVector::ZeroVector);
         }
     }
-    const bool bShowHand = ((bFirstPerson && (!bHasVisualEffects || bVisualHandsVisible)) ||
-        bVisualItemActivationActive) && !IsShotHideHand();
-    for (const auto& Draw : DynamicSpaces[DynamicHand].Presented)
+    const bool bShowHand = ShowHand(bFirstPerson);
+    for (const auto& Draw : ReadSpace(DynamicHand).Presented)
     {
-        if (UProceduralMeshComponent* Component = DynamicComponents.FindRef(Draw.Key))
+        if (UProceduralMeshComponent* Component = FindDraw(Draw.Key))
         {
             Component->SetVisibility(bShowHand);
         }
     }
     const int32 PlayerRayTracingParts = RayTracingParts;
+    TArray<FInstance> Selected;
     for (uint32 Part : World.PartOrder)
     {
         FRigidMotion& Motion = World.Rigid.FindChecked(Part);
-        UProceduralMeshComponent* Component = RigidDynamicComponents.FindRef(Part);
+        UProceduralMeshComponent* Component = FindRigid(Part);
         const FInstance Pose = Motion.Sample(Now);
         const FTransform Transform(Pose.Rotation, Pose.Position, FVector(Pose.Scale));
         if (!Transform.Equals(Component->GetRelativeTransform(), UE_DOUBLE_SMALL_NUMBER))
@@ -1129,15 +1232,41 @@ void ABridgeViewer::PresentDynamicMeshes()
             ++RigidTransformUpdates;
         }
         const double TraceRange = (BaseTraceRange + (Motion.bRayTracing ? 4.0 : 0.0)) * BlockSize;
-        const bool bRayTracing = bHardware && BaseTraceRange > 0 && RayTracingParts < RayTracingBudget && Component->CastShadow &&
-            FVector::DistSquared(Pose.Position, Camera->GetActorLocation()) <= FMath::Square(TraceRange);
-        RayTracingParts += bRayTracing;
-        if (Motion.bRayTracing != bRayTracing)
+        const EDynamicReflection Representation = DynamicReflection(Motion.MaterialKey);
+        const bool bTracePart = CanTraceDynamicPart(bHardware, bHardwareReflections, Component->CastShadow,
+            Representation, BaseTraceRange, RayTracingParts, RayTracingBudget) &&
+            FVector::DistSquared(Pose.Position, Eye) <= FMath::Square(TraceRange);
+        const EDynamicReflection Mode = bTracePart ? Representation : EDynamicReflection::None;
+        if (Mode == EDynamicReflection::MaskedCopy)
         {
-            Motion.bRayTracing = bRayTracing;
-            Component->SetVisibleInRayTracing(bRayTracing);
+            // Parent transform already carries the interpolated pose, so an
+            // unchanged moving part never re-uploads its reflection vertices.
+            Selected.Reset();
+            Selected.Add({Pose.Mesh, Part, FVector::ZeroVector, FQuat::Identity, 1.0f});
         }
+        Motion.bRayTracing = PresentTrace(Component, Motion.MaterialKey, Mode, Selected, FVector::ZeroVector);
+        RayTracingParts += Motion.bRayTracing;
     }
+    const int32 RigidRayTracingParts = RayTracingParts - PlayerRayTracingParts;
+    // Non-tracked world objects share a material draw. Filter by instance
+    // position, not its grid-snapped origin, so a nearby object cannot drag
+    // distant instances into the ray tracing scene.
+    for (const auto& Draw : World.Presented)
+    {
+        UProceduralMeshComponent* Component = FindDraw(Draw.Key);
+        if (!Component) continue;
+        EDynamicReflection Mode = DynamicReflection(Draw.Key);
+        Selected.Reset();
+        if (CanTraceDynamicPart(bHardware, bHardwareReflections, false, Mode, BaseTraceRange, RayTracingParts, RayTracingBudget))
+        {
+            SelectReflectionInstances(Draw.Value, Eye, FMath::Square(BaseTraceRange * BlockSize), Selected);
+        }
+        if (Selected.IsEmpty()) Mode = EDynamicReflection::None;
+        else if (Selected.Num() != Draw.Value.Num()) Mode = EDynamicReflection::MaskedCopy;
+        RayTracingParts += PresentTrace(Component, Draw.Key, Mode, Selected, Component->GetRelativeLocation());
+    }
+    PresentParticleReflections(Host, Eye, BaseTraceRange,
+        bHardwareReflections ? RayTracingBudget - RayTracingParts : 0, BlockAtlas, PortalClock, ApplyLightFallback);
     World.Playback.LastPresentedAt = Now;
     World.RigidUploads += RigidUploads;
     World.RigidTransformUpdates += RigidTransformUpdates;
@@ -1151,12 +1280,12 @@ void ABridgeViewer::PresentDynamicMeshes()
         }
         UE_LOG(LogMinecraftDynamic, Display,
             TEXT("RigidDynamic scene=%u parts=%d uploads=%u transformUpdates=%u rayTracingParts=%d bakedParts=%d snapMoves=%u clock=%d bufferMs=%.2f"),
-            SceneSerial, World.Rigid.Num(), World.RigidUploads, World.RigidTransformUpdates,
-            RayTracingParts - PlayerRayTracingParts, BakedParts, World.RigidSnaps, World.Playback.bTimed, World.Playback.Delay * 1000.0);
+            SceneSerial(), World.Rigid.Num(), World.RigidUploads, World.RigidTransformUpdates,
+            RigidRayTracingParts, BakedParts, World.RigidSnaps, World.Playback.bTimed, World.Playback.Delay * 1000.0);
     }
-    if (DynamicSpaces[DynamicHand].LastInstances > 0)
+    if (ReadSpace(DynamicHand).LastInstances > 0)
     {
-        auto* CameraComponent = Camera->GetCameraComponent();
+        auto* CameraComponent = Camera.GetCameraComponent();
         const double TanHalfFov = FMath::Tan(FMath::DegreesToRadians(HandVerticalFov * 0.5));
         const double HalfHorizontal = FMath::Atan(TanHalfFov * CameraComponent->AspectRatio);
         CameraComponent->SetFirstPersonFieldOfView(FMath::RadiansToDegrees(2.0 * HalfHorizontal));
@@ -1166,23 +1295,82 @@ void ABridgeViewer::PresentDynamicMeshes()
 void ABridgeViewer::ResetDynamicMeshes()
 {
     LocalPlayerView = BridgeWire::ELocalPlayerView::None;
-    for (const auto& Pair : RigidDynamicComponents)
-    {
-        Pair.Value->DestroyComponent();
-        BridgeAdoptionTrace::Record(DynamicSpaces[DynamicWorld].PresentedScene, TEXT("part"), Pair.Key, TEXT("reset"));
-    }
-    RigidDynamicComponents.Reset();
-    for (const auto& Pair : DynamicComponents)
-    {
-        Pair.Value->DestroyComponent();
-    }
-    DynamicComponents.Reset();
-    DynamicMaterials.Reset();
-    DynamicTextures.Reset();
-    DynamicTexturePixels = 0;
-    DynamicTextureUpload = {};
-    for (auto& State : DynamicSpaces)
-    {
-        State = {};
-    }
+    DynamicAssets.Reset();
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeDynamicReflectionTest, "MinecraftUEViewer.Dynamic.Reflections",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeDynamicReflectionTest::RunTest(const FString&)
+{
+    using namespace BridgeWire;
+    using namespace BridgeDynamic;
+    const uint8 Eyes = BlendAlpha | DynamicNoShadow | (DynamicEmissionFullbright << 1) | (1u << DynamicSortLayerShift);
+    const uint64 EyeKey = MaterialKey(DynamicWorld, 36, DynamicWhite, DynamicShaderStandard, Eyes);
+    const uint64 MaskedKey = EyeKey & ~uint64(BlendAlpha);
+    TestFalse(TEXT("Eye layer remains shadowless"), ShouldCastDynamicShadow(DynamicWorld, Eyes, DynamicShaderStandard));
+    TestTrue(TEXT("Eye layer uses masked geometry"), DynamicReflection(EyeKey) == EDynamicReflection::MaskedCopy);
+    TestTrue(TEXT("Reflection retains eye texture, emission and flags"),
+        TextureId(MaskedKey) == 36 && BlendFlags(MaskedKey) == (Eyes & ~BlendAlpha));
+    TestTrue(TEXT("Non-shadowing masked geometry is traceable"), DynamicReflection(MaskedKey) == EDynamicReflection::Source);
+    TestTrue(TEXT("FOV-scaled hand excluded"), DynamicReflection(
+        MaterialKey(DynamicHand, 4, 0, DynamicShaderStandard, Eyes)) == EDynamicReflection::None);
+    TestTrue(TEXT("World player geometry retained"), DynamicReflection(
+        MaterialKey(DynamicLocalPlayer, 4, 0, DynamicShaderStandard, BlendMasked)) == EDynamicReflection::Source);
+    TestTrue(TEXT("Translucent equipment uses alpha coverage"), DynamicReflection(
+        MaterialKey(DynamicLocalPlayer, 4, 0, DynamicShaderStandard, BlendAlpha)) == EDynamicReflection::MaskedCopy);
+    TestTrue(TEXT("Generic translucent actor is not solidified"), DynamicReflection(
+        MaterialKey(DynamicWorld, 4, 0, DynamicShaderStandard, BlendAlpha)) == EDynamicReflection::None);
+    TestTrue(TEXT("Particles bypass entity handling"), DynamicReflection(
+        MaterialKey(DynamicParticles, 4, 0, DynamicShaderStandard, BlendMasked)) == EDynamicReflection::None);
+
+    const auto Overlay = DynamicReflection(EyeKey);
+    TestTrue(TEXT("Shadowless eye uses reflection budget"), CanTraceDynamicPart(true, true, false, Overlay, 12, 3, 4));
+    TestFalse(TEXT("Respect budget"), CanTraceDynamicPart(true, true, false, Overlay, 12, 4, 4));
+    TestFalse(TEXT("Zero range disables dynamic reflection"), CanTraceDynamicPart(true, true, false, Overlay, 0, 0, 4));
+    TestFalse(TEXT("No extra geometry for software only"), CanTraceDynamicPart(false, true, false, Overlay, 12, 0, 4));
+    TestFalse(TEXT("Turning reflections off drops overlays"), CanTraceDynamicPart(true, false, false, Overlay, 12, 0, 4));
+    TestTrue(TEXT("Shadow geometry survives reflection quality change"),
+        CanTraceDynamicPart(true, false, true, EDynamicReflection::Source, 12, 0, 4));
+
+    TArray<FInstance> Selected;
+    const TArray<FInstance> Batch{
+        {3, 0, FVector(80, 0, 0), FQuat::Identity, 1.f},
+        {4, 0, FVector(280, 0, 0), FQuat::Identity, 1.f}
+    };
+    SelectReflectionInstances(Batch, FVector::ZeroVector, 80.0 * 80.0, Selected);
+    TestTrue(TEXT("Range clips mixed batches by instance"), Selected.Num() == 1 && Selected[0].Mesh == 3);
+    SelectReflectionInstances(Batch, FVector(280, 0, 0), 80.0 * 80.0, Selected);
+    TestTrue(TEXT("Camera relocation retires old coverage"), Selected.Num() == 1 && Selected[0].Mesh == 4);
+    SelectReflectionInstances(Batch, FVector(500, 0, 0), 80.0 * 80.0, Selected);
+    TestTrue(TEXT("Out-of-range batch generates no geometry"), Selected.IsEmpty());
+    return true;
+}
+#endif
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWaterBirthBurstTest, "MinecraftUEViewer.Water.ParticleTiming",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeWaterBirthBurstTest::RunTest(const FString&)
+{
+    const FVector Center(1240.0, -400.0, 15187.5);
+    const FVector Near = Center + FVector(-37., 42., 1.39);
+    const FVector Far = Center + FVector(0., 90., 1.39);
+    const FVector Deep = Center - FVector(0., 0., 7.);
+    FWaterBirthBurst Burst{{Center, 54.}};
+    Burst.Observe(Near, true);
+    Burst.Observe(Center, true);
+    Burst.Observe(Far, false);
+    Burst.Observe(Deep, false);
+    TestFalse(TEXT("Isolated bubbles keep their own timing"), Burst.Waiting(Near));
+    Burst.Observe(Center, false);
+    TestFalse(TEXT("A stray splash does not form an entry"), Burst.Waiting(Near));
+    Burst.Observe(Near, false);
+    TestTrue(TEXT("A paired burst waits for the body"), Burst.Waiting(Near));
+    TestFalse(TEXT("Deeper bubbles remain visible"), Burst.Waiting(Deep));
+    TestFalse(TEXT("Neighbouring particles remain visible"), Burst.Waiting(Far));
+    return true;
+}
+#endif

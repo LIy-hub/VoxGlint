@@ -1,8 +1,16 @@
 #include "BridgeViewer.h"
+#include "BridgeSessionPerf.h"
+#include "BridgeEnvironmentLog.h"
+#include "BridgeRegionalWeather.h"
+#include "BridgeGlassSun.h"
+#include "BridgeWeatherWriter.h"
+#include "BridgePrecipitationCodes.h"
 #include "BridgeShotCapture.h"
 #include "BridgeEndSkyContract.h"
 #include "BridgeWaterSun.h"
+#include "BridgeProxySpecular.h"
 #include "BridgeQuality.h"
+#include "BridgeEnvironmentMaterials.h"
 #include "BridgeRasterCommon.h"
 #include "MinecraftWeatherSubsystem.h"
 
@@ -21,11 +29,16 @@
 #include "Curves/CurveFloat.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
+#include "Engine/VolumeTexture.h"
 #include "Engine/TextureLightProfile.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "MaterialDomain.h"
+#include "Engine/AssetManager.h"
+#include "Engine/StreamableManager.h"
+#include "MaterialShared.h"
+#include "ShaderCore.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameterCollection.h"
@@ -36,6 +49,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
 #include "ProceduralMeshComponent.h"
+#include "ProfilingDebugging/CsvProfiler.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RenderUtils.h"
 #include "RenderingThread.h"
@@ -43,7 +57,8 @@
 #include "TextureResource.h"
 #include "UObject/ConstructorHelpers.h"
 
-DEFINE_LOG_CATEGORY_STATIC(LogMinecraftBridgeEnvironment, Log, All);
+DEFINE_LOG_CATEGORY(LogMinecraftBridgeEnvironment);
+CSV_DEFINE_CATEGORY(McWeather, true);
 
 namespace
 {
@@ -51,7 +66,7 @@ namespace
     constexpr float RealtimeCloudLayerHeightKm = 1.5f;
     constexpr float StockCloudLayerHeightKm = 4.4f;
     constexpr float DirectionalCloudShadowExtentKm = 12.0f;
-    constexpr float VolumeCloudTraceDistanceKm = 50.0f;
+    constexpr float VolumeCloudTraceDistanceKm = BridgeRegionalWeather::ProfileTraceKm;
     constexpr float StockCloudTraceDistanceKm = 62.0f;
     constexpr float MoonlessCloudAmbient = 0.08f;
     constexpr float MoonlessCloudSHScale = 0.10f;
@@ -60,15 +75,13 @@ namespace
     constexpr float ClearAerialDistanceScale = 1.22f;
     constexpr float SunAngularDiameter = 0.5357f;
     constexpr float SunOcclusionDepthRangeCm = 5000000.0f;
-    constexpr float ExposureTimeConstant = 0.55f;
-    constexpr float ExposureBoundsSpeed = 1.75f; // EV100 per second.
     const FLinearColor SkyAndAerialLuminance(1.48f, 1.54f, 1.60f);
     const FLinearColor NightSkyLuminance(0.60f, 0.62f, 0.72f);
     constexpr double SpaceCmPerKm = 100000.0;
     constexpr double SpaceGroundLockY = 1000.0;
     constexpr float CloudFadeStartY = 1800.0f;
     constexpr float CloudFadeEndY = 3200.0f;
-    const FVector GroundAtmosphereLocation(0.0, 0.0, -16000.0);
+    const FVector GroundAtmosphereLocation(0.0, 0.0, BridgeRegionalWeather::GroundY * 100.0);
     constexpr float EndKeyIlluminance = 28.0f;
     const FVector GroundFogLocation(0.0, 0.0, 6400.0);
     const FLinearColor OverworldSkyLowerColor(0.04f, 0.05f, 0.07f);
@@ -206,7 +219,14 @@ namespace
             FMath::SmoothStep(RasterMoonRise, 0.20f, -SunAltitude);
     }
 
-    void UpdateCloudSurfaceShadow(UDirectionalLightComponent& Light, float LightAltitude)
+    BridgeRegionalWeather::FTarget WeatherTarget(const BridgeWire::FEnvironmentState& State, bool bAllowed)
+    {
+        return BridgeRegionalWeather::ResolveTarget(BridgeRegionalWeather::ReadControls().Weather,
+            bAllowed && State.Dimension == BridgeWire::EDimension::Overworld,
+            {State.GlobalRain, State.Thunder, State.LocalRain, State.LocalSnow, BridgeScene::SurfaceRain(State)});
+    }
+
+    void UpdateCloudSurfaceShadow(UDirectionalLightComponent& Light, float LightAltitude, float DeckTopKm)
     {
         if (!Light.bCastCloudShadows)
         {
@@ -216,7 +236,6 @@ namespace
         // A grazing ray crosses many kilometres of cloud per degree. When the
         // reference deck no longer fits in UE's shadow trace, small rotations
         // can move the entire landscape into or out of cloud shadow.
-        constexpr float DeckTopKm = 1.6f + RealtimeCloudLayerHeightKm;
         const float TraceHeightKm = 2.0f * DirectionalCloudShadowExtentKm * LightAltitude;
         const float Strength = FMath::SmoothStep(DeckTopKm, 2.0f * DeckTopKm, TraceHeightKm);
         // UE copies this property into the light proxy. Bound proxy rebuilds
@@ -255,12 +274,6 @@ namespace
         return 1.0f - FMath::SmoothStep(0.86f, 1.25f, float(ScreenEdge));
     }
 
-    TAutoConsoleVariable<int32> CVarPointLightBudget(TEXT("mcue.PointLights.Max"), 1024,
-        TEXT("Maximum nearby Minecraft point lights with hardware MegaLights (0..2048)."));
-    TAutoConsoleVariable<int32> CVarFallbackLightBudget(TEXT("mcue.PointLights.FallbackMax"), 48,
-        TEXT("Maximum nearby Minecraft point lights with deferred lighting (0..128)."));
-    TAutoConsoleVariable<float> CVarFaceLightSpecularScale(TEXT("mcue.PointLights.FaceSpecularScale"), -1.0f,
-        TEXT("Specular contribution of face-offset terrain light proxies (-1 = auto, 0..1 = override)."));
     TAutoConsoleVariable<float> CVarContactShadowLength(TEXT("mcue.Shadows.ContactLength"), 65.0f,
         TEXT("World-space screen-space contact shadow reach in cm for directional sun/moon light (0 disables)."));
     TAutoConsoleVariable<float> CVarContactShadowIntensity(TEXT("mcue.Shadows.ContactIntensity"), 0.72f,
@@ -385,6 +398,36 @@ namespace
 
     TAutoConsoleVariable<float> CVarCloudCoverage(TEXT("mcue.Clouds.Coverage"), 0.5f,
         TEXT("Fair-weather low cumulus coverage (0..1). Rain and thunder override it."));
+    TAutoConsoleVariable<int32> CVarCloudScaleMode(TEXT("mcue.Clouds.ScaleMode"), 1,
+        TEXT("1 = true metres above sea level (default), 0 = compressed Y192 flight scale. Built-in regional clouds only."));
+    TAutoConsoleVariable<int32> CVarCloudLight(TEXT("mcue.Clouds.LightMode"), -1,
+        TEXT("-1 automatic, 0 secondary shadow rays, 1 native Beer shadow map when available."));
+    TAutoConsoleVariable<float> CVarCloudNearRange(TEXT("mcue.Clouds.NearRangeKm"), 0.f,
+        TEXT("0 automatic, 8..50 near-deck trace limit in profile km. 50 keeps full range. Deep storms retain full range."));
+    TAutoConsoleVariable<float> CVarCloudBeerDetail(TEXT("mcue.Clouds.BeerDetail"), 1.f,
+        TEXT("Small-scale ambient occlusion at the edge of cloud shadow map texels, 0..1."));
+    TAutoConsoleVariable<float> CVarCloudWindMps(TEXT("mcue.Clouds.WindMps"), 9.37f,
+        TEXT("Main wind at the start of the weather clock, metres per second. Daily travel wraps on the lattice."));
+    TAutoConsoleVariable<int32> CVarPhysicalOzone(TEXT("mcue.Atmosphere.Ozone"), 1,
+        TEXT("1 = UE absorption coefficients and 25 km ASL peak, 0 = original art direction."));
+    void ApplyOzone(USkyAtmosphereComponent& Atmosphere)
+    {
+        const bool Physical = CVarPhysicalOzone.GetValueOnGameThread() != 0;
+        // One absorption profile in UE's optical-depth integration. Aerosols
+        // and rain affect the Mie terms separately, never the ozone column.
+        const float TipKm = Physical ? 25.f + BridgeRegionalWeather::SeaKm : 24.f;
+        const float Absorption = Physical ? .001881f : .0021f;
+        if (Atmosphere.OtherTentDistribution.TipAltitude == TipKm &&
+            Atmosphere.OtherAbsorptionScale == Absorption) return;
+        Atmosphere.OtherTentDistribution.TipAltitude = TipKm;
+        Atmosphere.OtherTentDistribution.TipValue = 1.f;
+        Atmosphere.OtherTentDistribution.Width = 15.f;
+        Atmosphere.SetOtherAbsorptionScale(Absorption);
+        Atmosphere.SetOtherAbsorption(Physical ? FLinearColor(.000650f / Absorption, 1.f, .000085f / Absorption)
+            : FLinearColor(.32f, 1.f, .05f));
+    }
+    TAutoConsoleVariable<int32> CVarRegionalCloudLod(TEXT("mcue.Clouds.RegionalLOD"), 1,
+        TEXT("Distance filtering of the regional volume. 0 = full detail reference, 1 = preset distances, 2 = earlier falloff."));
     TAutoConsoleVariable<float> CVarMidCloudAmount(TEXT("mcue.Clouds.MidLayer"), 1.0f,
         TEXT("Middle cloud bank density in the weather material (0 = off, 1 = default, up to 2)."));
     TAutoConsoleVariable<float> CVarCirrusAmount(TEXT("mcue.Clouds.Cirrus"), 1.0f,
@@ -402,20 +445,6 @@ namespace
     TAutoConsoleVariable<float> CVarCloudPearl(TEXT("mcue.Clouds.NightCloudIridescenceStrength"), 0.68f,
         TEXT("Pearlescent diffraction proxy on thin upper volume-cloud edges near the moon."));
 
-    void SetCloudLight(UMaterialInstanceDynamic& Material, const FBridgeAuroraCloudLight& Light, float Strength)
-    {
-        Material.SetScalarParameterValue(TEXT("CloudSHStrength"), Light.bValid ? Strength : 0.0f);
-        if (!Light.bValid)
-            return;
-
-        static const FName Names[] = {TEXT("CloudSH0"), TEXT("CloudSHX"), TEXT("CloudSHY"), TEXT("CloudSHZ")};
-        for (int32 Index = 0; Index < UE_ARRAY_COUNT(Names); ++Index)
-        {
-            const FVector3f& Band = Light.Bands[Index];
-            Material.SetVectorParameterValue(Names[Index], FLinearColor(Band.X, Band.Y, Band.Z));
-        }
-        Material.SetScalarParameterValue(TEXT("CloudSHCeiling"), FMath::Clamp(CVarNightCloudSHCeiling.GetValueOnGameThread(), 0.01f, 8.0f));
-    }
 
 #if !UE_BUILD_SHIPPING
     TAutoConsoleVariable<int32> CVarNativeCloudPreview(TEXT("mcue.Clouds.PreviewNative"), 0,
@@ -474,9 +503,6 @@ namespace
     constexpr uint8 FaceSource = 0x40;
     constexpr uint8 FaceMask = 0x3f;
     constexpr uint8 CoveredFace = 0x80;
-    constexpr int8 CenterSource = -1;
-    const FIntVector FaceNormals[] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
-    constexpr int32 FaceCount = UE_ARRAY_COUNT(FaceNormals);
 
     TAutoConsoleVariable<int32> CVarWaterP1(TEXT("mc.Water.P1"), 1,
         TEXT("Enable face-aware water rendering. 0 selects the P0 material response."));
@@ -498,11 +524,6 @@ namespace
         TEXT("Use the exact mesh normal for a flat-interface optics comparison."));
     TAutoConsoleVariable<int32> CVarWaterInterface(TEXT("mc.Water.UnderwaterInterface"), 1,
         TEXT("Water-to-air transmission and total internal reflection for visible free surfaces."));
-    constexpr int32 PrecipGridSize = 256;
-    constexpr int32 PrecipGridHalfChunks = 8; // 8 chunks = 128 blocks radius
-    constexpr uint8 PrecipNone = 0;
-    constexpr uint8 PrecipRain = 1;
-    constexpr uint8 PrecipSnow = 2;
 
     bool TerrainPuddleMotionEnabled(int32 Tier)
     {
@@ -516,30 +537,7 @@ namespace
             CVarWaterP3.GetValueOnGameThread() != 0;
     }
 
-    void UploadPrecipitationTexture(UTexture2D& Texture, TArray<FFloat16Color>&& Pixels)
-    {
-        if (!Texture.GetResource())
-        {
-            return;
-        }
-        struct FGridUpload
-        {
-            FUpdateTextureRegion2D Region{0, 0, 0, 0, PrecipGridSize, PrecipGridSize};
-            TArray<FFloat16Color> Data;
-        };
-        FGridUpload* Upload = new FGridUpload;
-        Upload->Data = MoveTemp(Pixels);
-        Texture.UpdateTextureRegions(0, 1, &Upload->Region, PrecipGridSize * sizeof(FFloat16Color),
-            sizeof(FFloat16Color), reinterpret_cast<uint8*>(Upload->Data.GetData()),
-            [Upload](uint8*, const FUpdateTextureRegion2D*) { delete Upload; });
-    }
 
-    constexpr double BlockLightDistance = 80.0;
-    constexpr float BlockLightFadeSeconds = FBridgeLightingLod::FadeSeconds;
-    constexpr double MinBlockLightSelectionInterval = 0.065;
-    constexpr int32 FallbackShadowBlends = 4;
-    constexpr int32 FallbackShadowLights = 8;
-    constexpr float MinBlockLightIntensity = 0.005f;
     // With uniform 24-block splits, a rotating sun can move a window or player
     // silhouette by a full coarse shadow texel between ticks. Reserve the first
     // split for nearby receivers. Keep the fixed End key light's wider split.
@@ -576,45 +574,41 @@ namespace
         }
         return FMath::Clamp(0.5f * (Lo + Hi), 1.0f, 4.0f);
     }
-    constexpr float FaceRectSizeBlocks = 10.0f / 16.0f;
-    constexpr int8 MergedFaceSlot = 48;
-    constexpr int32 MaxMergedLightEdge = 8;
-    TAutoConsoleVariable<int32> CVarMergeLightRects(TEXT("mcue.BlockLights.MergeRects"), VOXGLINT_NATIVE_LIGHTS,
-        TEXT("0 off, 1 all compatible faces, 2 sampled surfaces only (smaller groups near shorelines)."));
-    TAutoConsoleVariable<int32> CVarPointLightScreenImportance(TEXT("mcue.PointLights.ScreenImportance"), 1,
-        TEXT("Weight local light selection by camera frustum visibility, influence sphere overlap, and solid angle."));
-    TAutoConsoleVariable<float> CVarPointLightHysteresis(TEXT("mcue.PointLights.Hysteresis"), 0.82f,
-        TEXT("Score multiplier (< 1 retains active lights) to prevent boundary ping-ponging in dense scenes."));
-
-    float FaceLightRangeBlocks(uint8 Level)
+    // In editor -game the first shader map can take minutes on a cold
+    // Metal cache. Never wait for a cloud permutation before OpenListener.
+    // Offline captures still require complete materials on their first frame.
+    bool PrepareCloudShader(UMaterialInterface& Material, bool bCapture)
     {
-        return 2.4f + 8.1f * (Level / 15.0f);
+#if WITH_EDITOR
+        if (!bCapture)
+        {
+            if (auto* Resource = Material.GetMaterialResource(GMaxRHIShaderPlatform))
+            {
+                if (!Resource->IsGameThreadShaderMapComplete())
+                    Resource->SubmitCompileJobs_GameThread(EShaderCompileJobPriority::Normal);
+                return true;
+            }
+        }
+#endif
+        Material.EnsureIsComplete();
+        return Material.IsComplete();
     }
 
-    float LocalShadowWeight(double Distance, int32 Range)
+    bool CloudShaderReady(UMaterialInstanceDynamic* Instance)
     {
-        if (Range <= 0) return 1.0f;
-        return float(1.0 - FMath::SmoothStep(FMath::Max(0.0, Range - 8.0), double(Range), Distance));
+#if WITH_EDITOR
+        // IsComplete on a dynamic instance alone ignores its parent.
+        if (Instance && Instance->Parent)
+        {
+            if (const auto* Resource = Instance->Parent->GetMaterialResource(GMaxRHIShaderPlatform))
+                return Resource->IsGameThreadShaderMapComplete();
+            return Instance->Parent->IsComplete();
+        }
+#endif
+        return Instance != nullptr;
     }
 
-    FIntVector SlotKey(const FIntVector& Block, int8 Slot)
-    {
-        // Height is bounded by the world message. X/Z retain the full world-border range.
-        static_assert(8 + BridgeWire::MaxMaterialPatches <= 64);
-        return FIntVector(Block.X, Block.Y * 64 + Slot + 1, Block.Z);
-    }
-
-    float Hash01(uint32 Seed)
-    {
-        Seed = (Seed ^ 61u) ^ (Seed >> 16);
-        Seed *= 9u;
-        Seed ^= Seed >> 4;
-        Seed *= 0x27d4eb2du;
-        Seed ^= Seed >> 15;
-        return float(Seed & 0x00FFFFFFu) / float(0x01000000u);
-    }
-
-    UMaterialInstanceDynamic* LoadCloudVolume(UObject* Owner, const TCHAR* Path)
+    UMaterialInstanceDynamic* LoadCloudVolume(UObject* Owner, const TCHAR* Path, bool bCapture)
     {
         UMaterialInterface* Material = LoadObject<UMaterialInterface>(nullptr, Path);
         UMaterial* Base = Material ? Material->GetMaterial() : nullptr;
@@ -622,8 +616,7 @@ namespace
         {
             return nullptr;
         }
-        Material->EnsureIsComplete();
-        return Material->IsComplete() ? UMaterialInstanceDynamic::Create(Material, Owner) : nullptr;
+        return PrepareCloudShader(*Material, bCapture) ? UMaterialInstanceDynamic::Create(Material, Owner) : nullptr;
     }
 
     void SetOptionalCVarInt(const TCHAR* Name, int32 Value)
@@ -737,11 +730,7 @@ void ABridgeViewer::CreateEnvironmentComponents()
     TerrainAtmosphere->SetMieAnisotropy(ClearMieAnisotropy);
     TerrainAtmosphere->SetMieExponentialDistribution(0.76f);
     TerrainAtmosphere->SetMieAbsorptionScale(0.00082f);
-    TerrainAtmosphere->OtherTentDistribution.TipAltitude = 24.0f;
-    TerrainAtmosphere->OtherTentDistribution.TipValue = 1.0f;
-    TerrainAtmosphere->OtherTentDistribution.Width = 15.0f;
-    TerrainAtmosphere->SetOtherAbsorptionScale(0.0021f);
-    TerrainAtmosphere->SetOtherAbsorption(FLinearColor(0.32f, 1.0f, 0.05f));
+    ApplyOzone(*TerrainAtmosphere);
     TerrainAtmosphere->SetHeightFogContribution(1.0f);
     TerrainAtmosphere->SetAerialPespectiveViewDistanceScale(ClearAerialDistanceScale);
     TerrainAtmosphere->SetSkyAndAerialPerspectiveLuminanceFactor(SkyAndAerialLuminance);
@@ -768,7 +757,7 @@ void ABridgeViewer::CreateEnvironmentComponents()
     TerrainClouds->SetStopTracingTransmittanceThreshold(0.003f);
     TerrainClouds->SetbUsePerSampleAtmosphericLightTransmittance(true);
     // These component scales leave both real-time presets capped by their renderer CVars.
-    TerrainClouds->SetViewSampleCountScale(4.5f);
+    TerrainClouds->SetViewSampleCountScale(BridgeRegionalWeather::ViewSampleScale);
     TerrainClouds->SetShadowViewSampleCountScale(2.4f);
     TerrainClouds->SetVisibleInRealTimeSkyCaptures(false);
     TerrainClouds->SetGroundAlbedo(OverworldCloudGroundAlbedo);
@@ -806,6 +795,58 @@ void ABridgeViewer::CreateEnvironmentComponents()
     LightningLight->SetVolumetricScatteringIntensity(3.5f);
 }
 
+void ABridgeViewer::RequestCloudVolumes(bool bCapture)
+{
+    if (bCloudVolumesRequested) return;
+    bCloudVolumesRequested = true;
+    static const TCHAR* const Paths[] = {
+        TEXT("/Game/CloudStudy/M_CloudShadowMap.M_CloudShadowMap"),
+        TEXT("/Game/CloudStudy/M_CloudStudy.M_CloudStudy"),
+        TEXT("/Game/Bridge/MI_EpicCloudLayers.MI_EpicCloudLayers"),
+        TEXT("/Game/Bridge/MI_McStockCloudVolume.MI_McStockCloudVolume"),
+        TEXT("/Game/CloudStudy/MI_McSpaceCloudStudy.MI_McSpaceCloudStudy"),
+        TEXT("/Game/Bridge/MI_McSpaceEpicCloudLayers.MI_McSpaceEpicCloudLayers"),
+        TEXT("/Game/Bridge/MI_McSpaceStockCloudVolume.MI_McSpaceStockCloudVolume"),
+    };
+    auto Bind = [this, bCapture]()
+    {
+        ShadowMapCloudMaterial = LoadCloudVolume(this, Paths[0], bCapture);
+        RealtimeCloudMaterial = LoadCloudVolume(this, Paths[1], bCapture);
+        CloudMaterial = LoadCloudVolume(this, Paths[2], bCapture);
+        StockCloudMaterial = LoadCloudVolume(this, Paths[3], bCapture);
+        SpaceRealtimeCloudMaterial = LoadCloudVolume(this, Paths[4], bCapture);
+        SpaceWeatherCloudMaterial = LoadCloudVolume(this, Paths[5], bCapture);
+        SpaceStockCloudMaterial = LoadCloudVolume(this, Paths[6], bCapture);
+        for (UMaterialInstanceDynamic* Volume : {RealtimeCloudMaterial.Get(), ShadowMapCloudMaterial.Get(), CloudMaterial.Get(),
+            SpaceRealtimeCloudMaterial.Get(), SpaceWeatherCloudMaterial.Get()})
+        {
+            if (Volume)
+                Volume->SetScalarParameterValue(TEXT("CloudTraceDistanceKm"), VolumeCloudTraceDistanceKm);
+        }
+        FLinearColor DefaultWeather;
+        bHasRegionalCloud = RealtimeCloudMaterial && RealtimeCloudMaterial->GetVectorParameterDefaultValue(
+            FHashedMaterialParameterInfo(FName(TEXT("RegionalGeometry"))), DefaultWeather);
+        UE_CLOG(!bHasRegionalCloud, LogMinecraftBridgeEnvironment, Warning,
+            TEXT("Regional cloud inputs unavailable, using legacy clouds. Rebuild M_CloudStudy with MCUE_REGIONAL_CLOUD_ONLY=1."));
+        UE_CLOG(!RealtimeCloudMaterial || !CirrusSkyMaterial, LogMinecraftBridgeEnvironment, Warning,
+            TEXT("Could not load the complete real-time cumulus and cirrus materials."));
+        UE_LOG(LogMinecraftBridgeEnvironment, Display, TEXT("BridgeCloudMaterials cumulus=%s cirrus=%s weather=%s"),
+            *GetPathNameSafe(RealtimeCloudMaterial ? RealtimeCloudMaterial->GetMaterial() : nullptr),
+            *GetPathNameSafe(CirrusSkyMaterial ? CirrusSkyMaterial->GetMaterial() : nullptr),
+            *GetPathNameSafe(CloudMaterial ? CloudMaterial->GetMaterial() :
+                (StockCloudMaterial ? StockCloudMaterial->GetMaterial() : nullptr)));
+    };
+    if (bCapture)
+    {
+        Bind();
+        return;
+    }
+    TArray<FSoftObjectPath> Assets;
+    for (const TCHAR* Path : Paths) Assets.Emplace(Path);
+    UAssetManager::GetStreamableManager().RequestAsyncLoad(MoveTemp(Assets),
+        FStreamableDelegate::CreateWeakLambda(this, MoveTemp(Bind)));
+}
+
 void ABridgeViewer::ConfigureEnvironment()
 {
     if (auto* SolarReceiver = LoadObject<UMaterialInterface>(nullptr,
@@ -819,18 +860,11 @@ void ABridgeViewer::ConfigureEnvironment()
             Light->SetLightFunctionDisabledBrightness(1.0f);
         }
     }
-    RealtimeCloudMaterial = LoadCloudVolume(this, TEXT("/Game/CloudStudy/M_CloudStudy.M_CloudStudy"));
-    CloudMaterial = LoadCloudVolume(this, TEXT("/Game/Bridge/MI_EpicCloudLayers.MI_EpicCloudLayers"));
-    StockCloudMaterial = LoadCloudVolume(this, TEXT("/Game/Bridge/MI_McStockCloudVolume.MI_McStockCloudVolume"));
-    SpaceRealtimeCloudMaterial = LoadCloudVolume(this, TEXT("/Game/CloudStudy/MI_McSpaceCloudStudy.MI_McSpaceCloudStudy"));
-    SpaceWeatherCloudMaterial = LoadCloudVolume(this, TEXT("/Game/Bridge/MI_McSpaceEpicCloudLayers.MI_McSpaceEpicCloudLayers"));
-    SpaceStockCloudMaterial = LoadCloudVolume(this, TEXT("/Game/Bridge/MI_McSpaceStockCloudVolume.MI_McSpaceStockCloudVolume"));
-    for (UMaterialInstanceDynamic* Volume : {RealtimeCloudMaterial.Get(), CloudMaterial.Get(),
-        SpaceRealtimeCloudMaterial.Get(), SpaceWeatherCloudMaterial.Get()})
-    {
-        if (Volume)
-            Volume->SetScalarParameterValue(TEXT("CloudTraceDistanceKm"), VolumeCloudTraceDistanceKm);
-    }
+    // Apply process-only scale and low-cloud switches before warming the
+    // volume material. A compressed or explicitly disabled run can skip it.
+    if (BridgeRegionalWeather::ReadControls().Cloud == BridgeRegionalWeather::ECloud::Auto &&
+        CVarCloudScaleMode.GetValueOnGameThread() != 0) LocalClouds.Prepare();
+    const bool bCapture = ShotCapture != nullptr;
     TerrainClouds->SetMaterial(nullptr);
 
     if (UMaterialInterface* SkyBase = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Bridge/M_McSkyDome.M_McSkyDome")))
@@ -841,13 +875,12 @@ void ABridgeViewer::ConfigureEnvironment()
         TerrainSkyDome->SetMaterial(0, SkyDomeMaterial);
     }
 
-    const auto LoadSkyVariant = [this](const TCHAR* Path) -> UMaterialInstanceDynamic*
+    const auto LoadSkyVariant = [this, bCapture](const TCHAR* Path) -> UMaterialInstanceDynamic*
     {
         UMaterialInterface* Asset = LoadObject<UMaterialInterface>(nullptr, Path);
         if (const UMaterial* Base = Asset ? Asset->GetMaterial() : nullptr; Base && Base->bIsSky)
         {
-            Asset->EnsureIsComplete();
-            if (Asset->IsComplete())
+            if (PrepareCloudShader(*Asset, bCapture))
             {
                 auto* Material = UMaterialInstanceDynamic::Create(Asset, this);
                 Material->SetScalarParameterValue(TEXT("SunAngularDiameterDegrees"), SunAngularDiameter);
@@ -874,13 +907,10 @@ void ABridgeViewer::ConfigureEnvironment()
     if (SkyDomeMaterial || CirrusSkyMaterial)
         Aurora = MakeUnique<FBridgeAurora>(GetWorld());
 
-    UE_CLOG(!RealtimeCloudMaterial || !CirrusSkyMaterial, LogMinecraftBridgeEnvironment, Warning,
-        TEXT("Could not load the complete real-time cumulus and cirrus materials."));
-    UE_LOG(LogMinecraftBridgeEnvironment, Display, TEXT("BridgeCloudMaterials cumulus=%s cirrus=%s weather=%s"),
-        *GetPathNameSafe(RealtimeCloudMaterial ? RealtimeCloudMaterial->GetMaterial() : nullptr),
-        *GetPathNameSafe(CirrusSkyMaterial ? CirrusSkyMaterial->GetMaterial() : nullptr),
-        *GetPathNameSafe(CloudMaterial ? CloudMaterial->GetMaterial() :
-            (StockCloudMaterial ? StockCloudMaterial->GetMaterial() : nullptr)));
+    if (bCapture) RequestCloudVolumes(true);
+    // The sky and weather simulation can use the regional model without a
+    // volume. Validate its material inputs once the player enables volumes.
+    else bHasRegionalCloud = true;
 
     if (UMaterialInterface* PrecipBase = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Bridge/M_McPrecipitation.M_McPrecipitation")))
     {
@@ -903,51 +933,16 @@ void ABridgeViewer::ConfigureEnvironment()
         LightningMesh->SetMaterial(0, LightningMaterial);
     }
 
-    // Create 256x256 FloatRGBA precipitation height + biome grid texture (512 KiB).
-    PrecipGridTexture = UTexture2D::CreateTransient(PrecipGridSize, PrecipGridSize, PF_FloatRGBA);
-    if (PrecipGridTexture)
-    {
-        PrecipGridTexture->SRGB = false;
-        PrecipGridTexture->Filter = TF_Nearest;
-        PrecipGridTexture->AddressX = TA_Clamp;
-        PrecipGridTexture->AddressY = TA_Clamp;
-        PrecipGridTexture->NeverStream = true;
-        PrecipGridTexture->UpdateResource();
-    }
-    InitializeTerrainWetnessTextures(PrecipGridSize);
+    PrecipGrid.Initialize();
+    Wetness.InitializeTerrainWetnessTextures(FBridgePrecipitationGrid::PrecipGridSize);
 
     // Build procedural 2D IES mask for single-face flush emitters (e.g. magma blocks in flat ground).
-    CreateBlockLightProfiles();
+    NearLighting.CreateBlockLightProfiles(*this);
 
     // Seed deterministic rain/snow particle pools around the camera.
-    InitializeWaterGrid();
+    WaterGrid.Initialize();
 
-    constexpr int32 MaxRainPool = 2000;
-    constexpr int32 MaxSnowPool = 1400;
-    RainParticles.Reset(MaxRainPool);
-    for (int32 I = 0; I < MaxRainPool; ++I)
-    {
-        const float Angle = Hash01(uint32(I * 3 + 11)) * 2.0f * UE_PI;
-        const float Radius = FMath::Sqrt(Hash01(uint32(I * 3 + 17))) * 2600.0f; // 26m radius
-        const float HeightZ = (Hash01(uint32(I * 3 + 23)) - 0.35f) * 2800.0f;
-        RainParticles.Add({
-            FVector(FMath::Cos(Angle) * Radius, FMath::Sin(Angle) * Radius, HeightZ),
-            0.82f + 0.38f * Hash01(uint32(I * 5 + 31)),
-            Hash01(uint32(I * 7 + 43)) * 6.283185f
-        });
-    }
-    SnowParticles.Reset(MaxSnowPool);
-    for (int32 I = 0; I < MaxSnowPool; ++I)
-    {
-        const float Angle = Hash01(uint32(I * 3 + 101)) * 2.0f * UE_PI;
-        const float Radius = FMath::Sqrt(Hash01(uint32(I * 3 + 107))) * 3000.0f; // 30m radius
-        const float HeightZ = (Hash01(uint32(I * 3 + 113)) - 0.35f) * 2600.0f;
-        SnowParticles.Add({
-            FVector(FMath::Cos(Angle) * Radius, FMath::Sin(Angle) * Radius, HeightZ),
-            0.70f + 0.60f * Hash01(uint32(I * 5 + 127)),
-            Hash01(uint32(I * 7 + 139)) * 6.283185f
-        });
-    }
+    WeatherPresentation.SeedParticles();
 
     CreateExposureAssets();
 
@@ -1061,83 +1056,33 @@ void ABridgeViewer::CreateExposureAssets()
 
 TOptional<ABridgeViewer::FRoofSample> ABridgeViewer::SampleRoofCoverage() const
 {
-    if (!bPrecipGridReady || ChunkPrecipData.IsEmpty())
-    {
-        return {};
-    }
-
-    // The tent reaches zero exactly where columns enter and leave the 4x4 footprint.
-    const FVector2d Eye(CameraPositionMC.X - 0.5, CameraPositionMC.Z - 0.5);
-    const FIntPoint Cell(FMath::FloorToInt32(Eye.X), FMath::FloorToInt32(Eye.Y));
-    FRoofSample Roof;
-    float WeightSum = 0.0f;
-    for (int32 Dz = -1; Dz <= 2; ++Dz)
-    {
-        for (int32 Dx = -1; Dx <= 2; ++Dx)
+    return FBridgeExposureSimulation::SampleRoofCoverage(CameraPose.Position(),
+        PrecipGrid.IsReady() && !PrecipitationColumns.IsEmpty(),
+        [this](int32 X, int32 Z, int32& TopY, uint8& BiomeType)
         {
-            const FIntPoint Column = Cell + FIntPoint(Dx, Dz);
-            int32 TopY;
-            uint8 BiomeType;
-            if (!SamplePrecipColumn(Column.X, Column.Y, TopY, BiomeType))
-            {
-                continue;
-            }
-            const float Weight = (2.0f - float(FMath::Abs(Eye.X - Column.X))) *
-                (2.0f - float(FMath::Abs(Eye.Y - Column.Y)));
-            const float Overhead = float(TopY - CameraPositionMC.Y);
-            WeightSum += Weight;
-            Roof.Cover += Weight * FMath::SmoothStep(0.8f, 2.4f, Overhead);
-            Roof.Depth += Weight * FMath::SmoothStep(4.0f, 20.0f, Overhead);
-        }
-    }
-    // The complete filter weighs 16. Keep the prior target until the footprint is available.
-    if (WeightSum < 16.0f - UE_KINDA_SMALL_NUMBER)
-    {
-        return {};
-    }
-    return FRoofSample{Roof.Cover / WeightSum, Roof.Depth / WeightSum};
+            return SamplePrecipColumn(X, Z, TopY, BiomeType);
+        });
 }
 
 float ABridgeViewer::UpdateCaveOutdoorLighting(float DeltaSeconds, bool bOverworldAir, const TOptional<FRoofSample>& Roof)
 {
-    float& OutdoorLighting = ExposureSim.CaveOutdoorLighting;
-    if (DeltaSeconds <= 0.0f || CameraFrames == 0)
-    {
-        return OutdoorLighting;
-    }
-    if (!bOverworldAir)
-    {
-        ExposureSim.IndoorMetering = 0.0f;
-        OutdoorLighting = 1.0f;
-        return OutdoorLighting;
-    }
-
-    const uint8 Flags = Environment->Flags;
-    // A shot can move independently of the Fabric player. Use its own Minecraft sky sample
-    // on both GI backends so an outdoor player cannot lock an indoor capture to daylight EV.
-    const TOptional<uint8> ShotLight = ShotCapture && ShotCapture->HasCameraOverride() && VoxelLighting
-        ? VoxelLighting->Window.SampleLight(CameraPositionMC) : TOptional<uint8>();
-    const float Alpha = 1.0f - FMath::Exp(-8.0f * DeltaSeconds);
-    if (Roof && (ShotLight || (Flags & BridgeWire::CameraSkyLightKnown) != 0))
-    {
-        const uint8 SkyBand = Flags >> BridgeWire::CameraSkyLightBandShift;
-        const bool bHasSkyLight = (Flags & BridgeWire::CameraSkyLightZero) == 0;
-        const float SkyVisibility = ShotLight ? FMath::SmoothStep(0.0f, 4.0f, float(*ShotLight & 15)) :
-            (SkyBand != 0 ? FMath::SmoothStep(0.0f, 4.0f, float(SkyBand)) : float(bHasSkyLight));
-        ExposureSim.CaveOutdoorTarget = FMath::Lerp(1.0f, SkyVisibility, Roof->Depth);
-        // A shallow roof can completely block skylight without making the entire scene
-        // a cave. Let metering adapt to the interior without fading the sun or the sky.
-        const float Indoor = FMath::SmoothStep(.45f, .95f, Roof->Cover) * (1.f - SkyVisibility);
-        ExposureSim.IndoorMetering = ExposureSim.bResetExposureSmoothing ? Indoor :
-            FMath::Lerp(ExposureSim.IndoorMetering, Indoor, Alpha);
-    }
-    const float Target = ExposureSim.CaveOutdoorTarget;
-    OutdoorLighting = ExposureSim.bResetExposureSmoothing ? Target : FMath::Lerp(OutdoorLighting, Target, Alpha);
-    if (FMath::IsNearlyEqual(OutdoorLighting, Target, 1.0f / 4096.0f))
-    {
-        OutdoorLighting = Target;
-    }
-    return OutdoorLighting;
+    return ExposureSim.UpdateCaveOutdoorLighting(DeltaSeconds, CameraPose.Frames() != 0, bOverworldAir, Roof,
+        [this]() { return Environment->Flags; },
+        [this]() -> TOptional<uint8>
+        {
+            return ShotCapture && ShotCapture->HasCameraOverride() && VoxelLighting
+                ? VoxelLighting->Window.SampleLight(CameraPose.Position()) : TOptional<uint8>();
+        },
+        [this]() { return Camera && VoxelLighting; },
+        [this]()
+        {
+            const UCameraComponent* View = Camera->GetCameraComponent();
+            const auto ToMC = [](const FVector& V) { return FVector(-V.Y, V.Z, V.X); };
+            const double HalfWidth = FMath::Tan(FMath::DegreesToRadians(View->FieldOfView * 0.5));
+            const double HalfHeight = HalfWidth / FMath::Max(View->AspectRatio, 0.1f);
+            return VoxelLighting->Window.SeesDaylight(CameraPose.Position(), ToMC(View->GetForwardVector()),
+                ToMC(View->GetRightVector()) * HalfWidth, ToMC(View->GetUpVector()) * HalfHeight);
+        });
 }
 
 void ABridgeViewer::UpdateCaveHitLighting(float OutdoorLighting, bool bEnd, bool bNether, const TOptional<FRoofSample>& Roof)
@@ -1150,22 +1095,14 @@ void ABridgeViewer::UpdateCaveHitLighting(float OutdoorLighting, bool bEnd, bool
     {
         if (BridgeQuality::HardwareGiEnabled())
         {
-            if (CameraPositionMC.Y < 127.5 && LoadedSections > 0)
+            if (CameraPose.Position().Y < 127.5 && RegionOwner.SectionCount() > 0)
             {
                 bUseHitLighting = true;
             }
             else
             {
                 const double RadiusSq = FMath::Square(20.0);
-                for (const auto& Pair : ActivePointLights)
-                {
-                    const FVector Offset = Pair.Value.CenterMC - CameraPositionMC;
-                    if (Pair.Value.Admission > 0.01f && Offset.SizeSquared() < RadiusSq)
-                    {
-                        bUseHitLighting = true;
-                        break;
-                    }
-                }
+                bUseHitLighting = NearLighting.HasAdmittedLightNear(CameraPose.Position(), RadiusSq);
             }
         }
     }
@@ -1176,15 +1113,7 @@ void ABridgeViewer::UpdateCaveHitLighting(float OutdoorLighting, bool bEnd, bool
         if (bCovered && BridgeQuality::HardwareGiEnabled())
         {
             const double RadiusSq = FMath::Square(bEnd || bActive ? 16.0 : 14.0);
-            for (const auto& Pair : ActivePointLights)
-            {
-                const FVector Offset = Pair.Value.CenterMC - CameraPositionMC;
-                if (Pair.Value.Admission > 0.01f && Offset.SizeSquared() < RadiusSq)
-                {
-                    bUseHitLighting = true;
-                    break;
-                }
-            }
+            bUseHitLighting = NearLighting.HasAdmittedLightNear(CameraPose.Position(), RadiusSq);
         }
     }
     BridgeQuality::SetCaveHitLighting(bUseHitLighting);
@@ -1195,59 +1124,55 @@ float ABridgeViewer::SampleWaterSkyExposure() const
     constexpr uint32 KnownWater = (1u << 26) | (1u << 27);
     constexpr uint32 OpenSky = 1u << 28;
     constexpr uint32 SaturatedDepth = 1u << 31;
-    const FVector2d EyeInCellCenters(CameraPositionMC.X - 0.5, CameraPositionMC.Z - 0.5);
+    const FVector2d EyeInCellCenters(CameraPose.Position().X - 0.5, CameraPose.Position().Z - 0.5);
     const FIntPoint Corner(FMath::FloorToInt32(EyeInCellCenters.X), FMath::FloorToInt32(EyeInCellCenters.Y));
     const auto Sample = [this](FIntPoint Position) -> float
     {
-        const uint32 Cell = WaterColumn(Position);
+        const uint32 Cell = WaterGrid.Column(Position);
         if ((Cell & KnownWater) == KnownWater)
         {
             const double Surface = MinY + double(Cell & 2047u) + double((Cell >> 11) & 63u) / 64.0;
             const double Floor = FMath::CeilToDouble(Surface) - double((Cell >> 17) & 31u);
-            const double Depth = Surface - CameraPositionMC.Y;
+            const double Depth = Surface - CameraPose.Position().Y;
             // Match the layer containing the eye. A higher, open pool cannot light a separate cave.
-            if (Depth >= -0.65 && (CameraPositionMC.Y >= Floor || (Cell & SaturatedDepth) != 0))
+            if (Depth >= -0.65 && (CameraPose.Position().Y >= Floor || (Cell & SaturatedDepth) != 0))
             {
                 return (Cell & OpenSky) != 0 ? float(FMath::Exp(-0.045 * FMath::Max(0.0, Depth))) : 0.0f;
             }
         }
         int32 RoofY = MinY;
-        uint8 BiomeType = PrecipNone;
+        uint8 BiomeType = BridgeWire::PrecipNone;
         return SamplePrecipColumn(Position.X, Position.Y, RoofY, BiomeType) &&
-            double(RoofY) <= CameraPositionMC.Y + 1.6 ? 1.0f : 0.0f;
+            double(RoofY) <= CameraPose.Position().Y + 1.6 ? 1.0f : 0.0f;
     };
     return FMath::BiLerp(Sample(Corner), Sample(Corner + FIntPoint(1, 0)),
         Sample(Corner + FIntPoint(0, 1)), Sample(Corner + FIntPoint(1, 1)),
         float(EyeInCellCenters.X - Corner.X), float(EyeInCellCenters.Y - Corner.Y));
 }
 
-void ABridgeViewer::UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, bool bOverworld, bool bAir, float WaterWeight)
+void ABridgeViewer::UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, bool bOverworld, bool bAir,
+    float WaterWeight, float DaylightFill)
 {
     WeatherSim.EnvBaseEV = EnvBaseEV;
-    if (!Camera || CameraFrames == 0 || DeltaSeconds <= 0.0f)
+    if (!Camera || CameraPose.Frames() == 0 || DeltaSeconds <= 0.0f)
     {
         return;
     }
 
-    const bool bReset = ExposureSim.bResetExposureSmoothing;
+    const bool bReset = ExposureSim.NeedsSeed();
 #if !UE_BUILD_SHIPPING
     static const bool bTraceExposure = FParse::Param(FCommandLine::Get(), TEXT("BridgeExposureTrace"));
     UE_CLOG(bReset && bTraceExposure, LogMinecraftBridgeEnvironment, Display,
-        TEXT("ExposureSeed at=%.6f scene=%u eye=(%.2f,%.2f,%.2f)"), FPlatformTime::Seconds(), SceneSerial,
-        CameraPositionMC.X, CameraPositionMC.Y, CameraPositionMC.Z);
+        TEXT("ExposureSeed at=%.6f scene=%u eye=(%.2f,%.2f,%.2f)"), FPlatformTime::Seconds(), SceneState.Serial(),
+        CameraPose.Position().X, CameraPose.Position().Y, CameraPose.Position().Z);
 #endif
-    ExposureSim.bResetExposureSmoothing = false;
-    ExposureSim.Dimension = Environment->Dimension;
-    ExposureSim.PreviousEyeMC = CameraPositionMC;
+    ExposureSim.RecordExposureFrame(Environment->Dimension, CameraPose.Position());
     const bool bOverworldAir = bOverworld && bAir;
     const bool bEnd = Environment->Dimension == BridgeWire::EDimension::End;
     const bool bNether = Environment->Dimension == BridgeWire::EDimension::Nether;
     const bool bNetherModern = bNether && FBridgeNetherAtmosphere::IsEnabled();
     const float FireRes = (bNetherModern && NetherAtmosphere) ? NetherAtmosphere->GetFireResistance() : 0.0f;
-    const float TargetRoof = bOverworldAir ? FMath::Lerp(ExposureSim.RoofTarget, 1.0f, WaterWeight) : 1.0f;
-    const float Alpha = 1.0f - FMath::Exp(-DeltaSeconds / ExposureTimeConstant);
-    ExposureSim.UnderRoofBlend = bReset ? TargetRoof : FMath::Lerp(ExposureSim.UnderRoofBlend, TargetRoof, Alpha);
-    ExposureSim.SmoothedFixedEV = bReset ? EnvBaseEV : FMath::Lerp(ExposureSim.SmoothedFixedEV, EnvBaseEV, Alpha);
+    const float Alpha = ExposureSim.SmoothRoofAndFixedEV(bReset, DeltaSeconds, EnvBaseEV, bOverworldAir, WaterWeight);
 
     const int32 Mode = BridgeQuality::ExposureMode(); // 0=Fixed, 1=Auto, 2=Gentle
     const float UserBiasEV = BridgeQuality::ExposureBias();
@@ -1255,17 +1180,17 @@ void ABridgeViewer::UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, 
         ? NightLightingWeight(WeatherSim.SunDirection.Z) * (1.0f - WaterWeight) : 0.0f;
     // Share the smoothed outdoor-light transition with the cave exposure.
     const float CaveExposure = bOverworldAir
-        ? FMath::SmoothStep(0.45f, 0.95f, 1.0f - ExposureSim.CaveOutdoorLighting) * (1.0f - WaterWeight) : 0.0f;
+        ? FMath::SmoothStep(0.45f, 0.95f, 1.0f - ExposureSim.GetCaveOutdoorLighting()) * (1.0f - WaterWeight) : 0.0f;
     const float RequestedLocalAmt = BridgeQuality::LocalExposureStrength() * 0.01f;
     const float DayToNightLocalScale = FMath::Lerp(1.0f, 0.50f, NightExposure);
     const float LocalAmt = RequestedLocalAmt * (bEnd ? 0.55f :
         (bNetherModern ? 0.78f : FMath::Lerp(DayToNightLocalScale, 0.50f, CaveExposure)));
 
     FPostProcessSettings& Post = Camera->GetCameraComponent()->PostProcessSettings;
-    // The default 60% strength gives the calibrated daylight scales, and 0% stays neutral.
+    // Compress sunlit stone and lift shaded faces locally. A user strength of zero stays neutral.
     const float LocalScale = LocalAmt / 0.60f;
-    Post.LocalExposureHighlightContrastScale = 1.0f - 0.08f * LocalScale;
-    Post.LocalExposureShadowContrastScale = 1.0f - 0.26f * LocalScale;
+    Post.LocalExposureHighlightContrastScale = 1.0f - FMath::Lerp(0.08f, 0.17f, DaylightFill) * LocalScale;
+    Post.LocalExposureShadowContrastScale = 1.0f - FMath::Lerp(0.26f, 0.48f, DaylightFill) * LocalScale;
 
     const bool bGentle = (Mode == 2);
     float MinEV = 2.0f;
@@ -1274,7 +1199,7 @@ void ABridgeViewer::UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, 
     {
         const float OutdoorMinEV = FMath::Max(2.0f, EnvBaseEV - (bGentle ? 1.5f : 2.6f));
         // A nearby roof alone can be foliage. A cave needs substantial roof depth and little sky light.
-        MinEV = FMath::Max(2.0f, OutdoorMinEV - 0.8f * ExposureSim.RoofTarget);
+        MinEV = FMath::Max(2.0f, OutdoorMinEV - 0.8f * ExposureSim.GetRoofTarget());
         MaxEV = FMath::Clamp(EnvBaseEV + (bGentle ? 0.5f : 0.7f), bGentle ? 4.8f : 5.6f, 12.6f);
     }
     else if (bOverworld && !bAir)
@@ -1322,16 +1247,12 @@ void ABridgeViewer::UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, 
     if (bOverworldAir && BridgeQuality::SoftwareTracing())
     {
         MinEV = FMath::Lerp(MinEV, FMath::Min(MinEV, bGentle ? 2.40f : 1.85f),
-            ExposureSim.IndoorMetering * (1.f - WaterWeight));
+            ExposureSim.GetIndoorMetering() * (1.f - WaterWeight));
     }
 
     // UE clamps the smoothed eye adaptation to these bounds every frame. Smooth the bounds
     // themselves, limiting their change even when a single sky-light sample changes abruptly.
-    FVector2f& Bounds = ExposureSim.AutoBoundsEV;
-    const float MaxStep = ExposureBoundsSpeed * DeltaSeconds;
-    Bounds = bReset ? FVector2f(MinEV, MaxEV) : Bounds + FVector2f(
-        FMath::Clamp((MinEV - Bounds.X) * Alpha, -MaxStep, MaxStep),
-        FMath::Clamp((MaxEV - Bounds.Y) * Alpha, -MaxStep, MaxStep));
+    const FVector2f Bounds = ExposureSim.SmoothBounds(bReset, DeltaSeconds, MinEV, MaxEV, Alpha);
 
     // Move the lower percentile past the End's nearly black sky, and keep Nether lava peaks from pumping dark caverns.
     Post.HistogramLogMax = bEnd ? 8.0f : (bNetherModern ? 9.0f : FMath::Lerp(15.0f, 5.5f, CaveExposure));
@@ -1340,7 +1261,7 @@ void ABridgeViewer::UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, 
     if (Mode == 0)
     {
         // Fixed scene-driven exposure: zero camera-angle pumping, smooth day/night/weather tracking.
-        const float FixedEV = ExposureSim.SmoothedFixedEV;
+        const float FixedEV = ExposureSim.GetSmoothedFixedEV();
         const float CurveBias = ExposureBiasCurve ? ExposureBiasCurve->GetFloatValue(FixedEV) : 0.0f;
         Post.AutoExposureMinBrightness = FixedEV;
         Post.AutoExposureMaxBrightness = FixedEV;
@@ -1363,7 +1284,7 @@ void ABridgeViewer::UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, 
     const bool bEndSupernovaLock = bEnd && EndSky && EndSky->GetSupernova().bActive &&
         (EndSky->GetSupernova().Ignition + EndSky->GetSupernova().PeakFlash +
          EndSky->GetSupernova().ShellArrivalPulse) > 0.05f;
-    const float FlashSpeedUp = bEndSupernovaLock ? 0.22f : (FMath::Max(WeatherSim.SkyFlash, AtmosphereBus.LightningIntensity) > 0.08f ? 0.35f : BaseUp);
+    const float FlashSpeedUp = bEndSupernovaLock ? 0.22f : (FMath::Max(WeatherSim.Climate.SkyFlash(), AtmosphereBus.LightningIntensity) > 0.08f ? 0.35f : BaseUp);
     Post.AutoExposureSpeedUp = FMath::Lerp(FlashSpeedUp, bGentle ? 1.0f : 1.5f, CaveExposure);
     Post.AutoExposureSpeedDown = FMath::Lerp(BaseDown, bGentle ? 0.9f : 1.25f, CaveExposure);
 }
@@ -1371,7 +1292,7 @@ void ABridgeViewer::UpdateExposureSettings(float DeltaSeconds, float EnvBaseEV, 
 void ABridgeViewer::RefreshEnvironmentQuality()
 {
     BridgeQuality::Tick();
-    BridgeQuality::SetVoxelDataReady(VoxelLighting && Environment.IsSet() && CameraFrames > 0 &&
+    BridgeQuality::SetVoxelDataReady(VoxelLighting && Environment.IsSet() && CameraPose.Frames() > 0 &&
         VoxelLighting->Window.Num() > 0);
     const uint32 Revision = BridgeQuality::Revision();
     if (AppliedQualityRevision == Revision)
@@ -1383,10 +1304,7 @@ void ABridgeViewer::RefreshEnvironmentQuality()
         Environment && Environment->Dimension == BridgeWire::EDimension::Overworld;
     const bool bOpaqueRayFoliage = BridgeQuality::OpaqueTerrainRayFoliage();
     const bool bRigidTerrainShadowCache = BridgeQuality::UsesRigidTerrainShadowCache();
-    for (const auto& Region : TerrainRegions)
-    {
-        Region.Value->ApplyQualitySettings(bOpaqueRayFoliage, bRigidTerrainShadowCache, bWindShadows);
-    }
+    RegionOwner.ApplyQuality(bOpaqueRayFoliage, bRigidTerrainShadowCache, bWindShadows);
     if (const auto* Collection = LoadObject<UMaterialParameterCollection>(
         nullptr, TEXT("/Game/Bridge/MPC_McWaterOptics.MPC_McWaterOptics"), nullptr, LOAD_NoWarn))
     {
@@ -1488,19 +1406,17 @@ void ABridgeViewer::RefreshEnvironmentQuality()
     const float QuantizedSunStep = (BridgeQuality::IsRasterHighPreset() || Tier >= 3) ? 0.125f : 0.25f;
     SetOptionalCVarFloat(TEXT("mcue.Shadows.LightAngleStep"), BridgeQuality::SunShadowSmooth(Tier) ? 0.0f : QuantizedSunStep);
     SetOptionalCVarInt(TEXT("r.VolumetricCloud.ShadowMap"), bCloudShadows ? 1 : 0);
-    SetOptionalCVarInt(TEXT("r.VolumetricCloud.ShadowMap.MaxResolution"), Tier >= 4 ? 1024 : 512);
-    SetOptionalCVarInt(TEXT("r.VolumetricCloud.SkyAO.MaxResolution"), Tier >= 3 ? 2048 : (Tier >= 2 ? 1024 : 256));
     SetOptionalCVarInt(TEXT("r.SkyLight.RealTimeReflectionCapture.TimeSlice"), 1);
 
-    NextPointLightUpdate = 0;
+    NearLighting.RequestReselection();
     if (!Environment)
     {
         UpdateTerrainLightingParameters();
     }
     UE_LOG(LogMinecraftBridgeEnvironment, Display,
-        TEXT("Bridge lighting: tier=%d voxelGi=%d lumenGi=%d hardGi=%d lumenRefl=%d hardRefl=%d MegaLights=%d CsmCascades=%d CsmDistanceBlocks=%.1f CsmExp=%.2f cloudSamples=%.2f expMode=%d expBias=%.1f localExp=%d."),
+        TEXT("Bridge lighting: tier=%d voxelGi=%d lumenGi=%d hardGi=%d lumenRefl=%d hardRefl=%d frontRefl=%d MegaLights=%d CsmCascades=%d CsmDistanceBlocks=%.1f CsmExp=%.2f cloudSamples=%.2f expMode=%d expBias=%.1f localExp=%d."),
         Tier, bVoxelGi, bLumenGi, BridgeQuality::HardwareGiEnabled(), bLumenReflections, BridgeQuality::HardwareReflectionsEnabled(),
-        BridgeQuality::MegaLights(),
+        int32(Post.LumenFrontLayerTranslucencyReflections), BridgeQuality::MegaLights(),
         TerrainSun->DynamicShadowCascades, TerrainSun->DynamicShadowDistanceMovableLight / BridgeWire::BlockSize,
         TerrainSun->CascadeDistributionExponent, CloudSamples,
         BridgeQuality::ExposureMode(), BridgeQuality::ExposureBias(), BridgeQuality::LocalExposureStrength());
@@ -1509,6 +1425,9 @@ void ABridgeViewer::RefreshEnvironmentQuality()
 bool ABridgeViewer::ApplyEnvironmentState(BridgeWire::FReader Reader, int32 Size)
 {
     using namespace BridgeWire;
+    const bool bProfile = Size == EnvironmentStateExtendedBytes + 8 &&
+        (DynamicCapabilities & BridgeShm::CapFluidAppearance) != 0;
+    if (bProfile) Size -= 8;
     if (Size != EnvironmentStateBytes && Size != EnvironmentStateExtendedBytes)
     {
         return false;
@@ -1548,6 +1467,17 @@ bool ABridgeViewer::ApplyEnvironmentState(BridgeWire::FReader Reader, int32 Size
         Next.FireResistance = Reader.Float();
     }
 
+    if (bProfile)
+    {
+        if (Next.Medium != ECameraMedium::Underwater && Next.Medium != ECameraMedium::InLava) return false;
+        const uint32 Transmission = Reader.U32();
+        if ((Transmission >> 24) != 1) return false;
+        Next.bFluidAppearance = true;
+        Next.FluidTransmission = FVector3f((Transmission >> 16) & 255, (Transmission >> 8) & 255, Transmission & 255) / 255.0f;
+        Next.FluidSettings = Reader.U16();
+        if (Reader.U16() != 0) return false;
+    }
+
     const auto IsUnit = [](float Value) { return FMath::IsFinite(Value) && Value >= 0.0f && Value <= 1.0f; };
     const bool bValidHeldLight = Next.HeldLightLevel == 0 ? Next.HeldLightSide == 0 && Next.HeldLightKelvin == 0 :
         Next.HeldLightLevel <= 15 && Next.HeldLightSide >= 1 && Next.HeldLightSide <= 2 &&
@@ -1566,14 +1496,8 @@ bool ABridgeViewer::ApplyEnvironmentState(BridgeWire::FReader Reader, int32 Size
         return false;
     }
     Next.NetherBiome = static_cast<ENetherBiome>(RawNetherBiome);
-    if (Next.Scene == SceneSerial && Height != 0)
-    {
-        PresentEnvironment(Next);
-    }
-    else if (Next.Scene > SceneSerial && (!PendingEnvironment || Next.Scene >= PendingEnvironment->Scene))
-    {
-        PendingEnvironment = Next;
-    }
+    SceneState.ReceiveEnvironment(Next, [this] { return Height != 0; },
+        [this](const BridgeWire::FEnvironmentState& State) { PresentEnvironment(State); });
     return true;
 }
 
@@ -1587,7 +1511,7 @@ bool ABridgeViewer::ApplyChunkPrecipitation(BridgeWire::FReader Reader, int32 Si
     const uint32 Scene = Reader.U32();
     const int32 ChunkX = Reader.I32();
     const int32 ChunkZ = Reader.I32();
-    if (Scene != SceneSerial || Height == 0)
+    if (Scene != SceneState.Serial() || Height == 0)
     {
         return true;
     }
@@ -1597,15 +1521,10 @@ bool ABridgeViewer::ApplyChunkPrecipitation(BridgeWire::FReader Reader, int32 Si
         return false;
     }
     const FIntPoint Chunk(ChunkX, ChunkZ);
-    TArray<uint16>& Cells = ChunkPrecipData.FindOrAdd(Chunk);
-    Cells.SetNumUninitialized(256);
-    for (int32 I = 0; I < 256; ++I)
-    {
-        const uint16 Cell = Reader.U16();
-        Cells[I] = IsKnownPrecipColumn(Cell, Height) ? Cell : 0;
-    }
-    bTerrainWetHistoryDirty |= TerrainWetness.ReplaceChunk(Chunk, Cells);
-    bPrecipGridDirty = true;
+    const TConstArrayView<uint16> Cells = PrecipitationColumns.ReplaceChunk(Chunk, Height,
+        [&Reader]() { return Reader.U16(); });
+    Wetness.ReplaceChunk(Chunk, Cells);
+    PrecipGrid.MarkDirty();
     if (LightingLod) LightingLod->RoofChanged();
     return true;
 }
@@ -1624,7 +1543,7 @@ bool ABridgeViewer::ApplyLightningStrike(BridgeWire::FReader Reader, int32 Size)
     const double Z = Reader.Double();
     const uint32 Seed = Reader.U32();
     const float Remaining = Reader.Float();
-    if (Scene != SceneSerial || Height == 0)
+    if (Scene != SceneState.Serial() || Height == 0)
     {
         return true;
     }
@@ -1636,38 +1555,18 @@ bool ABridgeViewer::ApplyLightningStrike(BridgeWire::FReader Reader, int32 Size)
     }
     if (UMinecraftWeatherSubsystem* Weather = GetWorld()->GetSubsystem<UMinecraftWeatherSubsystem>())
     {
-        if (!Weather->RecordLightning(Scene, EntityId, Seed, PositionMC, Remaining))
+        if (!FBridgeWeatherWriter::RecordLightning(*Weather, *this, Scene, EntityId, Seed, PositionMC, Remaining))
         {
             return true;
         }
         FMinecraftLightningEvent Event;
         if (FBridgeUdwWeather::IsRequested() && Weather->GetLastLightningEvent(Event))
         {
-            if (PendingUdwLightning.Num() == 8)
-            {
-                PendingUdwLightning.RemoveAt(0, EAllowShrinking::No);
-            }
-            PendingUdwLightning.Add(Event);
+            WeatherPresentation.QueueUdwLightning(Event);
         }
     }
-    for (FLightningStrike& Existing : ActiveLightningStrikes)
-    {
-        if (Existing.EntityId == EntityId)
-        {
-            Existing.PositionMC = PositionMC;
-            Existing.Seed = Seed;
-            Existing.RemainingSeconds = Remaining;
-            Existing.TotalSeconds = FMath::Max(0.12f, Remaining);
-            Existing.bUdwVisual = false;
-            return true;
-        }
-    }
-    if (ActiveLightningStrikes.Num() >= 8)
-    {
-        ActiveLightningStrikes.RemoveAt(0);
-    }
-    ActiveLightningStrikes.Add({EntityId, PositionMC, Seed, Remaining, FMath::Max(0.12f, Remaining)});
-    WeatherSim.SkyFlash = FMath::Max(WeatherSim.SkyFlash, 0.95f);
+    if (WeatherPresentation.AddOrRefreshStrike(EntityId, PositionMC, Seed, Remaining))
+        WeatherSim.Climate.ApplyLightningFlash();
     return true;
 }
 
@@ -1678,47 +1577,41 @@ void ABridgeViewer::PresentEnvironment(const BridgeWire::FEnvironmentState& Stat
         BridgeScene::AllowsWeather(*Environment) != bWeatherAllowed);
     if (bClimateChanged)
     {
-        TerrainWetness.ResetMoisture();
-        InvalidateTerrainWetHistory();
-        ResetTerrainPuddleFootsteps();
+        Wetness.ResetMoisture();
+        Wetness.InvalidateTerrainWetHistory();
+        Wetness.ResetTerrainPuddleFootsteps();
+        bPlayerGroundedForFootsteps = false;
     }
-    const bool bFirstForScene = !WeatherSim.bInitialized || !Environment || Environment->Scene != State.Scene || bClimateChanged;
+    const bool bFirstForScene = !WeatherSim.Climate.IsInitialized() || !Environment || Environment->Scene != State.Scene || bClimateChanged;
     Environment = State;
     if (bFirstForScene)
     {
         AtmosphereBus = FBridgeAtmosphereBus();
         WeatherEffects.Reset();
         AppliedQualityRevision = MAX_uint32;
-        WeatherSim.bInitialized = true;
-        WeatherSim.Overcast = bWeatherAllowed ? State.GlobalRain : 0.f;
-        WeatherSim.Thunder = bWeatherAllowed ? State.Thunder : 0.f;
-        WeatherSim.LocalRain = bWeatherAllowed ? State.LocalRain : 0.f;
-        WeatherSim.LocalSnow = bWeatherAllowed ? State.LocalSnow : 0.f;
-        WeatherSim.WindStrength = FMath::Lerp(0.16f, 0.85f, FMath::Max(WeatherSim.Overcast, WeatherSim.Thunder));
-        WeatherSim.SkyFlash = State.SkyFlash;
-        WeatherSim.Clock = State.GameTimeSec;
-        WeatherSim.LastGameTimeSec = State.GameTimeSec;
-        WeatherSim.bClockNeedsResumeSample = false;
+        const auto Initial = WeatherTarget(State, bWeatherAllowed);
+        WeatherSim.Climate.Initialize({Initial.GlobalRain, Initial.Thunder,
+            Initial.Rain, Initial.Snow, State.SkyFlash, State.GameTimeSec}, bWeatherAllowed);
+        LastCloudRoute = INDEX_NONE;
     }
     else
     {
-        if (State.SkyFlash > WeatherSim.SkyFlash)
-        {
-            WeatherSim.SkyFlash = State.SkyFlash;
-        }
+        WeatherSim.Climate.ObserveSkyFlash(State.SkyFlash);
     }
 }
 
 bool ABridgeViewer::IsEnvironmentClockPaused(uint32 Scene) const
 {
-    return Height != 0 && Scene == SceneSerial && bHasMcState && McState.WorldSerial == Scene &&
+    return Height != 0 && Scene == SceneState.Serial() && bHasMcState && McState.WorldSerial == Scene &&
         (McState.Flags & BridgeShm::FlagIsPaused) != 0;
 }
 
 void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftEnvironment);
-    const bool bRequestUds = FBridgeUdsCloud::IsRequested();
+    const auto& Controls = BridgeRegionalWeather::ReadControls();
+    const bool bInspectCloud = Controls.Cloud > BridgeRegionalWeather::ECloud::Auto;
+    const bool bRequestUds = FBridgeUdsCloud::IsRequested() && !bInspectCloud;
     if (!bRequestUds && UdsCloud)
     {
         UdsCloud.Reset();
@@ -1733,32 +1626,16 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     const bool bPaused = IsEnvironmentClockPaused(State.Scene);
     const float AnimationDt = bPaused ? 0.0f : Dt;
     // TCP snapshots can arrive before this frame polls control SHM. Only the normal tick accepts a clock sample.
-    if (Dt > 0.0f)
-    {
-        if (bPaused)
-        {
-            WeatherSim.bClockNeedsResumeSample = true;
-        }
-        else
-        {
-            if (State.GameTimeSec != WeatherSim.LastGameTimeSec)
-            {
-                if (!WeatherSim.bClockNeedsResumeSample && FMath::Abs(State.GameTimeSec - WeatherSim.LastGameTimeSec) > 3.0f)
-                {
-                    WeatherSim.Clock = State.GameTimeSec;
-                }
-                WeatherSim.bClockNeedsResumeSample = false;
-            }
-            WeatherSim.Clock += AnimationDt;
-        }
-        WeatherSim.LastGameTimeSec = State.GameTimeSec;
-    }
+    // Keep the weather phase at wall-clock speed during slow frames. Only
+    // interpolation and particles need the tighter 100 ms simulation limit.
+    WeatherSim.Climate.AdvanceClock(FMath::Clamp(DeltaSeconds, 0.f, 1.f), bPaused, State.GameTimeSec);
     if (ShotCapture && ShotCapture->HasClockOverride())
     {
-        WeatherSim.Clock = ShotCapture->GetClock();
+        WeatherSim.Climate.OverrideClock(ShotCapture->GetClock());
     }
     const bool bWeatherAllowed = BridgeScene::AllowsWeather(State);
-    SurfaceRainRate = BridgeScene::SurfaceRain(State);
+    const auto WeatherInput = WeatherTarget(State, bWeatherAllowed);
+    Wetness.SetSurfaceRain(WeatherInput.Surface);
     const bool bOverworld = State.Dimension == BridgeWire::EDimension::Overworld;
     const bool bNether = State.Dimension == BridgeWire::EDimension::Nether;
     const bool bNetherModern = bNether && FBridgeNetherAtmosphere::IsEnabled();
@@ -1766,13 +1643,13 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     const bool bPowderSnow = State.Medium == BridgeWire::ECameraMedium::PowderSnow;
     const bool bBaseAir = State.Medium == BridgeWire::ECameraMedium::Other || bPowderSnow;
     TOptional<FRoofSample> Roof;
-    if (Dt > 0.0f && CameraFrames > 0)
+    if (Dt > 0.0f && CameraPose.Frames() > 0)
     {
-        ExposureSim.bResetExposureSmoothing |= (!ExposureSim.Dimension || *ExposureSim.Dimension != State.Dimension);
+        ExposureSim.ObserveDimension(State.Dimension);
         Roof = (bOverworld || bEnd) && bBaseAir ? SampleRoofCoverage() : TOptional<FRoofSample>();
         if (Roof && bOverworld)
         {
-            ExposureSim.RoofTarget = Roof->Cover;
+            ExposureSim.ObserveRoof(Roof->Cover);
         }
     }
     const float OutdoorLighting = UpdateCaveOutdoorLighting(Dt, bOverworld && bBaseAir, Roof);
@@ -1783,7 +1660,7 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         {
             NetherAtmosphere = MakeUnique<FBridgeNetherAtmosphere>(this);
         }
-        NetherAtmosphere->UpdateState(State, CameraPositionMC, Dt);
+        NetherAtmosphere->UpdateState(State, CameraPose.Position(), Dt);
     }
     else if (NetherAtmosphere && NetherAtmosphere->IsActive())
     {
@@ -1796,18 +1673,47 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     const bool bLumenGi = BridgeQuality::LumenGiEnabled();
     const int32 Tier = BridgeQuality::PresetTier();
     const FVector CameraLocation = Camera ? Camera->GetActorLocation() : FVector::ZeroVector;
-    const double PlayerY = CameraPositionMC.Y;
+    const double PlayerY = CameraPose.Position().Y;
+    const bool bStockPreview =
+#if !UE_BUILD_SHIPPING
+        CVarNativeCloudPreview.GetValueOnGameThread() != 0 && StockCloudMaterial;
+#else
+        false;
+#endif
+    const int32 CloudFixture =
+#if !UE_BUILD_SHIPPING
+        CVarCloudFixture.GetValueOnGameThread();
+#else
+        0;
+#endif
+    const bool bVolumeFixture = CloudFixture == 0 || CloudFixture == 3 || CloudFixture == 4;
+    const bool bVolumeQuality = BridgeQuality::CloudSamples() > 0.0f;
+    if (bOverworld && bVolumeQuality && CameraPose.Frames() > 0) RequestCloudVolumes(false);
+    const bool bCanUseUds = bOverworld && bRequestUds && bVolumeFixture && bVolumeQuality && Tier > 0 && CameraPose.Frames() > 0;
+    if (bCanUseUds && !UdsCloud)
+    {
+        UdsCloud = MakeUnique<FBridgeUdsCloud>(*this);
+    }
+    const bool bUseUds = bCanUseUds && UdsCloud && UdsCloud->IsReady(Tier);
+    ApplyOzone(*TerrainAtmosphere);
+    const bool Physical = CVarCloudScaleMode.GetValueOnGameThread() != 0 && bHasRegionalCloud &&
+        Controls.Cloud != BridgeRegionalWeather::ECloud::Legacy && !bUseUds && !bStockPreview && CloudFixture == 0;
+    const double OrbitY = BridgeRegionalWeather::OrbitInputY(PlayerY, Physical);
     const FSpaceEnvironmentFrame Space = bDimensionAllowsOrbit && bOverworld && Camera && (SpaceSkyDomeMaterial || SpaceCirrusSkyMaterial)
-        ? EvaluateOverworldSpace(PlayerY, bRequestUds && Tier >= 2 && BridgeQuality::CloudLayers() >= 2) : FSpaceEnvironmentFrame{};
+        ? EvaluateOverworldSpace(OrbitY, bUseUds && Tier >= 2 && BridgeQuality::CloudLayers() >= 2) : FSpaceEnvironmentFrame{};
     const bool bSpaceSky = Space.OffsetKm > 0.0 || Space.Factor > 0.0f;
     // Deep-cave exposure is about ten stops below daylight. A linear fade still leaves a bright sky there.
     constexpr float ClosedCaveSkyThreshold = 0.02f;
     const bool bCaveSkyFade = bOverworld && bBaseAir && !bSpaceSky;
     const float SkyRadiance = bCaveSkyFade
         ? FMath::Square(FMath::SmoothStep(ClosedCaveSkyThreshold, 1.0f, OutdoorLighting)) : 1.0f;
-    const float OutdoorScattering = bCaveSkyFade
-        ? OutdoorLighting * FMath::SmoothStep(ClosedCaveSkyThreshold, 0.10f, OutdoorLighting) : OutdoorLighting;
-    ExposureSim.CaveSkyRadiance = SkyRadiance;
+    // Single Layer Water and dynamic meshes lack the terrain's per-pixel Minecraft
+    // skylight mask. Block direct light at its source when the cave sky closes.
+    // The first nonzero sky band is already above this fade, even under a deep roof.
+    const float DirectSkyWeight = bCaveSkyFade
+        ? FMath::SmoothStep(ClosedCaveSkyThreshold, 0.10f, OutdoorLighting) : 1.0f;
+    const float OutdoorScattering = OutdoorLighting * DirectSkyWeight;
+    ExposureSim.SetCaveSkyRadiance(SkyRadiance);
     const bool bShowOverworldSky = bOverworld && SkyRadiance > 0.0f;
     const float CloudFade = Space.CloudFade * SkyRadiance;
     SetNearTerrainHiddenForSpace(Space.bHideNearTerrain);
@@ -1874,28 +1780,12 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     }
 
     // Smooth global overcast/thunder & local biome rain/snow transitions (no abrupt pop across desert/snow borders!).
-    const float TargetOvercast = bWeatherAllowed ? State.GlobalRain : 0.0f;
-    const float TargetThunder = bWeatherAllowed ? State.Thunder : 0.0f;
-    const float TargetLocalRain = bWeatherAllowed ? State.LocalRain : 0.0f;
-    const float TargetLocalSnow = bWeatherAllowed ? State.LocalSnow : 0.0f;
-
-    if (AnimationDt > 0.0f)
-    {
-        WeatherSim.Overcast = FMath::FInterpTo(WeatherSim.Overcast, TargetOvercast, AnimationDt, 0.55f);
-        WeatherSim.Thunder = FMath::FInterpTo(WeatherSim.Thunder, TargetThunder, AnimationDt, 0.55f);
-        WeatherSim.LocalRain = FMath::FInterpTo(WeatherSim.LocalRain, TargetLocalRain, AnimationDt, 1.35f);
-        WeatherSim.LocalSnow = FMath::FInterpTo(WeatherSim.LocalSnow, TargetLocalSnow, AnimationDt, 1.35f);
-
-        const float TargetWind = FMath::Lerp(0.16f, 0.78f, WeatherSim.Overcast) + WeatherSim.Thunder * 0.22f;
-        WeatherSim.WindStrength = FMath::FInterpTo(WeatherSim.WindStrength, FMath::Clamp(TargetWind, 0.0f, 1.0f), AnimationDt, 0.6f);
-
-        // Decay sky flash smoothly
-        WeatherSim.SkyFlash = FMath::Max(State.SkyFlash, FMath::Max(0.0f, WeatherSim.SkyFlash - AnimationDt * 4.5f));
-    }
+    WeatherSim.Climate.AdvanceClimate({WeatherInput.GlobalRain, WeatherInput.Thunder,
+        WeatherInput.Rain, WeatherInput.Snow, State.SkyFlash, State.GameTimeSec}, bWeatherAllowed, AnimationDt);
 
     if (bEnd && !FBridgeEndSky::IsFlashEnabled())
     {
-        WeatherSim.SkyFlash = 0.0f;
+        WeatherSim.Climate.SuppressSkyFlash();
     }
 
     FVector TowardSun(0.0, FMath::Sin(double(State.SunAngle)), FMath::Cos(double(State.SunAngle)));
@@ -1918,9 +1808,67 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     WeatherSim.SunDirection = FVector3f(TowardSun.GetSafeNormal());
     WeatherSim.MoonDirection = FVector3f(TowardMoon.GetSafeNormal());
 
-    const float Overcast = WeatherSim.Overcast;
-    const float Thunder = WeatherSim.Thunder;
+    const float Overcast = WeatherSim.Climate.Overcast();
+    const float Thunder = WeatherSim.Climate.Thunder();
+    BridgeSessionPerf::Climate(Overcast, Thunder);
     const float Storm = FMath::Max(Overcast, Thunder);
+    const int32 CloudLayers = BridgeQuality::CloudLayers();
+    const int32 RegionalLod = FMath::Clamp(CVarRegionalCloudLod.GetValueOnGameThread(), 0, 2);
+    const FVector CameraMC = CameraPose.Position();
+    const double WeatherClock = WeatherSim.Climate.Clock();
+    const double Scale = Physical ? 1. : .125;
+    const bool bCycloneAllowed = bWeatherAllowed && bOverworld && !bUseUds && bVolumeQuality &&
+        !bStockPreview && !CloudFixture && bHasRegionalCloud && Controls.Cloud == BridgeRegionalWeather::ECloud::Auto &&
+        CloudFade > 0.f;
+    // Live events require rain and thunder. The deterministic fixture is
+    // separate from that lottery, and still respects disabled dimensions.
+    const bool bCyclone = Cyclone.Update({RegionalWorldSeed ^ uint64(Controls.Seed), CameraMC.X / Scale,
+        -CameraMC.Z / Scale, WeatherClock, bCycloneAllowed,
+        WeatherInput.GlobalRain > .66f && WeatherInput.Thunder > .52f}, [this, CameraMC]
+    {
+        int32 Open = 0, Known = 0;
+        for (int32 J = -2; J <= 2; ++J)
+        for (int32 I = -2; I <= 2; ++I)
+        {
+            int32 Y = 0;
+            EMinecraftPrecipitation Type = EMinecraftPrecipitation::Unknown;
+            bool Water = false;
+            if (!ReadWeatherSurface(FIntPoint(FMath::FloorToInt(CameraMC.X) + I * 28,
+                FMath::FloorToInt(CameraMC.Z) + J * 28), Y, Type, Water)) continue;
+            ++Known;
+            Open += Water && Type == EMinecraftPrecipitation::Rain && FMath::Abs(Y - 63) < 6;
+        }
+        return Known >= 16 && Open * 3 >= Known * 2;
+    });
+    auto Plan = BridgeRegionalWeather::Resolve(Controls.Cloud, CloudLayers, bVolumeQuality,
+        Overcast, Thunder, Physical, bCyclone);
+    const bool bRegional = Plan.bRegional && bOverworld && !bUseUds && !bStockPreview &&
+        CloudFixture == 0 && bHasRegionalCloud;
+    const bool bRegionalVolume = bRegional && Plan.bVolume;
+    const auto CloudRendering = BridgeQuality::CloudRendering(CVarCloudLight.GetValueOnGameThread(), Physical);
+    const bool bCachedLight = bRegionalVolume && !bCyclone && ShadowMapCloudMaterial && !bSpaceSky && CloudFade >= 1.f &&
+        BridgeQuality::CloudShadowsEnabled(Tier) && CloudRendering.bCachedLighting;
+    auto& Geometry = Plan.Geometry;
+    if (bRegionalVolume && !bInspectCloud)
+        Geometry.HeightKm = RegionalEnvelope.Advance(Geometry.HeightKm, AnimationDt, Physical, bCyclone);
+    else
+        RegionalEnvelope = {};
+    const float EyeKm = bOverworld ? float((CameraLocation.Z - TerrainAtmosphere->GetComponentLocation().Z) / SpaceCmPerKm) : 0.f;
+    const double WeatherDay = BridgeRegionalWeather::Phase(WeatherClock);
+    const auto CloudFlow = BridgeRegionalWeather::Wind(WeatherDay, CVarCloudWindMps.GetValueOnGameThread(), Physical);
+    const float TowerGap = bRegionalVolume ? BridgeRegionalWeather::TowerGapKm(Plan, EyeKm, Controls.Seed,
+        CameraMC.X, CameraMC.Z, WeatherDay, CloudFlow) : BridgeRegionalWeather::VerticalOnlyKm;
+    const float OutsideMetres = BridgeRegionalWeather::OutsideMetres(Controls.Cloud, Plan, EyeKm,
+        CVarCloudCoverage.GetValueOnGameThread(), CloudLayers >= 2 ? CVarMidCloudAmount.GetValueOnGameThread() : 0.f,
+        TowerGap);
+    if (bRegionalVolume && !bCyclone)
+    {
+        const float Requested = CVarCloudNearRange.GetValueOnGameThread();
+        const float NearRange = Requested > 0.f ? FMath::Clamp(Requested, 8.f, 50.f) :
+            (CloudRendering.bShortNearTrace ? 14.f : BridgeRegionalWeather::ProfileTraceKm);
+        Geometry.TraceKm = BridgeRegionalWeather::TraceRange(Geometry, OutsideMetres, NearRange,
+            TerrainClouds->TracingMaxDistance, EyeKm);
+    }
     const bool bUpdateClimate = bOverworld || bWeatherAllowed;
     auto* Weather = bUpdateClimate ? GetWorld()->GetSubsystem<UMinecraftWeatherSubsystem>() : nullptr;
     if (bUpdateClimate)
@@ -1928,7 +1876,10 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         auto& Bus = AtmosphereBus;
         Bus.CameraLocation = CameraLocation;
         Bus.bHasOverworldSky = bOverworld;
-        Bus.HeightKm = bOverworld ? float((CameraLocation.Z - TerrainAtmosphere->GetComponentLocation().Z) / SpaceCmPerKm) : 0.f;
+        Bus.HeightKm = EyeKm;
+        Bus.MainCloud = Geometry;
+        Bus.CloudOutsideMetres = OutsideMetres;
+        Bus.CloudOriginKm = FVector2D(RootComponent->GetComponentLocation()) / SpaceCmPerKm;
         Bus.OutdoorScattering = OutdoorScattering;
         Bus.SkyRadiance = SkyRadiance;
         Bus.bOpenAir = State.Medium == BridgeWire::ECameraMedium::Other && !bWater;
@@ -1937,34 +1888,33 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         Bus.SunDirection = WeatherSim.SunDirection;
         Bus.MoonDirection = WeatherSim.MoonDirection;
         Bus.MoonPhase = float(State.MoonPhase);
-        Bus.SkyFlash = WeatherSim.SkyFlash;
+        Bus.SkyFlash = WeatherSim.Climate.SkyFlash();
         Bus.EnvBaseEV = WeatherSim.EnvBaseEV;
-        Bus.Clock = WeatherSim.Clock;
+        Bus.Clock = WeatherClock;
+        Bus.CloudWind = CloudFlow;
         Bus.Overcast = Overcast;
         Bus.Thunder = Thunder;
-        Bus.Rain = WeatherSim.LocalRain;
-        Bus.Snow = WeatherSim.LocalSnow;
-        TOptional<FVector> Strike;
-        if (!PendingUdwLightning.IsEmpty()) Strike = PendingUdwLightning.Last().WorldLocation;
-        Bus.CloudDeckView = FMath::SmoothStep(0.8f, 1.65f, Bus.HeightKm) *
-            (1.0f - FMath::SmoothStep(4.25f, 6.0f, Bus.HeightKm)) *
+        Bus.Rain = WeatherSim.Climate.LocalRain();
+        Bus.Snow = WeatherSim.Climate.LocalSnow();
+        UMaterialInstanceDynamic* CycloneCloud = CloudFade < 1.f && SpaceRealtimeCloudMaterial ?
+            SpaceRealtimeCloudMaterial.Get() : RealtimeCloudMaterial.Get();
+        Cyclone.Apply(Bus, bCyclone ? CycloneCloud : nullptr, Geometry.Scale());
+        const TOptional<FVector> Strike = WeatherPresentation.LatestPendingLocation();
+        const float DeckHeight = bRegionalVolume ? Geometry.Profile(Bus.HeightKm) : Bus.HeightKm;
+        Bus.CloudDeckView = FMath::SmoothStep(0.8f, 1.65f, DeckHeight) *
+            (1.0f - FMath::SmoothStep(4.25f, 6.0f, DeckHeight)) *
             (1.0f - FMath::SmoothStep(0.15f, 0.25f, Space.Factor));
         const bool bFabWeather = UdwWeather && UdwWeather->IsFab();
-        Bus.Advance(AnimationDt, Weather, WeatherSim.WindStrength, Strike, bOverworld && bFabWeather,
-            Tier >= 2 && BridgeQuality::CloudLayers() >= 2);
+        Bus.Advance(AnimationDt, Weather, WeatherSim.Climate.WindStrength(), Strike, bOverworld && bFabWeather,
+            Tier >= 2 && CloudLayers >= 2, bRegionalVolume ? Plan.TopKm : 0.f);
         FMinecraftLightningEvent LatestStrike;
-        if (bFabWeather && !Bus.bSheetLightning && !ActiveLightningStrikes.IsEmpty() && Weather &&
+        if (bFabWeather && !Bus.bSheetLightning && WeatherPresentation.HasLightning() && Weather &&
             Weather->GetLastLightningEvent(LatestStrike))
         {
-            const BridgeWire::FLightningStrike* FabStrike = ActiveLightningStrikes.FindByPredicate(
-                [&LatestStrike](const BridgeWire::FLightningStrike& Active)
-                {
-                    return Active.bUdwVisual && Active.EntityId == LatestStrike.EntityId && Active.Seed == LatestStrike.Seed;
-                });
-            if (FabStrike)
+            if (const TOptional<float> AgeSample = WeatherPresentation.PresentedStrikeAge(LatestStrike.EntityId, LatestStrike.Seed))
             {
                 // Keep the cloud and rain lit during the visible Fab return stroke.
-                const float Age = FabStrike->TotalSeconds - FabStrike->RemainingSeconds;
+                const float Age = *AgeSample;
                 const float ReturnStroke = FMath::SmoothStep(0.10f, 0.18f, Age) *
                     (1.0f - FMath::SmoothStep(0.235f, 0.29f, Age)) * Bus.WeatherFade;
                 Bus.LightningIntensity = FMath::Max(Bus.LightningIntensity, ReturnStroke);
@@ -1972,6 +1922,35 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
             }
         }
     }
+    const bool bAllowLocalClouds = bRegionalVolume && Physical && !bInspectCloud && bWeatherAllowed &&
+        AtmosphereBus.bOpenAir && CloudFade > 0.f && Space.FogFade > 0.f;
+    const int32 LocalVolumeCount = LocalClouds.Update(*this, AtmosphereBus, CameraPose.Position(),
+        RegionalWorldSeed ^ uint64(Controls.Seed), bAllowLocalClouds, AnimationDt, Tier, Cyclone,
+        [this](int32 X, int32 Z)
+        {
+            int32 SurfaceY = 0;
+            EMinecraftPrecipitation Type = EMinecraftPrecipitation::Unknown;
+            bool bWaterSurface = false;
+            if (!ReadWeatherSurface(FIntPoint(X, Z), SurfaceY, Type, bWaterSurface))
+                return BridgeLocalCloud::FSurface{};
+            const auto Moisture = SampleTerrainMoisture(FVector(X, SurfaceY, Z));
+            return BridgeLocalCloud::FSurface{float(SurfaceY), float(bWaterSurface), Moisture.Wetness,
+                FMath::Max(float(Type == EMinecraftPrecipitation::Snow), Moisture.SnowCover), true};
+        });
+    BridgeQuality::SetRegionalCloudVolume(bRegionalVolume, OutsideMetres,
+        bRegionalVolume ? BridgeQuality::FCloudVolume{Physical, Geometry.BottomKm(), Geometry.HeightKm,
+            Geometry.TraceKm, LocalVolumeCount, Cyclone.Stage(), bCachedLight} : BridgeQuality::FCloudVolume{});
+#if CSV_PROFILER
+    // Distinguish a dry cloud tile from an occluded sky or submerged camera.
+    // All values belong to the same environment frame as the volume update.
+    if (FCsvProfiler::IsCapturing())
+    {
+        CSV_CUSTOM_STAT(McWeather, Underwater, int32(bWater), ECsvCustomStatOp::Set);
+        CSV_CUSTOM_STAT(McWeather, OutdoorScattering, OutdoorScattering, ECsvCustomStatOp::Set);
+        CSV_CUSTOM_STAT(McWeather, SkyFade, CloudFade, ECsvCustomStatOp::Set);
+        CSV_CUSTOM_STAT(McWeather, LocalAllowed, int32(bAllowLocalClouds), ECsvCustomStatOp::Set);
+    }
+#endif
     if (!bOverworld && UdsCloud)
     {
         UdsCloud.Reset();
@@ -1979,27 +1958,6 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     // Reserve the strongest cold lighting response for thunder cells so ordinary rain
     // keeps its diffuse daylight on sheltered vertical surfaces.
     const float LiquidStorm = bOverworld ? AtmosphereBus.LiquidWeather * FMath::SmoothStep(0.06f, 0.74f, Thunder) : 0.0f;
-    const int32 CloudLayers = BridgeQuality::CloudLayers();
-    const bool bStockPreview =
-#if !UE_BUILD_SHIPPING
-        CVarNativeCloudPreview.GetValueOnGameThread() != 0 && StockCloudMaterial;
-#else
-        false;
-#endif
-    const int32 CloudFixture =
-#if !UE_BUILD_SHIPPING
-        CVarCloudFixture.GetValueOnGameThread();
-#else
-        0;
-#endif
-    const bool bVolumeFixture = CloudFixture == 0 || CloudFixture == 3 || CloudFixture == 4;
-    const bool bVolumeQuality = BridgeQuality::CloudSamples() > 0.0f;
-    const bool bCanUseUds = bOverworld && bRequestUds && bVolumeFixture && bVolumeQuality && Tier > 0 && CameraFrames > 0;
-    if (bCanUseUds && !UdsCloud)
-    {
-        UdsCloud = MakeUnique<FBridgeUdsCloud>(*this);
-    }
-    const bool bUseUds = bCanUseUds && UdsCloud && UdsCloud->IsReady(Tier);
     if (bSpaceSky)
     {
         const float PlanetSurface = bUseUds ? FMath::Max(Space.Factor, 1.0f - Space.FabCloudFade) : Space.Factor;
@@ -2012,21 +1970,20 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
             }
         }
     }
-    // The weather material retains authored storm breakup, adjustable coverage and middle banks.
     const bool bForcedWeather = !RealtimeCloudMaterial || CloudLayers == 2 ||
         !FMath::IsNearlyEqual(CVarCloudCoverage.GetValueOnGameThread(), 0.5f);
-    const bool bUseWeatherClouds = CloudMaterial && (Storm >= 0.12f || bForcedWeather);
+    const bool bUseWeatherClouds = !bRegional && CloudMaterial && (Storm >= 0.12f || bForcedWeather);
     const bool bUseRealtimeVolume = RealtimeCloudMaterial && !bUseWeatherClouds && !bStockPreview;
     UMaterialInstanceDynamic* SelectedVolume = StockCloudMaterial;
     if (bUseRealtimeVolume)
     {
-        SelectedVolume = RealtimeCloudMaterial;
+        SelectedVolume = bCachedLight ? ShadowMapCloudMaterial.Get() : RealtimeCloudMaterial.Get();
     }
     else if (CloudMaterial && !bStockPreview)
     {
         SelectedVolume = CloudMaterial;
     }
-    const bool bVolumeAvailable = bOverworld && SelectedVolume && bVolumeQuality;
+    const bool bVolumeAvailable = bOverworld && SelectedVolume && (bRegional ? Plan.bVolume : bVolumeQuality);
     bool bShowVolClouds = !bUseUds && bVolumeAvailable && CloudFade > 0.0f && bVolumeFixture;
     const bool bWeatherVolume = SelectedVolume && SelectedVolume == CloudMaterial.Get();
     const bool bStockVolume = SelectedVolume == StockCloudMaterial.Get();
@@ -2045,31 +2002,62 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
             bShowVolClouds = false;
         }
     }
+    const bool bCloudPending = (bShowVolClouds && !CloudShaderReady(SelectedVolume)) ||
+        (bVolumeQuality && bRegionalVolume && !SelectedVolume);
+    if (bCloudPending) bShowVolClouds = false;
     const float WeatherMix = bWeatherVolume && !bForcedWeather ? FMath::SmoothStep(0.12f, 0.24f, Storm) : 1.0f;
-    const float LayerHeightKm = bUseRealtimeVolume ? RealtimeCloudLayerHeightKm :
+    const float LayerHeightKm = bRegional ? Geometry.HeightKm : bUseRealtimeVolume ? RealtimeCloudLayerHeightKm :
         (bWeatherVolume ? FMath::Lerp(RealtimeCloudLayerHeightKm, WeatherCloudLayerHeightKm, WeatherMix) : StockCloudLayerHeightKm);
-    if (bShowVolClouds && TerrainClouds->GetMaterial() != SelectedVolume)
+    const float LayerBottomKm = bRegionalVolume ? Geometry.BottomKm() : 1.60f;
+    const float TraceScale = bRegionalVolume ? Geometry.Scale() : 1.f;
+    const float TraceKm = bStockVolume ? StockCloudTraceDistanceKm :
+        (bRegionalVolume ? Geometry.TraceKm : VolumeCloudTraceDistanceKm);
+    // Legacy and regional modes can share the same MID. Reset bounds and
+    // trace distances even when changing mode without a material swap.
+    const bool bNewVolume = TerrainClouds->GetMaterial() != SelectedVolume ||
+        !FMath::IsNearlyEqual(TerrainClouds->LayerBottomAltitude, LayerBottomKm, 0.0001f);
+    const float StartMaxKm = bCyclone ? Geometry.TraceKm : FMath::Max(85.f, TraceKm);
+    if (bShowVolClouds && (bNewVolume || !FMath::IsNearlyEqual(TerrainClouds->TracingMaxDistance, TraceKm) ||
+        !FMath::IsNearlyEqual(TerrainClouds->TracingStartMaxDistance, StartMaxKm)))
     {
-        SelectedVolume->EnsureIsComplete();
-        TerrainClouds->TracingMaxDistanceMode = bStockVolume
-            ? EVolumetricCloudTracingMaxDistanceMode::DistanceFromCloudLayerEntryPoint
-            : EVolumetricCloudTracingMaxDistanceMode::DistanceFromPointOfView;
-        TerrainClouds->SetTracingMaxDistance(bStockVolume ? StockCloudTraceDistanceKm : VolumeCloudTraceDistanceKm);
-        TerrainClouds->SetMaterial(SelectedVolume);
-        TerrainClouds->SetVisibleInRealTimeSkyCaptures(!bUseRealtimeVolume);
-        TerrainSun->MarkRenderStateDirty();
-        UE_LOG(LogMinecraftBridgeEnvironment, Display,
+        if (bNewVolume)
+        {
+            TerrainClouds->SetLayerBottomAltitude(LayerBottomKm);
+            TerrainClouds->TracingMaxDistanceMode = bStockVolume
+                ? EVolumetricCloudTracingMaxDistanceMode::DistanceFromCloudLayerEntryPoint
+                : EVolumetricCloudTracingMaxDistanceMode::DistanceFromPointOfView;
+            TerrainClouds->SetShadowTracingDistance(6.0f * TraceScale);
+            TerrainClouds->SetMaterial(SelectedVolume);
+            TerrainSun->MarkRenderStateDirty();
+        }
+        TerrainClouds->SetTracingMaxDistance(TraceKm);
+        TerrainClouds->SetTracingStartMaxDistance(StartMaxKm);
+        if (bUseRealtimeVolume)
+            SelectedVolume->SetScalarParameterValue(TEXT("CloudTraceDistanceKm"), TraceKm);
+        UE_CLOG(bNewVolume || bCyclone, LogMinecraftBridgeEnvironment, Display,
             TEXT("BridgeCloudVolume material=%s heightKm=%.2f traceMaxKm=%.1f traceMode=%s startMaxKm=%.1f ")
-            TEXT("viewScale=%.2f shadowViewScale=%.2f shadowTraceKm=%.1f stopTransmittance=%.3f"),
+            TEXT("viewScale=%.2f shadowViewScale=%.2f shadowTraceKm=%.2f stopTransmittance=%.3f bottomKm=%.3f"),
             *GetPathNameSafe(SelectedVolume->GetMaterial()), LayerHeightKm, TerrainClouds->TracingMaxDistance,
             bStockVolume ? TEXT("LayerEntry") : TEXT("Camera"), TerrainClouds->TracingStartMaxDistance,
             TerrainClouds->ViewSampleCountScale, TerrainClouds->ShadowViewSampleCountScale,
-            TerrainClouds->ShadowTracingDistance, TerrainClouds->StopTracingTransmittanceThreshold);
+            TerrainClouds->ShadowTracingDistance, TerrainClouds->StopTracingTransmittanceThreshold, LayerBottomKm);
     }
     if (bShowVolClouds)
     {
         if (!FMath::IsNearlyEqual(TerrainClouds->LayerHeight, LayerHeightKm, 0.005f))
             TerrainClouds->SetLayerHeight(LayerHeightKm);
+        // A live Metal sky capture traces the entire sky even when the
+        // camera faces the ground. Keep the main view and cloud shadows.
+        const bool bCaptureVolume = !bUseRealtimeVolume || (bRegionalVolume && (!PLATFORM_MAC || ShotCapture));
+        if (TerrainClouds->bVisibleInRealTimeSkyCaptures != bCaptureVolume)
+            TerrainClouds->SetVisibleInRealTimeSkyCaptures(bCaptureVolume);
+        if (bUseRealtimeVolume && bHasRegionalCloud)
+        {
+            BridgeEnvironmentMaterials::WriteRegionalCloud(*SelectedVolume, bRegionalVolume ? int32(Controls.Cloud) : -1,
+                Controls.Seed, CVarCloudCoverage.GetValueOnGameThread(), CVarMidCloudAmount.GetValueOnGameThread(),
+                CloudLayers, Tier, RegionalLod, AtmosphereBus,
+                bCachedLight ? FMath::Clamp(CVarCloudBeerDetail.GetValueOnGameThread(), 0.f, 1.f) : 0.f);
+        }
         if (bWeatherVolume)
         {
             SelectedVolume->SetScalarParameterValue(TEXT("WeatherVolumeMix"), WeatherMix);
@@ -2077,30 +2065,68 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         }
     }
 
-    const bool bUseCirrusSky = ActiveCirrus && (!bStockPreview || !ActiveDome);
+    if (!CloudShaderReady(ActiveDome)) ActiveDome = SkyDomeMaterial.Get();
+    const bool bUseCirrusSky = CloudShaderReady(ActiveCirrus) && (!bStockPreview || !ActiveDome);
     UMaterialInstanceDynamic* ActiveSky = bUseCirrusSky ? ActiveCirrus : ActiveDome;
     const float NightWeight = bOverworld ? NightLightingWeight(float(Altitude)) : 0.0f;
+    // Use the existing smoothed cave visibility for both radiance and metering. Never
+    // add a light floor: closed caves must retain zero sky and zero sun bounce.
+    const float DaylightFill = bOverworld && bLumenGi && State.Medium == BridgeWire::ECameraMedium::Other
+        ? SkyRadiance * FMath::SmoothStep(0.06f, 0.40f, float(Altitude)) * (1.0f - Space.Factor)
+        : 0.0f;
     bDrawCloudPlane = !bUseUds && CloudFade > 0.0f &&
-        (CloudFixture == 5 || (CloudFixture == 0 && !bVolumeAvailable));
+        ((bCloudPending && !bInspectCloud && !CloudFixture) ||
+         (bRegional ? Plan.bPlane : (CloudFixture == 5 || (CloudFixture == 0 && !bVolumeAvailable))));
+    const bool bDrawIce = bUseCirrusSky && !bUseUds && bOverworld &&
+        (bRegional ? Plan.bCirrus : ((CloudFixture == 0 && CloudLayers >= 3) || CloudFixture == 2 || CloudFixture == 4));
+    const int32 Route = (int32(Controls.Cloud) + 1) | (int32(bRegional) << 4) | (int32(bShowVolClouds) << 5) |
+        (int32(bDrawIce) << 6) | (int32(bDrawCloudPlane) << 7) | (Tier << 8) | (CloudLayers << 12) | (RegionalLod << 16) |
+        (int32(Physical) << 20) | (int32(bCachedLight) << 21) | (int32(bCyclone) << 22);
+    if (bOverworld && (LastCloudRoute != Route || LastCloudSeed != Controls.Seed))
+    {
+        // A CLI cloud type or seed switch replaces the density field. Keep
+        // native history across budget, LOD, material lighting and wind changes.
+        constexpr int32 ShapeMask = 0xf | (1 << 20) | (1 << 22);
+        if (LastCloudRoute != INDEX_NONE && (((LastCloudRoute ^ Route) & ShapeMask) ||
+            (bRegional && LastCloudSeed != Controls.Seed)))
+            RequestCameraCut();
+        LastCloudRoute = Route;
+        LastCloudSeed = Controls.Seed;
+        UE_LOG(LogMinecraftBridgeEnvironment, Display,
+            TEXT("RegionalCloud active=%d mode=%d layers=%d tier=%d volume=%d ice=%d plane=%d shellKm=%.4f lod=%d seed=%d"),
+            bRegional, int32(Controls.Cloud), CloudLayers, Tier, bShowVolClouds, bDrawIce, bDrawCloudPlane, LayerHeightKm, RegionalLod,
+            Controls.Seed);
+        UE_CLOG(bRegional && bInspectCloud && Controls.Cloud < BridgeRegionalWeather::ECloud::Cirrus && !bVolumeQuality,
+            LogMinecraftBridgeEnvironment, Warning, TEXT("Volume disabled by quality settings. Select a volume-enabled preset to inspect this cloud."));
+    }
     if (bUseCirrusSky)
     {
         const float Daylight = FMath::SmoothStep(0.035f, 0.075f, float(Altitude));
         const float Fair = 1.0f - FMath::SmoothStep(0.12f, 0.35f, Storm);
-        const float CirrusScale = FMath::Clamp(CVarCirrusAmount.GetValueOnGameThread(), 0.0f, 4.0f);
-        const bool bCirrus = !bUseUds && bOverworld &&
-            ((CloudFixture == 0 && CloudLayers >= 3) || CloudFixture == 2 || CloudFixture == 4);
+        // An isolated ice inspection bypasses the preset layer mask, but
+        // still respects an explicit console or shot override (including 0).
+        const bool bInspectMaskedIce = bRegional && Controls.Cloud == BridgeRegionalWeather::ECloud::Cirrus &&
+            CloudLayers < 3 && (CVarCirrusAmount->GetFlags() & ECVF_SetByMask) == ECVF_SetByGameOverride;
+        const float CirrusScale = bInspectMaskedIce ? 1.f :
+            FMath::Clamp(CVarCirrusAmount.GetValueOnGameThread(), 0.0f, 4.0f);
+        const bool bMixed = bRegional && Controls.Cloud == BridgeRegionalWeather::ECloud::Auto;
+        const float IceStrength = bMixed ? FMath::Lerp(1.f, BridgeRegionalWeather::FairSky(Controls.Seed).IceGain, Fair)
+            : (bRegional ? 1.0f : Fair);
         const float NightAmount = FMath::Clamp(CVarNightCirrusAmount.GetValueOnGameThread(), 0.0f, 2.0f);
-        const float CurrentAmount = bCirrus ? CirrusScale * Fair * FMath::Lerp(1.0f, NightAmount, NightWeight) * CloudFade : 0.0f;
+        const float CurrentAmount = bDrawIce ? CirrusScale * IceStrength * FMath::Lerp(1.0f, NightAmount, NightWeight) * CloudFade : 0.0f;
         // Preserve the capture's clear-sky lighting branch when only its cirrus contribution is disabled.
         const bool bLegacyCirrusSky = bVolumeAvailable && !bStockPreview &&
             (!ActiveDome || (Altitude >= 0.035 && Storm <= 0.35f));
-        const float LegacyAmount = !bUseUds && CloudLayers >= 3 ? CirrusScale * Daylight * Fair * CloudFade : 0.0f;
-        if (bSpaceSky && Space.CloudFade > 0.0f)
+        const float LegacyAmount = bDrawIce ? CirrusScale * Daylight * IceStrength * CloudFade : 0.0f;
+        if (Space.CloudFade > 0.0f)
         {
             const FVector GroundKm = TerrainAtmosphere->GetComponentLocation() / SpaceCmPerKm;
             ActiveCirrus->SetVectorParameterValue(TEXT("PlanetGroundOriginKm"),
                 FLinearColor(GroundKm.X, GroundKm.Y, GroundKm.Z, 0.0f));
         }
+        ActiveCirrus->SetScalarParameterValue(TEXT("CirrusSeed"), bRegional ? float(Controls.Seed) : 0.f);
+        ActiveCirrus->SetScalarParameterValue(TEXT("CirrusHeightKm"), bRegional ? Geometry.IceKm() : 9.f);
+        ActiveCirrus->SetVectorParameterValue(TEXT("CirrusStorm"), AtmosphereBus.CirrusStorm);
         ActiveCirrus->SetVectorParameterValue(TEXT("CirrusControls"),
             FLinearColor(CurrentAmount, LegacyAmount, Daylight * Fair * SkyRadiance,
                 bLegacyCirrusSky && bShowOverworldSky ? 1.0f : 0.0f));
@@ -2110,17 +2136,17 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     {
         if (!EndSky)
             EndSky.Emplace(this);
-        FVector FocusMC = CameraPositionMC;
+        FVector FocusMC = CameraPose.Position();
         if (LocalPlayerView == BridgeWire::ELocalPlayerView::FirstPerson) FocusMC += PlayerEyeOffsetMC;
         else if (LocalPlayerView == BridgeWire::ELocalPlayerView::World) FocusMC = PlayerFeetMC;
         const int32 EffectiveViewDistance = ViewDistance > 0 ? ViewDistance : 12;
         const bool bSavedEnd = HasOfflineEndTerrain();
         if (bSavedEnd && EndShellLod) EndShellLod->Hide();
-        const auto EndFrame = EndShellLod && CameraFrames > 0 && !bSavedEnd
+        const auto EndFrame = EndShellLod && CameraPose.Frames() > 0 && !bSavedEnd
             ? EndShellLod->Present(FocusMC, EffectiveViewDistance, Dt)
             : BridgeEndSkyContract::FShellFrame{BridgeEndSkyContract::ToWorldCm(FocusMC)};
         const double LiveRadiusCm = EffectiveViewDistance * 16.0 * BridgeWire::BlockSize;
-        EndSky->Update(*Camera->GetCameraComponent(), WeatherSim.Clock, AnimationDt, State.SkyFlash, EndFrame, LiveRadiusCm);
+        EndSky->Update(*Camera->GetCameraComponent(), WeatherSim.Climate.Clock(), AnimationDt, State.SkyFlash, EndFrame, LiveRadiusCm);
         EndMaterial = EndSky->GetMaterial();
         if (EndMaterial)
             ActiveSky = EndMaterial;
@@ -2209,7 +2235,8 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         }
         TerrainSkyLight->SetIntensity(0.24f * SkyLightBoost);
     }
-    TerrainSkyLight->SetVisibility((bOverworld || (bEnd && EndMaterial)) && bLumenGi);
+    // Real-time capture requires a visible sky provider, even at zero intensity.
+    TerrainSkyLight->SetVisibility((bShowOverworldSky || (bEnd && EndMaterial)) && bLumenGi);
     EndKeyLight->SetVisibility(bEnd);
     const FColor CloudGroundAlbedo = FMath::Lerp(FLinearColor(OverworldCloudGroundAlbedo),
         FLinearColor(CloudDeckGroundAlbedo), FairCloudDeck).ToFColorSRGB();
@@ -2309,8 +2336,9 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
                 Light->MarkRenderStateDirty();
             }
         }
-        UpdateCloudSurfaceShadow(*TerrainSun, float(Altitude));
-        UpdateCloudSurfaceShadow(*TerrainMoon, -float(Altitude));
+        const float ShadowDeck = bRegionalVolume ? Plan.TopKm : 1.6f + RealtimeCloudLayerHeightKm;
+        UpdateCloudSurfaceShadow(*TerrainSun, float(Altitude), ShadowDeck);
+        UpdateCloudSurfaceShadow(*TerrainMoon, -float(Altitude), ShadowDeck);
         FVector LightDirection = TowardSun;
         const float Step = FMath::Clamp(CVarVsmLightAngleStep.GetValueOnGameThread(), 0.0f, 0.5f);
         if (bGameSun && Step > 0.0f && BridgeQuality::DirectionalRayShadows() != 1)
@@ -2331,7 +2359,7 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         {
             TerrainMoon->SetRelativeRotation(TargetMoonRot);
         }
-        TerrainSun->SetIndirectLightingIntensity(OutdoorLighting);
+        TerrainSun->SetIndirectLightingIntensity(OutdoorLighting * (1.0f + 0.55f * DaylightFill));
         TerrainMoon->SetIndirectLightingIntensity(OutdoorLighting);
 
         // Calibrated physical sunlight (~6000 lux noon -> EV 11.3): compresses the day/night/interior
@@ -2343,7 +2371,7 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
             FMath::Lerp(1.0f, 0.22f, Overcast) * FMath::Lerp(1.0f, 0.65f, Thunder),
             FMath::Lerp(1.0f, 0.16f, Overcast) * FMath::Lerp(1.0f, 0.28f, Thunder), LiquidStorm);
         TerrainSun->SetIntensity(6000.0f * FMath::Lerp(SunElevCurve, 1.0f, Space.NightUnlock) *
-            FMath::Lerp(1.0f, SunWeatherAtten, SolarDiskWeather));
+            FMath::Lerp(1.0f, SunWeatherAtten, SolarDiskWeather) * DirectSkyWeight);
 
         // Warm the source close to the horizon. Optical depth supplies the remaining path-dependent color.
         const float SunHeight = float(Altitude);
@@ -2378,7 +2406,8 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         // This light also drives the native atmosphere's forward scattering at the moon position.
         // Keep the calibrated full-moon peak, with no directional or atmospheric floor at new moon.
         const float MoonElevCurve = FMath::SmoothStep(-0.10f, 0.22f, -float(Altitude));
-        TerrainMoon->SetIntensity(7.5f * MoonLitFraction * MoonElevCurve * FMath::Lerp(1.0f, 0.52f, AtmoOvercast));
+        TerrainMoon->SetIntensity(7.5f * MoonLitFraction * MoonElevCurve *
+            FMath::Lerp(1.0f, 0.52f, AtmoOvercast) * DirectSkyWeight);
         const float MoonWeight = NightWeight * (1.0f - Space.NightUnlock);
         if (TerrainMoon->IsVisible() && TerrainMoon->Intensity > 0.0f && MoonWeight > 0.0f)
         {
@@ -2427,7 +2456,7 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
 
         const float SkyLightWeather = FMath::Lerp(1.0f, FMath::Lerp(0.88f, bUseUds ? 0.85f : 0.74f, AtmoThunder), AtmoLiquidStorm);
         TerrainSkyLight->SetIntensity(FMath::Lerp(FMath::Lerp(1.0f, 0.85f, NightLight) * SkyLightWeather,
-            0.08f, Space.Factor) * OutdoorScattering);
+            0.08f, Space.Factor) * OutdoorScattering * (1.0f + 0.85f * DaylightFill));
         const float CloudAO = FMath::Lerp(FMath::Lerp(0.48f, 0.30f, AtmoOvercast),
             FMath::Lerp(FMath::Lerp(0.48f, 0.46f, AtmoOvercast), 0.52f, AtmoThunder), AtmoLiquidStorm);
         if (!FMath::IsNearlyEqual(TerrainSkyLight->CloudAmbientOcclusionStrength, CloudAO, 0.005f))
@@ -2439,49 +2468,63 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
 
     // Physically coupled ExponentialHeightFog + VolumetricFog:
     // Let SkyAtmosphere paint the overworld fog (warm sunward, cool anti-solar, deep night) instead of flat white!
-    UpdatePrecipGridTexture();
-    UpdateTerrainWetHistory(AnimationDt, float(Altitude));
-    UpdateTerrainPuddleFootsteps(Dt, TerrainPuddleMotionEnabled(Tier));
-    UpdateWaterGrid();
-    if (WaterOptics && Camera && CameraFrames > 0)
+    PrecipGrid.Update(CameraPose.Position(), CameraPose.Frames(), MinY, PrecipitationColumns, Wetness);
+    Wetness.UpdateTerrainWetHistory(AnimationDt, float(Altitude), PrecipGrid.IsReady(), PrecipGrid.OriginChunk(),
+        WeatherSim.Climate, AtmosphereBus.DryingScale);
+    Wetness.UpdateTerrainPuddleFootsteps(Dt, TerrainPuddleMotionEnabled(Tier),
+        {PrecipGrid.IsReady(), PrecipGrid.OriginChunk(), PrecipGrid.Texture(), MinY,
+         [this](int32 X, int32 Z, int32& TopY, uint8& Type) { return SamplePrecipColumn(X, Z, TopY, Type); }},
+        {CameraPose.Frames(), LocalPlayerView, LastTeleportEpoch, PlayerFeetMC, bPlayerGroundedForFootsteps});
+    const bool bHadFalls = bFallsRequested;
+    bFallsRequested = WantsFluidFalls();
+    if (bHadFalls && !bFallsRequested) FluidFalls.Reset();
+    bHabitatRequested = bSceneFluidHabitat && FBridgeFluidHabitat::Requested();
+    WaterGrid.Update(CameraPose.Position(), CameraPose.Frames(), bOptimizeNearBridge, SceneState.Serial(), bTrace,
+        RegionOwner, TerrainMaterials.IsValidIndex(McTerrain::Water) ? TerrainMaterials[McTerrain::Water].Get() : nullptr,
+        {Height, Tier, bFallsRequested, bHabitatRequested,
+         [this](FIntPoint Chunk) { if (bSceneFluidHabitat) FluidHabitat.DropChunk(Chunk); }});
+#if !UE_BUILD_SHIPPING
+    WaterGrid.TickFlowLab();
+#endif
+    if (WaterOptics && Camera && CameraPose.Frames() > 0)
     {
-        const FIntPoint Column(FMath::FloorToInt32(CameraPositionMC.X), FMath::FloorToInt32(CameraPositionMC.Z));
+        const FIntPoint Column(FMath::FloorToInt32(CameraPose.Position().X), FMath::FloorToInt32(CameraPose.Position().Z));
         const float Daylight = bOverworld ? FMath::SmoothStep(-0.18f, 0.65f, float(Altitude)) : 0.0f;
         const float Sky = bOverworld ? SampleWaterSkyExposure() : 0.0f;
         const float WaterWeather = bOverworld ?
             FMath::Lerp(1.0f, FMath::Lerp(0.18f, 0.26f, LiquidStorm), Overcast) *
             FMath::Lerp(1.0f, FMath::Lerp(0.65f, 0.76f, LiquidStorm), Thunder) : 1.0f;
-        const float WaterAmbient = 0.34f + (6.0f + 180.0f * Daylight) * Sky * WaterWeather;
-        const FVector3f Ambient = FMath::Lerp(FVector3f(0.56f, 0.82f, 1.0f), FVector3f(0.42f, 0.50f, 0.58f),
-            bOverworld ? Storm : 0.0f) * WaterAmbient;
-        WaterOptics->UpdateCamera(Camera->GetActorLocation(), bWater, WaterColumn(Column), MinY,
-            Dt, Ambient, WeatherSim.Clock, Tier);
+        // A diffuse daylight component enters through the free surface.
+        // TerrainSun already contains the actual weather dimming. Keep the
+        // direct, shadowed sun shafts in P2 and gate both diffuse terms by
+        // the same near-eye layer test (no daytime fill under a roof).
+        const float DiffuseDay = 0.078f * TerrainSun->Intensity * FMath::Max(0.0f, float(Altitude));
+        const float Radiance = bOverworld ? (6.0f + 180.0f * Daylight) * WaterWeather + DiffuseDay : 0.0f;
+        const FVector3f Color = FMath::Lerp(FVector3f(0.56f, 0.82f, 1.0f), FVector3f(0.42f, 0.50f, 0.58f),
+            bOverworld ? Storm : 0.0f);
+        const FVector3f Ambient = Color * (0.34f + Radiance * Sky);
+        WaterOptics->UpdateCamera(Camera->GetActorLocation(), bWater, WaterGrid.Column(Column), MinY,
+            Dt, Ambient, Color * Radiance, WeatherSim.Climate.Clock(), Tier, State.bFluidAppearance && bWater ? &State : nullptr);
         FBridgeWaterSunInputs Sun;
         Sun.Eye = Camera->GetActorLocation();
-        Sun.GridOrigin = BridgeWire::ToUnreal(WaterGridOrigin.X, MinY, WaterGridOrigin.Y) * BridgeWire::BlockSize;
-        Sun.GridRevision = WaterShadowGridRevision;
-        if (bOptimizeNearBridge && bWaterGridReady)
-        {
-            Sun.GridPixels = WaterGridCache.Current.Raw;
-        }
+        WaterGrid.ReadSunGeometry(Sun, MinY, bOptimizeNearBridge);
         Sun.Direction = WeatherSim.SunDirection;
         const FLinearColor SunColor = TerrainSun->GetLightColor();
         Sun.Radiance = FVector3f(SunColor.R, SunColor.G, SunColor.B) * (TerrainSun->Intensity * 0.145f);
-        Sun.GridTexture = bWaterGridReady ? WaterGridTexture.Get() : nullptr;
-        Sun.Grid = Sun.GridTexture ? Sun.GridTexture->GetResource() : nullptr;
+        WaterGrid.BindSunGrid(Sun);
         Sun.CausticTexture = WaterSim ? WaterSim->GetCausticTexture() : nullptr;
         Sun.CausticPattern = Sun.CausticTexture ? Sun.CausticTexture->GetResource() : nullptr;
         Sun.Light = bOverworld ? TerrainSun.Get() : nullptr;
         Sun.Tier = Tier;
         Sun.bOptimizeNearBridge = bOptimizeNearBridge;
         Sun.bNearWater = WaterOptics->IsEyeWet();
-        if (bWaterGridReady && !Sun.bNearWater && Tier > 0)
+        if (WaterGrid.IsReady() && !Sun.bNearWater && Tier > 0)
         {
             for (int32 Z = -4; Z <= 4 && !Sun.bNearWater; ++Z)
             {
                 for (int32 X = -4; X <= 4; ++X)
                 {
-                    if ((WaterColumn(Column + FIntPoint(X, Z) * 4) & (3u << 26)) == (3u << 26))
+                    if ((WaterGrid.Column(Column + FIntPoint(X, Z) * 4) & (3u << 26)) == (3u << 26))
                     {
                         Sun.bNearWater = true;
                         break;
@@ -2491,30 +2534,14 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         }
         if (Tier > 0 && WaterOptics->IsEyeWet())
         {
-            struct FCandidate { FBridgeWaterLocalLight Optical; float Distance; };
-            TArray<FCandidate, TInlineAllocator<4>> Nearby;
-            for (const auto& Pair : ActivePointLights)
-            {
-                const ULocalLightComponent* Light = PointLightPool[Pair.Value.Slot];
-                const FVector Location = Light->GetComponentLocation();
-                const float Squared = FVector::DistSquared(Location, Sun.Eye);
-                if (Squared >= FMath::Square(FMath::Min(1400.0f, Light->AttenuationRadius)) ||
-                    (Nearby.Num() == 4 && Squared >= Nearby.Last().Distance)) continue;
-                const FLinearColor Color = Light->GetLightColor();
-                const float Power = FMath::Min(240.0f, Light->Intensity * 0.45f);
-                Nearby.Add({{Location, FVector3f(Color.R, Color.G, Color.B) * Power,
-                    Light->AttenuationRadius * 0.01f}, Squared});
-                Nearby.Sort([](const FCandidate& A, const FCandidate& B) { return A.Distance < B.Distance; });
-                if (Nearby.Num() > 4) Nearby.Pop(EAllowShrinking::No);
-            }
-            for (const FCandidate& Candidate : Nearby) Sun.LocalLights.Add(Candidate.Optical);
+            NearLighting.GatherWaterLights(Sun);
         }
         WaterOptics->UpdateLighting(Sun);
         if (WaterParticles)
         {
             WaterParticles->Tick(Dt, Sun.Eye, WaterOptics->IsEyeWet(), Tier, [this](const FVector& P)
             {
-                const uint32 Sample = WaterColumn(FIntPoint(FMath::FloorToInt32(-P.Y * 0.01), FMath::FloorToInt32(P.X * 0.01)));
+                const uint32 Sample = WaterGrid.Column(FIntPoint(FMath::FloorToInt32(-P.Y * 0.01), FMath::FloorToInt32(P.X * 0.01)));
                 if ((Sample & (3u << 26)) != (3u << 26)) return false;
                 const float Top = float(MinY + int32(Sample & 2047u)) + ((Sample >> 11) & 63u) / 64.0f;
                 const float Bottom = (Sample & (1u << 31)) != 0 ? float(MinY) : FMath::CeilToFloat(Top) - float((Sample >> 17) & 31u);
@@ -2604,10 +2631,13 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
             FMath::Clamp(FogMul, 0.0f, 1.0f) * Space.FogFade);
 
         static const IConsoleVariable* VolumetricFog = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricFog"));
-        const bool bLocalMist = BridgeQuality::WaterP3Enabled(Tier) && CVarWaterP3.GetValueOnGameThread() != 0 && !NearbyWaterfalls.IsEmpty();
-        const bool bUseVolFog = Space.FogFade > 0.0f && (bHardware || bLumenGi || BridgeQuality::VoxelGiEnabled() || bLocalMist) && VolumetricFog && VolumetricFog->GetBool();
+        const bool bLocalMist = BridgeQuality::WaterP3Enabled(Tier) && CVarWaterP3.GetValueOnGameThread() != 0 &&
+            (bFallsRequested ? FluidFalls.HasWaterfall() : WaterInteractions.HasNearbyWaterfalls());
+        const bool bUseVolFog = Space.FogFade > 0.0f && (bHardware || bLumenGi || BridgeQuality::VoxelGiEnabled() ||
+            bLocalMist || LocalClouds.HasVolume()) && VolumetricFog && VolumetricFog->GetBool();
         TerrainFog->SetVolumetricFog(bUseVolFog);
-        TerrainFog->SetVolumetricFogDistance(FMath::Lerp(36000.0f, 24000.0f, AtmoOvercast));
+        TerrainFog->SetVolumetricFogDistance(LocalClouds.HasVolume() ? 51000.f :
+            FMath::Lerp(36000.0f, 24000.0f, AtmoOvercast));
         // UE multiplies this by the height density above. Applying the user scale twice
         // made 200% fog quadruple extinction and buried distant silhouettes.
         TerrainFog->SetVolumetricFogExtinctionScale((FMath::Lerp(0.38f, 1.02f, AtmoOvercast) + AtmoThunder * 0.16f) * Space.FogFade);
@@ -2623,7 +2653,7 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     else if (bNetherModern && NetherAtmosphere)
     {
         const int32 EffectiveViewDist = ViewDistance > 0 ? int32(ViewDistance) : 12;
-        NetherAtmosphere->ApplyEffects(State, Camera, CameraPositionMC, AnimationDt, WeatherSim.Clock,
+        NetherAtmosphere->ApplyEffects(State, Camera, CameraPose.Position(), AnimationDt, WeatherSim.Climate.Clock(),
             EnvBaseEV, EffectiveViewDist, Tier, bHardware, bLumenGi, *TerrainFog);
     }
     else
@@ -2644,7 +2674,7 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
         }
         const float DimFogMul = bAir ? FMath::Clamp(BridgeQuality::FogDensityScale(), 0.15f, 2.0f) : 1.0f;
         const float LavaDensity = FMath::Lerp(7.0f, 0.42f, LavaFireRes);
-        TerrainFog->SetFogInscatteringColor(McFogColor * FogScale);
+        TerrainFog->SetFogInscatteringColor(McFogColor * (State.bFluidAppearance && !bWater ? 2.2f : FogScale));
         TerrainFog->SetDirectionalInscatteringColor(FLinearColor::Black);
         TerrainFog->SetFogDensity((bAir ? 0.045f : bWater ? 0.78f : LavaDensity) * DimFogMul);
         TerrainFog->SetFogHeightFalloff(0.001f);
@@ -2655,137 +2685,42 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     TerrainFog->SetVisibility(!bEndAir);
 
     FPostProcessSettings& Post = Camera->GetCameraComponent()->PostProcessSettings;
-    const float Contrast = BridgeQuality::ColorContrast() *
-        (1.0f + (bOverworld && bAir ? 0.025f * Thunder * AtmosphereBus.LiquidWeather * OutdoorScattering * (1.0f - Space.Factor) : 0.0f));
-    Post.ColorContrast = FVector4(Contrast, Contrast, Contrast, 1.0f);
-    Post.bOverride_SceneColorTint = !bAir;
-    Post.SceneColorTint = bWater ? FLinearColor(0.74f, 0.92f, 1.0f)
-        : ((bNetherModern && NetherAtmosphere) ? NetherAtmosphere->GetInLavaSceneColorTint()
-            : FMath::Lerp(FLinearColor(1.0f, 0.62f, 0.31f), FLinearColor(1.0f, 0.80f, 0.56f),
-                FMath::Clamp(State.FireResistance, 0.0f, 1.0f)));
-    // Give the End black hole's incandescent accretion core and psychedelic Nether emissives calibrated optical bloom
-    // without disturbing Overworld daylight bloom calibration.
-    float SupernovaBloomBoost = 0.0f;
-    if (bEnd && EndSky && EndSky->GetSupernova().bActive)
-    {
-        const FBridgeEndSupernovaState& Sn = EndSky->GetSupernova();
-        const float BloomScale = FMath::Clamp(Sn.MasterIntensity, 0.0f, 2.0f);
-        SupernovaBloomBoost = BloomScale * (0.035f * Sn.Ignition + 0.085f * Sn.PeakFlash + 0.025f * Sn.Afterglow);
-    }
-    Post.bOverride_BloomIntensity = true;
-    Post.BloomIntensity = ((bEnd ? 0.20f : (bNetherModern ? 0.17f : 0.11f)) + SupernovaBloomBoost) * BridgeQuality::BloomScale();
-    Post.bOverride_BloomThreshold = true;
-    Post.BloomThreshold = bEnd ? 1.25f : (bNetherModern ? 0.95f : 0.90f);
-    // Fold Minecraft's subtle ambient light vignette into UE's built-in tonemapper vignette so normal gameplay
-    // does not activate the full-resolution post-tonemap Minecraft.GameplayVision pass every frame.
-    const float McAmbientVignette = (bHasVisualEffects && VisualEffects.WorldSerial == SceneSerial &&
-        VisualEffects.WorldBorderWarning <= 1e-4f)
-        ? FMath::Clamp(VisualEffects.VignetteDarkness, 0.0f, 1.0f) : 0.0f;
-    Post.bOverride_VignetteIntensity = true;
-    Post.VignetteIntensity = FMath::Clamp(BridgeQuality::VignetteIntensity() + McAmbientVignette * 0.35f, 0.0f, 1.0f);
+    CameraPostEffects.WriteGrade(Post,
+        {State, AtmosphereBus, EndSky ? &EndSky.GetValue() : nullptr, NetherAtmosphere.Get(),
+         VisualEffects, bHasVisualEffects, [this] { return SceneState.Serial(); },
+         bOverworld, bAir, bWater, bEnd, bNetherModern, Thunder, OutdoorScattering, Space.Factor});
 
-    UpdateExposureSettings(Dt, EnvBaseEV, bOverworld, bAir, WaterWeight);
+    UpdateExposureSettings(Dt, EnvBaseEV, bOverworld, bAir, WaterWeight, DaylightFill);
     if (CaveGlow)
     {
         const bool bOverworldCaveGlow = bOverworld && State.Medium == BridgeWire::ECameraMedium::Other &&
-            CameraFrames > 0 && !bSpaceTerrainHidden;
+            CameraPose.Frames() > 0 && !RegionOwner.IsHiddenForSpace();
         const bool bNetherCaveGlow = bNetherModern && NetherAtmosphere && State.Medium == BridgeWire::ECameraMedium::Other &&
-            CameraFrames > 0;
+            CameraPose.Frames() > 0;
         if (bOverworldCaveGlow)
         {
-            CaveGlow->Update(BridgeQuality::CaveBrightnessScale(), TerrainRegions, FLinearColor::White);
+            CaveGlow->Update(BridgeQuality::CaveBrightnessScale(), RegionOwner, FLinearColor::White);
         }
         else if (bNetherCaveGlow)
         {
             const bool bNetherHardware = BridgeQuality::HardwareGiEnabled();
-            CaveGlow->Update(NetherAtmosphere->GetCaveGlowStrength(bNetherHardware), TerrainRegions,
+            CaveGlow->Update(NetherAtmosphere->GetCaveGlowStrength(bNetherHardware), RegionOwner,
                 NetherAtmosphere->GetCaveGlowTint());
         }
         else
         {
-            CaveGlow->Update(0.0f, TerrainRegions, FLinearColor::White);
+            CaveGlow->Update(0.0f, RegionOwner, FLinearColor::White);
         }
     }
-    if (WaterOptics)
-    {
-        const float Range = ViewDistance > 0 ? float(ViewDistance) * 16.0f : 128.0f;
-        FBridgeScreenEffects ScreenEffects;
-        ScreenEffects.Strengths = FVector4f(State.NightVision, State.Blindness, State.Darkness, State.BossFog);
-        ScreenEffects.bPowderSnow = bPowderSnow;
-        ScreenEffects.bUnderwater = bWater;
-        ScreenEffects.FogRangeBlocks = FMath::Max(16.0f, Range);
-        ScreenEffects.BlockAtlasTexture = TerrainAtlases[int32(BridgeWire::ETerrainAtlas::Albedo)].Texture.Get();
-        if (bHasVisualEffects && VisualEffects.WorldSerial == SceneSerial)
-        {
-            const bool bVfxPaused = (VisualEffects.Flags & BridgeShm::VfxFlagIsPaused) != 0 || bPaused;
-            if (!bVfxPaused)
-            {
-                VisualEffectClock += AnimationDt;
-            }
-            if (VisualEffects.NightVisionFrame >= 0.0f) ScreenEffects.Strengths.X = FMath::Clamp(VisualEffects.NightVisionFrame, 0.0f, 1.0f);
-            if (VisualEffects.BlindnessFrame >= 0.0f) ScreenEffects.Strengths.Y = FMath::Clamp(VisualEffects.BlindnessFrame, 0.0f, 1.0f);
-            if (VisualEffects.DarknessFrame >= 0.0f) ScreenEffects.Strengths.Z = FMath::Clamp(VisualEffects.DarknessFrame, 0.0f, 1.0f);
-            if (VisualEffects.BossFogFrame >= 0.0f) ScreenEffects.Strengths.W = FMath::Clamp(VisualEffects.BossFogFrame, 0.0f, 1.0f);
-            // Ambient vignette is applied directly via UE's Post.VignetteIntensity above; keep GameplayVision for actual status/overlay effects.
-            ScreenEffects.VignetteDarkness = 0.0f;
-            ScreenEffects.WorldBorderWarning = FMath::Clamp(VisualEffects.WorldBorderWarning, 0.0f, 1.0f);
-            ScreenEffects.PortalIntensity = FMath::Clamp(VisualEffects.PortalIntensity, 0.0f, 1.0f);
-            ScreenEffects.NauseaIntensity = FMath::Clamp(VisualEffects.NauseaIntensity, 0.0f, 1.0f);
-            ScreenEffects.ScreenEffectScale = FMath::Clamp(VisualEffects.ScreenEffectScale, 0.0f, 1.0f);
-            ScreenEffects.SpinningPhaseRad = VisualEffects.SpinningPhaseRad;
-            ScreenEffects.MenuBlurRadius = FMath::Clamp(VisualEffects.MenuBlurRadius, 0.0f, 10.0f);
-            ScreenEffects.HurtFlash = FMath::Clamp(VisualEffects.HurtFlash, 0.0f, 1.0f);
-            ScreenEffects.FireOpacity = (VisualEffects.Flags & BridgeShm::VfxFlagOnFire) != 0
-                ? FMath::Clamp(VisualEffects.FireOpacity, 0.0f, 1.0f) : 0.0f;
-            ScreenEffects.FireUV = FVector4f(VisualEffects.FireU0, VisualEffects.FireV0, VisualEffects.FireU1, VisualEffects.FireV1);
-            if ((VisualEffects.Flags & BridgeShm::VfxFlagSuffocating) != 0)
-            {
-                ScreenEffects.SuffocateUV = FVector4f(VisualEffects.SuffocateU0, VisualEffects.SuffocateV0,
-                    VisualEffects.SuffocateU1, VisualEffects.SuffocateV1);
-            }
-            ScreenEffects.PostFilterId = VisualEffects.PostFilterId <= BridgeShm::PostFilterInvert
-                ? VisualEffects.PostFilterId : BridgeShm::PostFilterNone;
-            ScreenEffects.EffectClock = VisualEffectClock;
-            ScreenEffects.bCustomFluidFog = (VisualEffects.Flags & BridgeShm::VfxFlagCustomFluidFog) != 0
-                && !bWater && !bPowderSnow && State.Medium == BridgeWire::ECameraMedium::Other;
-            ScreenEffects.CustomFluidColor = State.FogRgb;
-        }
-        WaterOptics->SetScreenEffects(ScreenEffects, Dt);
-    }
-    const bool bShadowTint = CVarNightShadowTint.GetValueOnGameThread() != 0;
-    const bool bHighlightRolloff = CVarNightHighlightRolloff.GetValueOnGameThread() != 0;
-    const bool bSoftBloom = CVarNightSoftBloom.GetValueOnGameThread() != 0;
-    const bool bNightPost = bOverworld && State.Medium == BridgeWire::ECameraMedium::Other &&
-        NightWeight > 0.0f && (bShadowTint || bHighlightRolloff || bSoftBloom) &&
-        ExposureSim.UnderRoofBlend < 0.22f && ExposureSim.CaveOutdoorLighting > 0.78f &&
-        ExposureSim.RoofTarget < 0.22f;
-    if (bNightPost && !NightPostInstance)
-    {
-        UMaterialInterface* Material = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Bridge/M_McNightPost.M_McNightPost"));
-        if (Material)
-        {
-            NightPostInstance = UMaterialInstanceDynamic::Create(Material, this);
-        }
-    }
-    if (bNightPost && NightPostInstance)
-    {
-        const float Weight = NightWeight * (1.0f - FMath::SmoothStep(0.0f, 0.22f, ExposureSim.UnderRoofBlend));
-        NightPostInstance->SetVectorParameterValue(TEXT("NightPostWeights"), FLinearColor(
-            bShadowTint ? Weight : 0.0f, bHighlightRolloff ? Weight : 0.0f, bSoftBloom ? Weight : 0.0f, 0.0f));
-        if (!bNightPostBound)
-        {
-            Post.WeightedBlendables.Array.Emplace(1.0f, NightPostInstance.Get());
-            bNightPostBound = true;
-        }
-    }
-    else if (bNightPostBound)
-    {
-        Post.WeightedBlendables.Array.RemoveAll([this](const FWeightedBlendable& Blendable)
-        {
-            return Blendable.Object == NightPostInstance;
-        });
-        bNightPostBound = false;
-    }
+    CameraPostEffects.WriteScreenEffects(WaterOptics.Get(),
+        {State, VisualEffects, bHasVisualEffects, [this] { return SceneState.Serial(); },
+         ViewDistance, bPowderSnow, bWater, bPaused, AnimationDt, Dt,
+         [this] { return AtlasAssets.Texture(int32(BridgeWire::ETerrainAtlas::Albedo)); }});
+    CameraPostEffects.WriteNightPost(Post, *this, State, ExposureSim, bOverworld, NightWeight,
+        [] { return CVarNightShadowTint.GetValueOnGameThread(); },
+        [] { return CVarNightHighlightRolloff.GetValueOnGameThread(); },
+        [] { return CVarNightSoftBloom.GetValueOnGameThread(); });
+
 #if !UE_BUILD_SHIPPING
     if (bSunOverrideChanged)
     {
@@ -2798,7 +2733,7 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
 #endif
     AtmosphereBus.EnvBaseEV = EnvBaseEV;
     const bool bUdwPrecipitation = TickUdwWeather(bPaused);
-    const auto Moisture = TerrainWetness.GetLegacyMoisture();
+    const auto Moisture = Wetness.GetLegacyMoisture();
     WeatherEffects.Update(*this, *Camera->GetCameraComponent(), Weather, AtmosphereBus, AnimationDt,
         Moisture.Wetness, Moisture.Puddles, bUseUds, bWeatherAllowed && UdwWeather && UdwWeather->IsFab(),
         TerrainFog->bEnableVolumetricFog);
@@ -2808,530 +2743,69 @@ void ABridgeViewer::TickEnvironmentEffects(float DeltaSeconds)
     PushEnvironmentMaterialParameters(AnimationDt, Space.NightUnlock);
 }
 
-void ABridgeViewer::UpdatePrecipGridTexture()
-{
-    if (!PrecipGridTexture || CameraFrames == 0)
-    {
-        return;
-    }
-    if (ChunkPrecipData.IsEmpty())
-    {
-        InvalidatePrecipGrid();
-        return;
-    }
-    const int32 CenterChunkX = FMath::FloorToInt(CameraPositionMC.X / 16.0);
-    const int32 CenterChunkZ = FMath::FloorToInt(CameraPositionMC.Z / 16.0);
-    const FIntPoint DesiredOrigin(CenterChunkX - PrecipGridHalfChunks, CenterChunkZ - PrecipGridHalfChunks);
-    if (!bPrecipGridDirty && DesiredOrigin == PrecipGridOriginChunk)
-    {
-        return;
-    }
-    bTerrainWetHistoryDirty |= !bPrecipGridReady || DesiredOrigin != PrecipGridOriginChunk;
-    PrecipGridOriginChunk = DesiredOrigin;
-    bPrecipGridDirty = false;
-    bPrecipGridReady = true;
-
-    TArray<FFloat16Color> Pixels;
-    Pixels.SetNumZeroed(PrecipGridSize * PrecipGridSize);
-    FFloat16Color* Dest = Pixels.GetData();
-
-    for (int32 CzOff = 0; CzOff < PrecipGridHalfChunks * 2; ++CzOff)
-    {
-        const int32 ChunkZ = DesiredOrigin.Y + CzOff;
-        for (int32 CxOff = 0; CxOff < PrecipGridHalfChunks * 2; ++CxOff)
-        {
-            const int32 ChunkX = DesiredOrigin.X + CxOff;
-            const TArray<uint16>* Cells = ChunkPrecipData.Find(FIntPoint(ChunkX, ChunkZ));
-            if (!Cells || Cells->Num() != 256)
-            {
-                continue;
-            }
-            const uint16* Src = Cells->GetData();
-            for (int32 Lz = 0; Lz < 16; ++Lz)
-            {
-                const int32 Py = CzOff * 16 + Lz;
-                FFloat16Color* Row = Dest + Py * PrecipGridSize + CxOff * 16;
-                for (int32 Lx = 0; Lx < 16; ++Lx)
-                {
-                    const uint16 Cell = Src[Lz * 16 + Lx];
-                    if (Cell == 0)
-                    {
-                        continue;
-                    }
-                    const int32 RelY = int32(Cell & BridgeWire::PrecipHeightMask);
-                    const uint8 Type = BridgeWire::PrecipType(Cell);
-                    const float TopZCm = float(MinY + RelY) * float(BridgeWire::BlockSize);
-                    if (FMath::Abs(TopZCm) <= 65504.0f)
-                    {
-                        Row[Lx] = FFloat16Color(FLinearColor(TopZCm, 0.5f * float(Type), 1.0f, 1.0f));
-                    }
-                }
-            }
-        }
-    }
-
-    UploadPrecipitationTexture(*PrecipGridTexture, MoveTemp(Pixels));
-}
-
-void ABridgeViewer::InvalidatePrecipGrid()
-{
-    if (bPrecipGridReady && PrecipGridTexture)
-    {
-        // Existing material instances may retain the texture, so clear the old columns as well as invalidating its metadata.
-        TArray<FFloat16Color> Pixels;
-        Pixels.SetNumZeroed(PrecipGridSize * PrecipGridSize);
-        UploadPrecipitationTexture(*PrecipGridTexture, MoveTemp(Pixels));
-    }
-    InvalidateTerrainWetHistory();
-    PrecipGridOriginChunk = FIntPoint(INT32_MIN, INT32_MIN);
-    bPrecipGridDirty = false;
-    bPrecipGridReady = false;
-}
-
 void ABridgeViewer::DropPrecipitationChunk(FIntPoint Chunk)
 {
-    bTerrainWetHistoryDirty |= TerrainWetness.DropChunk(Chunk);
-    if (ChunkPrecipData.Remove(Chunk))
+    Wetness.DropChunk(Chunk);
+    if (PrecipitationColumns.DropChunk(Chunk))
     {
         if (LightingLod) LightingLod->RoofChanged();
-        if (ChunkPrecipData.IsEmpty())
+        if (PrecipitationColumns.IsEmpty())
         {
-            InvalidatePrecipGrid();
+            PrecipGrid.Invalidate(Wetness);
         }
         else
         {
-            bPrecipGridDirty = true;
+            PrecipGrid.MarkDirty();
         }
     }
 }
 
 uint16 ABridgeViewer::GetPrecipColumnCode(int32 BlockX, int32 BlockZ) const
 {
-    const FIntPoint Chunk(BlockX >> 4, BlockZ >> 4);
-    const TArray<uint16>* Cells = ChunkPrecipData.Find(Chunk);
-    return Cells ? (*Cells)[(BlockZ & 15) * 16 + (BlockX & 15)] : 0;
+    return PrecipitationColumns.GetColumnCode(BlockX, BlockZ);
 }
 
 bool ABridgeViewer::SamplePrecipColumn(int32 BlockX, int32 BlockZ, int32& OutTopY, uint8& OutType) const
 {
-    const uint16 Cell = GetPrecipColumnCode(BlockX, BlockZ);
-    if (Cell == 0)
-    {
-        return false;
-    }
-    OutTopY = MinY + int32(Cell & BridgeWire::PrecipHeightMask);
-    OutType = BridgeWire::PrecipType(Cell);
-    return true;
+    return PrecipitationColumns.SampleColumn(BlockX, BlockZ, MinY, OutTopY, OutType);
+}
+
+uint8 ABridgeViewer::GetNearbyPrecipitationMask(FIntPoint Center, int32 RadiusInBlocks) const
+{
+    return PrecipitationColumns.GetNearbyMask(Center, RadiusInBlocks);
 }
 
 void ABridgeViewer::TickPrecipitation(float DeltaSeconds, bool bUdwPrecipitation)
 {
-    if (bUdwPrecipitation || !Environment || !BridgeScene::AllowsWeather(*Environment) ||
-        Environment->Medium != BridgeWire::ECameraMedium::Other || CameraFrames == 0 || !Camera)
+    const auto HasGrid = [this]() { return PrecipGrid.IsReady() && !PrecipitationColumns.IsEmpty(); };
+    const auto SampleColumn = [this](int32 X, int32 Z, int32& TopY, uint8& Type)
     {
-        RainMesh->SetVisibility(false);
-        SnowMesh->SetVisibility(false);
-        return;
-    }
-
-    // Drive precipitation from global rain when grid data exists so biome boundaries are visible from a distance!
-    const float GlobalPrecip = WeatherSim.Overcast;
-    const bool bHasGrid = bPrecipGridReady && !ChunkPrecipData.IsEmpty();
-    const bool bWantRain = (bHasGrid ? GlobalPrecip > 0.04f : WeatherSim.LocalRain > 0.04f) && RainMaterial != nullptr;
-    const bool bWantSnow = (bHasGrid ? GlobalPrecip > 0.04f : WeatherSim.LocalSnow > 0.04f) && SnowMaterial != nullptr;
-    if (!bWantRain && !bWantSnow)
-    {
-        RainMesh->SetVisibility(false);
-        SnowMesh->SetVisibility(false);
-        return;
-    }
-
-    const float PrecipScale = BridgeQuality::PrecipDensityScale() * AtmosphereBus.WeatherFade * AtmosphereBus.BelowCloud;
-    if (PrecipScale <= 0.001f)
-    {
-        RainMesh->SetVisibility(false);
-        SnowMesh->SetVisibility(false);
-        return;
-    }
-    const int32 Tier = BridgeQuality::PresetTier();
-    static constexpr int32 TierRainCounts[] = {360, 750, 1950, 1950, 2000};
-    static constexpr int32 TierSnowCounts[] = {240, 520, 1350, 1350, 1400};
-    const int32 MaxRain = FMath::Min(RainParticles.Num(), FMath::RoundToInt(TierRainCounts[FMath::Clamp(Tier, 0, 4)] * PrecipScale));
-    const int32 MaxSnow = FMath::Min(SnowParticles.Num(), FMath::RoundToInt(TierSnowCounts[FMath::Clamp(Tier, 0, 4)] * PrecipScale));
-
-    const FVector CamUE = Camera->GetActorLocation();
-    const FVector CamFwd = Camera->GetActorForwardVector();
-    const FVector CamRight = Camera->GetActorRightVector();
-    const FVector CamUp = Camera->GetActorUpVector();
-    const double SunDay = FMath::Clamp(FMath::Cos(double(Environment->SunAngle)), 0.0, 1.0);
-    // Match precipitation emissive luminance to current sky EV so streaks stay bright silver in day storms
-    // and softly moonlit at night (UProceduralMeshComponent clamps vertex color to [0,1], so luminance is a material scalar).
-    const float PrecipLum = FMath::Lerp(2.4f, 180.0f, FMath::Pow(float(SunDay), 0.72f) * FMath::Lerp(1.0f, 0.42f, WeatherSim.Overcast))
-        * (1.0f + AtmosphereBus.SkyFlash * 1.25f);
-    if (RainMaterial)
-    {
-        RainMaterial->SetScalarParameterValue(TEXT("PrecipLuminance"), PrecipLum * 0.85f);
-    }
-    if (SnowMaterial)
-    {
-        SnowMaterial->SetScalarParameterValue(TEXT("PrecipLuminance"), PrecipLum * 1.15f);
-    }
-    const float LightMul = 1.0f;
-
-    const auto WrapBox = [](FVector& Offset, float XYRadius, float ZMin, float ZMax)
-    {
-        const float SpanZ = ZMax - ZMin;
-        while (Offset.Z < ZMin) Offset.Z += SpanZ;
-        while (Offset.Z > ZMax) Offset.Z -= SpanZ;
-        if (Offset.X * Offset.X + Offset.Y * Offset.Y > XYRadius * XYRadius)
-        {
-            Offset.X = -Offset.X * 0.92;
-            Offset.Y = -Offset.Y * 0.92;
-        }
+        return SamplePrecipColumn(X, Z, TopY, Type);
     };
-
-    // --- Build roof-occluded, biome-aware Rain Streaks ---
-    if (bWantRain)
-    {
-        const float Intensity = bHasGrid ? GlobalPrecip : WeatherSim.LocalRain;
-        const int32 ActiveCount = FMath::Clamp(FMath::RoundToInt(MaxRain * Intensity), 0, MaxRain);
-        const FVector WindDriftUE(201.0 * AtmosphereBus.WindStrength * AtmosphereBus.WindDir2D.X,
-            201.0 * AtmosphereBus.WindStrength * AtmosphereBus.WindDir2D.Y, -2100.0);
-        TArray<FVector> Verts;
-        TArray<int32> Tris;
-        TArray<FVector2D> UVs;
-        TArray<FLinearColor> Colors;
-        Verts.Reserve(ActiveCount * 4);
-        Tris.Reserve(ActiveCount * 6);
-        UVs.Reserve(ActiveCount * 4);
-        Colors.Reserve(ActiveCount * 4);
-
-        for (int32 I = 0; I < ActiveCount; ++I)
-        {
-            FPrecipParticle& P = RainParticles[I];
-            P.OffsetUE += WindDriftUE * (P.SpeedScale * DeltaSeconds);
-            WrapBox(P.OffsetUE, 2600.0f, -900.0f, 1900.0f);
-
-            const FVector WorldPos = CamUE + P.OffsetUE;
-            // Frustum cull behind camera for fast CPU generation
-            if (FVector::DotProduct(P.OffsetUE, CamFwd) < -150.0)
-            {
-                continue;
-            }
-            const int32 McX = FMath::FloorToInt(-WorldPos.Y * 0.01);
-            const int32 McZ = FMath::FloorToInt(WorldPos.X * 0.01);
-            int32 TopY = MinY;
-            uint8 BiomeType = WeatherSim.LocalRain > 0.04f ? PrecipRain : PrecipNone;
-            if (SamplePrecipColumn(McX, McZ, TopY, BiomeType))
-            {
-                if (BiomeType != PrecipRain)
-                {
-                    continue; // Dry in deserts, snowing in snow biomes!
-                }
-                const double RoofZ = double(TopY) * BridgeWire::BlockSize;
-                if (WorldPos.Z < RoofZ + 30.0)
-                {
-                    continue; // Stopped by roofs, glass ceilings, eaves & trees!
-                }
-            }
-            else if (WeatherSim.LocalRain <= 0.04f)
-            {
-                continue;
-            }
-
-            const FVector Local = P.OffsetUE;
-            const double Dist = Local.Size();
-            const FVector StreakDir = WindDriftUE.GetSafeNormal();
-            const FVector Side = FVector::CrossProduct(StreakDir, (WorldPos - CamUE).GetSafeNormal()).GetSafeNormal(0.001, CamRight);
-            // Distance-compensated streak thickness keeps rain crisp under TSR without subpixel dropout.
-            const double HalfW = FMath::Clamp(1.35 + Dist * 0.0009, 1.35, 3.2);
-            const double HalfL = 56.0 * P.SpeedScale;
-            const int32 Base = Verts.Num();
-            Verts.Append({
-                Local - Side * HalfW - StreakDir * HalfL,
-                Local + Side * HalfW - StreakDir * HalfL,
-                Local + Side * HalfW + StreakDir * HalfL,
-                Local - Side * HalfW + StreakDir * HalfL
-            });
-            UVs.Append({FVector2D(0, 0), FVector2D(1, 0), FVector2D(1, 1), FVector2D(0, 1)});
-            const float DistFade = 1.0f - FMath::SmoothStep(1500.0f, 2600.0f, float(Dist));
-            const float StreakBright = 0.95f * LightMul;
-            const FLinearColor Col(0.80f * StreakBright, 0.88f * StreakBright, 0.98f * StreakBright, 0.62f * Intensity * DistFade);
-            Colors.Append({Col, Col, Col, Col});
-            Tris.Append({Base, Base + 1, Base + 2, Base, Base + 2, Base + 3});
-        }
-        if (Verts.Num() > 0)
-        {
-            RainMesh->SetWorldLocation(CamUE);
-            RainMesh->CreateMeshSection_LinearColor(0, Verts, Tris, {}, UVs, Colors, {}, false);
-            RainMesh->SetVisibility(true);
-        }
-        else
-        {
-            RainMesh->SetVisibility(false);
-        }
-    }
-    else
-    {
-        RainMesh->SetVisibility(false);
-    }
-
-    // --- Build roof-occluded, biome-aware Drifting Snowflakes ---
-    if (bWantSnow)
-    {
-        const float Intensity = bHasGrid ? GlobalPrecip : WeatherSim.LocalSnow;
-        const int32 ActiveCount = FMath::Clamp(FMath::RoundToInt(MaxSnow * Intensity), 0, MaxSnow);
-        TArray<FVector> Verts;
-        TArray<int32> Tris;
-        TArray<FVector2D> UVs;
-        TArray<FLinearColor> Colors;
-        Verts.Reserve(ActiveCount * 4);
-        Tris.Reserve(ActiveCount * 6);
-        UVs.Reserve(ActiveCount * 4);
-        Colors.Reserve(ActiveCount * 4);
-
-        for (int32 I = 0; I < ActiveCount; ++I)
-        {
-            FPrecipParticle& P = SnowParticles[I];
-            const float FlutterX = FMath::Sin(WeatherSim.Clock * 1.4f + P.Phase) * 55.0f;
-            const float FlutterY = FMath::Cos(WeatherSim.Clock * 1.1f + P.Phase * 1.3f) * 55.0f;
-            P.OffsetUE += FVector(FlutterX + 74.0 * AtmosphereBus.WindStrength * AtmosphereBus.WindDir2D.X, FlutterY + 74.0 * AtmosphereBus.WindStrength * AtmosphereBus.WindDir2D.Y, -175.0 * P.SpeedScale) * DeltaSeconds;
-            WrapBox(P.OffsetUE, 3000.0f, -850.0f, 1750.0f);
-
-            const FVector WorldPos = CamUE + P.OffsetUE;
-            if (FVector::DotProduct(P.OffsetUE, CamFwd) < -150.0)
-            {
-                continue;
-            }
-            const int32 McX = FMath::FloorToInt(-WorldPos.Y * 0.01);
-            const int32 McZ = FMath::FloorToInt(WorldPos.X * 0.01);
-            int32 TopY = MinY;
-            uint8 BiomeType = WeatherSim.LocalSnow > 0.04f ? PrecipSnow : PrecipNone;
-            if (SamplePrecipColumn(McX, McZ, TopY, BiomeType))
-            {
-                if (BiomeType != PrecipSnow)
-                {
-                    continue;
-                }
-                const double RoofZ = double(TopY) * BridgeWire::BlockSize;
-                if (WorldPos.Z < RoofZ + 8.0)
-                {
-                    continue;
-                }
-            }
-            else if (WeatherSim.LocalSnow <= 0.04f)
-            {
-                continue;
-            }
-
-            const FVector Local = P.OffsetUE;
-            const double HalfS = 3.6 + 2.4 * P.SpeedScale;
-            const int32 Base = Verts.Num();
-            Verts.Append({
-                Local - CamRight * HalfS - CamUp * HalfS,
-                Local + CamRight * HalfS - CamUp * HalfS,
-                Local + CamRight * HalfS + CamUp * HalfS,
-                Local - CamRight * HalfS + CamUp * HalfS
-            });
-            UVs.Append({FVector2D(0, 0), FVector2D(1, 0), FVector2D(1, 1), FVector2D(0, 1)});
-            const float DistFade = 1.0f - FMath::SmoothStep(1800.0f, 3000.0f, float(P.OffsetUE.Size()));
-            const FLinearColor Col(0.95f * LightMul, 0.97f * LightMul, 1.0f * LightMul, 0.85f * Intensity * DistFade);
-            Colors.Append({Col, Col, Col, Col});
-            Tris.Append({Base, Base + 1, Base + 2, Base, Base + 2, Base + 3});
-        }
-        if (Verts.Num() > 0)
-        {
-            SnowMesh->SetWorldLocation(CamUE);
-            SnowMesh->CreateMeshSection_LinearColor(0, Verts, Tris, {}, UVs, Colors, {}, false);
-            SnowMesh->SetVisibility(true);
-        }
-        else
-        {
-            SnowMesh->SetVisibility(false);
-        }
-    }
-    else
-    {
-        SnowMesh->SetVisibility(false);
-    }
+    const FBridgeWeatherPresentation::FPrecipitationInput Input{Environment, WeatherSim.Climate,
+        AtmosphereBus, Camera.Get(), CameraPose.Frames(), MinY, bUdwPrecipitation, HasGrid, SampleColumn,
+        RainMesh.Get(), SnowMesh.Get(), RainMaterial.Get(), SnowMaterial.Get()};
+    WeatherPresentation.TickPrecipitation(DeltaSeconds, Input);
 }
 
 void ABridgeViewer::TickLightning(float DeltaSeconds)
 {
-    if (ActiveLightningStrikes.IsEmpty() || !Camera)
-    {
-        LightningMesh->SetVisibility(false);
-        LightningLight->SetVisibility(false);
-        WeatherSim.LightningPosIntensity = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
-        return;
-    }
+    const FBridgeWeatherPresentation::FLightningInput Input{Environment, AtmosphereBus, Camera.Get(),
+        UdwWeather.Get(), WeatherSim.EnvBaseEV, LightningMesh.Get(), LightningLight.Get(), LightningMaterial.Get()};
+    WeatherPresentation.TickLightning(DeltaSeconds, Input);
+}
 
-    for (int32 I = ActiveLightningStrikes.Num() - 1; I >= 0; --I)
-    {
-        ActiveLightningStrikes[I].RemainingSeconds -= DeltaSeconds;
-        if (ActiveLightningStrikes[I].RemainingSeconds <= 0.0f)
-        {
-            ActiveLightningStrikes.RemoveAtSwap(I);
-        }
-    }
-    const bool bAllowLightningVisual = Environment && BridgeScene::AllowsWeather(*Environment) &&
-        AtmosphereBus.WeatherFade >= 0.02f;
-    if (ActiveLightningStrikes.IsEmpty() || !Camera || !bAllowLightningVisual)
-    {
-        LightningMesh->SetVisibility(false);
-        LightningLight->SetVisibility(false);
-        WeatherSim.LightningPosIntensity = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
-        return;
-    }
-
-    const FVector CamUE = Camera->GetActorLocation();
-    TArray<FVector> Verts;
-    TArray<int32> Tris;
-    TArray<FVector2D> UVs;
-    TArray<FLinearColor> Colors;
-    FVector AnchorUE = BridgeWire::ToUnreal(ActiveLightningStrikes[0].PositionMC.X,
-        ActiveLightningStrikes[0].PositionMC.Y, ActiveLightningStrikes[0].PositionMC.Z) * BridgeWire::BlockSize;
-
-    auto EmitRibbon = [&](const TArray<FVector>& Points, float HalfWidthCm, float Alpha)
-    {
-        for (int32 S = 0; S + 1 < Points.Num(); ++S)
-        {
-            const FVector A = Points[S];
-            const FVector B = Points[S + 1];
-            const FVector Seg = (B - A).GetSafeNormal();
-            const FVector ToCam = (CamUE - (AnchorUE + (A + B) * 0.5)).GetSafeNormal();
-            const FVector Side = FVector::CrossProduct(Seg, ToCam).GetSafeNormal(0.001, FVector::RightVector);
-            const float T0 = float(S) / float(Points.Num() - 1);
-            const float T1 = float(S + 1) / float(Points.Num() - 1);
-            const float W0 = HalfWidthCm * FMath::Lerp(0.75f, 1.35f, T0);
-            const float W1 = HalfWidthCm * FMath::Lerp(0.75f, 1.35f, T1);
-            const int32 Base = Verts.Num();
-            Verts.Append({A - Side * W0, A + Side * W0, B + Side * W1, B - Side * W1});
-            UVs.Append({FVector2D(0, T0), FVector2D(1, T0), FVector2D(1, T1), FVector2D(0, T1)});
-            const FLinearColor C(1.0f, 1.0f, 1.0f, Alpha);
-            Colors.Append({C, C, C, C});
-            Tris.Append({Base, Base + 1, Base + 2, Base, Base + 2, Base + 3});
-        }
-    };
-
-    float StrongestFlash = 0.0f;
-    FVector StrongestPosUE = AnchorUE;
-    float StrongestNativeFlash = 0.0f;
-    FVector StrongestLocalPosUE = AnchorUE;
-    float StrongestLocalFlash = 0.0f;
-    bool bFabGroundLight = false;
-    const bool bUdwActive = UdwWeather && UdwWeather->IsReady();
-    const bool bUdwProvidesLocalFlash = bUdwActive && UdwWeather->ProvidesLocalLightningFlash();
-
-    for (const BridgeWire::FLightningStrike& Strike : ActiveLightningStrikes)
-    {
-        const FVector StrikeUE = BridgeWire::ToUnreal(Strike.PositionMC.X, Strike.PositionMC.Y, Strike.PositionMC.Z) * BridgeWire::BlockSize;
-        const bool bUdwBolt = bUdwActive && Strike.bUdwVisual;
-        if (bUdwBolt && UdwWeather->IsFab())
-        {
-            // The bus owns the optical pulse. The Minecraft entity can outlive the visible discharge.
-            const float Alpha = AtmosphereBus.bSheetLightning ? 0.0f : AtmosphereBus.LightningIntensity;
-            if (!bUdwProvidesLocalFlash && Alpha > StrongestLocalFlash &&
-                FVector::DistSquared2D(StrikeUE, AtmosphereBus.LightningLocation) < 1.0)
-            {
-                StrongestLocalFlash = Alpha;
-                StrongestLocalPosUE = StrikeUE;
-                bFabGroundLight = true;
-            }
-            continue;
-        }
-        const float LifeFrac = FMath::Clamp(Strike.RemainingSeconds / FMath::Max(0.05f, Strike.TotalSeconds), 0.0f, 1.0f);
-        // High-frequency realistic double-flicker envelope
-        const float Flicker = 0.65f + 0.35f * FMath::Sin(LifeFrac * 38.0f + float(Strike.Seed & 15u));
-        const float Alpha = FMath::Pow(LifeFrac, 0.55f) * Flicker;
-        if (Alpha > StrongestFlash)
-        {
-            StrongestFlash = Alpha;
-            StrongestPosUE = StrikeUE;
-        }
-        if ((!bUdwBolt || !bUdwProvidesLocalFlash) && Alpha > StrongestLocalFlash)
-        {
-            StrongestLocalFlash = Alpha;
-            StrongestLocalPosUE = StrikeUE;
-            bFabGroundLight = false;
-        }
-        if (bUdwBolt || !LightningMaterial)
-        {
-            continue;
-        }
-        StrongestNativeFlash = FMath::Max(StrongestNativeFlash, Alpha);
-
-        // Main jagged bolt from ground impact up into cloud base (1400m ceiling)
-        constexpr int32 Segments = 18;
-        const FVector RelBase = StrikeUE - AnchorUE;
-        TArray<FVector> MainPath;
-        MainPath.Reserve(Segments + 1);
-        FVector Drift = FVector::ZeroVector;
-        for (int32 K = 0; K <= Segments; ++K)
-        {
-            const float Frac = float(K) / float(Segments);
-            const float Z = Frac * 145000.0f; // 1.45 km up to cloud base
-            if (K > 0 && K < Segments)
-            {
-                const float Jitter = 1600.0f * FMath::Sin(Frac * UE_PI);
-                Drift.X += (Hash01(Strike.Seed ^ uint32(K * 73 + 1)) - 0.5f) * Jitter;
-                Drift.Y += (Hash01(Strike.Seed ^ uint32(K * 97 + 3)) - 0.5f) * Jitter;
-            }
-            MainPath.Add(RelBase + FVector(Drift.X, Drift.Y, Z));
-        }
-        const float DistToCamCm = float(FVector::Dist(StrikeUE, CamUE));
-        const float MainHalfW = FMath::Clamp(DistToCamCm * 0.0085f, 75.0f, 240.0f);
-        EmitRibbon(MainPath, MainHalfW, Alpha);
-
-        // 5 jagged descending branches off the upper/mid trunk
-        for (int32 B = 0; B < 5; ++B)
-        {
-            const int32 StartIdx = 3 + int32(Hash01(Strike.Seed ^ uint32(B * 211 + 19)) * 10.0f);
-            TArray<FVector> Branch;
-            FVector Cur = MainPath[FMath::Clamp(StartIdx, 2, Segments - 2)];
-            Branch.Add(Cur);
-            const float DirAngle = Hash01(Strike.Seed ^ uint32(B * 307 + 7)) * UE_TWO_PI;
-            const FVector OutDir(FMath::Cos(DirAngle), FMath::Sin(DirAngle), -0.82f);
-            for (int32 Step = 1; Step <= 7; ++Step)
-            {
-                Cur += OutDir * (4400.0f + 1800.0f * Hash01(Strike.Seed ^ uint32(B * 401 + Step * 17)));
-                Cur.X += (Hash01(Strike.Seed ^ uint32(B * 509 + Step * 31)) - 0.5f) * 1600.0f;
-                Cur.Y += (Hash01(Strike.Seed ^ uint32(B * 613 + Step * 47)) - 0.5f) * 1600.0f;
-                Branch.Add(Cur);
-            }
-            EmitRibbon(Branch, MainHalfW * 0.42f, Alpha * 0.72f);
-        }
-    }
-
-    const float EnvLumScale = FMath::Exp2(FMath::Clamp(WeatherSim.EnvBaseEV, 2.0f, 12.0f) - 9.0f);
-    if (!Verts.IsEmpty())
-    {
-        LightningMesh->SetWorldLocation(AnchorUE);
-        LightningMesh->CreateMeshSection_LinearColor(0, Verts, Tris, {}, UVs, Colors, {}, false);
-        LightningMaterial->SetScalarParameterValue(TEXT("LightningIntensity"),
-            StrongestNativeFlash * FMath::Clamp(EnvLumScale * 1.6f, 0.25f, 3.0f));
-    }
-    if (StrongestLocalFlash > 0.05f)
-    {
-        LightningLight->SetWorldLocation(StrongestLocalPosUE + FVector(0.0, 0.0, bFabGroundLight ? 2200.0 : 1800.0));
-        LightningLight->SetSourceRadius(bFabGroundLight ? 30.0f : 300.0f);
-        LightningLight->SetSoftSourceRadius(bFabGroundLight ? 110.0f : 0.0f);
-        LightningLight->SetVolumetricScatteringIntensity(bFabGroundLight ? 0.35f : 3.5f);
-        LightningLight->SetSpecularScale(bFabGroundLight ? 0.05f : 1.0f);
-        LightningLight->SetIntensity((bFabGroundLight ? 300000.0f : 2400000.0f) *
-            FMath::Clamp(EnvLumScale, 0.15f, 2.5f) * StrongestLocalFlash);
-    }
-    LightningMesh->SetVisibility(!Verts.IsEmpty());
-    LightningLight->SetVisibility(StrongestLocalFlash > 0.05f);
-    WeatherSim.LightningPosIntensity = FVector4f(float(StrongestPosUE.X), float(StrongestPosUE.Y), float(StrongestPosUE.Z), StrongestFlash);
+bool ABridgeViewer::UsesWaterUnderside() const
+{
+    const bool bMinecraftWet = Environment && Environment->Medium == BridgeWire::ECameraMedium::Underwater;
+    return CVarWaterInterface.GetValueOnGameThread() != 0 &&
+        (FBridgeWaterOptics::IsInterfaceEnabled() && WaterOptics ? WaterOptics->IsEyeWet() : bMinecraftWet);
 }
 
 void ABridgeViewer::PushEnvironmentMaterialParameters(float DeltaSeconds, float OrbitNightUnlock)
 {
     const bool bWeatherAllowed = Environment && BridgeScene::AllowsWeather(*Environment);
-    const bool bMinecraftWet = Environment && Environment->Medium == BridgeWire::ECameraMedium::Underwater;
-    const bool bWaterEye = CVarWaterInterface.GetValueOnGameThread() != 0 &&
-        (FBridgeWaterOptics::IsInterfaceEnabled() && WaterOptics ? WaterOptics->IsEyeWet() : bMinecraftWet);
+    const bool bWaterEye = UsesWaterUnderside();
     const float QualityTier = float(BridgeQuality::PresetTier());
     const float WindSpeed = FMath::Lerp(0.018f, 0.068f, AtmosphereBus.WindStrength);
     const FVector2f WindDirection = AtmosphereBus.WindDir2D;
@@ -3343,15 +2817,14 @@ void ABridgeViewer::PushEnvironmentMaterialParameters(float DeltaSeconds, float 
         FMath::Max(0.0f, WeatherSim.SunDirection.Z));
     const FLinearColor MoonDirParam(WeatherSim.MoonDirection.X, WeatherSim.MoonDirection.Y, WeatherSim.MoonDirection.Z,
         FMath::Max(0.0f, WeatherSim.MoonDirection.Z));
-    const FIntPoint GridOrigin = bPrecipGridReady ? PrecipGridOriginChunk * 16 : FIntPoint::ZeroValue;
+    const FIntPoint GridOrigin = PrecipGrid.IsReady() ? PrecipGrid.OriginChunk() * 16 : FIntPoint::ZeroValue;
     const FLinearColor GridOriginParam(
         float(GridOrigin.X),
         float(GridOrigin.Y),
-        float(PrecipGridSize),
+        float(FBridgePrecipitationGrid::PrecipGridSize),
         float(MinY));
-    const float GridValid = bPrecipGridReady ? 1.0f : 0.0f;
-    const FLinearColor WaterGridParam(float(WaterGridOrigin.X), float(WaterGridOrigin.Y), float(MinY),
-        bWaterGridReady ? 1.0f : 0.0f);
+    const float GridValid = PrecipGrid.IsReady() ? 1.0f : 0.0f;
+    const FLinearColor WaterGridParam = WaterGrid.MaterialOrigin(MinY);
     const float MoonPhase = Environment ? float(Environment->MoonPhase) : 0.0f;
 
     const float EnvMiddleGrey = 0.18f * FMath::Exp2(FMath::Clamp(WeatherSim.EnvBaseEV, 2.0f, 12.6f));
@@ -3360,35 +2833,17 @@ void ABridgeViewer::PushEnvironmentMaterialParameters(float DeltaSeconds, float 
     const float SkyFlashLum = FMath::Clamp(EnvMiddleGrey * 1.6f, 2.5f, 450.0f);
 
     auto* ActiveCloud = Cast<UMaterialInstanceDynamic>(TerrainClouds->GetMaterial());
-    if (ActiveCloud && (ActiveCloud == CloudMaterial.Get() || ActiveCloud == SpaceWeatherCloudMaterial.Get()))
-    {
-        ActiveCloud->SetScalarParameterValue(TEXT("EnvClock"), WeatherSim.Clock);
-        ActiveCloud->SetScalarParameterValue(TEXT("CloudWeather"), WeatherSim.Overcast);
-        ActiveCloud->SetScalarParameterValue(TEXT("StormClouds"),
-            FMath::Clamp(WeatherSim.Overcast * 0.35f + WeatherSim.Thunder * 0.65f, 0.0f, 1.0f));
-        const int32 CloudLayers = BridgeQuality::CloudLayers();
-        const float EffectiveCloudTier = CloudLayers <= 1 ? 0.0f : (CloudLayers == 2 ? 1.0f : FMath::Max(2.0f, QualityTier));
-        ActiveCloud->SetScalarParameterValue(TEXT("CloudQualityTier"), EffectiveCloudTier);
-        const float Flash = FMath::Clamp(FMath::Max(AtmosphereBus.SkyFlash, WeatherSim.LightningPosIntensity.W), 0.0f, 1.0f);
-        ActiveCloud->SetVectorParameterValue(TEXT("Storm_LightningColor"),
-            FLinearColor(2.0f, 1.8f, 2.0f, Flash * CloudFlashScale));
-        ActiveCloud->SetScalarParameterValue(TEXT("CloudCoverage"),
-            FMath::Clamp(CVarCloudCoverage.GetValueOnGameThread(), 0.0f, 1.0f));
-        ActiveCloud->SetScalarParameterValue(TEXT("MidCloudAmount"),
-            FMath::Clamp(CVarMidCloudAmount.GetValueOnGameThread(), 0.0f, 2.0f));
-        ActiveCloud->SetScalarParameterValue(TEXT("CirrusAmount"),
-            FMath::Clamp(CVarCirrusAmount.GetValueOnGameThread(), 0.0f, 4.0f));
-        ActiveCloud->SetVectorParameterValue(TEXT("WindVector"), WindVec);
-    }
-    else if (ActiveCloud && (ActiveCloud == StockCloudMaterial.Get() || ActiveCloud == SpaceStockCloudMaterial.Get()))
-    {
-        ActiveCloud->SetScalarParameterValue(TEXT("EnvClock"), WeatherSim.Clock);
-    }
+    BridgeEnvironmentMaterials::WriteCloud(ActiveCloud, CloudMaterial.Get(), SpaceWeatherCloudMaterial.Get(),
+        StockCloudMaterial.Get(), SpaceStockCloudMaterial.Get(), WeatherSim.Climate, AtmosphereBus,
+        WeatherPresentation, QualityTier, CloudFlashScale, WindVec,
+        [] { return CVarCloudCoverage.GetValueOnGameThread(); },
+        [] { return CVarMidCloudAmount.GetValueOnGameThread(); },
+        [] { return CVarCirrusAmount.GetValueOnGameThread(); });
 
     auto* ActiveSky = Cast<UMaterialInstanceDynamic>(TerrainSkyDome->GetMaterial(0));
     const bool bP3Overworld = Environment && Environment->Dimension == BridgeWire::EDimension::Overworld &&
         BridgeQuality::WaterP3Enabled(int32(QualityTier)) && CVarWaterP3.GetValueOnGameThread() != 0;
-    const bool bWaterFallback = bP3Overworld && !TerrainSkyLight->IsVisible();
+    const bool bWaterFallback = bP3Overworld && ExposureSim.GetCaveSkyRadiance() > 0.0f && !TerrainSkyLight->IsVisible();
     static const auto* WaterReflection = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Water.SingleLayer.Reflection"));
     const bool bOccludeSky = bWaterFallback && BridgeQuality::VoxelGiEnabled() &&
         CVarVoxelWaterSky.GetValueOnGameThread() != 0 && WaterReflection && WaterReflection->GetInt() != 0;
@@ -3398,54 +2853,35 @@ void ABridgeViewer::PushEnvironmentMaterialParameters(float DeltaSeconds, float 
     const float NightWeight = NightLightingWeight(SunDirParam.B);
     auto* Water = bNightSpecular && NightWeight > 0.001f && TerrainMaterials.IsValidIndex(McTerrain::Water)
         ? TerrainMaterials[McTerrain::Water].Get() : nullptr;
-    if (ActiveSky && Environment && Environment->Dimension == BridgeWire::EDimension::Overworld)
+    BridgeEnvironmentMaterials::WriteSky(
+        {ActiveSky, Environment, WeatherSim.Climate, AtmosphereBus, ExposureSim,
+         Aurora.Get(), Water, TerrainMoon.Get(), TerrainAtmosphere.Get(), TerrainClouds.Get(),
+         CirrusSkyMaterial.Get(), SpaceCirrusSkyMaterial.Get(), StockCloudMaterial.Get(), SpaceStockCloudMaterial.Get(),
+         bDrawCloudPlane, QualityTier, MoonPhase, NightWeight, DeltaSeconds, OrbitNightUnlock, CloudFallbackLum, SkyFlashLum,
+         MoonlessCloudSHScale, SunDirParam, MoonDirParam, WindVec, WeatherSim.SunDirection, WeatherSim.MoonDirection},
+        {[] { return CVarSunDiskLuminanceScale.GetValueOnGameThread(); },
+         [] { return CVarNightCloudSH.GetValueOnGameThread(); },
+         [] { return CVarNightCirrusSH.GetValueOnGameThread(); },
+         [] { return CVarNightCloudSHCeiling.GetValueOnGameThread(); },
+         WeatherSunDiskVisibility, MoonIlluminatedFraction, UpdateNightSkyParameters});
+
+    // Far water consumes slopes even if no nearby water material is drawn.
+    // Geometry displacement alone is not a proxy for the demand for normals.
+    if (WaterSim)
     {
-        const float SkyRadiance = ExposureSim.CaveSkyRadiance;
-        ActiveSky->SetScalarParameterValue(TEXT("EnvClock"), WeatherSim.Clock);
-        ActiveSky->SetScalarParameterValue(TEXT("CloudWeather"), WeatherSim.Overcast);
-        const float SolarDisk = FMath::Lerp(1.0f, WeatherSunDiskVisibility(WeatherSim.Overcast, WeatherSim.Thunder),
-            AtmosphereBus.LiquidWeather * AtmosphereBus.AtmoWeatherFade * (1.0f - OrbitNightUnlock));
-        ActiveSky->SetScalarParameterValue(TEXT("SunDiskLuminanceScale"),
-            FMath::Clamp(CVarSunDiskLuminanceScale.GetValueOnGameThread(), 0.0f, 16.0f) * SkyRadiance * SolarDisk);
-        ActiveSky->SetScalarParameterValue(TEXT("MoonPhase"), MoonPhase);
-        ActiveSky->SetScalarParameterValue(TEXT("MoonLuminance"), SkyRadiance);
-        ActiveSky->SetScalarParameterValue(TEXT("SkyFlash"), AtmosphereBus.SkyFlash);
-        const float FallbackTier = bDrawCloudPlane ? 0.0f : FMath::Max(1.0f, QualityTier);
-        ActiveSky->SetScalarParameterValue(TEXT("CloudQualityTier"), FallbackTier);
-        UpdateNightSkyParameters(*ActiveSky, int32(QualityTier), WeatherSim.Clock, SkyRadiance);
-        ActiveSky->SetScalarParameterValue(TEXT("CloudFallbackLum"), CloudFallbackLum * SkyRadiance);
-        ActiveSky->SetScalarParameterValue(TEXT("SkyFlashLum"), SkyFlashLum * SkyRadiance);
-        ActiveSky->SetVectorParameterValue(TEXT("SunDirection"), SunDirParam);
-        ActiveSky->SetVectorParameterValue(TEXT("MoonDirection"), MoonDirParam);
-        ActiveSky->SetScalarParameterValue(TEXT("NightMoonShaftSeed"), TerrainMoon->bEnableLightShaftBloom ? 1.0f : 0.0f);
-        ActiveSky->SetVectorParameterValue(TEXT("WindVector"), WindVec);
-        if (Aurora)
-        {
-            Aurora->Update(*ActiveSky, WeatherSim.Clock, NightWeight * SkyRadiance, WeatherSim.SunDirection,
-                WeatherSim.MoonDirection, MoonPhase, WeatherSim.Overcast * AtmosphereBus.AtmoWeatherFade,
-                int32(QualityTier), TerrainAtmosphere->BottomRadius, TerrainAtmosphere->AtmosphereHeight, Water);
-            const FBridgeAuroraCloudLight& Light = Aurora->UpdateCloudLight(DeltaSeconds);
-            const float CloudSH = NightWeight * FMath::Clamp(CVarNightCloudSH.GetValueOnGameThread(), 0.0f, 2.0f);
-            AtmosphereBus.AuroraLight = Light;
-            SetCloudLight(*ActiveSky, Light, CloudSH * SkyRadiance);
-            if (ActiveSky == CirrusSkyMaterial.Get() || ActiveSky == SpaceCirrusSkyMaterial.Get())
-            {
-                ActiveSky->SetScalarParameterValue(TEXT("NightCirrusSHStrength"), Light.bValid ?
-                    NightWeight * FMath::Clamp(CVarNightCirrusSH.GetValueOnGameThread(), 0.0f, 2.0f) * SkyRadiance : 0.0f);
-            }
-            if (auto* Volume = Cast<UMaterialInstanceDynamic>(TerrainClouds->GetMaterial()); Volume && TerrainClouds->IsVisible())
-            {
-                const FVector AnchorCm = TerrainAtmosphere->GetComponentLocation() + FVector(0.0, 0.0, 200000.0);
-                Volume->SetVectorParameterValue(TEXT("CloudSHAnchor"), FLinearColor(AnchorCm.X, AnchorCm.Y, AnchorCm.Z));
-                const float VolumeSHScale = (Volume == StockCloudMaterial.Get() || Volume == SpaceStockCloudMaterial.Get()) ? 1.0f :
-                    FMath::Lerp(MoonlessCloudSHScale, 1.0f, MoonIlluminatedFraction(MoonPhase));
-                SetCloudLight(*Volume, Light, CloudSH * VolumeSHScale);
-            }
-        }
-    }
-    else if (Aurora)
-    {
-        Aurora->Reset();
+        auto* NearMaterial = TerrainMaterials.IsValidIndex(McTerrain::Water) ? TerrainMaterials[McTerrain::Water].Get() : nullptr;
+        const bool bOverworld = Environment && Environment->Dimension == BridgeWire::EDimension::Overworld;
+        const float SunPower = bOverworld
+            ? FMath::SmoothStep(0.02f, 0.60f, float(WeatherSim.SunDirection.Z)) * (1.0f - 0.92f * WeatherSim.Climate.Overcast())
+            : 0.0f;
+        FBridgeWaterDemand Demand;
+        Demand.bNearFFT = NearMaterial && WaterOptics && WaterOptics->HasWaterGeometry();
+        Demand.bFarFFT = OfflineTerrain.HasActor() || ExternalClipmap.IsValid();
+        Demand.bCaustics = Demand.bNearFFT && SunPower > 0.0f;
+        WaterSim->Update(NearMaterial, WeatherSim.Climate.Clock(), DeltaSeconds, FVector2f(WindVec.R, WindVec.G),
+            AtmosphereBus.WindStrength, AtmosphereBus.PrecipitationWeight *
+                (CVarWaterP1.GetValueOnGameThread() ? WeatherSim.Climate.Overcast() : WeatherSim.Climate.LocalRain()),
+            FVector3f(WeatherSim.SunDirection), SunPower, Demand);
     }
 
     for (int32 Layer = 0; Layer < TerrainMaterials.Num(); ++Layer)
@@ -3455,142 +2891,44 @@ void ABridgeViewer::PushEnvironmentMaterialParameters(float DeltaSeconds, float 
         {
             continue;
         }
-        Mat->SetScalarParameterValue(TEXT("EnvClock"), WeatherSim.Clock);
-        Mat->SetScalarParameterValue(TEXT("WaterP1"), CVarWaterP1.GetValueOnGameThread() != 0 ? 1.0f : 0.0f);
-        Mat->SetScalarParameterValue(TEXT("WaterDebug"), float(CVarWaterDebug.GetValueOnGameThread()));
-        Mat->SetScalarParameterValue(TEXT("LocalRain"), WeatherSim.LocalRain);
-        Mat->SetScalarParameterValue(TEXT("LocalSnow"), WeatherSim.LocalSnow);
-        Mat->SetScalarParameterValue(TEXT("PrecipGridValid"), GridValid);
-        Mat->SetVectorParameterValue(TEXT("PrecipGridOrigin"), GridOriginParam);
-        if (PrecipGridTexture)
-        {
-            Mat->SetTextureParameterValue(TEXT("PrecipGrid"), PrecipGridTexture);
-        }
+        BridgeEnvironmentMaterials::WriteTerrainCommon(*Mat, WeatherSim.Climate, AtmosphereBus.PrecipitationWeight,
+            WaterGrid.MaterialClock(WeatherSim.Climate.Clock()), GridValid, GridOriginParam,
+            PrecipGrid.Texture(), [] { return CVarWaterP1.GetValueOnGameThread(); },
+            [] { return CVarWaterDebug.GetValueOnGameThread(); });
         if (Layer == McTerrain::Water)
         {
-            Mat->SetScalarParameterValue(TEXT("WindStrength"), AtmosphereBus.WindStrength);
-            Mat->SetScalarParameterValue(TEXT("WaterFoamEnabled"), CVarWaterFoam.GetValueOnGameThread() != 0 ? 1.0f : 0.0f);
-            Mat->SetScalarParameterValue(TEXT("WaterEyeInWater"), bWaterEye ? 1.0f : 0.0f);
-            Mat->SetScalarParameterValue(TEXT("WaterP2FlatInterface"), CVarP2FlatInterface.GetValueOnGameThread() != 0 ? 1.0f : 0.0f);
-            Mat->SetScalarParameterValue(TEXT("WaterP2"), FBridgeWaterOptics::IsEnabled() ? 1.0f : 0.0f);
-            Mat->SetScalarParameterValue(TEXT("UseSceneCaustics"), WaterOptics && WaterOptics->UseSceneCaustics() ? 1.0f : 0.0f);
-            Mat->SetVectorParameterValue(TEXT("WaterGridInfo"), WaterGridParam);
-            Mat->SetScalarParameterValue(TEXT("GlobalWaterRain"), WeatherSim.Overcast);
-            const float Turbidity = bWeatherAllowed ?
-                FMath::Clamp(0.75f * WeatherSim.Overcast + 0.25f * WeatherSim.Thunder, 0.0f, 1.0f) * AtmosphereBus.LiquidWeather : 0.0f;
-            Mat->SetScalarParameterValue(TEXT("StormWaterTurbidity"), Turbidity);
-            const bool bP3 = BridgeQuality::WaterP3Enabled(int32(QualityTier)) && CVarWaterP3.GetValueOnGameThread() != 0;
-            Mat->SetScalarParameterValue(TEXT("WaterP3Enabled"), bP3 ? 1.0f : 0.0f);
-            Mat->SetScalarParameterValue(TEXT("WaterWpoEnabled"), bP3 && BridgeQuality::WaterWavesEnabled() && CVarWaterP3Wpo.GetValueOnGameThread() != 0 ? 1.0f : 0.0f);
-            Mat->SetScalarParameterValue(TEXT("WaterReflectionHaze"), bP3Overworld && !bWaterEye && TerrainFog->IsVisible()
-                ? FMath::Min(1.0f, BridgeQuality::FogDensityScale()) : 0.0f);
-            Mat->SetScalarParameterValue(TEXT("WaterSkyFallback"),
-                bOccludeSky ? 2.0f : (bWaterFallback ? 1.0f : 0.0f));
-            Mat->SetScalarParameterValue(TEXT("WaterNightReflectionEnabled"), Water && ActiveSky && Aurora ? 1.0f : 0.0f);
-            float MoonReflectionGain = 0.0f;
-            if (ActiveSky && !bWaterEye && Environment->Dimension == BridgeWire::EDimension::Overworld &&
-                MoonPhase != 4.0f && MoonDirParam.B > -0.05f && SunDirParam.B < 0.08f)
-            {
-                const float NightFade = 1.0f - FMath::SmoothStep(-0.14f, 0.08f, SunDirParam.B);
-                const float UserScale = FMath::Clamp(CVarWaterMoonReflection.GetValueOnGameThread(), 0.0f, 0.25f) /
-                    DefaultWaterMoonReflectionScale;
-                MoonReflectionGain = UserScale * NightFade * (1.0f - 0.85f * WeatherSim.Overcast) *
-                    ActiveSky->K2_GetScalarParameterValue(TEXT("MoonLuminance"));
-                Mat->SetVectorParameterValue(TEXT("WaterNightMoon"), FLinearColor(
-                    MoonDirParam.R, MoonDirParam.G, MoonDirParam.B, MoonPhase));
-                Mat->SetScalarParameterValue(TEXT("MoonAngularDiameterDegrees"),
-                    ActiveSky->K2_GetScalarParameterValue(TEXT("MoonAngularDiameterDegrees")));
-            }
-            Mat->SetScalarParameterValue(TEXT("WaterNightMoonGlintScale"), MoonReflectionGain);
-            const float WaterFlash = Environment && Environment->Dimension == BridgeWire::EDimension::End
-                ? (EndSky && EndSky->GetSupernova().bActive
-                    ? FMath::Clamp(EndSky->GetSupernova().PeakFlash + 0.55f * EndSky->GetSupernova().ShellArrivalPulse, 0.0f, 1.0f)
-                    : 0.0f)
-                : WeatherSim.SkyFlash * (Environment && Environment->Dimension == BridgeWire::EDimension::Overworld
-                    ? AtmosphereBus.AtmoWeatherFade : 1.0f);
-            const float RainFlash = bWeatherAllowed
-                ? AtmosphereBus.Thunder * AtmosphereBus.LiquidWeather : 0.0f;
-            Mat->SetVectorParameterValue(TEXT("WaterSkyFlash"), FLinearColor(
-                WaterFlash * FMath::Lerp(1.0f, 0.18f, RainFlash),
-                FMath::Clamp(EnvMiddleGrey * 1.6f, 1.0f, 320.0f), 0.0f, 0.0f));
-            FVector Strike = FVector::ZeroVector;
-            const bool bFabFlash = UdwWeather && UdwWeather->IsFab();
-            const float StrikePower = bFabFlash ? 0.0f : FMath::Max(WeatherSim.LightningPosIntensity.W, AtmosphereBus.LightningIntensity);
-            if (StrikePower > 0.0f && Camera)
-            {
-                const FVector Origin = AtmosphereBus.LightningIntensity > 0.f ? AtmosphereBus.LightningLocation
-                    : FVector(WeatherSim.LightningPosIntensity.X, WeatherSim.LightningPosIntensity.Y, WeatherSim.LightningPosIntensity.Z);
-                Strike = (Origin - Camera->GetActorLocation()) * .01;
-            }
-            Mat->SetVectorParameterValue(TEXT("WaterStrike"), FLinearColor(float(Strike.X), float(Strike.Y), float(Strike.Z), StrikePower));
-            if (WaterGridTexture) Mat->SetTextureParameterValue(TEXT("WaterGrid"), WaterGridTexture);
-            if (WaterFieldTexture) Mat->SetTextureParameterValue(TEXT("WaterField"), WaterFieldTexture);
-            if (WaterSurfaceTexture) Mat->SetTextureParameterValue(TEXT("WaterSurface"), WaterSurfaceTexture);
-            if (WaterSim)
-            {
-                const bool bOverworld = Environment->Dimension == BridgeWire::EDimension::Overworld;
-                const float SunPower = bOverworld
-                    ? FMath::SmoothStep(0.02f, 0.60f, float(WeatherSim.SunDirection.Z)) * (1.0f - 0.92f * WeatherSim.Overcast)
-                    : 0.0f;
-                WaterSim->Update(*Mat, WeatherSim.Clock, DeltaSeconds, FVector2f(WindVec.R, WindVec.G),
-                    AtmosphereBus.WindStrength,
-                    CVarWaterP1.GetValueOnGameThread() ? WeatherSim.Overcast : WeatherSim.LocalRain,
-                    FVector3f(WeatherSim.SunDirection), SunPower);
-                UpdateWaterInteractions(*Mat, DeltaSeconds, bP3 ? int32(QualityTier) : -1,
-                    bWeatherAllowed ? WeatherSim.Overcast : 0.0f);
-            }
+            BridgeEnvironmentMaterials::WriteWater(*Mat,
+                {Environment, WeatherSim.Climate, AtmosphereBus, WeatherPresentation, WaterGrid,
+                 WaterOptics.Get(), WaterSim.IsValid(), UdwWeather.Get(), EndSky ? &EndSky.GetValue() : nullptr,
+                 Camera.Get(), TerrainFog.Get(), ActiveSky, Water, Aurora.Get(),
+                 bWeatherAllowed, bWaterEye, bP3Overworld, bOccludeSky, bWaterFallback,
+                 QualityTier, MoonPhase, EnvMiddleGrey,
+                 SunDirParam, MoonDirParam, WaterGridParam},
+                {[] { return CVarWaterFoam.GetValueOnGameThread(); },
+                 [] { return CVarP2FlatInterface.GetValueOnGameThread(); },
+                 [] { return CVarWaterP3.GetValueOnGameThread(); },
+                 [] { return CVarWaterP3Wpo.GetValueOnGameThread(); },
+                 [] { return CVarWaterMoonReflection.GetValueOnGameThread(); },
+                 DefaultWaterMoonReflectionScale},
+                [&](bool bP3)
+                {
+                    WaterInteractions.Update(*Mat, DeltaSeconds, bP3 ? int32(QualityTier) : -1,
+                        bWeatherAllowed ? WeatherSim.Climate.Overcast() * AtmosphereBus.PrecipitationWeight : 0.0f,
+                        CameraPose.Frames(), Camera != nullptr, CameraPose.Position(), MinY, WaterGrid, *WaterSim, WaterParticles.Get(),
+                        LocalPlayerView, PlayerEyeOffsetMC,
+                        [this]() -> const BridgeDynamic::FSpace& { return DynamicAssets.ReadSpace(BridgeWire::DynamicWorld); },
+                        WeatherSim.Climate, PrecipGrid.IsReady(),
+                        [this](int32 X, int32 Z, int32& Top, uint8& Type) { return SamplePrecipColumn(X, Z, Top, Type); },
+                        FBridgeWaterInteractionInputs{
+                            SceneState.Serial(), int32(QualityTier), CameraPose.Forward(), IsEnvironmentClockPaused(SceneState.Serial()),
+                            bFallsRequested, bHabitatRequested, bSceneFluidHabitat, FluidFalls, FluidHabitat, GetWorld(),
+                            [this](float Dt, int32 Tier, float Rain, bool bReset) { return FluidFrame(Dt, Tier, Rain, bReset); }});
+                });
         }
         else
         {
-            const int32 WetMode = BridgeQuality::RainWetnessMode();
-            const auto Moisture = TerrainWetness.GetLegacyMoisture();
-            Mat->SetScalarParameterValue(TEXT("SurfaceWetness"), WetMode >= 1 ? Moisture.Wetness : 0.0f);
-            Mat->SetScalarParameterValue(TEXT("PuddleLevel"), WetMode >= 2 ? Moisture.Puddles : 0.0f);
-            const bool bSurface = Environment && Environment->Dimension == BridgeWire::EDimension::Overworld;
-            const bool bFoliage = Layer == McTerrain::Foliage || Layer == McTerrain::FoliageInner || Layer == McTerrain::Vegetation;
-            if (bFoliage || Layer == McTerrain::Solid || Layer == McTerrain::Translucent)
-            {
-                Mat->SetVectorParameterValue(TEXT("TerrainWeatherWind"), FLinearColor(WindDirection.X, WindDirection.Y,
-                    AtmosphereBus.WindStrength, AtmosphereBus.GustFactor));
-                Mat->SetScalarParameterValue(TEXT("TerrainWeatherClock"), AtmosphereBus.Clock);
-                if (bFoliage)
-                {
-                    // All wind harmonics repeat over 327.68 m. Wrap before narrowing to floats.
-                    const auto WindPhase = [](const FVector2D& Travel, float Flutter)
-                    {
-                        constexpr double Period = 32768.;
-                        return FLinearColor(float(FMath::Fmod(Travel.X, Period)), float(FMath::Fmod(Travel.Y, Period)), Flutter, 0.f);
-                    };
-                    Mat->SetVectorParameterValue(TEXT("TerrainWindPhase"), WindPhase(AtmosphereBus.WindTravelCm, AtmosphereBus.FlutterPhase));
-                    Mat->SetVectorParameterValue(TEXT("TerrainPreviousWindPhase"), WindPhase(AtmosphereBus.PreviousWindTravelCm, AtmosphereBus.PreviousFlutterPhase));
-                    Mat->SetVectorParameterValue(TEXT("TerrainPreviousWind"), AtmosphereBus.PreviousWind);
-                    const bool bWind = bSurface && BridgeQuality::FoliageWindEnabled();
-                    Mat->SetScalarParameterValue(TEXT("TerrainFoliageWindEnabled"), bWind ? 1.f : 0.f);
-                    Mat->SetScalarParameterValue(TEXT("TerrainFoliageShadowWind"), bWind && QualityTier >= 3 ? 1.f : 0.f);
-                }
-                else
-                {
-                    Mat->SetScalarParameterValue(TEXT("SurfaceRainRate"), SurfaceRainRate);
-                    Mat->SetScalarParameterValue(TEXT("TerrainWetRainEnabled"), WetMode >= 1 ? 1.f : 0.f);
-                }
-            }
-            if (Layer == McTerrain::Solid)
-            {
-                const bool bDynamicSnow = bWeatherAllowed && BridgeQuality::DynamicSnowEnabled();
-                Mat->SetScalarParameterValue(TEXT("TerrainDynamicSnowEnabled"), bDynamicSnow ? 1.f : 0.f);
-                Mat->SetScalarParameterValue(TEXT("TerrainWetHistoryValid"), (WetMode >= 1 || bDynamicSnow) && bTerrainWetHistoryReady ? 1.0f : 0.0f);
-                Mat->SetScalarParameterValue(TEXT("TerrainWetPuddlesEnabled"), WetMode >= 2 ? 1.0f : 0.0f);
-                Mat->SetScalarParameterValue(TEXT("TerrainPuddleDepression"), BridgeQuality::PuddleDepressionsEnabled() ? 1.0f : 0.0f);
-                Mat->SetVectorParameterValue(TEXT("TerrainPuddleWind"), FLinearColor(WindDirection.X, WindDirection.Y,
-                    bPuddleWindWaves ? AtmosphereBus.WindStrength : 0.0f, 0.0f));
-                Mat->SetScalarParameterValue(TEXT("TerrainPuddleClock"), float(TerrainPuddleSeconds));
-                const int32 FootstepCount = bPuddleMotion && TerrainPuddleFootstepTexture &&
-                    TerrainFootstepOriginChunk == PrecipGridOriginChunk && bTerrainWetHistoryReady ? TerrainPuddleImpacts.Num() : 0;
-                Mat->SetScalarParameterValue(TEXT("TerrainPuddleFootstepCount"), float(FootstepCount));
-                Mat->SetScalarParameterValue(TEXT("TerrainPuddleFootstepsEnabled"), FootstepCount > 0 ? 1.0f : 0.0f);
-                if (TerrainWetHistoryTexture) Mat->SetTextureParameterValue(TEXT("TerrainWetHistory"), TerrainWetHistoryTexture);
-                if (TerrainPuddleFootstepTexture) Mat->SetTextureParameterValue(TEXT("TerrainPuddleFootsteps"), TerrainPuddleFootstepTexture);
-            }
+            BridgeEnvironmentMaterials::WriteSurface(*Mat, Layer, Wetness, Environment, AtmosphereBus,
+                WindDirection, QualityTier, bWeatherAllowed, bPuddleMotion, bPuddleWindWaves, PrecipGrid.OriginChunk());
         }
     }
 }
@@ -3598,7 +2936,7 @@ void ABridgeViewer::PushEnvironmentMaterialParameters(float DeltaSeconds, float 
 void ABridgeViewer::UpdateHeldLight()
 {
     using namespace BridgeWire;
-    if (CVarHeldLight.GetValueOnGameThread() == 0 || !Environment || Environment->HeldLightLevel == 0 || CameraFrames == 0 ||
+    if (CVarHeldLight.GetValueOnGameThread() == 0 || !Environment || Environment->HeldLightLevel == 0 || CameraPose.Frames() == 0 ||
         LocalPlayerView == ELocalPlayerView::None || !Camera)
     {
         if (HeldLight && HeldLight->IsVisible()) HeldLight->SetVisibility(false);
@@ -3637,6 +2975,7 @@ void ABridgeViewer::UpdateHeldLight()
         FRotator(0.0, View.Rotator().Yaw, 0.0).RotateVector(FVector(0.16, Side * 0.12, 0.0) * BlockSize);
     const FVector Location = ClipHeldLightOffset(Anchor, Offset);
     HeldLight->SetWorldLocation(Location);
+    HeldLight->SetSpecularScale(FBridgeProxySpecular::Read().Scale());
     HeldLight->SetTemperature(float(State.HeldLightKelvin));
     HeldLight->SetAttenuationRadius((1.5f + 0.5f * State.HeldLightLevel) * BlockSize);
     HeldLight->SetIntensity(100.0f * FMath::Pow(State.HeldLightLevel / 15.0f, 1.25f) * BridgeQuality::BlockLightScale());
@@ -3646,8 +2985,12 @@ void ABridgeViewer::UpdateHeldLight()
         *Anchor.ToString(), *Offset.ToString(), *(Location - Anchor).ToString(), HeldLight->Intensity);
 }
 
-void ABridgeViewer::ResetEnvironment()
+void ABridgeViewer::ResetEnvironment(const BridgeSceneTransition::FRecord& Transition)
 {
+    // Both call sites clear after updating Height (World) or setting it to zero
+    // (Disconnect). Do not let the diagnostic record alter behavior if a future caller differs.
+    checkSlow(Transition.NewLogical.Height == Height);
+    SceneTransitionLedger.ObserveReset(Transition, BridgeSceneTransition::EResetStage::EnvironmentEntered);
     if (EndSky)
     {
         TerrainSkyDome->SetMaterial(0, SkyDomeMaterial);
@@ -3665,7 +3008,7 @@ void ABridgeViewer::ResetEnvironment()
     AtmosphereBus = FBridgeAtmosphereBus();
     UdsCloud.Reset();
     UdwWeather.Reset();
-    PendingUdwLightning.Reset();
+    WeatherPresentation.ClearPending();
     if (Aurora)
     {
         Aurora->Reset();
@@ -3673,7 +3016,7 @@ void ABridgeViewer::ResetEnvironment()
     Environment.Reset();
     if (CaveGlow)
     {
-        CaveGlow->Update(0.0f, TerrainRegions, FLinearColor::White);
+        CaveGlow->Update(0.0f, RegionOwner, FLinearColor::White);
     }
     BridgeQuality::SetCaveHitLighting(false);
     if (LavaLighting) LavaLighting->Reset();
@@ -3681,31 +3024,35 @@ void ABridgeViewer::ResetEnvironment()
     if (VoxelLighting) VoxelLighting->Reset();
     BridgeQuality::SetVoxelDataReady(false);
     SectionLights.Reset();
-    SectionLightRects.Reset();
-    SectionLightRectMode = CVarMergeLightRects.GetValueOnGameThread();
-    ActiveMergedLavaLightCount = 0;
-    if (LightingLod) LightingLod->Reset(*this);
-    if (RasterFloodfill) RasterFloodfill->Reset();
-    if (RasterIndirect) RasterIndirect->Reset();
-    if (RasterVolumetrics) RasterVolumetrics->Reset();
-    LastRasterMaterialParamHash = MAX_uint32;
-    ChunkPrecipData.Reset();
-    TerrainWetness.Reset();
-    SurfaceRainRate = 0.0f;
-    ResetTerrainPuddleFootsteps();
-    InvalidatePrecipGrid();
+    NearLighting.ResetSectionRects();
+    if (LightingLod) LightingLod->Reset(GetWorld());
+    // ClearTerrain already retired the three raster passes. Only the material
+    // parameter cache needs invalidation after lighting has been cleared.
+    RasterGroup.ResetMaterialParameterHistory();
+    SceneTransitionLedger.ObserveReset(Transition, BridgeSceneTransition::EResetStage::MaterialHistoryInvalidated);
+    PrecipitationColumns.Reset();
+    Wetness.Reset();
+    Wetness.SetSurfaceRain(0.0f);
+    Wetness.ResetTerrainPuddleFootsteps();
+    bPlayerGroundedForFootsteps = false;
+    PrecipGrid.Invalidate(Wetness);
     if (UMinecraftWeatherSubsystem* Weather = GetWorld()->GetSubsystem<UMinecraftWeatherSubsystem>())
     {
-        Weather->ResetMinecraftWorld(Height != 0);
+        FBridgeWeatherWriter::Reset(*Weather, *this, Height != 0);
     }
-    ResetWaterGrid();
-    ResetWaterInteractions();
-    ActiveLightningStrikes.Reset();
+    WaterGrid.Reset(TerrainMaterials.IsValidIndex(McTerrain::Water) ? TerrainMaterials[McTerrain::Water].Get() : nullptr,
+        SceneState.Serial(), CameraPose.Position());
+    FluidHabitat.Reset();
+    bSceneFluidHabitat = bFallsRequested = bHabitatRequested = false;
+    WaterInteractions.Reset();
+    FluidFalls.Reset();
+    ++FluidInputs;
+    WeatherPresentation.ResetLightning();
     WeatherSim = {};
     // An in-place atlas/mesh rebuild also sends World. Retain exposure across that refresh.
     if (Height == 0)
     {
-        ExposureSim = {};
+        ExposureSim.Reset();
     }
     if (WaterSim)
     {
@@ -3723,30 +3070,13 @@ void ABridgeViewer::ResetEnvironment()
             Component->SetVisibility(false);
         }
     }
-    for (const auto& Pair : ActivePointLights)
-    {
-        RecyclePointLight(Pair.Value.Slot);
-        if (Pair.Value.AlternateSlot != INDEX_NONE) RecyclePointLight(Pair.Value.AlternateSlot);
-    }
-    ActivePointLights.Reset();
-    ActiveShadowBlends = 0;
-    PointLightFadeStart = 0;
-    LastPointLightForwardMC = FVector::ZeroVector;
-    LastPointLightUpdate = 0.0;
-    NextPointLightUpdate = 0.0;
+    NearLighting.ResetActive(GlassLighting);
     if (Camera)
     {
         FPostProcessSettings& Post = Camera->GetCameraComponent()->PostProcessSettings;
-        Post.bOverride_SceneColorTint = false;
-        if (bNightPostBound)
-        {
-            Post.WeightedBlendables.Array.RemoveAll([this](const FWeightedBlendable& Blendable)
-            {
-                return Blendable.Object == NightPostInstance;
-            });
-            bNightPostBound = false;
-        }
+        CameraPostEffects.ResetEnvironment(Post);
     }
+    SceneTransitionLedger.ObserveReset(Transition, BridgeSceneTransition::EResetStage::EnvironmentExited);
 }
 
 void ABridgeViewer::UpdateTerrainLightingParameters()
@@ -3759,7 +3089,7 @@ void ABridgeViewer::UpdateTerrainLightingParameters()
         ((bEnd || bNetherModern) && BridgeQuality::HardwareGiEnabled());
     const float SunAltitude = Environment && bOverworld ? WeatherSim.SunDirection.Z : -1.0f;
     const float Daylight = FMath::Max(0.0f, SunAltitude);
-    const float Weather = bOverworld ? WeatherSim.Overcast : 0.0f;
+    const float Weather = bOverworld ? WeatherSim.Climate.Overcast() : 0.0f;
     const float AmbientBoost = FMath::Pow(2.0f, FMath::Max(0.0f, BridgeQuality::ExposureBias()) * 0.55f);
     const float LightScale = BridgeQuality::BlockLightScale();
 
@@ -3826,7 +3156,7 @@ void ABridgeViewer::UpdateTerrainLightingParameters()
 
     if (bRasterSky && bOverworld)
     {
-        const float RainSoften = FMath::Clamp(FMath::Max(Weather, WeatherSim.Thunder * 0.85f), 0.0f, 1.0f);
+        const float RainSoften = FMath::Clamp(FMath::Max(Weather, WeatherSim.Climate.Thunder() * 0.85f), 0.0f, 1.0f);
         const float DayFactor = FMath::SmoothStep(0.02f, 0.32f, Daylight);
         const float Twilight = FMath::SmoothStep(0.00f, 0.12f, Daylight) * (1.0f - FMath::SmoothStep(0.28f, 0.48f, Daylight));
         const float ClearTwilight = Twilight * (1.0f - 0.72f * RainSoften);
@@ -3934,7 +3264,7 @@ void ABridgeViewer::UpdateTerrainLightingParameters()
 
 void ABridgeViewer::UpdateRasterPipeline()
 {
-    if (!RasterFloodfill && !RasterIndirect && !RasterVolumetrics)
+    if (!RasterGroup.HasAny())
     {
         return;
     }
@@ -3948,9 +3278,8 @@ void ABridgeViewer::UpdateRasterPipeline()
         (uint32(FMath::RoundToInt(BridgeRaster::AtmosphereLook() * 100.0f)) << 4) ^
         (uint32(BridgeRaster::DebugView() & 15) << 12) ^
         (uint32(BridgeRaster::FloodfillSize()) << 16);
-    if (MaterialParamHash != LastRasterMaterialParamHash)
+    if (RasterGroup.UpdateMaterialParameterHash(MaterialParamHash))
     {
-        LastRasterMaterialParamHash = MaterialParamHash;
         if (!TerrainMaterials.IsEmpty())
         {
             UpdateTerrainLightingParameters();
@@ -3969,16 +3298,16 @@ void ABridgeViewer::UpdateRasterPipeline()
         const bool bEnd = Dim == BridgeWire::EDimension::End;
         Frame.Dimension = bOverworld ? 0 : (bNether ? 1 : (bEnd ? 2 : 3));
 
-        Frame.CameraPositionMC = CameraPositionMC;
+        Frame.CameraPositionMC = CameraPose.Position();
         Frame.SunDirectionUE = WeatherSim.SunDirection.GetSafeNormal(1.0e-4f, FVector3f(0.0f, 0.0f, 1.0f));
         Frame.MoonDirectionUE = WeatherSim.MoonDirection.GetSafeNormal(1.0e-4f, FVector3f(0.0f, 0.0f, -1.0f));
         Frame.Daylight = bOverworld ? FMath::Max(0.0f, Frame.SunDirectionUE.Z) : 0.0f;
-        Frame.Overcast = bOverworld ? FMath::Clamp(WeatherSim.Overcast, 0.0f, 1.0f) : 0.0f;
-        Frame.Wetness = bOverworld ? FMath::Clamp(FMath::Max(WeatherSim.Overcast, WeatherSim.LocalRain), 0.0f, 1.0f) : 0.0f;
-        Frame.CaveOutdoor = bOverworld ? FMath::Clamp(ExposureSim.CaveOutdoorLighting, 0.0f, 1.0f) : 0.0f;
+        Frame.Overcast = bOverworld ? FMath::Clamp(WeatherSim.Climate.Overcast(), 0.0f, 1.0f) : 0.0f;
+        Frame.Wetness = bOverworld ? FMath::Clamp(FMath::Max(WeatherSim.Climate.Overcast(), WeatherSim.Climate.LocalRain()), 0.0f, 1.0f) : 0.0f;
+        Frame.CaveOutdoor = bOverworld ? FMath::Clamp(ExposureSim.GetCaveOutdoorLighting(), 0.0f, 1.0f) : 0.0f;
         Frame.BlockLightScale = BridgeQuality::BlockLightScale();
         Frame.FogDensityScale = BridgeQuality::FogDensityScale();
-        Frame.Clock = WeatherSim.Clock;
+        Frame.Clock = WeatherSim.Climate.Clock();
         Frame.AmbientBoost = FMath::Pow(2.0f, FMath::Max(0.0f, BridgeQuality::ExposureBias()) * 0.55f);
 
         const int32 CsmBlocks = BridgeQuality::HighVisualCsmDistance();
@@ -4031,69 +3360,28 @@ void ABridgeViewer::UpdateRasterPipeline()
 
         Frame.InWaterWeight = Environment->Medium == BridgeWire::ECameraMedium::Underwater ? 1.0f : 0.0f;
         Frame.InLavaWeight = Environment->Medium == BridgeWire::ECameraMedium::InLava ? 1.0f : 0.0f;
-        Frame.bAllowSunGlassFilter = !GlassLighting.FiltersSun(TerrainSun);
-        Frame.BlockAtlasTexture = TerrainAtlases[int32(BridgeWire::ETerrainAtlas::Albedo)].Texture.Get();
+        if (Frame.bFloodfillEnabled && GlassLighting.IsEnabled())
+        {
+            // Keep the same source ownership with and without glass in the ray.
+            // Otherwise removing the last pane changes the source's total power.
+            NearLighting.VisitCoverage([&Frame](const FBridgeLightingLod::FNearLightSample& Near)
+            {
+                if (Near.Intensity <= 0.f) return;
+                for (int32 X = 0; X < FMath::Max(1, int32(Near.MergedWidthX)); ++X)
+                    for (int32 Z = 0; Z < FMath::Max(1, int32(Near.MergedWidthZ)); ++Z)
+                        Frame.DirectEmitters.Add(Near.Block + FIntVector(X, 0, Z));
+            });
+        }
+        // Projected shadows own their distance fade. Do not pay for a second voxel trace.
+        Frame.bAllowSunGlassFilter = GlassLighting.UsesPhysical() && !GlassLighting.FiltersSun(TerrainSun);
+        Frame.BlockAtlasTexture = AtlasAssets.Texture(int32(BridgeWire::ETerrainAtlas::Albedo));
         static const IConsoleVariable* WaterP2Var = IConsoleManager::Get().FindConsoleVariable(TEXT("mc.Water.P2"));
         Frame.bHasWaterP2 = WaterP2Var && WaterP2Var->GetInt() != 0;
-        Frame.SceneRevision = SceneSerial;
-        Frame.FrameCounter = ++RasterFrameCounter;
+        Frame.SceneRevision = SceneState.Serial();
+        Frame.FrameCounter = RasterGroup.NextFrameCounter();
     }
 
-    if (RasterFloodfill) RasterFloodfill->UpdateFrame(Frame);
-    if (RasterIndirect) RasterIndirect->UpdateFrame(Frame);
-    if (RasterVolumetrics) RasterVolumetrics->UpdateFrame(Frame);
-}
-
-void ABridgeViewer::CreateBlockLightProfiles()
-{
-    constexpr int32 Size = 256;
-
-    const auto CreateProfile = [this](TFunctionRef<float(float, float)> Mask) -> UTextureLightProfile*
-    {
-        UTextureLightProfile* Profile = NewObject<UTextureLightProfile>(this, NAME_None, RF_Transient);
-        if (!Profile) return nullptr;
-        Profile->Brightness = -1.0f;
-        Profile->SRGB = false;
-        Profile->Filter = TF_Bilinear;
-        Profile->AddressX = TA_Clamp;
-        Profile->AddressY = TA_Wrap;
-        Profile->NeverStream = true;
-        Profile->LODGroup = TEXTUREGROUP_IESLightProfile;
-        Profile->bNotOfflineProcessed = true;
-
-        FTexturePlatformData* PlatformData = new FTexturePlatformData();
-        PlatformData->SizeX = Size;
-        PlatformData->SizeY = Size;
-        PlatformData->SetNumSlices(1);
-        PlatformData->PixelFormat = PF_R16F;
-        FTexture2DMipMap* Mip = new FTexture2DMipMap(Size, Size, 1);
-        PlatformData->Mips.Add(Mip);
-        Mip->BulkData.Lock(LOCK_READ_WRITE);
-        FFloat16* Dest = reinterpret_cast<FFloat16*>(Mip->BulkData.Realloc(Size * Size * sizeof(FFloat16)));
-        double TotalWeight = 0.0;
-        double WeightedIntensity = 0.0;
-        for (int32 Y = 0; Y < Size; ++Y)
-        {
-            const float Phi = ((float(Y) + 0.5f) / float(Size) - 0.5f) * UE_TWO_PI;
-            FFloat16* Row = Dest + Y * Size;
-            for (int32 X = 0; X < Size; ++X)
-            {
-                const float Angle = ((float(X) + 0.5f) / float(Size) - 0.5f) * UE_PI;
-                const float Weight = FMath::Cos(Angle);
-                const float Value = Mask(Angle, Phi);
-                TotalWeight += Weight;
-                WeightedIntensity += Weight * Value;
-                Row[X] = FFloat16(Value);
-            }
-        }
-        Mip->BulkData.Unlock();
-        Profile->TextureMultiplier = float(TotalWeight / WeightedIntensity);
-        Profile->SetPlatformData(PlatformData);
-        Profile->UpdateResource();
-        return Profile;
-    };
-    // The axial lobe has a mean of 1 over the sphere. It directs light out and down at the same total flux.
-    SmallEmitterIesProfile = CreateProfile([](float Angle, float) { return 1.0f - 0.9f * FMath::Sin(Angle); });
+    RasterGroup.UpdateFrame(Frame);
 }
 
 void ABridgeViewer::ApplyLightFallback(UMaterialInstanceDynamic& Material, bool bUsesPackedLighting) const
@@ -4133,258 +3421,60 @@ void ABridgeViewer::ApplyLightFallback(UMaterialInstanceDynamic& Material, bool 
     Material.SetScalarParameterValue(TEXT("EmissiveDayBoost"), EmissiveDayBoostLuminance);
 }
 
-void ABridgeViewer::RecyclePointLight(int32 Slot)
+void ABridgeViewer::BindLightingLodVolume(UVolumeTexture& Volume)
 {
-    ULocalLightComponent* Light = PointLightPool[Slot];
-#if !VOXGLINT_NATIVE_LIGHTS
-    GlassLighting.Forget(*Light);
-#endif
-    Light->SetVisibility(false);
-    if (Light->IsA<URectLightComponent>())
-    {
-        FreeFaceLights.Add(Slot);
-    }
-    else if (Light->IESTexture != nullptr)
-    {
-        FreeProfiledLights.Add(Slot);
-    }
-    else
-    {
-        FreePointLights.Add(Slot);
-    }
+    BridgeEnvironmentMaterials::BindLightingLodVolume(TerrainMaterials, Volume);
 }
 
-namespace
+void ABridgeViewer::FinishLightingLodFrame(float DeltaSeconds)
 {
-    // The terrain atlas keeps its mips resident for filter changes. AtlasPatch has already applied
-    // Minecraft's real frame (including interpolation) to these bytes on the game thread.
-    struct FEmissionAtlasSampler
+    const auto SampleRoof = [this](int32 X, int32 Z, int32& Roof)
     {
-        UTexture2D* Albedo;
-        UTexture2D* Pbr;
-        FTexture2DMipMap* ColorMip = nullptr;
-        FTexture2DMipMap* MaskMip = nullptr;
-        const FColor* Colors = nullptr;
-        const FColor* Masks = nullptr;
-        TMap<BridgeWire::FEmitterFootprint, FLinearColor> SharedSamples;
-
-        FEmissionAtlasSampler(UTexture2D* A, UTexture2D* P) : Albedo(A), Pbr(P) {}
-        ~FEmissionAtlasSampler()
-        {
-            if (ColorMip) ColorMip->BulkData.Unlock();
-            if (MaskMip) MaskMip->BulkData.Unlock();
-        }
-        bool Open()
-        {
-            if (ColorMip) return Colors && Masks;
-            auto* A = Albedo ? Albedo->GetPlatformData() : nullptr;
-            auto* P = Pbr ? Pbr->GetPlatformData() : nullptr;
-            if (!A || !P || A->Mips.IsEmpty() || P->Mips.IsEmpty()) return false;
-            auto& C = A->Mips[0];
-            auto& M = P->Mips[0];
-            if (C.SizeX != M.SizeX || C.SizeY != M.SizeY || C.BulkData.GetBulkDataSize() != int64(C.SizeX)*C.SizeY*4 ||
-                M.BulkData.GetBulkDataSize() != C.BulkData.GetBulkDataSize() || !C.BulkData.IsBulkDataLoaded() || !M.BulkData.IsBulkDataLoaded()) return false;
-            ColorMip = &C;
-            MaskMip = &M;
-            Colors = static_cast<const FColor*>(C.BulkData.LockReadOnly());
-            Masks = static_cast<const FColor*>(M.BulkData.LockReadOnly());
-            return Colors && Masks;
-        }
-        FLinearColor Read(const BridgeWire::FEmitterFootprint& Key)
-        {
-            if (const auto* Cached = SharedSamples.Find(Key)) return *Cached;
-            FVector2f UV[4];
-            for (int32 I=0; I<4; ++I)
-                UV[I] = FVector2f(Key.UV[I] >> 16, Key.UV[I] & 65535) / 65535.f;
-            FLinearColor Sum(0,0,0,0);
-            constexpr int Edge = 8;
-            for (int Y=0; Y<Edge; ++Y) for (int X=0; X<Edge; ++X)
-            {
-                const float S = (X+.5f)/Edge, T = (Y+.5f)/Edge;
-                const FVector2f At = UV[0]*(1-FMath::Max(S,T)) + UV[2]*FMath::Min(S,T) +
-                    (S>T ? UV[1]*(S-T) : UV[3]*(T-S));
-                const int64 Index = int64(FMath::Clamp(int32(At.Y * ColorMip->SizeY), 0, ColorMip->SizeY - 1)) * ColorMip->SizeX +
-                    FMath::Clamp(int32(At.X * ColorMip->SizeX), 0, ColorMip->SizeX - 1);
-                const FLinearColor RGB = FLinearColor::FromSRGBColor(Colors[Index]);
-                float Mask = Key.Mode == 3 ? 1.f : Masks[Index].B / 255.f;
-                if (Key.Mode >= 2)
-                {
-                    const float YLinear = .2126f*RGB.R + .7152f*RGB.G + .0722f*RGB.B;
-                    const float Value = .5f*(FMath::Max3(RGB.R,RGB.G,RGB.B) + YLinear);
-                    if (Key.Mode == 4)
-                    {
-                        const float Reference = FMath::Max(1.f / 255, (1.f-Mask)/.75f);
-                        const float Ring = FMath::SmoothStep(.89f,1.005f,YLinear / Reference);
-                        Mask = .018f + FMath::Min(1.f,4.f*Mask) * .30f * Ring * Ring;
-                    }
-                    else if (Key.Mode == 3)
-                    {
-                        Mask = FMath::SmoothStep(.032f,.74f,Value);
-                    }
-                    else
-                    {
-                        Mask *= .035f + .965f * FMath::SmoothStep(.015f,.80f,Value);
-                    }
-                }
-                Sum += RGB * (Mask * RGB.A);
-            }
-            return SharedSamples.Add(Key,Sum / float(Edge*Edge));
-        }
+        uint8 Kind;
+        return SamplePrecipColumn(X, Z, Roof, Kind);
     };
-}
-
-void ABridgeViewer::RebuildSectionLightRects(const FIntVector& Section,
-    TConstArrayView<BridgeWire::FSectionLight> Lights, FSectionLightRects* LavaGroups)
-{
-    if (LavaGroups) *LavaGroups = {};
-    else
+    const auto VisitNear = [this](FBridgeLightingLod::FNearVisitor Visit)
     {
-        if (!SectionLightRectMode) return;
-        SectionLightRects.Remove(Section);
-    }
-    if (Lights.Num() < 2) return;
-
-    // One verified surface per block and orientation. Covered and partial
-    // emitters retain their original optical path and representation.
-    TMap<FIntVector, int32> ByBlock;
-    TArray<int32> Anchors;
-    TArray<int8> Faces;
-    Faces.Init(INDEX_NONE, Lights.Num());
-    for (int32 Index = 0; Index < Lights.Num(); ++Index)
-    {
-        const auto& Light = Lights[Index];
-        const uint32 Mask = Light.Flags & FaceMask;
-        if (FMath::CountBits(Mask) != 1 || (Light.Flags & CoveredFace)) continue;
-        const int32 Face = FMath::CountTrailingZeros(Mask);
-        if (!LavaGroups && SectionLightRectMode == 2 && (!Light.bMaterial || Light.Patches.Num() != 1 ||
-            Light.Patches[0].SampleArea <= 0)) continue;
-        if (Light.bMaterial)
-        {
-            if (Light.Patches.Num() != 1) continue;
-            const auto& Patch = Light.Patches[0];
-            const FVector3f Normal(FaceNormals[Face]);
-            // Fluid surfaces are inset. Keep their wire height and never span a step.
-            const bool bInsetTop = Face == 1 && Patch.SampleArea > 0 &&
-                Patch.Center.Y > 0 && Patch.Center.Y <= 1 &&
-                Patch.Center.X == 0.5f && Patch.Center.Z == 0.5f;
-            if (!Patch.Normal.Equals(Normal, 0.002f) ||
-                (!bInsetTop && !Patch.Center.Equals(FVector3f(0.5f) + Normal * 0.5f, 0.002f)) ||
-                !FMath::IsNearlyEqual(Patch.Width, 1.0f, 0.002f) ||
-                !FMath::IsNearlyEqual(Patch.Height, 1.0f, 0.002f) ||
-                Patch.WidthAxis.GetAbsMax() < 0.998f || Patch.Power <= 0.0f)
-            {
-                continue;
-            }
-        }
-        Faces[Index] = Face;
-        ByBlock.Add(SlotKey(Light.Block, Face), Index);
-        Anchors.Add(Index);
-    }
-    if (ByBlock.Num() < 2) return;
-
-    FSectionLightRects Result;
-    Result.Membership.Init(INDEX_NONE, Lights.Num());
-    Anchors.Sort([&](int32 I, int32 J)
-    {
-        const auto& A = Lights[I].Block;
-        const auto& B = Lights[J].Block;
-        if (A == B) return Faces[I] < Faces[J];
-        if (A.X != B.X) return A.X < B.X;
-        if (A.Y != B.Y) return A.Y < B.Y;
-        return A.Z < B.Z;
-    });
-    for (const int32 Index : Anchors)
-    {
-        const FIntVector Anchor = Lights[Index].Block;
-        if (Result.Membership[Index] != INDEX_NONE) continue;
-        const auto& Light = Lights[Index];
-        const int8 Face = Faces[Index];
-        const FIntVector Normal = FaceNormals[Face];
-        const FIntVector U = Normal.X ? FIntVector(0, 1, 0) : FIntVector(1, 0, 0);
-        const FIntVector V = Normal.Z ? FIntVector(0, 1, 0) : FIntVector(0, 0, 1);
-        const auto Matches = [&](const FIntVector& Block)
-        {
-            const int32* OtherIndex = ByBlock.Find(SlotKey(Block, Face));
-            if (!OtherIndex || Faces[*OtherIndex] != Face || Result.Membership[*OtherIndex] != INDEX_NONE) return false;
-            const auto& Other = Lights[*OtherIndex];
-            if (Other.Level != Light.Level || Other.Color != Light.Color || Other.bMaterial != Light.bMaterial) return false;
-            if (!FMath::IsNearlyEqual(Other.SurfaceShare, Light.SurfaceShare, .02f)) return false;
-            if (!Light.bMaterial) return true;
-            const auto& A = Light.Patches[0];
-            const auto& B = Other.Patches[0];
-            return A.Center.Equals(B.Center, 1.e-4f) && A.WidthAxis.Equals(B.WidthAxis, 0.01f) &&
-                A.Color == B.Color && FMath::IsNearlyEqual(A.Power, B.Power, 1.e-4f) &&
-                A.Footprint == B.Footprint && FMath::IsNearlyEqual(A.SampleArea, B.SampleArea, 1.e-4f) &&
-                A.SampleTint == B.SampleTint;
-        };
-
-        const int32 Edge = !LavaGroups && SectionLightRectMode == 2 ? 4 : MaxMergedLightEdge;
-        int32 Width = 1;
-        while (Width < Edge && Matches(Anchor + U * Width)) ++Width;
-        int32 RectHeight = 1;
-        // For stepped shorelines, a narrower rectangle can cover more faces
-        // than the entire first row. Never bridge a hole or a change in height.
-        const int32 FirstRow = Width;
-        int32 Span = FirstRow;
-        for (int32 Y = 1; Y < Edge; ++Y)
-        {
-            int32 X = 0;
-            while (X < Span && Matches(Anchor + U * X + V * Y)) ++X;
-            if (!X || (!LavaGroups && X < FirstRow)) break;
-            Span = X;
-            if (Span * (Y + 1) > Width * RectHeight)
-            {
-                Width = Span;
-                RectHeight = Y + 1;
-            }
-            if (Span * Edge <= Width * RectHeight) break;
-        }
-        if (Width * RectHeight < 2) continue;
-
-        const FVector LocalCenter = Light.bMaterial ? FVector(Light.Patches[0].Center) : FVector(0.5) + FVector(Normal) * 0.5;
-        const FVector Center = FVector(Anchor) + LocalCenter +
-            (FVector(U * (Width - 1)) + FVector(V * (RectHeight - 1))) * 0.5;
-        const int32 GroupIndex = Result.Rects.Add({Anchor, Center, FVector(U), Index, Width * RectHeight,
-            uint8(Face),
-            Width - 1 + FaceRectSizeBlocks, RectHeight - 1 + FaceRectSizeBlocks});
-        for (int32 Y = 0; Y < RectHeight; ++Y)
-        for (int32 X = 0; X < Width; ++X)
-        {
-            Result.Membership[ByBlock.FindChecked(SlotKey(Anchor + U * X + V * Y, Face))] = GroupIndex;
-        }
-    }
-    if (LavaGroups) *LavaGroups = MoveTemp(Result);
-    else if (!Result.Rects.IsEmpty()) SectionLightRects.Add(Section, MoveTemp(Result));
+        NearLighting.VisitCoverage(Visit);
+    };
+    const auto BindVolume = [this](UVolumeTexture& Volume) { BindLightingLodVolume(Volume); };
+    const FBridgeLightingLod::FFrameInput Frame{*this, CameraPose.Position(),
+        Environment ? TOptional<BridgeWire::EDimension>(Environment->Dimension) : TOptional<BridgeWire::EDimension>(),
+        NearLighting.ActiveCount(), NearLighting.ShadowBlendCount(), CameraPose.Frames() > 0, bOptimizeNearBridge, SampleRoof, VisitNear, BindVolume};
+    LightingLod->FinishFrame(Frame, DeltaSeconds);
 }
 
 void ABridgeViewer::UpdatePointLights()
 {
-    BridgeQuality::UpdateTravelLighting(CameraPositionMC, SceneSerial);
+    BridgeQuality::UpdateTravelLighting(CameraPose.Position(), SceneState.Serial());
     RefreshEnvironmentQuality();
     const bool bNetherModern = Environment.IsSet() && Environment->Dimension == BridgeWire::EDimension::Nether &&
         FBridgeNetherAtmosphere::IsEnabled();
     if (LavaLighting)
     {
-        LavaLighting->Update(CameraPositionMC, LightingLod.Get(), bNetherModern, WeatherSim.Clock);
-        LavaLighting->UpdateEruptions(CameraPositionMC, CameraForwardMC, LightingLod.Get(), WeatherSim.Clock,
+        BridgeSessionPerf::Mark(TEXT("light_lava"));
+        LavaLighting->Update(CameraPose.Position(), LightingLod.Get(), bNetherModern, WeatherSim.Climate.Clock());
+        LavaLighting->UpdateEruptions(CameraPose.Position(), CameraPose.Forward(), LightingLod.Get(), WeatherSim.Climate.Clock(),
             TerrainMaterials.IsValidIndex(McTerrain::Lava) ? TerrainMaterials[McTerrain::Lava].Get() : nullptr,
             BridgeQuality::BlockLightScale() * (bNetherModern ? FBridgeNetherAtmosphere::EmissiveScale() : 1.f));
     }
     if (LumenTerrain)
     {
-        LumenTerrain->Update(CameraPositionMC, BridgeQuality::SoftwareTracing() &&
+        BridgeSessionPerf::Mark(TEXT("light_lumen_proxy"));
+        LumenTerrain->Update(CameraPose.Position(), BridgeQuality::SoftwareTracing() &&
             (BridgeQuality::LumenGiEnabled() || BridgeQuality::LumenReflectionsEnabled() || BridgeQuality::MegaLights()));
     }
     if (VoxelLighting)
     {
+        BridgeSessionPerf::Mark(TEXT("light_voxel"));
         FBridgeVoxelFrame Frame;
-        Frame.Scene = SceneSerial;
+        Frame.Scene = SceneState.Serial();
         Frame.Tier = BridgeQuality::VoxelGiTier();
         Frame.bTravel = BridgeQuality::TravelLimited();
         Frame.Roughness = BridgeQuality::VoxelReflectionRoughness();
         Frame.Emission = EmissiveBaseLuminance;
-        Frame.FarSkyVisibility = FMath::Clamp(FMath::Min(ExposureSim.CaveOutdoorLighting,
-            1.f - ExposureSim.IndoorMetering), 0.f, 1.f);
+        Frame.FarSkyVisibility = FMath::Clamp(FMath::Min(ExposureSim.GetCaveOutdoorLighting(),
+            1.f - ExposureSim.GetIndoorMetering()), 0.f, 1.f);
         const bool bOverworld = Environment && Environment->Dimension == BridgeWire::EDimension::Overworld;
         const bool bEnd = Environment && Environment->Dimension == BridgeWire::EDimension::End;
         if (bOverworld || bEnd)
@@ -4398,876 +3488,35 @@ void ABridgeViewer::UpdatePointLights()
             Frame.Sky = bEnd ? FVector3f(0.18f, 0.12f, 0.32f) :
                 FVector3f(FallbackSkyFill.R, FallbackSkyFill.G, FallbackSkyFill.B);
         }
-        VoxelLighting->Update(CameraPositionMC, Frame, BridgeQuality::VoxelGiEnabled());
+        VoxelLighting->Update(CameraPose.Position(), Frame, BridgeQuality::VoxelGiEnabled());
     }
     if (BridgeQuality::IsTraceRequested())
     {
         // Staged edits still display the previous complete terrain and can be captured.
-        BridgeQuality::TraceFrame(Environment.IsSet() && CameraFrames > 0 && LoadedSections > 0 &&
-            PendingSections.IsEmpty() && DecodeJobs.IsEmpty() && GlassLighting.PendingHandoffCount() == 0, SceneSerial,
+        BridgeQuality::TraceFrame(Environment.IsSet() && CameraPose.Frames() > 0 && RegionOwner.SectionCount() > 0 &&
+            NearTerrainQueue.PendingCount() == 0 && !NearTerrainQueue.HasJobs() && GlassLighting.PendingHandoffCount() == 0, SceneState.Serial(),
             Camera ? Camera->GetActorTransform() : FTransform::Identity,
-            ActivePointLights.Num() + (LightingLod ? LightingLod->ActiveClusterCount() : 0));
+            NearLighting.ActiveCount() + (LightingLod ? LightingLod->ActiveClusterCount() : 0));
     }
-    const double Now = FPlatformTime::Seconds();
-    const bool bScreenImportance = CVarPointLightScreenImportance.GetValueOnGameThread() != 0;
-    const bool bHasCameraForward = !CameraForwardMC.IsNearlyZero();
-    const FVector CamFwdDir = bHasCameraForward ? CameraForwardMC.GetSafeNormal() : FVector::ZeroVector;
-    const bool bFastTurnWake = bScreenImportance && bHasCameraForward && !LastPointLightForwardMC.IsNearlyZero() &&
-        FVector::DotProduct(CamFwdDir, LastPointLightForwardMC) < 0.965;
-    if (!Environment || CameraFrames == 0 || (!bFastTurnWake && Now < NextPointLightUpdate) ||
-        Now - LastPointLightUpdate < MinBlockLightSelectionInterval ||
-        (SectionLights.IsEmpty() && (!LavaLighting || LavaLighting->IsEmpty()) && ActivePointLights.IsEmpty()))
-    {
-        return;
-    }
-    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftUpdatePointLights);
-    const int32 MergeMode = CVarMergeLightRects.GetValueOnGameThread();
-    if (MergeMode != SectionLightRectMode)
-    {
-        SectionLightRectMode = MergeMode;
-        SectionLightRects.Reset();
-        if (MergeMode)
-        {
-            for (const auto& Pair : SectionLights) RebuildSectionLightRects(Pair.Key, Pair.Value);
-        }
-    }
-    double TurnAlpha = 0.0;
-    if (bHasCameraForward && !LastPointLightForwardMC.IsNearlyZero() && LastPointLightUpdate > 0.0)
-    {
-        const double DtSelection = FMath::Max(0.03, Now - LastPointLightUpdate);
-        const double TurnRad = FMath::Acos(FMath::Clamp(FVector::DotProduct(CamFwdDir, LastPointLightForwardMC), -1.0, 1.0));
-        const double DegPerSec = FMath::RadiansToDegrees(TurnRad) / DtSelection;
-        TurnAlpha = FMath::SmoothStep(45.0, 220.0, DegPerSec);
-    }
-    if (bHasCameraForward) LastPointLightForwardMC = CamFwdDir;
-    const UCameraComponent* CamComp = Camera ? Camera->GetCameraComponent() : nullptr;
-    const double HorizFovDeg = CamComp ? FMath::Clamp(double(CamComp->FieldOfView), 30.0, 150.0) : 90.0;
-    const double Aspect = CamComp && CamComp->AspectRatio > 0.1f ? double(CamComp->AspectRatio) : (16.0 / 9.0);
-    const double TanHalfH = FMath::Tan(FMath::DegreesToRadians(0.5 * HorizFovDeg));
-    const double TanHalfV = TanHalfH / Aspect;
-    const double HalfConeRad = FMath::Atan(FMath::Sqrt(TanHalfH * TanHalfH + TanHalfV * TanHalfV));
-    const double BaseHysteresis = FMath::Clamp(double(CVarPointLightHysteresis.GetValueOnGameThread()), 0.50, 1.0);
-
-    // Section packets can arrive on consecutive frames. Coalesce ranking work while fades tick every frame.
-    LastPointLightUpdate = Now;
-    NextPointLightUpdate = Now + 0.14;
-    ++PointLightRevision;
-    const bool bMegaLights = BridgeQuality::MegaLights();
-    const bool bLod = LightingLod && LightingLod->IsEnabled();
-    const int32 LocalShadowRange = BridgeQuality::HighVisualLocalShadowRange();
-    const int32 Budget = bMegaLights ? FMath::Clamp(CVarPointLightBudget.GetValueOnGameThread(), 0, 2048)
-        : FMath::Clamp(CVarFallbackLightBudget.GetValueOnGameThread(), 0, 128);
-    const float RawFaceSpecular = CVarFaceLightSpecularScale.GetValueOnGameThread();
-    const float FaceSpecularScale = RawFaceSpecular >= 0.0f
-        ? FMath::Clamp(RawFaceSpecular, 0.0f, 1.0f)
-        : (BridgeQuality::LumenReflectionsEnabled() || BridgeQuality::VoxelReflectionRoughness() > 0 ? 0.18f : 0.55f);
-
-    enum class ELightProxyKind : uint8
-    {
-        Point,
-        ProfiledPoint,
-        Rect
-    };
-    const auto LightKindOf = [](const ULocalLightComponent* Light) -> ELightProxyKind
-    {
-        if (Light->IsA<URectLightComponent>())
-        {
-            return ELightProxyKind::Rect;
-        }
-        return Light->IESTexture != nullptr ? ELightProxyKind::ProfiledPoint : ELightProxyKind::Point;
-    };
-
-    struct FCandidate
-    {
-        const BridgeWire::FSectionLight* Source;
-        FIntVector Key;
-        double Score;
-        int8 Face;
-        FLinearColor Color;
-        float FluxShare;
-        const FMergedLightRect* Rect;
-        bool bRequiresShadow;
-        bool bSculkGlow;
-        bool bHandoff = false;
-        int32 LavaIndex = INDEX_NONE;
-    };
-    const auto Better = [](const FCandidate& A, const FCandidate& B)
-    {
-        if (A.Score != B.Score) return A.Score < B.Score;
-        if (A.Key.X != B.Key.X) return A.Key.X < B.Key.X;
-        if (A.Key.Y != B.Key.Y) return A.Key.Y < B.Key.Y;
-        return A.Key.Z < B.Key.Z;
-    };
-    const auto Worse = [&Better](const FCandidate& A, const FCandidate& B) { return Better(B, A); };
-    TArray<FCandidate> Candidates;
-    TArray<FLavaProxyDescriptor> LavaCandidates;
-    TSet<FIntVector, DefaultKeyFuncs<FIntVector>, TInlineSetAllocator<32>> HandoffRetireKeys;
-    Candidates.Reserve(Budget);
-    FEmissionAtlasSampler Sampler(TerrainAtlases[int32(BridgeWire::ETerrainAtlas::Albedo)].Texture.Get(),
-        TerrainAtlases[int32(BridgeWire::ETerrainAtlas::Pbr)].Texture.Get());
-    constexpr float CoveredRectSizeBlocks = 0.20f;
-    constexpr double CoveredSourceDepthBlocks = 0.0145;
-    constexpr float CoveredRayEndBiasCm = 5.0f;
-    constexpr double SurfaceOffsetBlocks = 0.005;
-    constexpr double SourceInsetBlocks = 0.0015;
-    const float BaseLumens = FBridgeLightingLod::Level15Lumens * BridgeQuality::BlockLightScale();
-    if (Budget > 0)
-    {
-        const double Range = bLod ? LightingLod->NearDistance() : bMegaLights && LocalShadowRange > 0
-            ? FMath::Min(double(LocalShadowRange), BlockLightDistance) : BlockLightDistance;
-        const double RangeSq = FMath::Square(Range);
-        constexpr double RearPenaltyRangeSq = FMath::Square(8.0);
-        const bool bMergeLakeTops = Environment->Dimension != BridgeWire::EDimension::Nether ||
-            FBridgeNetherAtmosphere::IsLavaMergeEnabled();
-        const auto RankTile = [&](const FVector& SectionCenter, const TArray<BridgeWire::FSectionLight>& Sources,
-                                  const FSectionLightRects* Rects)
-        {
-            const FVector Delta = (SectionCenter - CameraPositionMC).GetAbs();
-            const FVector DistanceToBounds = (Delta - FVector(8.0)).ComponentMax(FVector::ZeroVector);
-            if (DistanceToBounds.SizeSquared() > RangeSq)
-            {
-                return;
-            }
-            TBitArray<TInlineAllocator<4>> Merge, Occluded, Splitting, Merging;
-            const int32 Num = Sources.Num();
-            if (Rects)
-            {
-                Merge.Init(false, Rects->Rects.Num());
-                Occluded.Init(false, Rects->Rects.Num());
-                Splitting.Init(false, Rects->Rects.Num());
-                Merging.Init(false, Rects->Rects.Num());
-                for (int32 Group = 0; Group < Rects->Rects.Num(); ++Group)
-                {
-                    const auto& Rect = Rects->Rects[Group];
-                    const FVector Normal(FaceNormals[Rect.GeometricFace]);
-                    const FVector Extent = Rect.WidthAxis * (0.5 * Rect.Width) +
-                        FVector::CrossProduct(Normal, Rect.WidthAxis).GetAbs() * (0.5 * Rect.Height);
-                    const FBox Surface(Rect.Center - Extent, Rect.Center + Extent);
-                    const FIntVector Key = SlotKey(Rect.Anchor, MergedFaceSlot + Rect.GeometricFace);
-                    const auto* Active = ActivePointLights.Find(Key);
-                    const double Near = Active && Active->bSelected ? 3.0 : 4.0;
-                    const double Reach = FaceLightRangeBlocks(Sources[Rect.SourceIndex].Level) + Extent.Length();
-                    const FBox FrontPrism = Surface.ShiftBy(Normal * 0.08) + Surface.ShiftBy(Normal * 4.0);
-                    Occluded[Group] = LightingLod && LightingLod->IntersectsBarrier(FrontPrism);
-                    Merge[Group] = Surface.ComputeSquaredDistanceToPoint(CameraPositionMC) >= FMath::Square(Near) &&
-                        (Rect.Center - CameraPositionMC).SizeSquared() <= FMath::Square(FMath::Max(0.0, Range - Extent.Length())) &&
-                        !Occluded[Group] &&
-                        !GlassLighting.MayIntersect(FBox(Rect.Center - FVector(Reach), Rect.Center + FVector(Reach)));
-                    if (!Merge[Group] && Active && Active->Admission > 0.0f)
-                    {
-                        Splitting[Group] = true;
-                        HandoffRetireKeys.Add(Key);
-                    }
-                }
-                for (int32 I = 0; I < Num; ++I)
-                {
-                    const int32 Group = Rects->Membership[I];
-                    if (Group == INDEX_NONE || !Merge[Group]) continue;
-                    const int8 ChildSlot = Sources[I].bMaterial ? int8(FaceCount) : int8(Rects->Rects[Group].GeometricFace);
-                    const FIntVector ChildKey = SlotKey(Sources[I].Block, ChildSlot);
-                    if (const FActiveBlockLight* Child = ActivePointLights.Find(ChildKey); Child && Child->Admission > 0.0f)
-                    {
-                        Merging[Group] = true;
-                        HandoffRetireKeys.Add(ChildKey);
-                    }
-                }
-            }
-            for (int32 Item = 0; Item < Num; ++Item)
-            {
-                const int32 Index = Item;
-                const BridgeWire::FSectionLight& Source = Sources[Index];
-                const int32 Group = Rects ? Rects->Membership[Index] : INDEX_NONE;
-                const FMergedLightRect* Rect = Group != INDEX_NONE && Merge[Group] ? &Rects->Rects[Group] : nullptr;
-                if (Rect && Rect->SourceIndex != Index) continue;
-                // SectionCapture sends sculk clusters as ordinary single-face records with a fixed palette entry.
-                const bool bSculkGlow = !Source.bMaterial && Source.Level >= 3 && Source.Level <= 6 &&
-                    Source.Color == FColor(0x16, 0xC8, 0xD8) && (Source.Flags & CoveredFace) == 0 &&
-                    FMath::CountBits(uint32(Source.Flags & FaceMask)) == 1;
-                const FVector ToBlock = (Rect ? Rect->Center : FVector(Source.Block) + FVector(0.5)) - CameraPositionMC;
-                const double DistanceSq = ToBlock.SizeSquared();
-                const bool bOutsideShadows = !bLod && LocalShadowRange > 0 && DistanceSq >= FMath::Square(double(LocalShadowRange));
-                if (DistanceSq > RangeSq || (bSculkGlow && DistanceSq > FMath::Square(18.0)) ||
-                    (bOutsideShadows && (bMegaLights || (Source.Patches.Num() == 1 && Source.Patches[0].IsCenteredPoint()))))
-                {
-                    continue;
-                }
-                double ViewPenalty = 1.0;
-                double SphereOutside = 0.0;
-                double NearInside = 0.0;
-                const double ExtentHalfDiag = Rect ? 0.5 * FVector2D(Rect->Width, Rect->Height).Size() : 0.5;
-                const double InfluenceBlocks = (bSculkGlow ? double(Source.Level + 1) : double(FaceLightRangeBlocks(Source.Level))) + ExtentHalfDiag;
-                if (bHasCameraForward && DistanceSq > 1.e-6)
-                {
-                    const double Distance = FMath::Sqrt(DistanceSq);
-                    const double Cosine = FMath::Clamp(FVector::DotProduct(ToBlock, CamFwdDir) / Distance, -1.0, 1.0);
-                    if (bScreenImportance)
-                    {
-                        NearInside = 1.0 - FMath::SmoothStep(0.45 * InfluenceBlocks, 1.05 * InfluenceBlocks, Distance);
-                        const double SphereHalfAngle = Distance > InfluenceBlocks
-                            ? FMath::Asin(FMath::Clamp(InfluenceBlocks / Distance, 0.0, 1.0))
-                            : UE_HALF_PI;
-                        const double ViewAngle = FMath::Acos(Cosine);
-                        const double CenterOutside = ViewAngle - HalfConeRad;
-                        SphereOutside = ViewAngle - (HalfConeRad + SphereHalfAngle);
-                        if (CenterOutside <= 0.0)
-                        {
-                            ViewPenalty = FMath::Lerp(0.92, 1.0, FMath::SmoothStep(0.0, FMath::Max(0.2, HalfConeRad), ViewAngle));
-                        }
-                        else if (SphereOutside <= 0.0)
-                        {
-                            const double OverlapFrac = FMath::Clamp(CenterOutside / FMath::Max(0.15, SphereHalfAngle), 0.0, 1.0);
-                            ViewPenalty = FMath::Lerp(1.0, 1.45, FMath::SmoothStep(0.0, 1.0, OverlapFrac));
-                        }
-                        else
-                        {
-                            ViewPenalty = FMath::Lerp(1.45, 2.85, FMath::SmoothStep(0.0, 0.65, SphereOutside));
-                        }
-                        ViewPenalty = FMath::Lerp(ViewPenalty, FMath::Min(ViewPenalty, 1.12), NearInside);
-                    }
-                    else if (DistanceSq > RearPenaltyRangeSq)
-                    {
-                        ViewPenalty += 0.35 * (1.0 - FMath::SmoothStep(-0.25, -0.05, Cosine));
-                    }
-                }
-                const double Score = ((DistanceSq + 1.0) * ViewPenalty) / FMath::Square(double(Source.Level));
-                const bool bHandoff = Group != INDEX_NONE && (Rect ? Merging[Group] : Splitting[Group]);
-                const auto Offer = [&](int8 Face, double Priority, float FluxShare, FLinearColor Color = FLinearColor::White)
-                {
-                    const bool bCentered = Face >= FaceCount && Source.Patches[Face - FaceCount].IsCenteredPoint();
-                    if (bCentered && bOutsideShadows) return;
-                    const FIntVector Key = SlotKey(Source.Block, Rect ? MergedFaceSlot + Rect->GeometricFace :
-                        (bCentered ? 6 + BridgeWire::MaxMaterialPatches : Face));
-                    const FActiveBlockLight* Active = ActivePointLights.Find(Key);
-                    const bool bRetained = (Active && Active->bSelected) || bHandoff;
-                    double Hysteresis = bRetained ? BaseHysteresis : 1.0;
-                    if (bRetained && bScreenImportance && SphereOutside > 0.0 && TurnAlpha > 0.0)
-                    {
-                        Hysteresis = FMath::Lerp(BaseHysteresis, 0.95,
-                            TurnAlpha * FMath::SmoothStep(0.0, 0.45, SphereOutside) * (1.0 - NearInside));
-                    }
-                    const int32 Count = Rect ? Rect->Count : 1;
-                    const FCandidate Candidate{&Source, Key, Score * Hysteresis * Priority / FMath::Sqrt(float(Count)),
-                        Face, Color, FluxShare * Count, Rect, Rect && Occluded[Group], bSculkGlow, bHandoff};
-                    if (Candidates.Num() < Budget)
-                    {
-                        Candidates.HeapPush(Candidate, Worse);
-                    }
-                    else if (Better(Candidate, Candidates.HeapTop()))
-                    {
-                        Candidates.HeapPopDiscard(Worse, EAllowShrinking::No);
-                        Candidates.HeapPush(Candidate, Worse);
-                    }
-                };
-                if (bSculkGlow)
-                {
-                    // Small pools of fill yield to stronger fixtures when the local-light budget is tight.
-                    Offer(int8(FMath::CountTrailingZeros(uint32(Source.Flags & FaceMask))), 4.0, 1.0f);
-                    continue;
-                }
-                if (Source.bMaterial)
-                {
-                    struct FPatchSample { FLinearColor Color; float Power; };
-                    TArray<FPatchSample, TInlineAllocator<BridgeWire::MaxMaterialPatches>> Samples;
-                    float TotalPower = 0.0f;
-                    const bool bCoveredEmitter = (Source.Flags & CoveredFace) != 0;
-                    bool bCanCombineFaces = !Source.bLava && !bMegaLights && !bCoveredEmitter && Source.Patches.Num() > 1;
-                    bool bHasDifferentFaces = false;
-                    FVector3f FirstFaceNormal = FVector3f::ZeroVector;
-                    for (int32 I = 0; I < Source.Patches.Num(); ++I)
-                    {
-                        const auto& Patch = Source.Patches[I];
-                        float Power = Patch.Power;
-                        FLinearColor Color = FLinearColor::FromSRGBColor(Patch.Color);
-                        if (Patch.SampleArea > 0 && Sampler.Open())
-                        {
-                            Color = Sampler.Read(Patch.Footprint) * FLinearColor::FromSRGBColor(Patch.SampleTint);
-                            const float Peak = FMath::Max3(Color.R,Color.G,Color.B);
-                            Power = Peak * Patch.SampleArea;
-                            if (Power >= 1.e-8f)
-                            {
-                                Color /= Peak;
-                                Color.A = 1.f;
-                            }
-                            else
-                            {
-                                Power = 0.0f;
-                            }
-                        }
-                        Samples.Add({Color, Power});
-                        TotalPower += Power;
-                        if (bCanCombineFaces && Power > 0.0f)
-                        {
-                            if (Patch.Width <= 0.0f)
-                            {
-                                bCanCombineFaces = false;
-                            }
-                            else if (FirstFaceNormal.IsNearlyZero())
-                            {
-                                FirstFaceNormal = Patch.Normal;
-                            }
-                            else if (!Patch.Normal.Equals(FirstFaceNormal))
-                            {
-                                bHasDifferentFaces = true;
-                            }
-                        }
-                    }
-                    const bool bCombineCovered = bMegaLights && bCoveredEmitter;
-                    if (TotalPower > 0.0f && (bCombineCovered || (bCanCombineFaces && bHasDifferentFaces)))
-                    {
-                        FLinearColor Combined = FLinearColor::Black;
-                        for (const auto& Sample : Samples)
-                        {
-                            Combined += Sample.Color * (Sample.Power / TotalPower);
-                        }
-                        Combined.A = 1.0f;
-                        const int8 Face = bCombineCovered
-                            ? int8(FMath::CountTrailingZeros(uint32(Source.Flags & FaceMask)))
-                            : CenterSource;
-                        Offer(Face, 1.0, 1.0f, Combined);
-                        continue;
-                    }
-                    // Partition the block's lumens before budget selection. Losing a slot cannot brighten its siblings.
-                    for (int32 I = 0; I < Samples.Num(); ++I)
-                    {
-                        if (Samples[I].Power <= 0.0f) continue;
-                        const float Share = Samples[I].Power / TotalPower;
-                        Offer(6 + I, 1.0 / FMath::Max(0.01f, 4.0f * Share), Share, Samples[I].Color);
-                    }
-                    continue;
-                }
-                if (Source.Flags == 0 || (!Source.bLava && !bMegaLights && !(Source.Flags & CoveredFace) &&
-                    FMath::CountBits(uint32(Source.Flags & FaceMask)) > 1))
-                {
-                    Offer(CenterSource, 1.0, 1.0f);
-                    continue;
-                }
-                const float Share = 1.0f / float(FMath::CountBits(uint32(Source.Flags & FaceMask)));
-                double Priority = 1.0;
-                for (int8 Face : {1, 2, 3, 4, 5, 0})
-                {
-                    if (Source.Flags & (1u << Face))
-                    {
-                        Offer(Face, Priority, Share);
-                        Priority = 1.65;
-                    }
-                }
-            }
-        };
-        for (const auto& Pair : SectionLights)
-            RankTile(FVector(Pair.Key) * 16.0 + FVector(8.0), Pair.Value,
-                MergeMode ? SectionLightRects.Find(Pair.Key) : nullptr);
-        if (LavaLighting && !LavaLighting->IsEmpty())
-        {
-            LavaLighting->GatherProxyCandidates(
-                CameraPositionMC, CameraForwardMC, HalfConeRad, TurnAlpha, bScreenImportance, BaseHysteresis,
-                Range, bMegaLights, BridgeQuality::LumenGiEnabled(),
-                bMergeLakeTops, BaseLumens, LightingLod.Get(), &GlassLighting,
-                [&](const FIntVector& Key)
-                {
-                    const FActiveBlockLight* Active = ActivePointLights.Find(Key);
-                    return Active && Active->bSelected;
-                },
-                LavaCandidates);
-            for (int32 I = 0; I < LavaCandidates.Num(); ++I)
-            {
-                const FLavaProxyDescriptor& Lava = LavaCandidates[I];
-                const FCandidate Candidate{nullptr, Lava.Key, Lava.PriorityScore, int8(Lava.GeometricFace),
-                    Lava.Color, 1.0f, nullptr, Lava.bRequiresShadow, false, false, I};
-                if (Candidates.Num() < Budget)
-                {
-                    Candidates.HeapPush(Candidate, Worse);
-                }
-                else if (Better(Candidate, Candidates.HeapTop()))
-                {
-                    Candidates.HeapPopDiscard(Worse, EAllowShrinking::No);
-                    Candidates.HeapPush(Candidate, Worse);
-                }
-            }
-        }
-    }
-    ActiveMergedLavaLightCount = 0;
-    Candidates.Sort(Better);
-    if (LightingLod) LightingLod->SetNearDemand(Budget, Candidates.Num());
-    const int32 NearBudget = FMath::Max(0, Budget - (LightingLod ? LightingLod->ActiveClusterCount() : 0));
-
-    int32 ShadowLights = 0;
-    for (auto& Pair : ActivePointLights)
-    {
-        FActiveBlockLight& Active = Pair.Value;
-        ShadowLights += PointLightPool[Active.Slot]->CastShadows || Active.AlternateSlot != INDEX_NONE;
-        Active.bSelected = false;
-        Active.bKeepShadowBlend = false;
-        if (HandoffRetireKeys.Contains(Pair.Key)) Active.bHandoffPriority = true;
-    }
-
-    // Main lights have first claim on the budget. Retiring main lights keep their slots until dark.
-    const int32 Spare = FMath::Max(0, NearBudget - Candidates.Num());
-    const int32 BlendLimit = bMegaLights || GlassLighting.NeedsUpdate() ? 0 : FMath::Min(Spare, FallbackShadowBlends);
-    int32 ReservedBlends = 0;
-    int32 AdmissionsLeft = bMegaLights ? 16 : 8;
-    int32 BlendStartsLeft = 1;
-
-    const auto Acquire = [&](ELightProxyKind Kind, bool bShadows, bool& bRegister) -> int32
-    {
-        bRegister = false;
-        TArray<int32>& Free = Kind == ELightProxyKind::Rect
-            ? FreeFaceLights : (Kind == ELightProxyKind::ProfiledPoint ? FreeProfiledLights : FreePointLights);
-        if (!Free.IsEmpty())
-        {
-            const int32 Slot = Free.Pop(EAllowShrinking::No);
-            ULocalLightComponent* Light = PointLightPool[Slot];
-            Light->SetIntensity(0.0f);
-            Light->SetCastShadows(bShadows);
-            return Slot;
-        }
-        ULocalLightComponent* Light;
-        if (Kind == ELightProxyKind::Rect)
-        {
-            auto* RectLight = NewObject<URectLightComponent>(this);
-            RectLight->SetBarnDoorAngle(88.0f);
-            RectLight->SetBarnDoorLength(0.1f);
-            // Stop just before the emitting surface. The ray still crosses the neighboring trapdoor.
-            RectLight->bOverrideRayEndBias = true;
-            RectLight->RayEndBias = 1.0f;
-            Light = RectLight;
-        }
-        else
-        {
-            Light = NewObject<UPointLightComponent>(this);
-        }
-        Light->SetupAttachment(RootComponent);
-        Light->SetMobility(EComponentMobility::Movable);
-        Light->SetIntensityUnits(ELightUnits::Lumens);
-        Light->SetCastRaytracedShadows(ECastRayTracedShadow::Disabled);
-        Light->MegaLightsShadowMethod = EMegaLightsShadowMethod::RayTracing;
-        Light->SetIntensity(0.0f);
-        Light->SetCastShadows(bShadows);
-        bRegister = true;
-        return PointLightPool.Add(Light);
-    };
-
-    for (int32 Rank = 0; Rank < Candidates.Num(); ++Rank)
-    {
-        const FCandidate& Candidate = Candidates[Rank];
-        const bool bLavaProxy = Candidate.LavaIndex != INDEX_NONE;
-        const FLavaProxyDescriptor* LavaDesc = bLavaProxy ? &LavaCandidates[Candidate.LavaIndex] : nullptr;
-        const auto* SourcePtr = Candidate.Source;
-        const int8 Face = Candidate.Face;
-        const BridgeWire::FEmitterPatch* Patch = (!bLavaProxy && Face >= FaceCount) ? &SourcePtr->Patches[Face - FaceCount] : nullptr;
-        const bool bSculkGlow = Candidate.bSculkGlow;
-        const bool bFaceLight = bLavaProxy || (!bSculkGlow && (Patch ? Patch->Width > 0 : Face != CenterSource));
-        const bool bCovered = !bLavaProxy && bMegaLights && bFaceLight && (SourcePtr->Flags & CoveredFace);
-        // A centered wick can share a block with independently emissive cake surfaces.
-        const bool bCentered = !bLavaProxy && Patch && Patch->IsCenteredPoint();
-        const bool bSmallIes = !bLavaProxy && Patch && !bFaceLight && FMath::Abs(Patch->Normal.Y) < 0.01f && SmallEmitterIesProfile != nullptr;
-        const ELightProxyKind Kind = bSmallIes ? ELightProxyKind::ProfiledPoint :
-            (bFaceLight ? ELightProxyKind::Rect : ELightProxyKind::Point);
-
-        const bool bEligible = bMegaLights || Rank < FallbackShadowLights;
-        const auto* RectProxy = Candidate.Rect;
-        const FVector SourceCenter = bLavaProxy ? LavaDesc->CenterMC : (RectProxy ? RectProxy->Center : FVector(SourcePtr->Block) + FVector(0.5));
-        const double Distance = FVector::Dist(SourceCenter, CameraPositionMC);
-        const float DesiredShadow = bEligible ? (bLod ? 1.0f : LocalShadowWeight(Distance, LocalShadowRange)) : 0.0f;
-        const bool bShadowOnly = Candidate.bRequiresShadow || bMegaLights || bCentered || (!bLavaProxy && bLod && (SourcePtr->Flags & CoveredFace));
-        FActiveBlockLight* Active = ActivePointLights.Find(Candidate.Key);
-        // Keep one shadow caster through the range fade. An unshadowed copy can illuminate a sealed room.
-        if (bShadowOnly && (DesiredShadow <= 0 || (!Active && !bMegaLights && ShadowLights >= FallbackShadowLights)))
-        {
-            continue;
-        }
-        bool bRegister = false;
-        if (Active && LightKindOf(PointLightPool[Active->Slot]) != Kind)
-        {
-            // A different face representation must wait for the previous contribution to fade.
-            continue;
-        }
-        if (!Active)
-        {
-            if (ActivePointLights.Num() + ActiveShadowBlends >= NearBudget) continue;
-            if (!Candidate.bHandoff)
-            {
-                if (AdmissionsLeft <= 0)
-                {
-                    NextPointLightUpdate = Now + MinBlockLightSelectionInterval;
-                    continue;
-                }
-                --AdmissionsLeft;
-            }
-            const bool bShadows = bShadowOnly || (DesiredShadow >= 0.5f && ShadowLights < FallbackShadowLights);
-            const int32 Slot = Acquire(Kind, bShadows, bRegister);
-            if (Slot == INDEX_NONE) continue;
-            ShadowLights += bShadows;
-            Active = &ActivePointLights.Add(Candidate.Key);
-            Active->Slot = Slot;
-            Active->Block = bLavaProxy ? LavaDesc->AnchorBlock : SourcePtr->Block;
-            Active->CenterMC = SourceCenter;
-            Active->ShadowMix = bShadows ? 1.0f : 0.0f;
-            Active->bHandoffPriority = Candidate.bHandoff;
-        }
-        else if (Candidate.bHandoff)
-        {
-            Active->bHandoffPriority = true;
-        }
-        Active->bSelected = true;
-        Active->CenterMC = SourceCenter;
-        if (bLavaProxy && LavaDesc->SourceCount > 1) ++ActiveMergedLavaLightCount;
-        Active->MergedSourceCount = bLavaProxy ? LavaDesc->SourceCount : (RectProxy ? RectProxy->Count : 1);
-        const bool bHorizontal = bLavaProxy ? (LavaDesc->GeometricFace == 1) : (RectProxy && RectProxy->GeometricFace == 1);
-        Active->MergedWidthX = bLavaProxy ? (bHorizontal ? FMath::RoundToInt(LavaDesc->WidthBlocks) : 0)
-            : (bHorizontal ? FMath::RoundToInt(RectProxy->Width + 1.0f - FaceRectSizeBlocks) : 0);
-        Active->MergedWidthZ = bLavaProxy ? (bHorizontal ? FMath::RoundToInt(LavaDesc->HeightBlocks) : 0)
-            : (bHorizontal ? FMath::RoundToInt(RectProxy->Height + 1.0f - FaceRectSizeBlocks) : 0);
-        Active->bShadowEligible = bEligible;
-
-        ULocalLightComponent* Main = PointLightPool[Active->Slot];
-        bool bRegisterAlternate = false;
-        if (bMegaLights || Candidate.bRequiresShadow)
-        {
-            // A quality change can bring in a pair or an unshadowed proxy from the fallback path.
-            if (Active->AlternateSlot != INDEX_NONE)
-            {
-                if (!Main->CastShadows)
-                {
-                    Swap(Active->Slot, Active->AlternateSlot);
-                    Main = PointLightPool[Active->Slot];
-                }
-                RecyclePointLight(Active->AlternateSlot);
-                Active->AlternateSlot = INDEX_NONE;
-                --ActiveShadowBlends;
-            }
-            if (!Main->CastShadows) Main->SetCastShadows(true);
-            Active->ShadowMix = 1.0f;
-        }
-        // The same distance/energy rank that selected the visible sources gives them first
-        // claim on the shadow slots. Revoke a lower-ranked pair through its complementary fade.
-        else if (!bShadowOnly && ReservedBlends < BlendLimit &&
-            !FMath::IsNearlyEqual(DesiredShadow, Main->CastShadows ? 1.0f : 0.0f) &&
-            (Active->AlternateSlot != INDEX_NONE || Main->CastShadows || ShadowLights < FallbackShadowLights))
-        {
-            ++ReservedBlends;
-            if (Active->AlternateSlot == INDEX_NONE && BlendStartsLeft > 0 &&
-                ActivePointLights.Num() + ActiveShadowBlends < NearBudget && ActiveShadowBlends < BlendLimit)
-            {
-                Active->AlternateSlot = Acquire(Kind, !Main->CastShadows, bRegisterAlternate);
-                if (Active->AlternateSlot != INDEX_NONE)
-                {
-                    --BlendStartsLeft;
-                    ++ActiveShadowBlends;
-                    ShadowLights += !Main->CastShadows;
-                }
-            }
-            Active->bKeepShadowBlend = Active->AlternateSlot != INDEX_NONE;
-        }
-
-        const uint8 RawLevel = bLavaProxy ? LavaDesc->Level : SourcePtr->Level;
-        const float Level = RawLevel / 15.0f;
-        const float RadiusCm = bSculkGlow ? 14.f : bFaceLight ? 0.0f : Patch
-            ? FMath::Clamp(Patch->Height * float(BridgeWire::BlockSize), 2.0f, bCentered ? 10.0f : 4.0f)
-            : 2.0f + Level;
-        const float MaxRectSize = bCovered ? CoveredRectSizeBlocks : FaceRectSizeBlocks;
-        const float WidthBlocks = bLavaProxy ? LavaDesc->WidthBlocks : (RectProxy ? RectProxy->Width : Patch ? FMath::Min(Patch->Width, MaxRectSize) : MaxRectSize);
-        const float HeightBlocks = bLavaProxy ? LavaDesc->HeightBlocks : (RectProxy ? RectProxy->Height : Patch ? FMath::Min(Patch->Height, MaxRectSize) : MaxRectSize);
-        FVector Center(0.5, 0.72, 0.5);
-        FVector Extent(RadiusCm / BridgeWire::BlockSize);
-        FVector Normal = FVector::ZeroVector;
-        FRotator Rotation = FRotator::ZeroRotator;
-        if (bLavaProxy)
-        {
-            Normal = LavaDesc->NormalMC;
-            Rotation = FRotationMatrix::MakeFromXY(
-                BridgeWire::ToUnreal(Normal.X, Normal.Y, Normal.Z),
-                BridgeWire::ToUnreal(LavaDesc->AxisUMC.X, LavaDesc->AxisUMC.Y, LavaDesc->AxisUMC.Z)).Rotator();
-        }
-        else if (RectProxy)
-        {
-            Normal = FVector(FaceNormals[RectProxy->GeometricFace]);
-            const FVector Axis = RectProxy->WidthAxis;
-            Rotation = FRotationMatrix::MakeFromXY(BridgeWire::ToUnreal(Normal.X, Normal.Y, Normal.Z),
-                BridgeWire::ToUnreal(Axis.X, Axis.Y, Axis.Z)).Rotator();
-        }
-        else if (Patch)
-        {
-            Normal = FVector(Patch->Normal).GetSafeNormal();
-            Center = FVector(Patch->Center);
-            if (!bCentered) Center += Normal * SurfaceOffsetBlocks;
-            const FMatrix Basis = FRotationMatrix::MakeFromXY(
-                BridgeWire::ToUnreal(Patch->Normal.X, Patch->Normal.Y, Patch->Normal.Z),
-                BridgeWire::ToUnreal(Patch->WidthAxis.X, Patch->WidthAxis.Y, Patch->WidthAxis.Z));
-            Rotation = bSmallIes ? BridgeWire::ToUnreal(Patch->Normal.X, -1.65, Patch->Normal.Z).Rotation()
-                : Basis.Rotator();
-            if (bFaceLight)
-            {
-                const FVector WorldExtent = Basis.GetUnitAxis(EAxis::Y).GetAbs() * (0.5 * WidthBlocks) +
-                    Basis.GetUnitAxis(EAxis::Z).GetAbs() * (0.5 * HeightBlocks);
-                Extent = FVector(WorldExtent.Y, WorldExtent.Z, WorldExtent.X);
-            }
-        }
-        else if (bFaceLight)
-        {
-            Normal = FVector(FaceNormals[Face]);
-            // A flush trapdoor has no air gap. Recess the virtual source behind the host face;
-            // the per-light ray end bias clears that face while the ray still crosses the grate.
-            Center = FVector(0.5) + Normal * (0.5 + (bCovered ? -CoveredSourceDepthBlocks : SurfaceOffsetBlocks));
-            Extent = (FVector(1.0) - Normal.GetAbs()) * (0.5 * MaxRectSize);
-            Rotation = BridgeWire::ToUnreal(FaceNormals[Face]).Rotation();
-        }
-        // Limit the entire source, including rotated rect corners and point-light spheres.
-        const FVector Margin = Extent + FVector(SourceInsetBlocks);
-        FVector Min = Margin;
-        FVector Max = FVector(1.0) - Margin;
-        if (bFaceLight && !bMegaLights)
-        {
-            // Raster shadow maps cannot use the ray end bias. Allow a 0.5 cm separation from the surface.
-            const FVector Outset = Normal * (SurfaceOffsetBlocks + SourceInsetBlocks);
-            Min += Outset.ComponentMin(FVector::ZeroVector);
-            Max += Outset.ComponentMax(FVector::ZeroVector);
-        }
-        const FVector Position = bLavaProxy ? LavaDesc->CenterMC
-            : (bSculkGlow ? SourceCenter + FVector(FaceNormals[Face]) * 0.70
-            : (RectProxy ? RectProxy->Center + Normal * (bMegaLights ? -SourceInsetBlocks : SurfaceOffsetBlocks)
-            : FVector(SourcePtr->Block) + Center.BoundToBox(Min, Max)));
-        const FVector Location = BridgeWire::ToUnreal(Position.X, Position.Y, Position.Z) * BridgeWire::BlockSize;
-        Active->TargetIntensity = (bLavaProxy ? LavaDesc->TargetLumens
-            : (BaseLumens * FMath::Pow(Level, 1.25f) * Candidate.FluxShare * (bSculkGlow ? .35f : 1.f))) *
-            (bShadowOnly ? DesiredShadow : 1.0f);
-        if (Active->Admission == 0.0f) Active->BaseIntensity = Active->TargetIntensity;
-        const FLinearColor Color = bLavaProxy ? LavaDesc->Color
-            : (SourcePtr->bMaterial ? Candidate.Color : FLinearColor::FromSRGBColor(SourcePtr->Color));
-
-        const auto Configure = [&](ULocalLightComponent& Light, bool bNew)
-        {
-            if (!Light.GetRelativeLocation().Equals(Location, 0.02)) Light.SetRelativeLocation(Location);
-            if (!Light.GetRelativeRotation().Equals(Rotation, 0.05)) Light.SetRelativeRotation(Rotation);
-            if (auto* Rect = Cast<URectLightComponent>(&Light))
-            {
-                const float QuantizedWidthCm = FMath::RoundToFloat(WidthBlocks * BridgeWire::BlockSize * 4.0f) * 0.25f;
-                const float QuantizedHeightCm = FMath::RoundToFloat(HeightBlocks * BridgeWire::BlockSize * 4.0f) * 0.25f;
-                Rect->SetSourceWidth(QuantizedWidthCm);
-                Rect->SetSourceHeight(QuantizedHeightCm);
-#if VOXGLINT_NATIVE_LIGHTS
-                const float RawDistributedCm = bLavaProxy ? LavaDesc->DistributedRadiusCm
-                    : (RectProxy ? FaceLightRangeBlocks(RawLevel) * BridgeWire::BlockSize : 0.0f);
-                const float QuantizedDistributedCm = FMath::RoundToFloat(RawDistributedCm * 2.0f) * 0.5f;
-                Rect->SetDistributedSourceAttenuationRadius(QuantizedDistributedCm);
-#endif
-                Rect->SetBarnDoorAngle(bCovered ? 55.0f : 88.0f);
-                Rect->SetBarnDoorLength(bCovered ? 24.0f : 0.1f);
-                const float EndBias = bCovered ? CoveredRayEndBiasCm : 1.0f;
-                if (Rect->RayEndBias != EndBias)
-                {
-                    Rect->RayEndBias = EndBias;
-                    Rect->MarkRenderStateDirty();
-                }
-            }
-            else if (auto* PointLight = Cast<UPointLightComponent>(&Light))
-            {
-                if (Kind == ELightProxyKind::ProfiledPoint)
-                {
-                    PointLight->SetIESTexture(SmallEmitterIesProfile);
-                }
-                PointLight->SetSourceRadius(FMath::RoundToFloat(RadiusCm * 4.0f) * 0.25f);
-            }
-            // BridgeQuality disables MegaLights screen traces, so the hardware path can sample
-            // centered emitters without hitting raster-only housings or tracing each light separately.
-            const bool bAllowMegaLights = bMegaLights || !bCentered;
-            if (Light.bAllowMegaLights != bAllowMegaLights)
-            {
-                Light.bAllowMegaLights = bAllowMegaLights;
-                Light.MarkRenderStateDirty();
-            }
-            Light.SetCastRaytracedShadows(bCentered && !bMegaLights && BridgeQuality::HardwareLighting()
-                ? ECastRayTracedShadow::Enabled : ECastRayTracedShadow::Disabled);
-            const float QuantizedScattering = FMath::RoundToFloat((bLavaProxy ? LavaDesc->VolumetricScatteringIntensity
-                : (bCentered || bSculkGlow ? 0.0f : 0.65f)) * 1000.0f) * 0.001f;
-            Light.SetVolumetricScatteringIntensity(QuantizedScattering);
-            Light.SetLightColor(Color);
-            const float AttenuationRadius = bLavaProxy ? LavaDesc->AttenuationRadiusCm
-                : (bSculkGlow ? (RawLevel + 1.f) * BridgeWire::BlockSize : bCentered ? 480.0f + 1220.0f * Level :
-                    bCovered ? 200.0f + 630.0f * Level : bFaceLight ? 240.0f + 810.0f * Level : 320.0f + 960.0f * Level);
-            const float CullingMargin = (!bLavaProxy && RectProxy) ? 0.5f * FVector2f(WidthBlocks, HeightBlocks).Size() * BridgeWire::BlockSize : 0.0f;
-            const float Radius = FMath::RoundToFloat((AttenuationRadius + CullingMargin) * 2.0f) * 0.5f;
-            if (!FMath::IsNearlyEqual(Light.AttenuationRadius, Radius, 0.24f))
-            {
-                Light.SetAttenuationRadius(Radius);
-                // UE's unshadowed fast path only updates the proxy. GPU Scene also
-                // needs a light change command when a pooled light changes radius.
-                if (!bNew && !Light.CastShadows) Light.MarkRenderStateDirty();
-            }
-            Light.SetIndirectLightingIntensity(bLavaProxy ? LavaDesc->IndirectLightingIntensity : 1.f);
-            Light.SetSpecularScale(bLavaProxy ? LavaDesc->SpecularScale
-                : (bSculkGlow ? .10f : bCentered ? 0.04f : bFaceLight ? FaceSpecularScale : 1.0f));
-            if (bNew) Light.RegisterComponent();
-#if VOXGLINT_NATIVE_LIGHTS
-            if (!Light.IsVisible()) Light.SetVisibility(true);
-#else
-            Light.SetVisibility(!GlassLighting.Replaces(Light));
-#endif
-        };
-        Configure(*Main, bRegister);
-        if (Active->AlternateSlot != INDEX_NONE)
-        {
-            Configure(*PointLightPool[Active->AlternateSlot], bRegisterAlternate);
-        }
-        UE_CLOG(bTrace && bRegister, LogMinecraftBridgeEnvironment, VeryVerbose,
-            TEXT("Point light scene=%u block=%s face=%d kind=%u position=%s flux=%.2f lm radius=%.2f cm shadow=%d scattering=%.2f. attenuation=%.2f width=%.2f height=%.2f covered=%d direction=%s"),
-            SceneSerial, *(bLavaProxy ? LavaDesc->AnchorBlock : SourcePtr->Block).ToString(), int32(Face), uint32(Kind), *Location.ToString(), Active->TargetIntensity,
-            RadiusCm, int32(Main->CastShadows), Main->VolumetricScatteringIntensity, Main->AttenuationRadius,
-            WidthBlocks * BridgeWire::BlockSize, HeightBlocks * BridgeWire::BlockSize, bCovered, *Normal.ToString());
-    }
+    const auto ReadCamera = [this]() -> const UCameraComponent* { return Camera ? Camera->GetCameraComponent() : nullptr; };
+    const auto ReadAlbedo = [this]() { return AtlasAssets.Texture(int32(BridgeWire::ETerrainAtlas::Albedo)); };
+    const auto ReadPbr = [this]() { return AtlasAssets.Texture(int32(BridgeWire::ETerrainAtlas::Pbr)); };
+    BridgeSessionPerf::Mark(TEXT("light_select"));
+    const FBridgeNearLighting::FSelectionInput Input{*this, CameraPose.Position(), CameraPose.Forward(),
+        SceneState.Serial(), CameraPose.Frames(), bTrace, Environment ? TOptional<BridgeWire::EDimension>(Environment->Dimension) : TOptional<BridgeWire::EDimension>(),
+        ReadCamera, SectionLights, ReadAlbedo, ReadPbr, LavaLighting.Get(), LightingLod.Get(), GlassLighting};
+    NearLighting.Select(Input);
+    BridgeSessionPerf::Mark(TEXT("light"));
 }
 
 void ABridgeViewer::TickPointLightFades(float DeltaSeconds)
 {
-    if (ActivePointLights.IsEmpty()) return;
-    TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftFadePointLights);
-    const int32 LocalShadowRange = BridgeQuality::HighVisualLocalShadowRange();
-    const bool bMegaLights = BridgeQuality::MegaLights();
-    int32 FadeStarts = bMegaLights ? 12 : 8;
-    int32 SceneChangesLeft = bMegaLights ? 12 : 8;
-    int32 IntensityWrites = bMegaLights ? 80 : 24;
-    int32 HandoffChangesLeft = 132;
-    const float FadeDelta = FMath::Min(DeltaSeconds, 0.050f);
-    const float Step = FadeDelta / BlockLightFadeSeconds;
-    const float NearDistance = LightingLod && LightingLod->IsEnabled() ? LightingLod->NearDistance() : 0.0f;
-    const bool bCameraMoved = CameraPositionMC != LastLightFadePosition || NearDistance != LastLightFadeNearDistance;
-    LastLightFadePosition = CameraPositionMC;
-    LastLightFadeNearDistance = NearDistance;
-    const auto NeedsIntensity = [](float Before, float After)
-    {
-        return Before != After && (Before == 0.0f || After == 0.0f ||
-            FMath::Abs(Before - After) > FMath::Max(MinBlockLightIntensity, 0.006f * FMath::Max(Before, After)));
-    };
-    const auto ApplyIntensity = [&](ULocalLightComponent& Light, float Intensity)
-    {
-        Light.SetIntensity(Intensity);
-#if !VOXGLINT_NATIVE_LIGHTS
-        GlassLighting.UpdateLocalIntensity(Light);
-#endif
-    };
-    TArray<FIntVector, TInlineAllocator<12>> Retired;
-    const auto Update = [&](const FIntVector& Key, FActiveBlockLight& Active)
-    {
-        if (!bCameraMoved && !Active.bFadePending && Active.bSelected && Active.bFadeSelected &&
-            Active.Admission == 1.0f && Active.BaseIntensity == Active.TargetIntensity && Active.AlternateSlot == INDEX_NONE)
-        {
-            return true;
-        }
-        const bool bChangeFade = Active.bSelected != Active.bFadeSelected;
-        const bool bHandoffBypass = Active.bHandoffPriority && HandoffChangesLeft > 0;
-        if (bChangeFade && FadeStarts <= 0 && !bHandoffBypass)
-        {
-            Active.bFadePending = true;
-            return false;
-        }
-        const float Admission = FMath::Clamp(Active.Admission + (Active.bSelected ? Step : -Step), 0.0f, 1.0f);
-        const float Base = FMath::FInterpTo(Active.BaseIntensity, Active.TargetIntensity, FadeDelta, 15.0f);
-        const double DistanceSq = FVector::DistSquared(Active.CenterMC, CameraPositionMC);
-        const double GlowStart = NearDistance > 0.0f ? double(NearDistance - 8.0f) : 60.0;
-        const double GlowEnd = NearDistance > 0.0f ? double(NearDistance) : BlockLightDistance;
-        const float Radial = DistanceSq <= FMath::Square(GlowStart) ? 1.0f :
-            float(1.0 - FMath::SmoothStep(GlowStart, GlowEnd, FMath::Sqrt(DistanceSq)));
-        const float Intensity = Base * FMath::SmoothStep(0.0f, 1.0f, Admission) * Radial;
-        ULocalLightComponent& Main = *PointLightPool[Active.Slot];
-        ULocalLightComponent* Alternate = Active.AlternateSlot == INDEX_NONE ? nullptr :
-            PointLightPool[Active.AlternateSlot].Get();
-        float Mix = Active.ShadowMix;
-        float MainWeight = 1.0f;
-        bool bFinishBlend = false;
-        if (Alternate)
-        {
-            const float Target = Active.bKeepShadowBlend && Active.bShadowEligible
-                ? (NearDistance > 0.0f ? 1.0f : LocalShadowWeight(FMath::Sqrt(DistanceSq), LocalShadowRange))
-                : (Main.CastShadows ? 1.0f : 0.0f);
-            Mix = FMath::FInterpConstantTo(Mix, Target, FadeDelta, 5.0f);
-            MainWeight = Main.CastShadows ? Mix : 1.0f - Mix;
-            bFinishBlend = Mix == Target && (MainWeight == 0.0f || MainWeight == 1.0f);
-        }
-        const float MainLevel = MainWeight * Intensity;
-        const float AlternateLevel = (1.0f - MainWeight) * Intensity;
-        const float MainGoal = MainLevel >= MinBlockLightIntensity ? MainLevel : 0.0f;
-        const float AlternateGoal = AlternateLevel >= MinBlockLightIntensity ? AlternateLevel : 0.0f;
-        const bool bWriteMain = NeedsIntensity(Main.Intensity, MainGoal);
-        const bool bWriteAlternate = Alternate && NeedsIntensity(Alternate->Intensity, AlternateGoal);
-        const bool bRetire = !Active.bSelected && Admission <= 0.0f;
-        const int32 Writes = int32(bWriteMain) + int32(bWriteAlternate);
-        // Crossing zero adds/removes the scene proxy in UE. Budget that separately
-        // from the fast path for an already active light's brightness.
-        const int32 SceneChanges = int32(bWriteMain && (Main.Intensity == 0.0f || MainGoal == 0.0f)) +
-            int32(bWriteAlternate && (Alternate->Intensity == 0.0f || AlternateGoal == 0.0f));
-        const int32 Changes = FMath::Max(SceneChanges, int32(bRetire || bFinishBlend));
-        if (!bHandoffBypass && (Writes > IntensityWrites || Changes > SceneChangesLeft))
-        {
-            Active.bFadePending = true;
-            return false;
-        }
-        if (bHandoffBypass)
-        {
-            HandoffChangesLeft -= FMath::Max(int32(bChangeFade), Changes);
-            if (Admission == (Active.bSelected ? 1.0f : 0.0f)) Active.bHandoffPriority = false;
-        }
-        else
-        {
-            IntensityWrites -= Writes;
-            SceneChangesLeft -= Changes;
-            FadeStarts -= int32(bChangeFade);
-        }
-        Active.bFadeSelected = Active.bSelected;
-        Active.bFadePending = false;
-        Active.Admission = Admission;
-        Active.BaseIntensity = Base;
-        Active.ShadowMix = Mix;
-        if (bWriteMain) ApplyIntensity(Main, MainGoal);
-        if (bWriteAlternate) ApplyIntensity(*Alternate, AlternateGoal);
-
-        if (bRetire)
-        {
-            RecyclePointLight(Active.Slot);
-            Retired.Add(Key);
-        }
-        if (Alternate && (bRetire || bFinishBlend))
-        {
-            if (!bRetire && MainWeight == 0.0f) Swap(Active.Slot, Active.AlternateSlot);
-            RecyclePointLight(Active.AlternateSlot);
-            Active.AlternateSlot = INDEX_NONE;
-            --ActiveShadowBlends;
-        }
-        return true;
-    };
-
-    // Give the first deferred proxy priority next frame. Leave its interpolation at
-    // the last applied value so a backlog cannot turn into an intensity jump.
-    const int32 Count = ActivePointLights.Num();
-    const int32 First = PointLightFadeStart % Count;
-    TOptional<FIntVector> Next;
-    for (int32 Pass = 0; Pass < (First == 0 ? 1 : 2); ++Pass)
-    {
-        int32 Index = 0;
-        for (auto& Pair : ActivePointLights)
-        {
-            const int32 Current = Index++;
-            if (Pass == 0 && Current < First) continue;
-            if (Pass == 1 && Current >= First) break;
-            if (!Update(Pair.Key, Pair.Value) && !Next.IsSet())
-            {
-                Next = Pair.Key;
-            }
-        }
-    }
-    for (const FIntVector& Key : Retired) ActivePointLights.Remove(Key);
-    PointLightFadeStart = 0;
-    if (Next.IsSet())
-    {
-        for (const auto& Pair : ActivePointLights)
-        {
-            if (Pair.Key == Next.GetValue()) break;
-            ++PointLightFadeStart;
-        }
-    }
+    NearLighting.TickFades(DeltaSeconds, CameraPose.Position(), LightingLod.Get(), GlassLighting);
 }
 
 bool ABridgeViewer::ApplySectionGlass(BridgeWire::FReader Reader, int32 Size)
 {
-    if (Size < BridgeWire::SectionGlassHeaderBytes || Reader.U32() != SceneSerial)
+    if (Size < BridgeWire::SectionGlassHeaderBytes || Reader.U32() != SceneState.Serial())
     {
         return false;
     }
@@ -5275,16 +3524,16 @@ bool ABridgeViewer::ApplySectionGlass(BridgeWire::FReader Reader, int32 Size)
     const int32 Y = Reader.I32();
     const int32 Z = Reader.I32();
     const FIntVector Section(X, Y, Z);
-    const bool bDefer = SectionEdits.Contains(Section);
+    const bool bDefer = NearTerrainQueue.HasEdit(Section);
     if (!IsSectionInWorld(Section) || !GlassLighting.Receive(Section, Reader, Size - 16, bDefer))
     {
         return false;
     }
-    if (!bDefer && RasterFloodfill)
+    if (!bDefer && RasterGroup.HasFloodfill())
     {
         TArray<FBridgeGlassLighting::FSectionGlassVolume> GlassVolumes;
         GlassLighting.CopySectionVolumes(Section, GlassVolumes);
-        RasterFloodfill->UpdateSectionGlass(Section, GlassVolumes);
+        RasterGroup.UpdateSectionGlass(Section, GlassVolumes);
     }
     return true;
 }
@@ -5296,18 +3545,65 @@ void ABridgeViewer::UpdateGlassLighting()
     if (Camera && GlassLighting.NeedsUpdate())
         GlassLighting.Update(*this, Camera->GetActorLocation());
 #else
-    if (!GlassLighting.NeedsUpdate() || !Camera || !TerrainSun)
+    bool bUpdate = GlassLighting.NeedsUpdate();
+#if MC_GLASS_RGB
+    int32 EruptionShadows = 0;
+    GlassLighting.ClusterShadowMaps = 0;
+    GlassLighting.ClusterScreenEquivalents = 0;
+    if (FBridgeGlassSun::LocalShadows() && Camera)
+    {
+        EruptionShadows = LavaLighting ? LavaLighting->EruptionShadowMapCount() : 0;
+        if (LightingLod && LightingLod->ActiveClusterCount())
+        {
+            const UCameraComponent* View = Camera->GetCameraComponent();
+            const double HalfWidth = FMath::Max(0.01, FMath::Tan(FMath::DegreesToRadians(View->FieldOfView * 0.5)));
+            const double Aspect = FMath::Max(0.1f, View->AspectRatio);
+            const double HalfHeight = HalfWidth / Aspect;
+            const double SideScale = FMath::Sqrt(1.0 + HalfWidth * HalfWidth);
+            const double TopScale = FMath::Sqrt(1.0 + HalfHeight * HalfHeight);
+            const FTransform& CameraTransform = View->GetComponentTransform();
+            double Coverage = 0.0;
+            LightingLod->VisitClusterShadowMaps([&](const UPointLightComponent& Light)
+            {
+                const double Radius = Light.AttenuationRadius;
+                const FVector Local = CameraTransform.InverseTransformPositionNoScale(Light.GetComponentLocation());
+                const double Depth = Local.X;
+                if (Depth <= -Radius || FMath::Abs(Local.Y) > Depth * HalfWidth + Radius * SideScale ||
+                    FMath::Abs(Local.Z) > Depth * HalfHeight + Radius * TopScale) return;
+                ++GlassLighting.ClusterShadowMaps;
+                // Project the near side of the influence sphere. Keep a small
+                // per-light allowance for page granularity at long distances.
+                const double Fraction = Radius / (FMath::Max(1.0, Depth - Radius) * HalfWidth);
+                Coverage += FMath::Clamp(Fraction * Fraction * Aspect, 0.02, 1.0);
+            });
+            GlassLighting.ClusterScreenEquivalents = FMath::CeilToInt(Coverage);
+        }
+        bUpdate |= NearLighting.ActiveCount() > 0 || ApiLights.HasActive() ||
+            EruptionShadows > 0 || GlassLighting.ClusterShadowMaps > 0;
+    }
+    bUpdate |= GlassLighting.HasWindowSurfaces() && BridgeQuality::AutomaticWindowHitLighting() && FBridgeGlassSun::Enabled();
+#endif
+    if (!bUpdate || !Camera || !TerrainSun)
     {
         return;
     }
-    TArray<ULocalLightComponent*, TInlineAllocator<64>> Lights;
-    Lights.Reserve(ActivePointLights.Num());
-    for (const auto& Pair : ActivePointLights)
+#if MC_GLASS_RGB
+    const bool bPlanes = GlassLighting.ProjectionMode() == 3;
+    GlassLighting.ProjectedApiLights.Reset();
+    if (bPlanes || FBridgeGlassSun::DeepResolution() || FBridgeGlassSun::LocalShadows())
     {
-        Lights.Add(PointLightPool[Pair.Value.Slot]);
+        GlassLighting.ExtraGlassOrigins.Reset();
+        GlassLighting.ExtraGlassRadii.Reset();
+        GlassLighting.ExtraGlassShadows = EruptionShadows + ApiLights.AppendGlassOrigins(
+            GlassLighting.ExtraGlassOrigins, &GlassLighting.ExtraGlassRadii,
+            bPlanes ? &GlassLighting.ProjectedApiLights : nullptr);
     }
-    GlassLighting.Update(*this, Camera->GetActorLocation(), *TerrainSun, TerrainAtmosphere, Lights,
-        PointLightRevision, BridgeQuality::HardwareLighting());
+#endif
+    NearLighting.UpdateGlassLighting(GlassLighting, *this, Camera->GetActorLocation(), *TerrainSun,
+        TerrainAtmosphere, BridgeQuality::HardwareLighting());
+#if MC_GLASS_RGB
+    GlassLighting.UpdateLocalMotion(ApiLights.MovingLights());
+#endif
 #endif
 }
 
@@ -5410,61 +3706,29 @@ void ABridgeViewer::TraceEnvironment() const
         LightCount += Pair.Value.Num();
     }
     const auto& State = *Environment;
-    const auto Moisture = TerrainWetness.GetLegacyMoisture();
+    const auto Moisture = Wetness.GetLegacyMoisture();
     UE_LOG(LogMinecraftBridgeEnvironment, Display,
         TEXT("SceneLighting scene=%u dimension=%u sunAngle=%.5f globalRain=%.3f thunder=%.3f localRain=%.3f localSnow=%.3f wetness=%.3f puddles=%.3f flash=%.3f moonPhase=%u medium=%u envEV=%.2f roof=%.2f expMode=%d expBias=%.1f localExp=%d precipChunks=%d bolts=%d lightSections=%d sources=%d active=%d pool=%d shadowBlends=%d. surfaceRain=%.3f wetHistory=%d puddleSteps=%llu activeFootsteps=%d. outdoorLighting=%.4f skylight=%.4f heightFog=%.4f. caveHitLighting=%d envClock=%.6f animationPaused=%d. nightVision=%.3f blindness=%.3f darkness=%.3f bossFog=%.3f heldLight=%u/%u/%u heldProxy=%d."),
         State.Scene, uint32(State.Dimension), State.SunAngle, State.GlobalRain, State.Thunder,
-        State.LocalRain, State.LocalSnow, Moisture.Wetness, Moisture.Puddles, WeatherSim.SkyFlash,
-        uint32(State.MoonPhase), uint32(State.Medium), WeatherSim.EnvBaseEV, ExposureSim.UnderRoofBlend,
+        State.LocalRain, State.LocalSnow, Moisture.Wetness, Moisture.Puddles, WeatherSim.Climate.SkyFlash(),
+        uint32(State.MoonPhase), uint32(State.Medium), WeatherSim.EnvBaseEV, ExposureSim.GetUnderRoofBlend(),
         BridgeQuality::ExposureMode(), BridgeQuality::ExposureBias(), BridgeQuality::LocalExposureStrength(),
-        ChunkPrecipData.Num(), ActiveLightningStrikes.Num(),
-        SectionLights.Num(), LightCount, ActivePointLights.Num(), PointLightPool.Num(), ActiveShadowBlends,
-        SurfaceRainRate, bTerrainWetHistoryReady, TerrainPuddleStepCount, TerrainPuddleImpacts.Num(),
-        ExposureSim.CaveOutdoorLighting, TerrainSkyLight->Intensity, TerrainAtmosphere->HeightFogContribution,
-        BridgeQuality::CaveHitLightingActive(), WeatherSim.Clock, IsEnvironmentClockPaused(State.Scene),
+        PrecipitationColumns.Num(), WeatherPresentation.LightningCount(),
+        SectionLights.Num(), LightCount, NearLighting.ActiveCount(), NearLighting.PoolCount(), NearLighting.ShadowBlendCount(),
+        Wetness.RainRate(), Wetness.IsReady(), Wetness.StepCount(), Wetness.ImpactCount(),
+        ExposureSim.GetCaveOutdoorLighting(), TerrainSkyLight->Intensity, TerrainAtmosphere->HeightFogContribution,
+        BridgeQuality::CaveHitLightingActive(), WeatherSim.Climate.Clock(), IsEnvironmentClockPaused(State.Scene),
         State.NightVision, State.Blindness, State.Darkness, State.BossFog,
         State.HeldLightLevel, State.HeldLightSide, State.HeldLightKelvin, HeldLight && HeldLight->IsVisible());
     UE_LOG(LogMinecraftBridgeEnvironment, Display,
         TEXT("DimensionLighting dimension=%u endKey=%d sky=%d fogHeight=%.0f lowerFog=%.4f volume=%d packed=%d ev=(%.2f,%.2f)"),
         uint32(State.Dimension), EndKeyLight->IsVisible(), TerrainSkyLight->IsVisible(), TerrainFog->GetComponentLocation().Z,
         TerrainFog->SecondFogData.FogDensity, TerrainFog->bEnableVolumetricFog, !bHardwareSceneLighting,
-        ExposureSim.AutoBoundsEV.X, ExposureSim.AutoBoundsEV.Y);
+        ExposureSim.GetAutoBoundsEV().X, ExposureSim.GetAutoBoundsEV().Y);
 
-    int32 RectCount = 0, PointCount = 0, ProfiledCount = 0, ShadowCount = 0, VisibleCount = 0, BehindCount = 0;
-    float SumRadius = 0.0f, MaxRadius = 0.0f;
-    int32 MergedRects = 0, MergedSources = 0;
-    TSet<FIntVector> UniqueBlocks;
-    const FVector CamPos = Camera ? Camera->GetActorLocation() : FVector::ZeroVector;
-    const FVector CamFwd = Camera ? Camera->GetActorForwardVector() : FVector::ForwardVector;
-    for (const auto& Pair : ActivePointLights)
-    {
-        UniqueBlocks.Add(Pair.Value.Block);
-        const ULocalLightComponent* Light = PointLightPool[Pair.Value.Slot];
-        if (!Light) continue;
-        const bool bVis = Light->IsVisible() && Light->Intensity > 0.0f;
-        if (bVis) ++VisibleCount;
-        if (bVis && Pair.Value.MergedSourceCount > 1)
-        {
-            ++MergedRects;
-            MergedSources += Pair.Value.MergedSourceCount;
-        }
-        if (bVis && Light->CastShadows) ++ShadowCount;
-        if (Light->IsA<URectLightComponent>()) ++RectCount;
-        else if (Light->IESTexture != nullptr) ++ProfiledCount;
-        else ++PointCount;
-        SumRadius += Light->AttenuationRadius;
-        MaxRadius = FMath::Max(MaxRadius, Light->AttenuationRadius);
-        if (bVis && FVector::DotProduct(Light->GetComponentLocation() - CamPos, CamFwd) < -Light->AttenuationRadius)
-        {
-            ++BehindCount;
-        }
-    }
-    const int32 PoolTotal = ActivePointLights.Num();
-    UE_LOG(LogMinecraftBridgeEnvironment, Display,
-        TEXT("PointLightBreakdown active=%d uniqueBlocks=%d visible=%d shadows=%d rect=%d point=%d profiled=%d behindCam=%d avgRadiusCm=%.0f maxRadiusCm=%.0f lodClusters=%d megaLights=%d mergedRects=%d mergedSources=%d"),
-        PoolTotal, UniqueBlocks.Num(), VisibleCount, ShadowCount, RectCount, PointCount, ProfiledCount, BehindCount,
-        PoolTotal > 0 ? SumRadius / float(PoolTotal) : 0.0f, MaxRadius,
-        LightingLod ? LightingLod->ActiveClusterCount() : 0, BridgeQuality::MegaLights(), MergedRects, MergedSources);
+    NearLighting.TraceBreakdown(Camera ? Camera->GetActorLocation() : FVector::ZeroVector,
+        Camera ? Camera->GetActorForwardVector() : FVector::ForwardVector,
+        LightingLod ? LightingLod->ActiveClusterCount() : 0, BridgeQuality::MegaLights());
     if (LavaLighting && !LavaLighting->IsEmpty())
     {
         const FLavaLightingStats LS = LavaLighting->GetStats();
@@ -5472,7 +3736,7 @@ void ABridgeViewer::TraceEnvironment() const
             TEXT("LavaHybrid mode=%d faces=%d clusters=%d (lake=%d pool=%d fall=%d stream=%d irreg=%d pocket=%d) cards=%d/%d proxyLights=%d lumenTerrainBoxes=%d"),
             FBridgeLavaLighting::IsHybridClusteringEnabled() ? 1 : 0, LS.SourceFaces, LS.Clusters,
             LS.Lakes, LS.Pools, LS.Waterfalls, LS.Streams, LS.Irregulars, LS.Pockets,
-            LS.ActiveCards, LS.PooledCards, ActiveMergedLavaLightCount,
+            LS.ActiveCards, LS.PooledCards, NearLighting.MergedLavaCount(),
             LumenTerrain ? LumenTerrain->ActiveInstanceCount() : 0);
     }
     if (State.Dimension == BridgeWire::EDimension::Nether)
@@ -5484,7 +3748,7 @@ void ABridgeViewer::TraceEnvironment() const
             TEXT("NetherAtmosphere enabled=%d active=%d wireBiome=%u effectiveBiome=%s mergedLavaLights=%d fireRes=%.3f netherFlags=0x%x roofSky=%.3f emissiveScale=%.2f"),
             FBridgeNetherAtmosphere::IsEnabled(), NetherAtmosphere && NetherAtmosphere->IsActive(),
             uint32(State.NetherBiome), FBridgeNetherAtmosphere::BiomeName(EffectiveBiome),
-            ActiveMergedLavaLightCount,
+            NearLighting.MergedLavaCount(),
             NetherAtmosphere ? NetherAtmosphere->GetFireResistance() : State.FireResistance,
             uint32(State.NetherFlags),
             NetherAtmosphere ? NetherAtmosphere->GetRoofSkyWeight() : 0.0f,

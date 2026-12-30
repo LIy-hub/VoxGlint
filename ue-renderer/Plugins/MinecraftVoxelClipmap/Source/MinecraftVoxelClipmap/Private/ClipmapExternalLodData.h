@@ -3,6 +3,8 @@
 #include "ClipmapExternalLod.h"
 #include "Hash/Blake3.h"
 #include "ClipmapPackedData.h"
+#include "ClipmapSunOcclusion.h"
+#include "ClipmapVoxyWaterEdge.h"
 
 namespace MinecraftVoxelClipmap
 {
@@ -114,10 +116,16 @@ namespace VoxyColumnPacking
 inline constexpr int32 Edge = 32;
 inline constexpr int32 ColumnCount = Edge * Edge;
 inline constexpr int32 KnownBytes = ColumnCount / 8;
-inline constexpr int32 SpanOffset = (KnownBytes + (ColumnCount + 1) * sizeof(uint16) + 7) & ~7;
+// The original column directory ends with a sentinel span index. Its alignment
+// padding now holds the record stride. Indexed pages append their palette last.
+inline constexpr int32 EndOffset = KnownBytes + ColumnCount * sizeof(uint16);
+inline constexpr int32 StrideOffset = EndOffset + sizeof(uint16);
+inline constexpr int32 SpanOffset = (StrideOffset + 1 + 7) & ~7;
+inline constexpr int32 EndpointBits = 10;
 inline constexpr uint32 MaxBlock = (1u << 20) - 1;
 inline constexpr uint32 MaxBiome = (1u << 11) - 1;
 static_assert(ColumnCount * Edge <= MAX_uint16 && ExternalLodWaterUnits == (1u << 12));
+static_assert(Edge * Edge == (1 << EndpointBits) && SpanOffset == 2184);
 
 inline bool IsKnown(const uint8* Data, int32 Index)
 {
@@ -147,6 +155,16 @@ public:
         if (Raw) return *Raw++;
         if (VoxyDetail == MAX_uint8) return NextPacked();
 
+        if (SpanBytes != sizeof(uint64))
+        {
+            uint32 Ref = VoxyColumnPacking::Load<uint16>(Packed);
+            if (SpanBytes == 3) Ref |= uint32(Packed[2]) << 16;
+            Packed += SpanBytes;
+            const auto Value = VoxyColumnPacking::Load<FExternalLodAppearance>(
+                Materials + (Ref >> VoxyColumnPacking::EndpointBits) * sizeof(FExternalLodAppearance));
+            return {uint16((Ref & 31) << VoxyDetail), uint16((((Ref >> 5) & 31) + 1) << VoxyDetail),
+                Value.Block, Value.Biome, Value.Light, Value.Flags, Value.WaterTop};
+        }
         const uint64 Word = VoxyColumnPacking::Load<uint64>(Packed);
         Packed += sizeof(Word);
         const uint8 Flags = uint8((Word >> 18) & 7);
@@ -231,11 +249,57 @@ private:
         const uint16 First = VoxyColumnPacking::Load<uint16>(Offsets);
         const uint16 Last = VoxyColumnPacking::Load<uint16>(Offsets + sizeof(uint16));
         Reader.Remaining = Last - First;
-        Reader.Packed = Data + VoxyColumnPacking::SpanOffset + First * sizeof(uint64);
+        Reader.SpanBytes = Data[VoxyColumnPacking::StrideOffset];
+        const auto* Records = Data + VoxyColumnPacking::SpanOffset;
+        Reader.Packed = Records + First * Reader.SpanBytes;
+        Reader.Materials = Records + VoxyColumnPacking::Load<uint16>(Data + VoxyColumnPacking::EndOffset) * Reader.SpanBytes;
         Reader.VoxyDetail = Key.Detail;
         return Reader;
     }
 };
+
+// A changed page can affect a neighbor only if some changed sample and
+// some receiving sample can both win finest-page ownership. Test both
+// directions, keeping a block of seam space for side faces and fluid corners.
+template <typename Lookup>
+bool VoxyPageDependency(const FExternalLodKey& Changed, FIntVector Min, FIntVector Max,
+    const FExternalLodPage& Neighbor, Lookup&& FindPage)
+{
+    if (Neighbor.Key == Changed) return true;
+    const auto Exposed = [&](uint8 Detail, FIntVector Lo, FIntVector Hi)
+    {
+        if (Detail == 0) return true;
+        constexpr int32 Edge = VoxyColumnPacking::Edge;
+        Lo.X &= -Edge;
+        Lo.Y &= -Edge;
+        Lo.Z &= -Edge;
+        for (int32 Y = Lo.Y; Y < Hi.Y; Y += Edge)
+            for (int32 Z = Lo.Z; Z < Hi.Z; Z += Edge)
+                for (int32 X = Lo.X; X < Hi.X; X += Edge)
+                {
+                    bool bCovered = false;
+                    for (int32 Level = Detail - 1; Level >= 0; --Level)
+                    {
+                        const int32 Mask = -(Edge << Level);
+                        const FExternalLodKey Key{{X & Mask, Y & Mask, Z & Mask}, uint8(Level)};
+                        // Never rely on the old coverage of the page being removed/replaced.
+                        if (Key == Changed) continue;
+                        const auto* Page = FindPage(Key);
+                        if (Page && Page->Covered == Page->NumColumns())
+                        {
+                            bCovered = true;
+                            break;
+                        }
+                    }
+                    if (!bCovered) return true;
+                }
+        return false;
+    };
+    const FIntVector Halo(1);
+    const FIntVector OtherMin = Neighbor.Key.Origin, OtherMax = Neighbor.Max();
+    return Exposed(Changed.Detail, Min.ComponentMax(OtherMin - Halo), Max.ComponentMin(OtherMax + Halo))
+        && Exposed(Neighbor.Key.Detail, OtherMin.ComponentMax(Min - Halo), OtherMax.ComponentMin(Max + Halo));
+}
 
 inline constexpr uint32 ExternalLodVoxyMaxModelId = 65536;
 inline constexpr int32 ExternalLodVoxyTextureBytes = 8160;
@@ -320,10 +384,20 @@ struct FExternalLodMesh
     FBox WorldBounds{ForceInit};
     TSharedPtr<const FExternalLodCoveragePageSnapshot, ESPMode::ThreadSafe> Coverage;
     TArray<FPackedTileMesh, TInlineAllocator<1>> Pieces;
+    FClipmapSunTile::FPtr SunTile;
+    FClipmapVoxySurfaceTile::FPtr VoxySurface;
     int32 SolidFaces = 0, WaterFaces = 0, SlopedWaterFaces = 0;
     int64 UnresolvedBlocks = 0, UnresolvedBiomes = 0, StagingBytes = 0;
     int32 UnresolvedVoxyModels = 0;
     int64 PackedBudgetExceededBytes = 0;
+
+    int64 GetAllocatedSize() const
+    {
+        int64 Bytes = Pieces.GetAllocatedSize();
+        for (const auto& Piece : Pieces) Bytes += Piece.GetAllocatedSize();
+        return Bytes + (SunTile ? SunTile->GetAllocatedSize() : 0)
+            + (VoxySurface ? sizeof(FClipmapVoxySurfaceTile) : 0);
+    }
 };
 
 // A deferred, invisible bootstrap may accept a mesh without taking ownership of rendering.
@@ -362,6 +436,11 @@ inline constexpr uint32 ExternalLodQuadVoxyShaded = 1u << 27;
 inline constexpr uint32 ExternalLodQuadVoxyDoubleSided = 1u << 28;
 inline constexpr uint32 ExternalLodQuadVoxyTranslucent = 1u << 29;
 inline constexpr uint32 ExternalLodQuadVoxyMergedCutout = 1u << 30;
+inline constexpr uint32 ExternalLodQuadVoxyLeaf = 1u << 31;
+// The two layouts are disjoint. Models keep their tint in word 1, ordinary
+// solids store RGB in the low bits and have no Voxy shading metadata.
+inline constexpr uint32 ExternalLodModelWaterContact = 1u;
+inline constexpr uint32 ExternalLodSolidWaterContact = 1u << 27;
 inline constexpr int32 ExternalLodVoxyModelUnits = 64;
 
 inline bool CanPackExternalLodDhSolid(uint8 Detail, const FIntVector& Min, const FIntVector& Max, FPackedClipmapQuad Visual)

@@ -108,6 +108,7 @@ public:
     bool IsEmpty() const { return Tiles.IsEmpty(); }
     int32 TotalSourceCount() const;
     FLavaLightingStats GetStats() const;
+    int32 EruptionShadowMapCount() const;
 
 private:
     struct FLavaFace
@@ -191,6 +192,7 @@ private:
     FVector LastVentEye = FVector::ZeroVector;
     void FindVents(FLavaTile& Tile);
     bool CreateEruption(FEruption& Jet);
+    void CreateEruptionLight(FEruption& Jet);
 
     void RebuildTile(FLavaTile& Tile, const FBridgeLightingLod* LightingLod);
     void RebuildTileLegacy(FLavaTile& Tile);

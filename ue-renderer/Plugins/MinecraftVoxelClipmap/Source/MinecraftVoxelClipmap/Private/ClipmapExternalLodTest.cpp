@@ -224,8 +224,7 @@ public:
         AddColumn(Sample, 0, {{2, 3, 1, 0, 15, 1, 0}});
         const FExternalLodPage* Pages[] = {&Sample};
         const auto Mesh = BuildExternalLodPage(TestConfig(Source), Sample, MakeArrayView(Pages), Dictionary, &Registry.Get());
-        int64 OnePage = sizeof(FExternalLodMesh) + Mesh.Pieces.GetAllocatedSize();
-        for (const auto& Piece : Mesh.Pieces) OnePage += Piece.GetAllocatedSize();
+        const int64 OnePage = sizeof(FExternalLodMesh) + Mesh.GetAllocatedSize();
         Limit = OnePage * 2 + OnePage / 4;
         Reader->SetStagingLimitForTest(Limit);
         Configure(Source, 3);
@@ -461,9 +460,9 @@ class FExternalRollbackBackpressureCheck final : public IAutomationLatentCommand
 {
 public:
     FExternalRollbackBackpressureCheck(FAutomationTestBase& InTest, const FGuid& Id,
-        FPlatformMemory::FSharedMemoryRegion* InRegion, EExternalLodSource InSource)
+        FPlatformMemory::FSharedMemoryRegion* InRegion, EExternalLodSource InSource, bool bInIndexed)
         : Test(InTest), Region(InRegion), Reader(MakeShared<FExternalLodStream, ESPMode::ThreadSafe>(Id, Nonce)),
-          Source(InSource), World(TestConfig(Source).World)
+          Source(InSource), bIndexed(bInIndexed), World(TestConfig(Source).World)
     {
         const uint32 Fields[] = {ExternalLodShmMagic, ExternalLodShmVersion, uint32(Nonce & MAX_uint32), uint32(Nonce >> 32),
             ExternalLodHeaderBytes, ExternalLodSlotBytes, ExternalLodSlotCount, 0};
@@ -476,6 +475,9 @@ public:
         Test.TestTrue(TEXT("Decoded the raw page budget fixture"), bDecoded);
         if (Source == EExternalLodSource::DistantHorizons) Decoded.Page.CompactDistantHorizons();
         else Decoded.Page.CompactVoxy();
+        if (bIndexed)
+            Test.TestTrue(TEXT("Lossless rollback exercises two-byte Voxy references"),
+                !Decoded.Page.PackedColumns.IsEmpty() && Decoded.Page.PackedColumns[VoxyColumnPacking::StrideOffset] == 2);
         PageStorageLimit = (UpsertCount + 2) * Decoded.Page.GetBytes();
         Reader->SetPageStorageLimitForTest(PageStorageLimit);
         Configure();
@@ -536,6 +538,10 @@ public:
         case EStep::Seed:
             if (bDrained && Live.Num() == 2)
             {
+                const uint64 Feedback = Source == EExternalLodSource::Voxy
+                    ? (uint64(Epoch) << 32) | uint32(PageStorageLimit - Status.RawPageBytes) : 0;
+                Test.TestEqual(TEXT("Voxy feedback charges admitted pages, DH leaves the extension clear"),
+                    Word(144).load(std::memory_order_acquire), Feedback);
                 Reader->PublishCommit(World.Serial, Epoch, Source);
                 Step = EStep::Accumulate;
             }
@@ -555,6 +561,8 @@ public:
                 Test.TestEqual(TEXT("All rolled-back upserts fit the byte budget"), Status.PageBytes + Status.QueuedPageBytes, PageStorageLimit);
                 Test.TestEqual(TEXT("The raw budget reports the fixture override"), Status.RawPageBudgetBytes, PageStorageLimit);
                 Test.TestEqual(TEXT("Raw page bytes include arena-blocked changes"), Status.RawPageBytes, PageStorageLimit);
+                Test.TestEqual(TEXT("Zero raw capacity retains its Voxy generation"),
+                    Word(144).load(std::memory_order_acquire), Source == EExternalLodSource::Voxy ? uint64(Epoch) << 32 : uint64(0));
                 Test.TestEqual(TEXT("The raw high-water mark includes newly queued pages"), Status.PeakRawPageBytes, PageStorageLimit);
                 Test.TestEqual(TEXT("The detail ledger counts the two pages still in the store"), Status.PageStoreByDetail[0].Pages, 2);
                 Test.TestEqual(TEXT("The detail ledger excludes queued bytes from its page store total"),
@@ -636,6 +644,7 @@ public:
                 Test.TestTrue(TEXT("World switch clears per-detail page accounting"), Status.PageStoreByDetail[0] == FExternalLodPageUsage{});
                 Test.TestFalse(TEXT("World switch clears raw admission pressure"), Status.bMemoryPressure);
                 Test.TestEqual(TEXT("World switch clears ownership and shared pressure"), Word(136).load(), ExternalLodMapped);
+                Test.TestEqual(TEXT("World switch clears old raw capacity"), Word(144).load(), uint64(0));
                 Configure();
                 PublishPage(EExternalLodRecord::Upsert, Key(UpsertCount + 1));
                 Step = EStep::NewWorld;
@@ -694,8 +703,16 @@ private:
             Source == EExternalLodSource::Voxy ? Edge() : World.Height);
         if (Kind == EExternalLodRecord::Upsert)
         {
-            Write(Record, uint16(0));
-            for (int32 Index = 1; Index < Edge() * Edge(); ++Index) Write(Record, ExternalLodMissingColumn);
+            // Exercise nonempty palettes without introducing material dependencies.
+            const int32 Known = bIndexed ? 8 : 1;
+            const uint16 Samples = bIndexed ? 32 : 0;
+            for (int32 Index = 0; Index < Known; ++Index)
+            {
+                Write(Record, Samples);
+                for (uint16 Y = 0; Y < Samples; ++Y)
+                    Write(Record, FExternalLodSpan{Y, uint16(Y + 1), 0, 0, uint8(Y & 15), 0, 0});
+            }
+            for (int32 Index = Known; Index < Edge() * Edge(); ++Index) Write(Record, ExternalLodMissingColumn);
         }
         return Record;
     }
@@ -713,6 +730,7 @@ private:
     FPlatformMemory::FSharedMemoryRegion* const Region;
     TSharedRef<FExternalLodStream, ESPMode::ThreadSafe> Reader;
     const EExternalLodSource Source;
+    const bool bIndexed;
     FExternalLodWorld World;
     TSet<FExternalLodKey> Live;
     EStep Step = EStep::Seed;
@@ -750,8 +768,7 @@ public:
         AddColumn(Sample, 0, {{2, 3, 1, 0, 15, 1, 0}});
         const FExternalLodPage* Neighbors[] = {&Sample};
         const auto Mesh = BuildExternalLodPage(TestConfig(Source), Sample, MakeArrayView(Neighbors), Dictionary, &Registry.Get());
-        int64 OnePage = sizeof(FExternalLodMesh) + Mesh.Pieces.GetAllocatedSize();
-        for (const auto& Piece : Mesh.Pieces) OnePage += Piece.GetAllocatedSize();
+        const int64 OnePage = sizeof(FExternalLodMesh) + Mesh.GetAllocatedSize();
         Reader->SetStagingLimitForTest(OnePage * 2 + OnePage / 4);
 
         auto Begin = Header(EExternalLodRecord::Configure, Source, 0, 3, 0, FIntVector(0, -64, 0), 0, 384, 0, 512);
@@ -1444,14 +1461,16 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FExternalRollbackBackpressureTest, "MinecraftVo
 
 bool FExternalRollbackBackpressureTest::RunTest(const FString&)
 {
-    for (const auto Source : {EExternalLodSource::DistantHorizons, EExternalLodSource::Voxy})
+    struct FFixture { EExternalLodSource Source; bool bIndexed; };
+    for (const auto Fixture : {FFixture{EExternalLodSource::DistantHorizons, false},
+        FFixture{EExternalLodSource::Voxy, false}, FFixture{EExternalLodSource::Voxy, true}})
     {
         const FGuid Id = FGuid::NewGuid();
         using EAccess = FPlatformMemory::ESharedMemoryAccess;
         auto* Region = FPlatformMemory::MapNamedSharedMemoryRegion(Id.ToString(EGuidFormats::DigitsWithHyphensInBraces),
             true, EAccess::Read | EAccess::Write, ExternalLodMappingBytes);
         if (!TestNotNull(TEXT("Windows ring mapping"), Region)) return false;
-        ADD_LATENT_AUTOMATION_COMMAND(FExternalRollbackBackpressureCheck(*this, Id, Region, Source));
+        ADD_LATENT_AUTOMATION_COMMAND(FExternalRollbackBackpressureCheck(*this, Id, Region, Fixture.Source, Fixture.bIndexed));
     }
     return true;
 }
@@ -1881,6 +1900,10 @@ bool FExternalVoxyCompactPageTest::RunTest(const FString&)
             Packed.HasSameContents(Raw.Page) && Raw.Page.HasSameContents(Packed));
         TestTrue(TEXT("A new wire revision of the same page packs identically"),
             Repeated.Page.Revision != Packed.Revision && Repeated.Page.CompactVoxy() && Packed.HasSameContents(Repeated.Page));
+        Repeated.Page.Flags ^= 3;
+        Repeated.Page.Children ^= 0xff;
+        TestTrue(TEXT("Dirty provenance and child discovery alone cannot invalidate a Voxy mesh"),
+            Packed.HasSameContents(Repeated.Page));
         TestFalse(TEXT("An already compacted Voxy page cannot use the DH codec"), Packed.CompactDistantHorizons());
 
         auto Different = Raw.Page;
@@ -1913,6 +1936,28 @@ bool FExternalVoxyCompactPageTest::RunTest(const FString&)
         TestTrue(TEXT("The coverage publication sees exactly the original known-column mask"),
             RawKnown.Num() == PackedKnown.Num()
                 && FMemory::Memcmp(RawKnown.GetData(), PackedKnown.GetData(), RawKnown.Num() * sizeof(uint64)) == 0);
+
+        auto Intervals = VoxyPage(Packed.Key.Origin, Detail);
+        for (int32 Begin = 0; Begin < 32; ++Begin)
+        {
+            for (int32 End = Begin + 1; End <= 32; ++End)
+            {
+                const int32 At = Intervals.Spans.Num();
+                const uint8 Flags = uint8(At % 6);
+                const uint16 Top = (Flags & 2) ? ((At & 1) ? 1 : ExternalLodWaterUnits) : 0;
+                Intervals.Columns[At] = {At, 1};
+                Intervals.Spans.Add({uint16(Begin << Detail), uint16(End << Detail), Flags ? State : 0u,
+                    Biome, uint8((At & 3) << 4), Flags, Top});
+            }
+        }
+        Intervals.Covered = Intervals.Spans.Num();
+        Intervals.Missing = Intervals.NumColumns() - Intervals.Covered;
+        for (int32 At = Intervals.Spans.Num(); At < Intervals.NumColumns(); ++At)
+            Intervals.Columns[At].First = Intervals.Spans.Num();
+        auto IndexedIntervals = Intervals;
+        TestTrue(TEXT("All 528 sample intervals and legal flag combinations survive each Voxy detail level"),
+            IndexedIntervals.CompactVoxy() && IndexedIntervals.PackedColumns[VoxyColumnPacking::StrideOffset] == 2
+                && IndexedIntervals.HasSameContents(Intervals));
 
         if (Detail == 0)
         {
@@ -1970,6 +2015,58 @@ bool FExternalVoxyCompactPageTest::RunTest(const FString&)
     auto PackedDense = Dense;
     TestTrue(TEXT("All 32,768 spans and the final column offset fit exactly"),
         PackedDense.CompactVoxy() && PackedDense.HasSameContents(Dense));
+
+    // An odd number of records leaves the 24-bit palette deliberately unaligned.
+    // The last reference in the 65-entry fixture is the first one needing bit 16.
+    for (const int32 Looks : {64, 65, 321, 4095})
+    {
+        auto Raw = VoxyPage(FIntVector(-32, 0, -32), 0);
+        Raw.Covered = Raw.NumColumns();
+        for (int32 Index = 0; Index < Raw.NumColumns(); ++Index)
+        {
+            const uint16 Count = Index == Raw.NumColumns() - 1 ? 3 : 4;
+            Raw.Columns[Index] = {Raw.Spans.Num(), Count};
+            for (int32 At = 0; At < Count; ++At)
+            {
+                const int32 Look = Raw.Spans.Num() % Looks;
+                const bool bWater = (Look & 1) != 0;
+                Raw.Spans.Add({uint16(At * 8), uint16(At * 8 + 1 + (Index & 7)),
+                    State - uint32(Look >> 8), Biome, uint8(Look), uint8(bWater ? 3 : 5),
+                    uint16(bWater ? ExternalLodWaterUnits - Look : 0)});
+            }
+        }
+        auto A = Raw, B = Raw;
+        const int64 FixedBytes = A.GetBytes() - int64(A.Columns.GetAllocatedSize() + A.Spans.GetAllocatedSize());
+        if (!TestTrue(TEXT("Each fixture compacts independently"), A.CompactVoxy() && B.CompactVoxy())) return false;
+        const int32 Stride = A.PackedColumns[VoxyColumnPacking::StrideOffset];
+        TestEqual(TEXT("Palette width adapts or falls back to the original 64-bit record"),
+            Stride, Looks == 64 ? 2 : Looks == 4095 ? 8 : 3);
+        TestTrue(TEXT("Both independent encodings and a second compact are canonical"),
+            A.CompactVoxy() && A.PackedColumns == B.PackedColumns && Raw.HasSameContents(A) && B.HasSameContents(Raw));
+        TestEqual(TEXT("GetBytes charges the exact retained allocation including palette and slack"),
+            A.GetBytes(), FixedBytes + int64(A.PackedColumns.GetAllocatedSize()));
+        TArray<uint8> Direct;
+        Direct.SetNumZeroed(VoxyColumnPacking::SpanOffset + Raw.Spans.Num() * int32(sizeof(uint64)));
+        TestTrue(TEXT("Typical indexed pages save at least 40 percent, an outlier pays no extra bytes"),
+            Stride == 8 ? A.PackedColumns.GetAllocatedSize() == Direct.GetAllocatedSize()
+                        : A.PackedColumns.GetAllocatedSize() * 5 <= Direct.GetAllocatedSize() * 3);
+        AddInfo(FString::Printf(TEXT("Voxy fixture spans=%d appearances=%d stride=%d directAllocated=%llu packedAllocated=%llu"),
+            Raw.Spans.Num(), Looks, Stride, uint64(Direct.GetAllocatedSize()), uint64(A.PackedColumns.GetAllocatedSize())));
+    }
+
+    for (int32 Probe = 0; Probe < 5; ++Probe)
+    {
+        auto Bad = Dense;
+        if (Probe == 0) Bad.Columns.Last().First--;
+        if (Probe == 1) Bad.Columns.Last().Count++;
+        if (Probe == 2) Bad.Spans.Last().Begin = 0;
+        if (Probe == 3) Bad.Spans.Last().Flags |= 8;
+        if (Probe == 4) Bad.Spans.Last().WaterTop = ExternalLodWaterUnits + 1;
+        const auto Before = Bad;
+        const int64 BeforeBytes = Bad.GetBytes();
+        TestTrue(TEXT("A late validation error cannot install a partial palette or free the original arrays"),
+            !Bad.CompactVoxy() && Bad.PackedColumns.IsEmpty() && Bad.HasSameContents(Before) && Bad.GetBytes() == BeforeBytes);
+    }
     return !HasAnyErrors();
 }
 
@@ -2307,6 +2404,9 @@ bool FExternalWaterReceiverTest::RunTest(const FString&)
                         {
                             FoundBed[X] = true;
                             TestEqual(TEXT("Dry and air-separated bed cells keep their own surface"), bReceiver, Detail == 0 && X < 2);
+                            TestEqual(TEXT("Only coarse Voxy contact gets the additional save-edge flag"),
+                                (Visual.Word0 & ExternalLodSolidWaterContact) != 0,
+                                Detail != 0 && Source == EExternalLodSource::Voxy && X < 2);
                         }
                     }
                 }
@@ -2411,6 +2511,80 @@ bool FExternalNativeWaterCornersTest::RunTest(const FString& Parameters)
             TestTrue(TEXT("Waterbed stays directly beneath the reshaped water"), Beds > 0);
         }
     }
+    return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FExternalVoxyDependencyTest, "MinecraftVoxelClipmap.ExternalLod.VoxyLayerDependencies",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FExternalVoxyDependencyTest::RunTest(const FString&)
+{
+    auto Parent = VoxyPage(FIntVector(-128, 0, -128), 2);
+    auto Child = VoxyPage(FIntVector(-96, 32, -96), 0);
+    TMap<FExternalLodKey, FExternalLodPage> Pages;
+    for (int32 Y = -1; Y <= 1; ++Y)
+        for (int32 Z = -1; Z <= 1; ++Z)
+            for (int32 X = -1; X <= 1; ++X)
+            {
+                auto Fine = VoxyPage(Child.Key.Origin + FIntVector(32 * X, 32 * Y, 32 * Z), 0);
+                Fine.Columns.Init({0, 0}, Fine.NumColumns());
+                Fine.Covered = Fine.Empty = Fine.NumColumns();
+                const auto Key = Fine.Key;
+                Pages.Add(Key, MoveTemp(Fine));
+            }
+    const auto FindPage = [&Pages](const FExternalLodKey& Key) { return Pages.Find(Key); };
+    const auto NeedsChild = [&]()
+    {
+        return VoxyPageDependency(Parent.Key, Parent.Key.Origin, Parent.Max(), Child, FindPage);
+    };
+    TestFalse(TEXT("Complete children own all samples including the seam of an interior page"), NeedsChild());
+    TestTrue(TEXT("Removing a child must still restore the parent underneath that child"),
+        VoxyPageDependency(Child.Key, Child.Key.Origin, Child.Max(), Parent, FindPage));
+    const FExternalLodKey Side{Child.Key.Origin + FIntVector(32, 0, 0), 0};
+    auto& Sparse = Pages.FindChecked(Side);
+    Sparse.Columns[0].Count = ExternalLodMissingColumn;
+    --Sparse.Covered;
+    TestTrue(TEXT("Missing samples on a neighbor cannot prove the seam is masked"), NeedsChild());
+    Pages.Remove(Side);
+    TestTrue(TEXT("An uncovered seam may read light or solid data from the parent"), NeedsChild());
+
+    const auto Config = TestConfig(EExternalLodSource::Voxy);
+    FExternalLodDictionary Dict;
+    Dict.Blocks.Add(1, TEXT("minecraft:stone"));
+    MinecraftAnvil::FDynamicMaterialRegistry Registry;
+    MinecraftAnvil::FBlockMaterial Stone;
+    Stone.bIsOpaque = true;
+    Registry.ApplyBlock(TEXT("minecraft:stone"), Stone);
+    AddColumn(Parent, 0, {{28, 32, 1, 0, 0x8D, 1, 0}, {68, 72, 1, 0, 0xFB, 1, 0}});
+    auto Lower = VoxyPage(Parent.Key.Origin, 0);
+    auto Upper = VoxyPage(Parent.Key.Origin + FIntVector(0, 32, 0), 0);
+    for (int32 I = 0; I < Lower.NumColumns(); ++I)
+    {
+        AddColumn(Lower, I, {});
+        if (I == 0) AddColumn(Upper, I, {{0, 1, 1, 0, 0x8D, 1, 0}});
+        else AddColumn(Upper, I, {});
+    }
+    const auto CheckArea = [&](TConstArrayView<const FExternalLodPage*> Nearby, int32 Expected)
+    {
+        const auto Mesh = BuildExternalLodPage(Config, Parent, Nearby, Dict, &Registry);
+        int32 LowArea = 0, HighArea = 0;
+        VisitNativeQuads(Mesh, [&](const FPackedClipmapQuad* Quad)
+        {
+            if ((Quad[3].Word1 & 7) != uint32(EFace::PositiveY)) return;
+            const int32 Area = (Quad[1].Word0 - Quad[0].Word0) * (Quad[1].Word1 - Quad[0].Word1);
+            if (Quad[2].Word0 == 32 * ExternalLodWaterUnits) LowArea += Area;
+            if (Quad[2].Word0 == 72 * ExternalLodWaterUnits) HighArea += Area;
+        });
+        TestEqual(TEXT("Visible area follows complete, sparse and removed fine sections"), LowArea, Expected);
+        TestEqual(TEXT("A separate ledge in the same column retains its full area"), HighArea, 16);
+    };
+    const FExternalLodPage* All[] = {&Lower, &Upper, &Parent};
+    CheckArea(MakeArrayView(All), 0);
+    Lower.Columns[1].Count = ExternalLodMissingColumn;
+    --Lower.Covered;
+    CheckArea(MakeArrayView(All), 1);
+    CheckArea(MakeArrayView(All).Right(2), 15);
+    CheckArea(MakeArrayView(All).Right(1), 16);
     return !HasAnyErrors();
 }
 
@@ -2709,6 +2883,23 @@ bool FExternalVoxyModelGeometryTest::RunTest(const FString&)
     TestEqual(TEXT("One dry adjacent sand face remains distinct"), DryBeds, 1);
     TestEqual(TEXT("Opaque opposing faces do not leave an internal sheet"), SharedBeds, 0);
     TestEqual(TEXT("Pure water follows the existing water draw channel"), WaterTops, 1);
+
+    auto CoarsePond = VoxyPage(FIntVector(-64, -64, 0), 1);
+    AddColumn(CoarsePond, 0, {{8, 10, 4, 0, 0x36, 1, 0}, {10, 12, 5, 1, 0xa4, 2, 3584}});
+    AddColumn(CoarsePond, 1, {{8, 10, 4, 0, 0x36, 1, 0}});
+    const FExternalLodPage* CoarsePondPages[] = {&CoarsePond};
+    const auto CoarseWet = BuildExternalLodPage(Config, CoarsePond, CoarsePondPages, Dict, &Registry);
+    int32 CoarseWetBeds = 0, CoarseDryBeds = 0;
+    VisitNativeQuads(CoarseWet, [&](const FPackedClipmapQuad* Quad)
+    {
+        const uint32 Flags = Quad[3].Word0;
+        if (!(Flags & ExternalLodQuadVoxyModel) || (Quad[3].Word1 & 7u) != uint32(EFace::PositiveY)) return;
+        TestFalse(TEXT("A coarse bed does not enter block-scale water lighting"), (Flags & ExternalLodQuadWaterReceiver) != 0);
+        if (Flags & ExternalLodModelWaterContact) ++CoarseWetBeds;
+        else ++CoarseDryBeds;
+    });
+    TestEqual(TEXT("Coarse model wet contact is preserved for edge fading"), CoarseWetBeds, 1);
+    TestEqual(TEXT("Coarse model dry contact stays distinct"), CoarseDryBeds, 1);
 
     auto Wall = VoxyPage(FIntVector(-32, -32, 0), 0);
     AddColumn(Wall, 8, {{2, 30, 4, 0, 0x36, 1, 0}});

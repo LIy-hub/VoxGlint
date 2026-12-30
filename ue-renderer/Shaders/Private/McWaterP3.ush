@@ -19,15 +19,67 @@ float4 McRippleRead(float2 Local, Texture2D Ripple, float4 Domain)
     return Ripple.SampleLevel(GlobalBilinearClampedSampler, Point / Domain.z, 0) * Weight;
 }
 
+// Topology is point-loaded: high/low halves of a cell must never be filtered.
+float McRippleDistance(uint4 T, float Height)
+{
+    return T.z == 0u ? 1e6 : abs(Height - McWaterColumnTop(T.x | (T.y << 16)));
+}
+
+float4 McRippleReadLayer(float3 Local, Texture2D Ripple, float4 Domain, Texture2D Topology, float Layers)
+{
+    if (Layers < 0.5) return McRippleRead(Local.xy, Ripple, Domain);
+    float2 Point = Local.xy - Domain.xy;
+    float Weight = McRippleFade(Point, Domain.z);
+    [branch] if (Weight <= 0.0 || Domain.w <= 0.0) return 0.0;
+    int2 Block = int2(floor(Local.xy));
+    uint4 T = uint4(Topology.Load(int3(Block, 0)));
+    float Gap = McRippleDistance(T, Local.z);
+    float Page = 0.0;
+    [branch] if (Layers > 1.5)
+    {
+        uint4 Lower = uint4(Topology.Load(int3(Block + int2(0, 256), 0)));
+        float OtherGap = McRippleDistance(Lower, Local.z);
+        if (OtherGap < Gap)
+        {
+            T = Lower;
+            Gap = OtherGap;
+            Page = 1.0;
+        }
+    }
+    // Select the nearest physical surface first. A non-water group must
+    // carry the explicit response tag from the matching section revision.
+    uint Preset=T.z>>16;
+    bool Configured=(T.z&65535u)>1u && Preset>=1u && Preset<=4u;
+    [branch] if (Gap >= 0.54 || (T.z!=1u && !Configured)) return 0.0;
+
+    // Restrict bilinear taps crossing a wall or a page transition to texel
+    // centres on this side. At corners the diagonal is not a proven neighbour.
+    float2 InCell = frac(Local.xy);
+    float2 Edge = min(InCell, 1.0 - InCell);
+    uint Destination = uint(Page) + 1u;
+    bool Corner = all(Edge < Domain.w);
+    float2 First = ceil((floor(Local.xy) - Domain.xy) / Domain.w - 0.5) + 0.5;
+    float2 Last = ceil((floor(Local.xy) + 1.0 - Domain.xy) / Domain.w - 0.5) - 0.5;
+    float2 Pixel = Point / Domain.w;
+    if (Corner || (T.w & 3u) != Destination) Pixel.x = max(Pixel.x, First.x);
+    if (Corner || ((T.w >> 2) & 3u) != Destination) Pixel.x = min(Pixel.x, Last.x);
+    if (Corner || ((T.w >> 4) & 3u) != Destination) Pixel.y = max(Pixel.y, First.y);
+    if (Corner || ((T.w >> 6) & 3u) != Destination) Pixel.y = min(Pixel.y, Last.y);
+    float2 UV = clamp(Pixel * Domain.w, 0.5 * Domain.w, Domain.z - 0.5 * Domain.w) / Domain.z;
+    UV.y = (UV.y + Page) / Layers;
+    return Ripple.SampleLevel(GlobalBilinearClampedSampler, UV, 0) * Weight * (1.0 - smoothstep(0.26, 0.54, Gap));
+}
+
 #if VERTEXSHADER
 #include "/MinecraftUEViewer/Private/McWaterHandoff.ush"
 
-float3 McWaterGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Texture2D Field,
+float3 McWaterLayeredGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Texture2D Field,
     float4 GridInfo, Texture2DArray Displacement, Texture2D Ripple, float4 Domain,
-    Texture2D LoadedChunks, float4 HandoffInfo, float VertexMask, float Wind, float Enabled, float Ready)
+    Texture2D LoadedChunks, float4 HandoffInfo, float VertexMask, float Wind, float Enabled, float Ready,
+    Texture2D Topology, float Layers)
 {
     // VertexMask's bit 6 is the mesher's flat, still top eligibility (both windings).
-    [branch] if (Enabled < 0.5 || Ready < 0.5 || GridInfo.w < 0.5 || ((uint)round(VertexMask * 255.0) & 64u) == 0)
+    [branch] if (Enabled < 0.5 || (Ready < 0.5 && Domain.z <= 0.0) || GridInfo.w < 0.5 || ((uint)round(VertexMask * 255.0) & 64u) == 0)
         return 0.0;
     float3 Local = McWaterRelativeCoordinates(WSToDF(GetWorldPosition(P)), GridInfo.xyz);
     float3 Eye = McWaterRelativeCoordinates(WSToDF(GetWorldCameraOrigin(P)), GridInfo.xyz);
@@ -59,16 +111,41 @@ float3 McWaterGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Textur
     const float Handoff = McWaterHandoffWeight(LoadedChunks, Local + (GridInfo.xyz - HandoffInfo.xyz), int(HandoffInfo.w));
     [branch] if (Handoff <= 0.0) return 0.0;
 
-    FDFVector3 OriginUE = DFTwoProduct(float3(GridInfo.y, -GridInfo.x, GridInfo.z), float3(100.0, 100.0, 100.0));
-    FDFVector3 Position = DFAdd(OriginUE, float3(Local.y, -Local.x, Local.z) * 100.0);
-    float H0 = Displacement.SampleLevel(GlobalTrilinearWrappedSampler, float3(McWaterUV(Position, McWaterPeriod[0], 0), 0), 0.8).z;
-    float H1 = Displacement.SampleLevel(GlobalTrilinearWrappedSampler, float3(McWaterUV(Position, McWaterPeriod[1], 0), 1), 3.5).z;
-    float LocalH = McRippleRead(Local.xy, Ripple, Domain).a;
+    float H0 = 0.0, H1 = 0.0;
+    [branch] if (Ready >= 0.5)
+    {
+        FDFVector3 OriginUE = DFTwoProduct(float3(GridInfo.y, -GridInfo.x, GridInfo.z), float3(100.0, 100.0, 100.0));
+        FDFVector3 Position = DFAdd(OriginUE, float3(Local.y, -Local.x, Local.z) * 100.0);
+        H0 = Displacement.SampleLevel(GlobalTrilinearWrappedSampler, float3(McWaterUV(Position, McWaterPeriod[0], 0), 0), 0.8).z;
+        H1 = Displacement.SampleLevel(GlobalTrilinearWrappedSampler, float3(McWaterUV(Position, McWaterPeriod[1], 0), 1), 3.5).z;
+    }
+    float LocalH = McRippleReadLayer(Local, Ripple, Domain, Topology, Layers).a;
+    // A shared vertex can displace both faces. Keep it fixed unless all four
+    // surrounding top cells agree on the four incident connections.
+    [branch] if (Layers >= 0.5 && LocalH != 0.0)
+    {
+        int2 B = int2(floor(Local.xy));
+        uint E00 = uint(Topology.Load(int3(B, 0)).w);
+        uint E10 = uint(Topology.Load(int3(B - int2(1,0), 0)).w);
+        uint E01 = uint(Topology.Load(int3(B - int2(0,1), 0)).w);
+        uint E11 = uint(Topology.Load(int3(B - int2(1,1), 0)).w);
+        if ((E00 & 51u) != 17u || (E10 & 60u) != 20u || (E01 & 195u) != 65u || (E11 & 204u) != 68u)
+            LocalH = 0.0;
+    }
     const float CrestCm = lerp(3.0, 8.0, saturate(Wind));
     float WaveCm = clamp((H0 + 0.45 * H1) * 22.0, -1.0, 1.0) * CrestCm * WaveDamping;
     float RippleCm = clamp(LocalH * 115.0, -8.0, 8.0) * RippleDamping;
     float Offset = clamp(WaveCm + RippleCm, -8.0, 8.0);
     return float3(0.0, 0.0, Offset * Handoff);
+}
+
+// Compatibility for previously generated single-page materials.
+float3 McWaterGeometryOffset(FMaterialVertexParameters P, Texture2D Grid, Texture2D Field,
+    float4 GridInfo, Texture2DArray Displacement, Texture2D Ripple, float4 Domain,
+    Texture2D LoadedChunks, float4 HandoffInfo, float VertexMask, float Wind, float Enabled, float Ready)
+{
+    return McWaterLayeredGeometryOffset(P, Grid, Field, GridInfo, Displacement, Ripple, Domain,
+        LoadedChunks, HandoffInfo, VertexMask, Wind, Enabled, Ready, Grid, 0.0);
 }
 #endif
 
@@ -83,6 +160,22 @@ float4 McWaterLocalRipple(FMaterialPixelParameters P, Texture2D Ripple, float4 D
     float4 Surface = McRippleRead(Local.xy, Ripple, Domain);
     Surface.xy *= MipFade;
     return Surface;
+}
+
+float4 McWaterLayeredRipple(FMaterialPixelParameters P, Texture2D Ripple, float4 Domain, float3 GridOrigin,
+    float4 Site, float Coverage, float Role, Texture2D Topology, float Layers)
+{
+    if (Layers < 0.5) return McWaterLocalRipple(P, Ripple, Domain, GridOrigin, Site) * Coverage;
+    // The legacy site grid describes only the top surface. Lower surfaces
+    // use the same footprint fade, with validity supplied by the topology.
+    float3 Local = McWaterRelativeMC(P, GridOrigin);
+    float MipFade = 1.0 - smoothstep(Domain.w * 1.2, Domain.w * 4.0,
+        max(length(ddx(Local.xy)), length(ddy(Local.xy))));
+    float Near = McWaterPixelNearWeight(P);
+    [branch] if (Role > 0.5 || Near <= 0.0) return 0.0;
+    float4 Surface = McRippleReadLayer(Local, Ripple, Domain, Topology, Layers);
+    Surface.xy *= MipFade;
+    return Surface * Near;
 }
 
 float McWaterRainWithLocalRipple(FMaterialPixelParameters P, Texture2D RainGrid, float3 RainOrigin, float GridValid,
@@ -118,14 +211,15 @@ float McWaterIce(FMaterialPixelParameters P, Texture2D Field, float3 GridOrigin,
 
 float McWaterReflectionTransmission(FMaterialPixelParameters P, float Role, float Haze)
 {
-    const float Grazing = 1.0 - smoothstep(0.035, 0.18, P.CameraVector.z);
+    const float Grazing = 1.0 - smoothstep(0.035, 0.32, P.CameraVector.z);
     [branch] if (Haze <= 0.0 || Role > 0.5 || Grazing <= 0.0 || P.TangentToWorld[2].z < 0.3)
         return 1.0;
     const float3 RayM = (GetTranslatedWorldPosition_NoMaterialOffsets(P) - ResolvedView.TranslatedWorldCameraOrigin) * 0.01;
-    // The native SLW composite adds the reflected lobe after the fogged base pass.
-    // Attenuate the grazing lobe independently of the near-shore grid and the FFT.
-    const float AirPath = smoothstep(116.0, 224.0, length(RayM));
-    return 1.0 - 0.58 * saturate(Haze) * Grazing * AirPath;
+    // SLW composites reflections after fog. Apply extinction only to that lobe.
+    // Both near and far water use the same eye ray and normalized scene density.
+    const float PathM = max(0.0, length(RayM) - 48.0);
+    const float OpticalDepth = PathM * 0.00135 * Haze;
+    return lerp(1.0, exp2(-OpticalDepth), Grazing);
 }
 
 float3 McWaterP3Reflection(FMaterialPixelParameters P, float4 Strike, float2 SkyFlash, float4 Site, float Coverage,

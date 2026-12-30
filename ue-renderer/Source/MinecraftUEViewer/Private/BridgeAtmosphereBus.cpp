@@ -1,8 +1,9 @@
 #include "BridgeAtmosphereBus.h"
+#include "BridgeRegionalWeather.h"
 #include "BridgeScenePresentation.h"
 
 void FBridgeAtmosphereBus::Advance(float Dt, const UMinecraftWeatherSubsystem* Weather, float Wind,
-                                   const TOptional<FVector>& Strike, bool bAllowSheet, bool bTwoCloudLayers)
+                                   const TOptional<FVector>& Strike, bool bAllowSheet, bool bTwoCloudLayers, float RegionalDeckTopKm)
 {
     const FMinecraftWeatherSample Sample = Weather ? Weather->SampleWeatherAt(CameraLocation) : FMinecraftWeatherSample();
     const auto Target = Weather ? Weather->SampleClimateWeightsAt(CameraLocation) : FMinecraftClimateWeights();
@@ -22,9 +23,21 @@ void FBridgeAtmosphereBus::Advance(float Dt, const UMinecraftWeatherSubsystem* W
     {
         return FMath::Lerp(FMath::Lerp(FMath::Lerp(Clear, Gold, GoldenHour), Wet, Overcast), Storm, Thunder);
     };
-    LayerBottomKm = bTwoCloudLayers ? Blend(1.45f, 1.45f, 1.30f, 1.00f) : Blend(1.6f, 1.5f, 1.3f, 1.1f);
-    LayerHeightKm = bTwoCloudLayers ? Blend(4.85f, 5.0f, 5.4f, 6.6f) : Blend(2.2f, 2.4f, 3.4f, 5.2f);
-    BelowCloud = bHasOverworldSky ? BridgeScene::BelowCloudFade(HeightKm, LayerBottomKm) : 1.f;
+    const bool bRegionalDeck = RegionalDeckTopKm > MainCloud.BottomKm();
+    if (bRegionalDeck)
+    {
+        LayerBottomKm = MainCloud.BottomKm();
+        LayerHeightKm = RegionalDeckTopKm - LayerBottomKm;
+    }
+    else
+    {
+        LayerBottomKm = bTwoCloudLayers ? Blend(1.45f, 1.45f, 1.30f, 1.00f) : Blend(1.6f, 1.5f, 1.3f, 1.1f);
+        LayerHeightKm = bTwoCloudLayers ? Blend(4.85f, 5.0f, 5.4f, 6.6f) : Blend(2.2f, 2.4f, 3.4f, 5.2f);
+    }
+    // Keep full precipitation on hills. Use the shallow transition for the
+    // compressed study, and a 110 metre transition in the normal atmosphere.
+    BelowCloud = bHasOverworldSky ? BridgeScene::BelowCloudFade(HeightKm, LayerBottomKm,
+        bRegionalDeck && !MainCloud.Physical ? .018f : .11f) : 1.f;
     AtmoWeatherFade = bHasOverworldSky ? BridgeScene::AtmosphereWeatherFade(true, HeightKm, LayerBottomKm, LayerHeightKm) : 1.f;
     bExposed = bOpenAir && OutdoorScattering > .6f &&
         Sample.Source != EMinecraftWeatherColumnSource::Unknown && !Sample.bCovered;
@@ -37,6 +50,12 @@ void FBridgeAtmosphereBus::Advance(float Dt, const UMinecraftWeatherSubsystem* W
     GustFactor = 1.f + (.10f + .17f * Thunder) *
         (.63f * FMath::Sin(1.57f * Clock) + .37f * FMath::Sin(3.71f * Clock));
     WindStrength = FMath::Clamp(Wind * GustFactor, 0.f, 1.f);
+    if (CycloneWeight > 0.f)
+    {
+        const FVector2f Regional = FMath::Lerp(WindDir2D * (WindStrength * 14.f), CycloneWind, CycloneWeight);
+        if (!Regional.IsNearlyZero()) WindDir2D = Regional.GetSafeNormal();
+        WindStrength = FMath::Lerp(WindStrength, FMath::Clamp(CycloneWind.Size() / 44.f, 0.f, 1.f), CycloneWeight);
+    }
     WindTravelCm += FVector2D(WindDir2D) * (Dt * FMath::Lerp(92.f, 424.f + 420.f * Thunder, WindStrength));
     FlutterPhase = FMath::Fmod(FlutterPhase + Dt * FMath::Lerp(7.5f, 14.f, WindStrength), UE_TWO_PI);
     MieColor = FLinearColor(1.f - .18f * Cold - .10f * Humid, .90f - .16f * Dry, .62f - .21f * Dry + .38f * Cold + .27f * Humid);
@@ -48,7 +67,7 @@ void FBridgeAtmosphereBus::Advance(float Dt, const UMinecraftWeatherSubsystem* W
     FogColor = FMath::Lerp(FogColor, FLinearColor(.42f, .54f, .68f), WetAir);
 
     // Rain history follows outdoor climate even when the viewer ducks under a roof.
-    const float Liquid = Overcast * (1.f - Dry - Cold);
+    const float Liquid = Overcast * (1.f - Dry - Cold) * PrecipitationWeight;
     if (Liquid > .025f)
     {
         RecentRainEnergy += (1.f - RecentRainEnergy) * (1.f - FMath::Exp(-Dt * Liquid * .22f));
@@ -69,7 +88,8 @@ void FBridgeAtmosphereBus::Advance(float Dt, const UMinecraftWeatherSubsystem* W
     // Keep a thin layer near the ground after rain. Strong gusts break up fair-weather mist.
     const float ResidualMist = (.14f * GoldenHour + .38f * Humid * (.3f + GoldenHour) +
         .54f * RecentRainEnergy) * (1.f - Overcast) * (1.f - Dry) * (1.f - .58f * WindStrength);
-    Fog = Exposure * FMath::Clamp(ResidualMist + .44f * Overcast + .27f * Thunder, 0.f, 1.f);
+    Fog = Exposure * FMath::Clamp(ResidualMist + (.44f * Overcast + .27f * Thunder) *
+        (.24f + .76f * PrecipitationWeight), 0.f, 1.f);
 
     constexpr float FlashDuration = .29f;
     PulseSeconds = FMath::Max(0.f, PulseSeconds - Dt);

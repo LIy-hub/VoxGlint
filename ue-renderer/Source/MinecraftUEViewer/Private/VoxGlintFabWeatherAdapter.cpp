@@ -1,5 +1,6 @@
 #include "VoxGlintFabWeatherAdapter.h"
 
+#include "BridgeDisplayEffect.h"
 #include "BridgeWire.h"
 #include "Camera/CameraComponent.h"
 #include "Components/SceneComponent.h"
@@ -324,9 +325,12 @@ bool AVoxGlintFabWeatherAdapter::InitializeMinecraftWeather_Implementation(UMine
     SplashSystem = LoadDerived<UNiagaraSystem>(TEXT("NS_VoxGlintUdw"), TEXT("Splash"));
     DripSystem = LoadDerived<UNiagaraSystem>(TEXT("NS_VoxGlintUdw"), TEXT("Drip"));
     auto* RainbowSource = LoadDerived<UMaterial>(TEXT("M_VoxGlintUdw"), TEXT("Rainbow"));
+    // The same texture referenced and cooked by the generated SDR material.
+    auto* RainbowGradient = LoadObject<UTexture2D>(nullptr,
+        TEXT("/Game/UltraDynamicSky/Textures/Weather/Rainbow_gradient.Rainbow_gradient"));
     TargetCamera = ViewCamera->FindComponentByClass<UCameraComponent>();
     bool bReady = Lightning && SheetSystem && SplashSystem && DripSystem && TargetCamera.IsValid() &&
-        RainbowSource && RainbowSource->MaterialDomain == MD_PostProcess;
+        RainbowGradient && RainbowSource && RainbowSource->MaterialDomain == MD_PostProcess;
     for (int32 Index = 0; Index < UE_ARRAY_COUNT(SystemNames); ++Index)
     {
         auto* System = LoadDerived<UNiagaraSystem>(TEXT("NS_VoxGlintUdw"), SystemNames[Index]);
@@ -378,7 +382,7 @@ bool AVoxGlintFabWeatherAdapter::InitializeMinecraftWeather_Implementation(UMine
     SheetLightning->SetVariableBool(TEXT("User.Allow Glow"), true);
     SheetLightning->SetVariableFloat(TEXT("User.Spawn Radius"), 0.0f);
     SheetLightning->SetVariableFloat(TEXT("User.Spawn Height"), 0.0f);
-    RainbowMaterial = UMaterialInstanceDynamic::Create(RainbowSource, this);
+    RainbowMaterial = UBridgeDisplayEffect::Create(this, RainbowSource, RainbowGradient);
     WeatherSource = Weather;
     UE_LOG(LogVoxGlintFabWeather, Display, TEXT("Fab V10 UDW bound: grid rain, snow, dust, debris, dripping, splash, bolts, sheet lightning and rainbow."));
     return true;
@@ -405,8 +409,7 @@ bool AVoxGlintFabWeatherAdapter::SetRainbow(const FVector3f& SunDirection, float
         return false;
     }
     const FVector3f Antisolar = -SunDirection.GetSafeNormal();
-    RainbowMaterial->SetVectorParameterValue(TEXT("VoxGlintAntisolar"), FLinearColor(Antisolar.X, Antisolar.Y, Antisolar.Z, 0.0f));
-    RainbowMaterial->SetScalarParameterValue(TEXT("VoxGlintRainbowOpacity"), Weight);
+    RainbowMaterial->SetRainbow(Antisolar, Weight);
     if (Index == INDEX_NONE)
     {
         Blendables.Emplace(1.0f, RainbowMaterial.Get());

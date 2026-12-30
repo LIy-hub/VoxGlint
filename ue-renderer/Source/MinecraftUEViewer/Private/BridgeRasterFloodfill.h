@@ -220,6 +220,7 @@ private:
     TSharedPtr<FView, ESPMode::ThreadSafe> View;
 
     TMap<FIntVector, FSectionSource> CachedSections;
+    TSet<FIntVector> DirectEmitters;
     TMap<FIntVector, bool> PendingUploads; // Section -> bResetFloodfill
 
     FIntVector ActiveWindowMin = FIntVector::ZeroValue;

@@ -7,7 +7,6 @@ import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.tags.BlockTags;
-import net.minecraft.tags.FluidTags;
 import net.minecraft.util.ARGB;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.Blocks;
@@ -29,6 +28,7 @@ final class WaterCapture {
     static final int EXPOSED_SKY_LIGHT = 1, INCOMPLETE_DROP = 2;
     private static final Direction[] HORIZONTAL = {Direction.WEST, Direction.EAST, Direction.NORTH, Direction.SOUTH};
     private static final float EPSILON = 0.003f;
+    FluidProfiles profiles = FluidProfiles.EMPTY;
     private BlockGetter region;
     private final Long2ObjectOpenHashMap<float[]> heights = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<Cell> cells = new Long2ObjectOpenHashMap<>();
@@ -97,11 +97,27 @@ final class WaterCapture {
         return color;
     }
 
+    static boolean sameSource(FluidState a, FluidState b) {
+        return !a.isEmpty() && !b.isEmpty()
+                && McBlockShading.fluidSource(a.getType()) == McBlockShading.fluidSource(b.getType());
+    }
+
     Cell cell(BlockPos pos) {
         long key = pos.asLong();
         Cell cached = cells.get(key);
         if (cached != null) return cached;
         FluidState fluid = region.getFluidState(pos);
+        // A synthetic surface has an optical identity but no measured flow, falling
+        // state or impact source. Never ask its default FluidState to infer them.
+        if (profiles.hasProxies() && fluid.isEmpty()) {
+            var surface = profiles.at(region, pos);
+            if (!surface.isEmpty()) {
+                var still = new Cell(pos.immutable(), surface, false, Vec3.ZERO, 0, 0, 0, 0, 0, 0, false,
+                        corners(region, pos, surface, profiles));
+                cells.put(key, still);
+                return still;
+            }
+        }
         Vec3 flow = fluid.getFlow(region, pos);
         double length = flow.horizontalDistance();
         flow = length > 1e-6 ? new Vec3(flow.x / length, 0, flow.z / length) : Vec3.ZERO;
@@ -115,15 +131,15 @@ final class WaterCapture {
                 if (along <= 0.05f) continue;
                 BlockPos neighborPos = pos.relative(side);
                 BlockState neighbor = region.getBlockState(neighborPos);
-                FluidState next = neighbor.getFluidState();
-                if (next.is(FluidTags.WATER)) {
+                FluidState next = profiles.resolve(neighbor);
+                if (sameSource(fluid, next)) {
                     strength += along * Math.max(0, ownHeight - next.getOwnHeight()) * 2.3f;
                     Vec3 nextFlow = next.getFlow(region, neighborPos);
                     if (nextFlow.horizontalDistanceSqr() > 0.01) {
                         double alignment = flow.dot(nextFlow) / nextFlow.horizontalDistance();
                         turbulence = Math.max(turbulence, along * (float) Math.max(0, 0.75 - alignment));
                     }
-                } else if (neighbor.getCollisionShape(region, neighborPos).isEmpty()) {
+                } else if (next.isEmpty() && neighbor.getCollisionShape(region, neighborPos).isEmpty()) {
                     strength += along * ownHeight;
                 } else {
                     turbulence = Math.max(turbulence, along * 0.85f);
@@ -136,14 +152,14 @@ final class WaterCapture {
         boolean incomplete = false;
         // A source or spreading cell can feed the very same jet without having FALLING set.
         // Give its lip the drop length too, including before the column grid reaches the viewer.
-        if (falling || falling(region.getFluidState(pos.below()))) {
+        if (falling || falling(fluid, profiles.at(region, pos.below()))) {
             // The compiler owns a 3x3x3 snapshot. Never read beyond its vertical halo.
             int firstY = (pos.getY() & ~15) - 16;
             int lastY = (pos.getY() & ~15) + 31;
             int bottom = falling ? pos.getY() : pos.getY() - 1;
             int top = bottom;
-            while (bottom > firstY && falling(region.getFluidState(pos.atY(bottom - 1)))) --bottom;
-            while (top < lastY && falling(region.getFluidState(pos.atY(top + 1)))) ++top;
+            while (bottom > firstY && falling(fluid, profiles.at(region, pos.atY(bottom - 1)))) --bottom;
+            while (top < lastY && falling(fluid, profiles.at(region, pos.atY(top + 1)))) ++top;
             drop = top - bottom + 1;
             if (falling) {
                 fromLip = top - pos.getY();
@@ -151,7 +167,7 @@ final class WaterCapture {
             }
             incomplete = bottom == firstY || top == lastY;
         }
-        int impact = falling ? 0 : directImpact(pos);
+        int impact = falling ? 0 : directImpact(pos, fluid);
         if (!falling && length > 1e-6) {
             Direction upstream = Math.abs(flow.x) >= Math.abs(flow.z)
                     ? (flow.x > 0 ? Direction.WEST : Direction.EAST)
@@ -159,63 +175,78 @@ final class WaterCapture {
             BlockPos next = pos;
             for (int step = 1; step <= 3; ++step) {
                 next = next.relative(upstream);
-                FluidState previous = region.getFluidState(next);
-                if (!previous.is(FluidTags.WATER) || falling(previous)
+                FluidState previous = profiles.at(region, next);
+                if (!sameSource(fluid, previous) || falling(previous)
                         || Math.abs(previous.getOwnHeight() - ownHeight) > 0.46f
-                        || region.getFluidState(next.above()).is(FluidTags.WATER)) break;
+                        || profiles.water(profiles.at(region, next.above()))) break;
                 Vec3 previousFlow = previous.getFlow(region, next);
                 if (previousFlow.horizontalDistanceSqr() > 0.01 && flow.dot(previousFlow) < 0.1) break;
-                impact = Math.max(impact, directImpact(next) * (4 - step) / 6);
+                impact = Math.max(impact, directImpact(next, fluid) * (4 - step) / 6);
             }
         }
         Cell result = new Cell(pos.immutable(), fluid, falling, flow, BridgeMath.clamp(strength, 0, 1),
-                BridgeMath.clamp(turbulence * strength, 0, 1), impact, drop, fromLip, toToe, incomplete, corners(region, pos, fluid));
+                BridgeMath.clamp(turbulence * strength, 0, 1), impact, drop, fromLip, toToe, incomplete, corners(region, pos, fluid, profiles));
         cells.put(key, result);
         return result;
     }
 
-    private int directImpact(BlockPos pos) {
-        if (falling(region.getFluidState(pos.above())) || falling(region.getFluidState(pos.above(2)))) {
+    private int directImpact(BlockPos pos, FluidState fluid) {
+        if (falling(fluid, profiles.at(region, pos.above())) || falling(fluid, profiles.at(region, pos.above(2)))) {
             return 255;
         }
         for (Direction side : HORIZONTAL) {
             BlockPos incoming = pos.relative(side);
-            if (falling(region.getFluidState(incoming)) && falling(region.getFluidState(incoming.above()))) {
+            if (falling(fluid, profiles.at(region, incoming)) && falling(fluid, profiles.at(region, incoming.above()))) {
                 return 180;
             }
         }
         return 0;
     }
 
-    private static boolean falling(FluidState state) {
-        return state.is(FluidTags.WATER) && McBlockShading.falling(state);
+    private boolean falling(FluidState source, FluidState state) {
+        return sameSource(source, state) && falling(state);
+    }
+
+    private boolean falling(FluidState state) {
+        return profiles.water(state) && McBlockShading.falling(state);
     }
 
     private float[] contactCorners(BlockPos pos, FluidState fluid) {
         Cell known = cells.get(pos.asLong());
         return known != null ? known.corners() :
-                heights.computeIfAbsent(pos.asLong(), key -> corners(region, pos, fluid));
+                heights.computeIfAbsent(pos.asLong(), key -> corners(region, pos, fluid, profiles));
     }
 
     static float[] corners(BlockGetter level, BlockPos pos, FluidState fluid) {
+        return corners(level, pos, fluid, FluidProfiles.EMPTY);
+    }
+
+    static float[] corners(BlockGetter level, BlockPos pos, FluidState fluid, FluidProfiles profiles) {
+        if (profiles.hasProxies() && profiles.proxy(level.getBlockState(pos)) != null) return new float[]{1,1,1,1};
         float center = height(level, pos, fluid);
         if (center >= 1) return new float[]{1, 1, 1, 1};
-        float west = height(level, pos.west());
-        float east = height(level, pos.east());
-        float north = height(level, pos.north());
-        float south = height(level, pos.south());
+        float west = height(level, pos.west(), profiles, fluid);
+        float east = height(level, pos.east(), profiles, fluid);
+        float north = height(level, pos.north(), profiles, fluid);
+        float south = height(level, pos.south(), profiles, fluid);
         return new float[] {
-                corner(level, pos.north().west(), center, west, north),
-                corner(level, pos.north().east(), center, east, north),
-                corner(level, pos.south().west(), center, west, south),
-                corner(level, pos.south().east(), center, east, south)
+                corner(level, profiles, fluid, pos.north().west(), center, west, north),
+                corner(level, profiles, fluid, pos.north().east(), center, east, north),
+                corner(level, profiles, fluid, pos.south().west(), center, west, south),
+                corner(level, profiles, fluid, pos.south().east(), center, east, south)
         };
     }
 
-    private static float height(BlockGetter level, BlockPos pos) {
+    private static float height(BlockGetter level, BlockPos pos, FluidProfiles profiles, FluidState source) {
         BlockState block = level.getBlockState(pos);
-        FluidState fluid = block.getFluidState();
-        return fluid.is(FluidTags.WATER) ? height(level, pos, fluid) : block.isSolid() ? -1 : 0;
+        FluidState fluid = profiles.resolve(block);
+        // A foreign interface contributes neither its height nor a dry-air zero.
+        if (!fluid.isEmpty()) {
+            if (!sameSource(source, fluid)) return -1;
+            if (profiles.proxy(block) != null) return 1;
+            return height(level, pos, fluid);
+        }
+        return block.isSolid() ? -1 : 0;
     }
 
     static float height(BlockGetter level, BlockPos pos, FluidState fluid) {
@@ -239,9 +270,9 @@ final class WaterCapture {
         return baseY + cell.corners()[corner];
     }
 
-    private static float corner(BlockGetter level, BlockPos diagonal, float center, float a, float b) {
+    private static float corner(BlockGetter level, FluidProfiles profiles, FluidState source, BlockPos diagonal, float center, float a, float b) {
         if (a >= 1 || b >= 1) return 1;
-        float c = a > 0 || b > 0 ? height(level, diagonal) : -1;
+        float c = a > 0 || b > 0 ? height(level, diagonal, profiles, source) : -1;
         if (c >= 1) return 1;
         return (weighted(center) + weighted(a) + weighted(b) + weighted(c))
                 / (weight(center) + weight(a) + weight(b) + weight(c));
@@ -361,8 +392,8 @@ final class WaterCapture {
             for (int t = (int) Math.floor(minT + EPSILON); t <= Math.floor(maxT - EPSILON); t++) {
                 int lx = constantX ? normalCell : t, lz = constantX ? t : normalCell;
                 BlockPos p = base.offset(lx, height, lz);
-                FluidState fluid = region.getFluidState(p);
-                if (!fluid.is(FluidTags.WATER) || region.getFluidState(p.above()).is(FluidTags.WATER)) continue;
+                FluidState fluid = profiles.at(region,p);
+                if (!profiles.water(fluid) || profiles.water(profiles.at(region,p.above()))) continue;
                 float[] h = contactCorners(p, fluid);
                 double t0 = Math.max(minT, t), t1 = Math.min(maxT, t + 1);
                 double across = BridgeMath.clamp(plane - normalCell, 0, 1);
@@ -392,8 +423,8 @@ final class WaterCapture {
             int x = (int) Math.floor(mid.x), z = (int) Math.floor(mid.z), h = (int) Math.floor(y + EPSILON);
             for (int layer = h; layer >= h - 1; layer--) {
                 BlockPos p = base.offset(x, layer, z);
-                FluidState fluid = region.getFluidState(p);
-                if (!fluid.is(FluidTags.WATER) || region.getFluidState(p.above()).is(FluidTags.WATER)) continue;
+                FluidState fluid = profiles.at(region,p);
+                if (!profiles.water(fluid) || profiles.water(profiles.at(region,p.above()))) continue;
                 float[] heights = contactCorners(p, fluid);
                 double ya = layer + surfaceHeight(heights, a.x - x, a.z - z);
                 double yb = layer + surfaceHeight(heights, b.x - x, b.z - z);

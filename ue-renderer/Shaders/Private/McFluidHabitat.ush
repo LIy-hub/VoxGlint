@@ -1,0 +1,67 @@
+#ifndef MC_FLUID_HABITAT
+#define MC_FLUID_HABITAT
+#include "/MinecraftUEViewer/Private/McWaterP1.ush"
+
+#if PIXELSHADER
+// Connected near-water sites only. Coordinates are relative to a multiple-of-eight MC origin.
+// R = height/64 in fixed units, G = edges / source mask / depth, B = extinction delta,
+// A = three 8-bit values. Never rely on bilinear sampling across walls or layer boundaries.
+int McHabitatTarget(float4 Tap, uint D)
+{
+    return int((uint(Tap.g) >> (D*2u)) & 3u) - 1;
+}
+float4 McHabitatDecode(float4 Tap)
+{
+    const uint Values = uint(Tap.w);
+    return float4(float(Values & 255u)/255.0, Tap.z, float((Values>>8u) & 255u)/255.0, float(Values>>16u)/255.0);
+}
+float4 McHabitatSample(FMaterialPixelParameters P, Texture2D Atlas, float4 Info, float4 Control,
+    float Role, float BaseIce)
+{
+    const float4 Legacy = float4(BaseIce,0,0,1);
+    [branch] if (Info.w < 0.5 || Role > 0.5) return Legacy;
+    const float3 MC = McWaterRelativeMC(P,Info.xyz);
+    const float Distance = length((GetTranslatedWorldPosition_NoMaterialOffsets(P)-ResolvedView.TranslatedWorldCameraOrigin).xy)*.01;
+    const float Blend = 1.0 - smoothstep(12.0,19.0,Distance);
+    [branch] if (Blend<=0 || any(MC.xy<1.0) || any(MC.xy>=47.0)) return Legacy;
+    const int2 Cell = int2(floor(MC.xy));
+    float4 Here = Atlas.Load(int3(Cell,0));
+    const float Level = ceil(MC.z - .00005);
+    [branch] if (Here.x<=0 || ceil(Here.x/64.0)!=Level)
+    {
+        Here = Atlas.Load(int3(Cell + int2(0,48),0));
+        if (Here.x<=0 || ceil(Here.x/64.0)!=Level) return Legacy;
+    }
+    const float2 F = frac(MC.xy);
+    const uint X = F.x < .5 ? 0u : 1u;
+    const uint Z = F.y < .5 ? 2u : 3u;
+    const int2 DX = int2(X==0u ? -1 : 1,0), DZ = int2(0,Z==2u ? -1 : 1);
+    const int LX = McHabitatTarget(Here,X), LZ = McHabitatTarget(Here,Z);
+    float4 AlongX = Here, AlongZ = Here, Across = Here;
+    [branch] if (LX>=0) AlongX = Atlas.Load(int3(Cell+DX+int2(0,48*LX),0));
+    [branch] if (LZ>=0) AlongZ = Atlas.Load(int3(Cell+DZ+int2(0,48*LZ),0));
+    const int LD = McHabitatTarget(AlongX,Z);
+    bool Diagonal = LX>=0 && LZ>=0 && LD>=0 && LD==McHabitatTarget(AlongZ,X);
+    [branch] if (Diagonal) Across = Atlas.Load(int3(Cell+DX+DZ+int2(0,48*LD),0));
+    const float2 T = abs(F-.5);
+    float4 Weights = float4((1-T.x)*(1-T.y),T.x*(1-T.y),T.y*(1-T.x),T.x*T.y);
+    Weights.y *= LX>=0 ? 1 : 0;
+    Weights.z *= LZ>=0 ? 1 : 0;
+    Weights.w *= Diagonal ? 1 : 0;
+    const float4 Local = (McHabitatDecode(Here)*Weights.x + McHabitatDecode(AlongX)*Weights.y +
+        McHabitatDecode(AlongZ)*Weights.z + McHabitatDecode(Across)*Weights.w)/dot(Weights,float4(1,1,1,1));
+    const uint Bits = uint(Here.y);
+    const float2 Edge = min(F,1-F);
+    const bool EdgeX = (Bits & (256u << X))!=0u;
+    const bool EdgeZ = (Bits & (256u << Z))!=0u;
+    float Rim = 1.0-smoothstep(.018,.080,min(EdgeX ? Edge.x : 1.0, EdgeZ ? Edge.y : 1.0));
+    const float Snow = (Bits & 4096u)!=0u ? Control.w : 0;
+    float Ice = lerp(BaseIce, saturate(.85*Local.x + Rim*(.15+.14*Snow)),Control.y);
+    float Optical = Local.y * Control.x * (Local.y < 0 ? .28+.72*Control.z : 1.0);
+    // Integrate a thin, turbid bed layer into SLW instead of tinting a second water sheet.
+    float NearBed = saturate(.38 / max(.20,float(Bits>>13u)/16.0));
+    float Fetch = lerp(1.0,.67+.33*Local.w,Control.x);
+    return lerp(Legacy,float4(Ice,Optical,Local.z*NearBed,Fetch),Blend);
+}
+#endif
+#endif

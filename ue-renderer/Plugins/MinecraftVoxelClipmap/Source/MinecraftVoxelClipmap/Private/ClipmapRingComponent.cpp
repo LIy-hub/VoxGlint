@@ -1,5 +1,6 @@
 #include "ClipmapRingComponent.h"
 
+#include "ClipmapShaderPlatform.h"
 #include "ClipmapTileComponent.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "DynamicBufferAllocator.h"
@@ -367,6 +368,11 @@ public:
                 && !View.bIsSceneCapture && !View.bIsReflectionCapture && !View.bReverseCulling
                 && !ViewFamily.EngineShowFlags.Wireframe && !CastsDynamicShadow() && !IsLocalToWorldDeterminantNegative();
             uint32 VisibleBricks = 0, VisibleQuads = 0, HzbCulledTiles = 0, Batches = 0, WaterBatches = 0;
+#if !UE_BUILD_SHIPPING
+            uint64 HandoffSequence = 0;
+            int32 HandoffLod = 0;
+            uint32 RefinedQuads = 0, CoarsenedQuads = 0, Refined = 0, Coarsened = 0;
+#endif
             TArray<FDrawBatch, TInlineAllocator<8>> Groups;
             struct FTranslucentBrick
             {
@@ -407,9 +413,12 @@ public:
                     }
                     else
                     {
+                        const float Lift = Index == Tile.FirstBrick && Tile.HeightMask
+                            ? Tile.Morph.Lift(ViewFamily.FrameCounter) * Tile.Key.GetVoxelSize() : 0.0f;
                         const uint32 Submitted = AppendBrick(Groups, Brick, PartBindings[Index], Material,
                             Tile.Key.Lod == 0 && Brick.Channel == EChannel::Solid && CastsDynamicShadow(),
-                            bCull && Materials[Material].bCullBackFaces ? &Eye : nullptr);
+                            bCull && Materials[Material].bCullBackFaces ? &Eye : nullptr,
+                            Lift > 0 ? Tile.HeightMask.Get() : nullptr, Lift);
                         if (!Submitted) continue;
                         VisibleQuads += Submitted;
                     }
@@ -431,6 +440,30 @@ public:
                         HzbCulledTiles += Part.Geometry.Tiles.Num();
                         continue;
                     }
+#if !UE_BUILD_SHIPPING
+                    if (Part.HandoffSequence && Part.HandoffFrame == ViewFamily.FrameCounter)
+                    {
+                        for (int32 Tile = 0; Tile < Part.Geometry.Tiles.Num(); ++Tile)
+                        {
+                            const uint32 Before = VisibleQuads;
+                            DrawTile(Part.Geometry, Part.Routes, Entry.Bindings, Tile);
+                            if (!Part.Changes[Tile] || VisibleQuads == Before) continue;
+                            HandoffSequence = Part.HandoffSequence;
+                            HandoffLod = Part.Geometry.Tiles[Tile].Key.Lod;
+                            if (Part.Changes[Tile] > 0)
+                            {
+                                ++Refined;
+                                RefinedQuads += VisibleQuads - Before;
+                            }
+                            else
+                            {
+                                ++Coarsened;
+                                CoarsenedQuads += VisibleQuads - Before;
+                            }
+                        }
+                        continue;
+                    }
+#endif
                     for (int32 Tile = 0; Tile < Part.Geometry.Tiles.Num(); ++Tile)
                         DrawTile(Part.Geometry, Part.Routes, Entry.Bindings, Tile);
                 }
@@ -454,16 +487,28 @@ public:
             {
                 AppendBrick(Groups, *Entry.Brick, *Entry.Binding, Entry.Material, false);
             }
-            uint32 TotalBlocks = 0;
-            for (const FDrawBatch& Batch : Groups) TotalBlocks += Batch.Blocks.Num();
+            uint32 TotalBlocks = 0, ExtraWords = 0;
+            for (const FDrawBatch& Batch : Groups)
+            {
+                TotalBlocks += Batch.Blocks.Num();
+                ExtraWords += Batch.MorphWords.Num();
+            }
             if (TotalBlocks)
             {
                 // Each view of this ring uses one allocation and one SRV for all material groups.
-                const auto Allocation = Collector.GetDynamicReadBuffer().AllocateUInt32(TotalBlocks * 2);
-                uint32 BaseBlock = 0;
-                for (const FDrawBatch& Batch : Groups)
+                const auto Allocation = Collector.GetDynamicReadBuffer().AllocateUInt32(TotalBlocks * 2 + ExtraWords);
+                uint32 BaseBlock = 0, Tail = TotalBlocks * 2;
+                for (FDrawBatch& Batch : Groups)
                 {
                     if (Batch.Blocks.IsEmpty()) continue;
+                    if (!Batch.MorphWords.IsEmpty())
+                    {
+                        for (FVisibleBlock& Block : Batch.Blocks)
+                            if (Block.FirstQuad & MorphBlockFlag) Block.FirstQuad += Tail;
+                        FMemory::Memcpy(Allocation.Buffer + Tail * sizeof(uint32), Batch.MorphWords.GetData(),
+                            Batch.MorphWords.Num() * sizeof(uint32));
+                        Tail += Batch.MorphWords.Num();
+                    }
                     FMemory::Memcpy(Allocation.Buffer + BaseBlock * sizeof(FVisibleBlock), Batch.Blocks.GetData(),
                         Batch.Blocks.Num() * sizeof(FVisibleBlock));
                     const uint32 Submitted = DrawBatch(Batch, Allocation.SRV, BaseBlock, ViewIndex, Collector);
@@ -480,6 +525,15 @@ public:
                 ViewCounters->Batches.Store(Batches);
                 ViewCounters->WaterBatches.Store(WaterBatches);
                 ViewCounters->Frame.Store(ViewFamily.FrameCounter);
+#if !UE_BUILD_SHIPPING
+                if ((RefinedQuads || CoarsenedQuads) && Batches)
+                    UE_LOG(LogTemp, Display, TEXT("Clipmap handoff view sequence=%llu frame=%llu lod=%d tiles=%u quads=%u refined=%u coarsened=%u refined_quads=%u coarsened_quads=%u"),
+                        HandoffSequence, ViewFamily.FrameCounter, HandoffLod, Refined + Coarsened,
+                        RefinedQuads + CoarsenedQuads, Refined, Coarsened, RefinedQuads, CoarsenedQuads);
+#endif
+                if (ExtraWords && !bLoggedHeightMorph.Exchange(true))
+                    UE_LOG(LogTemp, Display, TEXT("Clipmap height morph submitted to game view frame=%llu auxiliary_bytes=%u"),
+                        ViewFamily.FrameCounter, ExtraWords * 4u);
                 if (StreamSlots && StreamSlots->NativeOcclusion)
                 {
                     CSV_CUSTOM_STAT(ClipmapNative, HzbQueries, StreamSlots->GetQueryBounds().Num(), ECsvCustomStatOp::Set);
@@ -515,6 +569,10 @@ public:
     }
 
 private:
+    // The slab byte offset is 32-bit and a quad takes at least eight bytes.
+    // A tagged entry addresses [first quad, lift, up to 8 corner-mask words]
+    // appended to this view's existing visible-block buffer.
+    static constexpr uint32 MorphBlockFlag = 1u << 31;
     struct FVisibleBlock
     {
         uint32 FirstQuad;
@@ -528,6 +586,7 @@ private:
         TArray<FVisibleBlock> Blocks;
         int32 Material;
         bool bShadow;
+        TArray<uint32> MorphWords;
     };
 
     struct FMaterialRoute
@@ -549,14 +608,15 @@ private:
     }
 
     static uint32 AppendBrick(TArray<FDrawBatch, TInlineAllocator<8>>& Groups, const FClipmapRingBrick& Brick,
-        const FClipmapQuadDraw& Binding, int32 Material, bool bShadow, const FVector* Eye = nullptr)
+        const FClipmapQuadDraw& Binding, int32 Material, bool bShadow, const FVector* Eye = nullptr,
+        const FClipmapHeightMask* Morph = nullptr, float Lift = 0)
     {
         FDrawBatch* Batch = Groups.FindByPredicate([&](const FDrawBatch& Group)
         {
             // Geometry and light offsets are relative to the same slab SRV.
             return Group.Material == Material && Group.bShadow == bShadow && Group.Binding.Quads == Binding.Quads;
         });
-        if (!Batch) Batch = &Groups.Add_GetRef({Binding, {}, Material, bShadow});
+        if (!Batch) Batch = &Groups.Add_GetRef({Binding, {}, Material, bShadow, {}});
         const uint32 BrickIndex = Binding.OriginAndBrick.W;
         check(BrickIndex < (1u << 26u));
         uint32 Submitted = 0;
@@ -566,7 +626,19 @@ private:
             for (uint32 First = Start; First < End; First += ClipmapVisibleQuadsPerBlock)
             {
                 const uint32 Count = FMath::Min(ClipmapVisibleQuadsPerBlock, End - First);
-                Batch->Blocks.Add({Brick.FirstQuad + First * Brick.QuadStride, BrickIndex | ((Count - 1) << 26u)});
+                uint32 Header = Brick.FirstQuad + First * Brick.QuadStride;
+                if (Morph)
+                {
+                    check(Brick.QuadStride == 1 && First % 8 == 0 && (First + Count + 7) / 8 <= uint32(Morph->Words.Num()));
+                    auto& Words = Batch->MorphWords;
+                    const uint32 At = Words.Add(Header);
+                    uint32 Height;
+                    FMemory::Memcpy(&Height, &Lift, sizeof(Height));
+                    Words.Add(Height);
+                    Words.Append(Morph->Words.GetData() + First / 8, (Count + 7) / 8);
+                    Header = MorphBlockFlag | At;
+                }
+                Batch->Blocks.Add({Header, BrickIndex | ((Count - 1) << 26u)});
             }
         });
         return Submitted;
@@ -618,6 +690,7 @@ private:
     const TSharedRef<FClipmapArena, ESPMode::ThreadSafe> Arena;
     const TSharedRef<const FClipmapRingGeometry, ESPMode::ThreadSafe> Geometry;
     const TSharedRef<FClipmapRingViewCounters, ESPMode::ThreadSafe> ViewCounters;
+    mutable TAtomic<bool> bLoggedHeightMorph{false};
     TArray<FClipmapRingRoute> Routes;
     const FIntVector Origin;
     TArray<FMaterialRoute, TInlineAllocator<8>> Materials;
@@ -762,7 +835,7 @@ FClipmapRingViewStats UClipmapRingComponent::GetViewStats() const
 
 FPrimitiveSceneProxy* UClipmapRingComponent::CreateSceneProxy()
 {
-    return Arena && Geometry && GetScene()->GetShaderPlatform() == SP_PCD3D_SM6 ? new FClipmapRingSceneProxy(*this) : nullptr;
+    return Arena && Geometry && MinecraftVoxelClipmap::SupportsBuiltinClipmap(GetScene()->GetShaderPlatform()) ? new FClipmapRingSceneProxy(*this) : nullptr;
 }
 
 FBoxSphereBounds UClipmapRingComponent::CalcBounds(const FTransform& LocalToWorld) const

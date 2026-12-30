@@ -1,6 +1,9 @@
 #include "Modules/ModuleManager.h"
+#include "BridgeSessionPerf.h"
 #include "BridgeFrameGeneration.h"
+#include "BridgeHdr.h"
 #include "BridgeQuality.h"
+#include "BridgeGlassSun.h"
 #include "Misc/App.h"
 #include "HAL/PlatformMisc.h"
 #include "Misc/Paths.h"
@@ -15,15 +18,21 @@
 class FMinecraftUEViewerModule final : public FDefaultGameModuleImpl
 {
     FDelegateHandle EndFrameHandle;
+    FDelegateHandle HdrExitHandle;
 
     void StartupModule() override
     {
         if (FApp::IsGame())
         {
+            BridgeSessionPerf::Start();
             EndFrameHandle = FCoreDelegates::OnEndFrame.AddStatic(&BridgeQuality::SyncEndFrame);
+            HdrExitHandle = FCoreDelegates::OnEnginePreExit.AddStatic(&BridgeHdr::RestoreUserSettings);
         }
 #if WITH_EDITOR
         AddShaderSourceDirectoryMapping(TEXT("/MinecraftUEViewer"), FPaths::Combine(FPaths::ProjectDir(), TEXT("Shaders")));
+#if MC_GLASS_RGB
+        FBridgeGlassSun::InstallShaders();
+#endif
 #if PLATFORM_MAC
         const FString ProbeDir = FPlatformMisc::GetEnvironmentVariable(TEXT("MCUE_METAL_PROBE_DIR"));
         if (!ProbeDir.IsEmpty() && FPaths::FileExists(ProbeDir / TEXT("LumenScreenProbeImportanceSampling.usf")))
@@ -55,7 +64,9 @@ class FMinecraftUEViewerModule final : public FDefaultGameModuleImpl
 
     void ShutdownModule() override
     {
+        BridgeSessionPerf::Stop();
         FCoreDelegates::OnEndFrame.Remove(EndFrameHandle);
+        FCoreDelegates::OnEnginePreExit.Remove(HdrExitHandle);
 #if PLATFORM_WINDOWS
         FBridgeWindowsInput::ShutdownStartup();
         if (ParentWatch)

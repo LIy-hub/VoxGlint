@@ -13,6 +13,7 @@ public final class ApiLightStream {
 
     private final HashMap<Key, Integer> previous = new HashMap<>();
     private int nextId;
+    private boolean wrapped;
 
     public List<Entry> select(List<TranslatorHost.Lamp> lights, double x, double y, double z, int limit) {
         return select(List.of(), lights, x, y, z, limit);
@@ -34,7 +35,14 @@ public final class ApiLightStream {
             if (selected.containsKey(key)) continue;
             Integer id = previous.get(key);
             if (id == null) {
-                if (++nextId == 0) ++nextId;
+                // The viewer reserves the high bit for automatic entity and particle lights.
+                do {
+                    if (nextId == Integer.MAX_VALUE) {
+                        nextId = 0;
+                        wrapped = true;
+                    }
+                    ++nextId;
+                } while (wrapped && previous.containsValue(nextId));
                 id = nextId;
             }
             selected.put(key, id);
@@ -53,5 +61,6 @@ public final class ApiLightStream {
     public void reset() {
         previous.clear();
         nextId = 0;
+        wrapped = false;
     }
 }

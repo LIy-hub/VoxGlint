@@ -76,6 +76,7 @@ FClipmapDecodedInput ClipmapDecodeVertex(FVertexFactoryInput Input, float4 Posit
     Decoded.TangentX = abs(Normal.x) > 0.5 ? float3(0, 1, 0) : float3(1, 0, 0);
     Decoded.TangentZ = float4(Normal, 1);
     Decoded.Color = float4(float3((Input.Word1 >> uint3(0, 8, 16)) & 255u) / 255.0, 1.0);
+    const bool CoarseBed = (Input.Word0 >> 31u) == 0u && ((Input.Word1 >> 29u) & 3u) == 3u;
 
 #if NUM_MATERIAL_TEXCOORDS_VERTEX || USE_PARTICLE_SUBUVS
     // UV0: normalized voxel AO brightness and SkyLight. UV1: roughness and water.
@@ -83,18 +84,17 @@ FClipmapDecodedInput ClipmapDecodeVertex(FVertexFactoryInput Input, float4 Posit
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 1
     Decoded.TexCoords0.zw = (Input.Word0 >> 31u) != 0u ? float2(0.0, 1.0)
-        : float2(float((Input.Word1 >> 24u) & 31u) / 31.0, float((Input.Word1 >> 29u) & 1u));
+        : float2(float((Input.Word1 >> 24u) & 31u) / 31.0, CoarseBed ? 0.0 : float((Input.Word1 >> 29u) & 1u));
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
     // UV2: emissive and skirt flags.
     Decoded.TexCoords1.xy = float2(float((Input.Word1 >> 31u) & ~(Input.Word0 >> 31u)), float((Input.Word0 >> 30u) & 1u));
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 5
-    // Legacy retains its eight-byte vertex ABI and provides a neutral receiver.
-    Decoded.TexCoords2.zw = float2(0.0, 0.0);
+    Decoded.TexCoords2.zw = float2(0.0, float(CoarseBed));
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
-    Decoded.TexCoords3.x = (Input.Word0 & (1u << 31u)) == 0u ? float((Input.Word1 >> 30u) & 1u) : 0.0;
+    Decoded.TexCoords3.x = !CoarseBed && (Input.Word0 & (1u << 31u)) == 0u ? float((Input.Word1 >> 30u) & 1u) : 0.0;
 #endif
     return Decoded;
 }

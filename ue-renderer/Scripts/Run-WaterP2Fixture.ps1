@@ -28,7 +28,7 @@ $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../MinecraftUEVi
 $engine = Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor.exe'
 $cvars = "mc.Water.P2 $P2,mc.Water.P2.Debug $DebugView,r.ScreenPercentage $RenderPercent"
 if ($ExtraCVars) { $cvars = "$cvars,$ExtraCVars" }
-$line = '"{0}" -game -RenderOffscreen -unattended -windowed -ResX=1536 -ResY=864 -ForceRes -d3d12 -sm6 -NoSound -NoSplash -NoLiveCoding -NoCrashDialog -NoScreenMessages -NoPauseWhenUnfocused -BridgeTrace -BridgeQualityTrace -BridgeRegionTrace -BridgeHideDebugPanel -BridgeQuality={1} -BridgePort={2} -BridgeWaterP2CaptureDir="{3}" -BridgeQualityTraceCsv="{3}/performance.csv" -AbsLog="{3}/renderer.log" -UserDir="{3}/profile" -ExecCmds="{4}" -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient' -f $project,$Quality,$Port,$out,$cvars
+$line = '"{0}" -game -RenderOffscreen -unattended -multiprocess -windowed -ResX=1536 -ResY=864 -ForceRes -d3d12 -sm6 -NoSound -NoSplash -NoLiveCoding -NoCrashDialog -NoScreenMessages -NoPauseWhenUnfocused -BridgeTrace -BridgeQualityTrace -BridgeRegionTrace -BridgeHideDebugPanel -BridgeQuality={1} -BridgePort={2} -BridgeWaterP2CaptureDir="{3}" -BridgeQualityTraceCsv="{3}/performance.csv" -AbsLog="{3}/renderer.log" -UserDir="{3}/profile" -ExecCmds="{4}" -ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/Engine.GameViewportClient' -f $project,$Quality,$Port,$out,$cvars
 if ($FixedExposure) {
     $details = Join-Path $out 'minecraftue-graphics.txt'
     Set-Content -LiteralPath $details -Value @('exposureMode=0', 'localExposure=0') -Encoding utf8

@@ -20,17 +20,17 @@
 
 | 目标 | 主 JAR | Loom 游戏目录 |
 | --- | --- | --- |
-| 26.4.1 | `build-mc26.4.1/libs/voxglint-mc26.4.1-0.32.0.jar` | `run-mc26.4.1` |
-| 26.3 | `build-mc26.3/libs/voxglint-mc26.3-0.32.0.jar` | `run-mc26.3` |
-| 26.2 | `build/libs/voxglint-0.32.0.jar` | `run` |
-| 1.21.1 | `build-mc1.21.1/libs/voxglint-mc1.21.1-0.32.0.jar` | `run-mc1.21.1` |
-| 1.20.1 | `build-mc1.20.1/libs/voxglint-mc1.20.1-0.32.0.jar` | `run-mc1.20.1` |
+| 26.4.1 | `build-mc26.4.1/libs/voxglint-mc26.4.1-0.33.0.jar` | `run-mc26.4.1` |
+| 26.3 | `build-mc26.3/libs/voxglint-mc26.3-0.33.0.jar` | `run-mc26.3` |
+| 26.2 | `build/libs/voxglint-0.33.0.jar` | `run` |
+| 1.21.1 | `build-mc1.21.1/libs/voxglint-mc1.21.1-0.33.0.jar` | `run-mc1.21.1` |
+| 1.20.1 | `build-mc1.20.1/libs/voxglint-mc1.20.1-0.33.0.jar` | `run-mc1.20.1` |
 
 ### 五个游戏版本共用一份渲染器
 
-五个版本可以共用支持 26.4.1 新版存档调色板的 VoxGlint 0.32.0 Windows x64 渲染器。修复图集串色需要同时更新桥接 JAR 与 UE。早期 0.31.1 渲染器同样使用协议 v30，但可能缺少贴图边界协商。解压一次，在各实例的 JVM 参数中填入相同的 `-Dminecraftue.renderer.directory="D:\VoxGlint\minecraftue-renderer"`。目录下应直接包含 `Engine` 和 `MinecraftUEViewer`。共享的是磁盘上的程序和资产，每个游戏进程独立启动 UE。不要混用实例的 `mods`、配置、缓存或存档。内置安装器默认按实例安装，手工指定目录时自行核对清单和版本。
+五个版本可以共用支持 26.4.1 新版存档调色板的 VoxGlint 0.33.0 Windows x64 渲染器。修复图集串色需要同时更新桥接 JAR 与 UE。早期 0.31.1 渲染器同样使用协议 v30，但可能缺少贴图边界协商。解压一次，在各实例的 JVM 参数中填入相同的 `-Dminecraftue.renderer.directory="D:\VoxGlint\minecraftue-renderer"`。目录下应直接包含 `Engine` 和 `MinecraftUEViewer`。共享的是磁盘上的程序和资产，每个游戏进程独立启动 UE。不要混用实例的 `mods`、配置、缓存或存档。内置安装器默认按实例安装，手工指定目录时自行核对清单和版本。
 
-每个目标均支持 `-PbridgeRendererManifestSha256`。发布配对版本时先由 `tools/release/package_renderer.py` 打包共享渲染器，再将报告中的 `manifestSha256` 传给全部构建目标。这样五个实例的离线安装程序都会拒绝清单不同的旧包。手工指定路径会跳过安装器，应另行核对该目录的清单。
+每个目标均支持 `-PbridgeRendererManifestSha256`。发布配对版本时先由 `tools/release/package_renderer.py` 打包共享渲染器，再将报告中的 `manifestSha256` 传给全部构建目标。这样五个实例的离线安装程序都会拒绝清单不同的旧包。手动目录和显式共享目录也会校验清单版本、协议、绑定的清单摘要和文件大小。只有未绑定摘要的开发 JAR 可以通过显式路径使用没有清单的本机 UAT 输出，此时日志会提示无法核对版本。
 
 贴图边界使用 [v30 可选扩展](../protocol/README.md#地形贴图边界)。Fabric 按实际导出尺寸发送每张贴图的外框，UE 在采样底色、法线和材质时共用同一张边界表。检查实机日志时，Fabric 的 `atlas sprite bounds sent` 表明新能力已协商，进入世界后检查实例中的 `minecraftue-quality.txt.effective`，其中 `TerrainBoundSprites` 大于零表示 UE 已将贴图边界绑定到地形材质。`TerrainFilter`、`TerrainAF`、`TerrainMips` 分别记录实际应用的过滤方式、各向异性倍率和 mip 总层数。开发构建的 `Terrain sprite isolation` 还会记录查找表尺寸。原有图集缓存无需删除。改变地形材质输入时须重建并提交对应的七个材质资源。可分别在进程环境中设 `MCUE_NON_WATER_TERRAIN_ONLY=1` 或 `MCUE_WATER_P3_ONLY=surface` 运行 `Scripts/create_mc_materials.py`。
 

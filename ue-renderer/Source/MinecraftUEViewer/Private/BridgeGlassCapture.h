@@ -4,6 +4,9 @@
 #include "SceneViewExtension.h"
 
 class FBridgeGlassLighting;
+#if !UE_BUILD_SHIPPING
+struct FBridgeGlassBurst;
+#endif
 
 class FBridgeGlassCapture final : public FWorldSceneViewExtension
 {
@@ -26,6 +29,7 @@ private:
     const FString Directory;
     const bool bTraceHandoffs;
 #if !UE_BUILD_SHIPPING
+    TSharedPtr<FBridgeGlassBurst, ESPMode::ThreadSafe> Burst;
     struct FEyeAdaptationReadback;
     FScreenPassTexture TraceExposure(FRDGBuilder& Graph, const FSceneView& View, const FPostProcessMaterialInputs& Inputs);
     TArray<TSharedPtr<FEyeAdaptationReadback, ESPMode::ThreadSafe>> ExposureReadbacks;

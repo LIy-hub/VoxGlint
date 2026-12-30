@@ -1,0 +1,86 @@
+#ifndef MC_LOCAL_CLOUD_USH
+#define MC_LOCAL_CLOUD_USH
+
+// Native fog voxelization converts per-metre coefficients to per-centimetre
+// coefficients before depth clipping, direct lighting and integration.
+float McLocalNoise(Texture3D lattice, SamplerState linearSampler, float3 p)
+{
+    float3 u = frac(p);
+    float3 uvw = (floor(p) + u*u*(3.0 - 2.0*u) + 0.5) / 64.0;
+    return Texture3DSampleLevel(lattice, linearSampler, uvw, 0).r - 0.5;
+}
+
+float McLocalLobe(float3 p, float3 offset, float3 invRadius)
+{
+    float3 q = (p - offset) * invRadius;
+    return 1.0 - dot(q, q);
+}
+
+float McLocalShape(float3 samplePos)
+{
+    // Overlapping lobes rise out of a common condensation level. The side
+    // peaks are deliberately asymmetric. The grid supplies the soft fringe.
+    float side = McLocalLobe(samplePos, float3(-.49,.12,-.14), float3(3.17,3.36,2.08));
+    float head = McLocalLobe(samplePos, float3(.04,-.07,.08), float3(2.81,2.28,1.32));
+    float tail = McLocalLobe(samplePos, float3(.52,.15,-.23), float3(2.98,3.13,2.53));
+    float nose = McLocalLobe(samplePos, float3(.18,-.48,-.21), float3(3.71,3.05,2.52));
+    float crown = McLocalLobe(samplePos, float3(-.22,.21,.26), float3(4.90,3.43,2.61));
+    float scud = McLocalLobe(samplePos, float3(-.58,-.38,-.26), float3(4.27,5.03,4.18));
+    float wisp = McLocalLobe(samplePos, float3(.57,-.36,-.36), float3(4.81,6.21,5.26));
+    return max(max(max(side, head), max(tail, nose)), max(wisp, max(scud, crown)));
+}
+
+float4 McLocalMedium(Texture3D lattice, SamplerState linearSampler, float3 position,
+    float4 box, float4 extent, float4 flow, float4 light)
+{
+    float3 metres = (position - box.xyz) * .01;
+    float3 invRadius = rcp(max(extent.xyz, .1));
+    float3 q = metres * invRadius;
+    float edge = max(abs(q.z), length(q.xy));
+    [branch] if (edge >= 1.0 || q.z < -.75 || extent.w <= 0.0) return 0;
+    float angle = box.w * 2.399963;
+    float2 unit = float2(cos(angle), sin(angle));
+    float2x2 orient = float2x2(unit.x, -unit.y, unit.y, unit.x);
+    q.xy = mul(orient, q.xy);
+    // 16 m cells. The lowest frequency wraps after 4096 metres of drift.
+    float3 p = (metres - float3(flow.xy, 0)) * (1.0 / 16.0);
+    p.xy -= q.z * float2(.45, .17);
+    float3 phase = float3(cos(flow.z), sin(flow.z), sin(2.0*flow.z));
+    float body = McLocalNoise(lattice, linearSampler, p*.25 + box.w + phase*.42);
+    float lobes = McLocalNoise(lattice, linearSampler, p*.5 + float3(28,17,box.w) - phase*.25);
+    float bottom = -.58 + .19*body + .10*lobes;
+    [branch] if (q.z <= bottom) return 0;
+    float3 warp = float3(lobes, -body, body - lobes);
+    q += float3(.28, .26, .27) * warp;
+    // Leave gaps between the lobes. Inside an occupied froxel the
+    // coarser shoulder contributes most of the water, the smaller scales
+    // erode its contour. Fade the octave before branching at its limit.
+    float field = McLocalShape(q) - .39 + .83*body + 1.52*lobes;
+    [branch] if (field < -.82) return 0;
+    float3 noisePos = p + phase*.29 + box.w + 1.36*warp;
+    float detail = McLocalNoise(lattice, linearSampler, noisePos);
+    float edgeWeight = 1.0 - smoothstep(.42, .93, abs(field));
+    [branch] if (flow.w >= 2 && edgeWeight > 0.0)
+        detail += .53 * edgeWeight * McLocalNoise(lattice, linearSampler, noisePos * 2. + phase + 11.);
+    field += .94 * detail;
+    float rho = smoothstep(-.05, .38, field) * smoothstep(bottom,bottom + .18,metres.z * invRadius.z)
+              * (1.0 - smoothstep(.78,.995,edge));
+    [branch] if (rho <= 0.) return 0;
+    float extinction = .062 * extent.w * rho * (.51 + .49 * saturate(field));
+
+    // Approximate diffuse light received from the rest of this patch.
+    // Native fog still evaluates the direct light/shadow term. This source
+    // is zero in dry cells and at night and follows the ambient illumination.
+    float3 d = light.xyz * invRadius;
+    d.xy = mul(orient, d.xy);
+    float ahead = McLocalNoise(lattice, linearSampler, noisePos + .83*light.xyz);
+    float shelter = .63 * saturate(McLocalShape(q + d * 13.) + body + .67*lobes + .69*ahead - .17)
+                  + .37 * saturate(McLocalShape(q + d * 36.) + .9*lobes - .14);
+    float sky = smoothstep(-.57, .75, q.z + body * .35 + detail * .18);
+    float transmission = exp(-4.15 * shelter);
+    float bounce = light.w * (75. + 105. * sky + 808. * transmission * (.35 + .65*sky));
+    float3 tint = lerp(float3(.51,.69,.99), float3(1.,.98,.96), .59*sky + .41*transmission);
+    tint *= lerp(float3(1.13,.78,.63), 1., smoothstep(.02,.48,light.z));
+    return float4(bounce * tint * extinction, extinction);
+}
+#endif

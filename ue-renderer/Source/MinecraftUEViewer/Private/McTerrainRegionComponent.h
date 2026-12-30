@@ -419,7 +419,13 @@ namespace McTerrain
     struct FSectionData
     {
         FLayerData Layers[LayerCount];
+        // G2 retains just the input streams needed by flow, falls and biome tint.
+        // Both versions live and retire with the same section revision.
+        TSharedPtr<const FLayerData, ESPMode::ThreadSafe> WaterSource;
         TArray<FWaterfallContact> Waterfalls;
+#if !UE_BUILD_SHIPPING
+        TArray<FString> FlowAudit;
+#endif
         TArray<FLumenProxyBox> LumenBoxes;
         TArray<uint8> VoxelVolume;
         FBox Bounds{ForceInit};
@@ -455,14 +461,33 @@ public:
     bool HasSection(int32 Slot) const { return SectionBounds.Contains(Slot); }
     void QueueClipmapMaskReadinessAudit(int32 Slot, FIntPoint Column, uint64 SubmitFrame) const;
     int32 GetSectionCount() const { return SectionBounds.Num(); }
+
+    // Valid on the game thread until the next region update. Callers copy
+    // only what they need, without retaining a section or an upload buffer.
+    const McTerrain::FLayerData* ResidentWater(int32 Slot) const
+    {
+        check(IsInGameThread());
+        const auto* Entry=Comparisons.Find(Slot);
+        if (!Entry || !Entry->IsValid()) return nullptr;
+        return (*Entry)->WaterSource ? (*Entry)->WaterSource.Get() : &(*Entry)->Layers[McTerrain::Water];
+    }
     bool ClipTerrainSegment(int32 Slot, const FVector& WorldStart, const FVector& WorldEnd, double& Nearest) const;
     bool UpdateSections(TArray<McTerrain::FSectionUpdate>&& Updates, TArray<McTerrain::FRegionRenderUpload>& RenderUploads);
     void InvalidateMaskedShadows(const McTerrain::FShadowAtlasCoverage* Changed = nullptr);
     void ApplyQualitySettings(bool bUseOpaqueRayFoliage, bool bUseRigidShadowCache, bool bUseAnimatedFoliageShadows);
     void EnableOptimizedPipeline();
 
+    // Synchronous GT observation; the shared pointer owns the render data for
+    // the already existing queued view command. No UObject reference escapes.
+    struct FCaveGlowSnapshot
+    {
+        TSharedPtr<FMcTerrainRegionRenderData, ESPMode::ThreadSafe> Data;
+        FVector Origin;
+        FBoxSphereBounds Bounds;
+    };
+    bool ReadCaveGlowSnapshot(FCaveGlowSnapshot& Snapshot) const;
+
 private:
-    friend class FBridgeCaveGlow;
     void ReleaseComparisons();
 
     TMap<int32, FBox> SectionBounds;
@@ -476,12 +501,14 @@ private:
     TSharedPtr<FMcTerrainRegionRenderData, ESPMode::ThreadSafe> RenderData;
 };
 
+struct FBridgeTerrainRegions;
+
 class FBridgeCaveGlow
 {
 public:
     explicit FBridgeCaveGlow(UWorld* World);
     ~FBridgeCaveGlow();
-    void Update(float Strength, const TMap<FIntPoint, TObjectPtr<UMcTerrainRegionComponent>>& Regions,
+    void Update(float Strength, const FBridgeTerrainRegions& Regions,
         FLinearColor Tint = FLinearColor::White);
 
 private:

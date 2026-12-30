@@ -30,10 +30,7 @@ abstract class MinecraftMixin {
     @Inject(method = "runTick", at = @At("HEAD"))
     private void minecraftUe$beginFrame(CallbackInfo ci) {
         minecraftUe$displayed = false;
-        // destroy() still runs runTick(false) while the integrated server saves. Once stop() has
-        // committed to exit, disconnecting UE must not begin a second, native-window handoff.
-        Minecraft client = (Minecraft) (Object) this;
-        if (client.isRunning()) WorldBridge.INSTANCE.beginClientFrame(client);
+        WorldBridge.INSTANCE.beginClientFrame((Minecraft) (Object) this);
     }
 
     @Redirect(method = "runTick", at = @At(value = "INVOKE", target =

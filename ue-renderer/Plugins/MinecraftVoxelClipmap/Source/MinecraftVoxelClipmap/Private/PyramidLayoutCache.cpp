@@ -10,7 +10,7 @@ namespace MinecraftVoxelClipmap
 namespace
 {
 DEFINE_LOG_CATEGORY_STATIC(LogPyramidLayout, Log, All);
-constexpr uint32 LayoutVersion = 8; // Stores the fine water receiver brick flag.
+constexpr uint32 LayoutVersion = 15; // Includes retained L1 log geometry.
 constexpr char LayoutMagic[8] = {'V', 'G', 'L', 'O', 'D', '0', '0', '1'};
 constexpr int32 MaxPackedLayoutFileBytes = 256 * 1024 * 1024;
 
@@ -308,7 +308,7 @@ bool SavePyramidLayout(const FString& Path, uint64 RegionStamp, FIntPoint Center
 namespace
 {
 constexpr uint64 StreamTileMagic = 0x31454c4954475655ull;
-constexpr uint32 StreamTileVersion = 6;
+constexpr uint32 StreamTileVersion = 13; // Same L1 log geometry as the complete layout.
 
 struct FStreamTileHeader
 {

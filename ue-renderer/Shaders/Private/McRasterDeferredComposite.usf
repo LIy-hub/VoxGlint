@@ -154,104 +154,59 @@ float3 ShapeBounceChroma(float3 LinearLight, float Strength)
     return Saturated * ((Luma / SatLuma) * EnergyGain);
 }
 
-bool IsVoxelStepBlocked(int3 FromCell, uint FromOcc, int3 StepDir, out uint OutNextOcc)
+// Bits 0..7 address corners relative to the anchor (X=1, Y=2, Z=4).
+// Reuse the twelve directed edges instead of fetching each path independently.
+bool OpenCornerEdge(uint From, uint To, uint ExitFace, uint EntryFace)
 {
-    const int3 ToCell = FromCell + StepDir;
-    OutNextOcc = 0u;
-    if (!IsInsideVolume(ToCell))
-    {
-        return true;
-    }
-    uint ExitBit = 0u;
-    uint EntryBit = 0u;
-    if (StepDir.x > 0) { ExitBit = 0x01u; EntryBit = 0x02u; }
-    else if (StepDir.x < 0) { ExitBit = 0x02u; EntryBit = 0x01u; }
-    else if (StepDir.y > 0) { ExitBit = 0x04u; EntryBit = 0x08u; }
-    else if (StepDir.y < 0) { ExitBit = 0x08u; EntryBit = 0x04u; }
-    else if (StepDir.z > 0) { ExitBit = 0x10u; EntryBit = 0x20u; }
-    else if (StepDir.z < 0) { ExitBit = 0x20u; EntryBit = 0x10u; }
-
-    if ((FromOcc & 0x80u) == 0u && (FromOcc & ExitBit) != 0u)
-    {
-        return true;
-    }
-    OutNextOcc = OcclusionTex.Load(int4(ToRingCoord(ToCell), 0));
-    if ((OutNextOcc & 0x80u) != 0u)
-    {
-        return false;
-    }
-    return ((OutNextOcc & 0x40u) != 0u) || ((OutNextOcc & EntryBit) != 0u);
+    return ((From & 0x80u) != 0u || (From & ExitFace) == 0u) &&
+           ((To & 0x80u) != 0u || (To & (0x40u | EntryFace)) == 0u);
 }
 
-// Prevents trilinear sampling from reaching across solid walls or diagonally around 90-degree room corners.
-bool IsTrilinearCornerVisible(int3 Anchor, uint AnchorOcc, int3 Corner)
+uint VisibleCornerMask(uint A, uint X, uint Y, uint XY, uint Z, uint XZ, uint YZ, uint XYZ,
+                       uint AnchorIndex, bool Bounce)
 {
-    if (bHasOcclusion == 0u)
-    {
-        return true;
-    }
-    const int3 D = Corner - Anchor;
-    const int Steps = abs(D.x) + abs(D.y) + abs(D.z);
-    if (Steps == 0)
-    {
-        return true;
-    }
-    uint MidOcc = 0u;
-    uint EndOcc = 0u;
-    if (Steps == 1)
-    {
-        return !IsVoxelStepBlocked(Anchor, AnchorOcc, D, EndOcc);
-    }
-    if (Steps == 2)
-    {
-        int3 StepA = int3(0, 0, 0);
-        int3 StepB = int3(0, 0, 0);
-        if (D.x != 0)
-        {
-            StepA = int3(D.x, 0, 0);
-            StepB = (D.y != 0) ? int3(0, D.y, 0) : int3(0, 0, D.z);
-        }
-        else
-        {
-            StepA = int3(0, D.y, 0);
-            StepB = int3(0, 0, D.z);
-        }
-        if (!IsVoxelStepBlocked(Anchor, AnchorOcc, StepA, MidOcc) &&
-            !IsVoxelStepBlocked(Anchor + StepA, MidOcc, StepB, EndOcc))
-        {
-            return true;
-        }
-        if (!IsVoxelStepBlocked(Anchor, AnchorOcc, StepB, MidOcc) &&
-            !IsVoxelStepBlocked(Anchor + StepB, MidOcc, StepA, EndOcc))
-        {
-            return true;
-        }
-        return false;
-    }
-    // 3-axis diagonal corner: require at least one unblocked 3-step Manhattan path.
-    const int3 Sx = int3(D.x, 0, 0);
-    const int3 Sy = int3(0, D.y, 0);
-    const int3 Sz = int3(0, 0, D.z);
-    uint MidOcc2 = 0u;
-    if (!IsVoxelStepBlocked(Anchor, AnchorOcc, Sx, MidOcc) &&
-        !IsVoxelStepBlocked(Anchor + Sx, MidOcc, Sy, MidOcc2) &&
-        !IsVoxelStepBlocked(Anchor + Sx + Sy, MidOcc2, Sz, EndOcc))
-    {
-        return true;
-    }
-    if (!IsVoxelStepBlocked(Anchor, AnchorOcc, Sy, MidOcc) &&
-        !IsVoxelStepBlocked(Anchor + Sy, MidOcc, Sz, MidOcc2) &&
-        !IsVoxelStepBlocked(Anchor + Sy + Sz, MidOcc2, Sx, EndOcc))
-    {
-        return true;
-    }
-    if (!IsVoxelStepBlocked(Anchor, AnchorOcc, Sz, MidOcc) &&
-        !IsVoxelStepBlocked(Anchor + Sz, MidOcc, Sx, MidOcc2) &&
-        !IsVoxelStepBlocked(Anchor + Sz + Sx, MidOcc2, Sy, EndOcc))
-    {
-        return true;
-    }
-    return false;
+    const uint Ex = (AnchorIndex & 1u) ? 2u : 1u;
+    const uint Ey = (AnchorIndex & 2u) ? 8u : 4u;
+    const uint Ez = (AnchorIndex & 4u) ? 32u : 16u;
+    const uint Ix = Ex ^ 3u, Iy = Ey ^ 12u, Iz = Ez ^ 48u;
+    const bool Vx = OpenCornerEdge(A, X, Ex, Ix);
+    const bool Vy = OpenCornerEdge(A, Y, Ey, Iy);
+    const bool Vz = OpenCornerEdge(A, Z, Ez, Iz);
+    const bool ViaXY = Vx && OpenCornerEdge(X, XY, Ey, Iy);
+    const bool ViaYZ = Vy && OpenCornerEdge(Y, YZ, Ez, Iz);
+    const bool ViaZX = Vz && OpenCornerEdge(Z, XZ, Ex, Ix);
+    const bool Vxy = ViaXY || (Vy && OpenCornerEdge(Y, XY, Ex, Ix));
+    const bool Vyz = ViaYZ || (Vz && OpenCornerEdge(Z, YZ, Ey, Iy));
+    const bool Vxz = ViaZX || (Vx && OpenCornerEdge(X, XZ, Ez, Iz));
+    // Preserve exactly the three cyclic paths used for the opposite corner.
+    const bool Vxyz = (ViaXY && OpenCornerEdge(XY, XYZ, Ez, Iz)) ||
+                      (ViaYZ && OpenCornerEdge(YZ, XYZ, Ex, Ix)) ||
+                      (ViaZX && OpenCornerEdge(XZ, XYZ, Ey, Iy));
+    const uint Reachable = 1u | (uint(Vx) << 1) | (uint(Vy) << 2) | (uint(Vxy) << 3) |
+        (uint(Vz) << 4) | (uint(Vxz) << 5) | (uint(Vyz) << 6) | (uint(Vxyz) << 7);
+    // Glass may be traversed by both filters, but only bounce samples solid glass.
+    if (Bounce)
+        return ((A & 0xc0u) == 0x40u) ? Reachable & ~1u : Reachable;
+    const uint Solid = ((A & 64u) >> 6) | ((X & 64u) >> 5) | ((Y & 64u) >> 4) |
+        ((XY & 64u) >> 3) | ((Z & 64u) >> 2) | ((XZ & 64u) >> 1) | (YZ & 64u) | ((XYZ & 64u) << 1);
+    return Reachable & ~Solid;
+}
+
+uint ReadCornerOcc(int3 Cell)
+{
+    return IsInsideVolume(Cell) ? OcclusionTex.Load(int4(ToRingCoord(Cell), 0)) : 0x40u;
+}
+
+uint LoadCornerMask(int3 Anchor, uint AnchorIndex, bool Bounce)
+{
+    if (bHasOcclusion == 0u) return 255u;
+    const int3 X = int3((AnchorIndex & 1u) ? -1 : 1, 0, 0);
+    const int3 Y = int3(0, (AnchorIndex & 2u) ? -1 : 1, 0);
+    const int3 Z = int3(0, 0, (AnchorIndex & 4u) ? -1 : 1);
+    return VisibleCornerMask(IsInsideVolume(Anchor) ? ReadCornerOcc(Anchor) : 0u,
+        ReadCornerOcc(Anchor + X), ReadCornerOcc(Anchor + Y), ReadCornerOcc(Anchor + X + Y),
+        ReadCornerOcc(Anchor + Z), ReadCornerOcc(Anchor + X + Z), ReadCornerOcc(Anchor + Y + Z),
+        ReadCornerOcc(Anchor + X + Y + Z), AnchorIndex, Bounce);
 }
 
 // Exact 3D Amanatides-Woo voxel DDA through the Floodfill ring volume toward the key light.
@@ -701,11 +656,11 @@ float3 EvaluateFloodfillIrradiance(float3 LocalPos, float3 McNormal)
 
     // Wall- and corner-aware 8-corner trilinear filter prevents light leaking across 1-block walls and 90-degree corners.
     const int3 AnchorCell = int3(floor(SampleLocal));
-    const uint AnchorOcc = (bHasOcclusion != 0u && IsInsideVolume(AnchorCell))
-        ? OcclusionTex.Load(int4(ToRingCoord(AnchorCell), 0))
-        : 0u;
     const float3 GridPos = SampleLocal - 0.5;
     const int3 Base = int3(floor(GridPos));
+    const int3 Offset = AnchorCell - Base;
+    const uint AnchorIndex = uint(Offset.x + 2 * Offset.y + 4 * Offset.z);
+    const uint Visible = LoadCornerMask(AnchorCell, AnchorIndex, false);
     const float3 Frac = GridPos - float3(Base);
 
     float3 Accum = float3(0.0, 0.0, 0.0);
@@ -733,11 +688,8 @@ float3 EvaluateFloodfillIrradiance(float3 LocalPos, float3 McNormal)
                     continue;
                 }
                 const int3 RingCoord = ToRingCoord(CornerLocal);
-                if (bHasOcclusion != 0u && (OcclusionTex.Load(int4(RingCoord, 0)) & 0x40u) != 0u)
-                {
-                    continue;
-                }
-                if (!IsTrilinearCornerVisible(AnchorCell, AnchorOcc, CornerLocal))
+                const uint CornerIndex = uint(Dx + 2 * Dy + 4 * Dz);
+                if ((Visible & (1u << (CornerIndex ^ AnchorIndex))) == 0u)
                 {
                     continue;
                 }
@@ -775,11 +727,11 @@ float3 EvaluateBounceIrradiance(float3 LocalPos, float3 McNormal)
     }
 
     const int3 AnchorCell = int3(floor(SampleLocal));
-    const uint AnchorOcc = (bHasOcclusion != 0u && IsInsideVolume(AnchorCell))
-        ? OcclusionTex.Load(int4(ToRingCoord(AnchorCell), 0))
-        : 0u;
     const float3 GridPos = SampleLocal - 0.5;
     const int3 Base = int3(floor(GridPos));
+    const int3 Offset = AnchorCell - Base;
+    const uint AnchorIndex = uint(Offset.x + 2 * Offset.y + 4 * Offset.z);
+    const uint Visible = LoadCornerMask(AnchorCell, AnchorIndex, true);
     const float3 RawFrac = saturate(GridPos - float3(Base));
     // Cubic Hermite weights make bounce gradients C1-continuous across voxel boundaries (zero grid banding).
     const float3 Frac = RawFrac * RawFrac * (3.0 - 2.0 * RawFrac);
@@ -809,15 +761,8 @@ float3 EvaluateBounceIrradiance(float3 LocalPos, float3 McNormal)
                     continue;
                 }
                 const int3 RingCoord = ToRingCoord(CornerLocal);
-                if (bHasOcclusion != 0u)
-                {
-                    const uint Occ = OcclusionTex.Load(int4(RingCoord, 0));
-                    if ((Occ & 0x40u) != 0u && (Occ & 0x80u) == 0u)
-                    {
-                        continue;
-                    }
-                }
-                if (!IsTrilinearCornerVisible(AnchorCell, AnchorOcc, CornerLocal))
+                const uint CornerIndex = uint(Dx + 2 * Dy + 4 * Dz);
+                if ((Visible & (1u << (CornerIndex ^ AnchorIndex))) == 0u)
                 {
                     continue;
                 }

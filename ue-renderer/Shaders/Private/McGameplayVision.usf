@@ -1,4 +1,11 @@
 #include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ACES/ACESCommon.ush"
+#include "/Engine/Private/ColorUtils.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+
+#ifndef MC_DISPLAY_ENCODING
+#define MC_DISPLAY_ENCODING 0
+#endif
 
 Texture2D<float4> SceneColor;
 SamplerState SceneColorSampler;
@@ -16,6 +23,74 @@ float4 SuffocateUV;         // u0, v0, u1, v1
 float4 FluidAndFogParams;   // FogRangeBlocks, CustomFluidR, CustomFluidG, CustomFluidB
 uint FlagsMask;             // bit0=PowderSnow, bit1=HasBlockAtlas, bit2=HasFireUV, bit3=HasSuffocateUV, bit4=CustomFluidFog
 uint PostFilterId;          // 0=None, 1=Creeper, 2=Spider, 3=Invert
+float DisplayPaperWhiteNits;
+float3 CalibrationNits;     // Peak, paper white and UI. Zero peak means normal gameplay.
+float3 NightWeights;
+float4 RainbowParams;
+Texture2D<float4> RainbowSpectrum;
+Texture2D<float4> SkyBeforeTonemap;
+float4 SkyBeforeTonemapUV;
+
+// The UE tonemapper has already applied the display transform. Use an FP16
+// scRGB intermediate on HDR10 *before* bilinear filtering and the 13-tap blur.
+// Match ScreenPassVS's first interpolator. SV_Position alone uses the wrong
+// linkage register on D3D12. Input and output share the same view rectangle.
+float4 DecodePQPS(noperspective float4 UVAndScreenPos : TEXCOORD0,
+    in FStereoPSInput StereoInput) : SV_Target0
+{
+    uint Width, Height;
+    SceneColor.GetDimensions(Width, Height);
+    int2 Pixel = int2(UVAndScreenPos.xy * float2(Width, Height));
+    float4 Encoded = SceneColor.Load(int3(Pixel, 0));
+    const float3x3 ToSRGB = mul(XYZ_2_sRGB_MAT, Rec2020_2_XYZ_MAT);
+    return float4(mul(ToSRGB, ST2084ToLinear(saturate(Encoded.rgb))) / UE_SCRGB_WHITE_NITS, Encoded.a);
+}
+
+float3 DisplayFromNits(float3 LinearSRGBNits)
+{
+#if MC_DISPLAY_ENCODING == 2
+    const float3x3 ToRec2020 = mul(XYZ_2_Rec2020_MAT, sRGB_2_XYZ_MAT);
+    return LinearToST2084(clamp(mul(ToRec2020, LinearSRGBNits), 0.0, 10000.0));
+#else
+    // Negative scRGB channels carry valid wide-gamut colors.
+    return LinearSRGBNits / UE_SCRGB_WHITE_NITS;
+#endif
+}
+
+float3 OverlayColor(float3 DisplaySRGB)
+{
+#if MC_DISPLAY_ENCODING
+    return sRGBToLinear(DisplaySRGB);
+#else
+    return DisplaySRGB;
+#endif
+}
+
+// Left: near-black steps. Center: scene and UI whites. Right: 110% plus
+// over peak and three reference patches. Leave the lower 37% to Minecraft.
+float CalibrationPattern(float2 UV, float Aspect)
+{
+    float2 P = (UV - float2(0.05, 0.13)) / float2(0.30, 0.50);
+    if (any(P < 0.0) || P.x >= 3.0 || P.y >= 1.0) return 0.0;
+    float X = (frac(P.x) - 0.05) / 0.90;
+    if (X < 0.0 || X >= 1.0) return 0.0;
+    if (P.x < 1.0)
+    {
+        const float Steps[6] = {0.01, 0.03, 0.1, 0.3, 1.0, 3.0};
+        return frac(X * 6.0) < 0.90 ? Steps[min(uint(X * 6.0), 5u)] : 0.0;
+    }
+    if (P.x < 2.0)
+        return P.y < 0.49 ? CalibrationNits.y : (P.y >= 0.51 ? CalibrationNits.z : 0.0);
+    if (P.y < 0.76)
+    {
+        float2 D = abs(float2(X - 0.5, P.y - 0.38)) * float2(0.27 * Aspect, 0.50);
+        float Scale = min(0.27 * Aspect, 0.38);
+        bool CrossMark = min(D.x, D.y) < Scale * 0.055 && max(D.x, D.y) < Scale * 0.30;
+        return min(10000.0, CalibrationNits.x * (CrossMark ? 1.10 : 1.0));
+    }
+    if (P.y < 0.79 || abs(frac(X * 3.0) - 0.5) > 0.48) return 0.0;
+    return CalibrationNits.x * (0.80 + 0.10 * floor(X * 3.0));
+}
 
 static const float2 BlurOffsets[12] = {
     float2( 1.000,  0.000), float2( 0.500,  0.866), float2(-0.500,  0.866),
@@ -26,7 +101,11 @@ static const float2 BlurOffsets[12] = {
 
 float3 LinearToDisplayApprox(float3 LinearColor)
 {
+#if MC_DISPLAY_ENCODING
+    return LinearColor;
+#else
     return pow(saturate(LinearColor), 1.0 / 2.2);
+#endif
 }
 
 float2 ViewUVToTextureUV(float2 ViewUV01, float2 ViewMin, float2 ViewSize, float2 InvTexSize)
@@ -44,6 +123,62 @@ float4 SampleSceneBilinear(float2 ViewUV01, float2 ViewMin, float2 ViewSize, flo
 {
     return SceneColor.SampleLevel(SceneColorSampler, ViewUVToTextureUV(ViewUV01, ViewMin, ViewSize, InvTexSize), 0);
 }
+
+#if MC_DISPLAY_ENCODING
+#include "/MinecraftUEViewer/Private/McNightPostProcess.ush"
+
+float3 NightHalo(float2 UV, float2 ViewMin, float2 ViewSize, float2 InvTexSize)
+{
+    // Same radius and tap weights as the SDR night material. Thresholds are
+    // relative to white in linear light, not tied to an absolute PQ code.
+    const float2 Offsets[8] = {
+        float2(18, 0), float2(-18, 0), float2(0, 18), float2(0, -18),
+        float2(32, 24), float2(-32, -24), float2(-32, 24), float2(32, -24)
+    };
+    float3 Sum = 0;
+    [unroll] for (int Tap = 0; Tap < 8; ++Tap)
+    {
+        float3 C = SampleSceneBilinear(UV + Offsets[Tap] / ViewSize, ViewMin, ViewSize, InvTexSize).rgb;
+        C *= UE_SCRGB_WHITE_NITS / DisplayPaperWhiteNits;
+        Sum += C * smoothstep(0.113, 0.656, dot(C, McNightPostLuma)) * (Tap < 4 ? 0.17 : 0.08);
+    }
+    return Sum * 0.05;
+}
+
+float3 NightSkyDisplay(float3 Color, float2 UV, float2 ViewMin, float2 ViewSize, float2 InvTexSize, float Sky)
+{
+    float Luma = max(0.0, dot(Color, McNightPostLuma));
+    if (NightWeights.x > 0)
+        Color = McNightPostShadowTint(Color, LinearToSrgb(Luma.xxx).x, NightWeights.x * Sky);
+    [branch] if (NightWeights.y > 0 && SkyBeforeTonemapUV.x > 0)
+    {
+        float3 Raw = SkyBeforeTonemap.SampleLevel(SceneColorSampler, UV * SkyBeforeTonemapUV.xy + SkyBeforeTonemapUV.zw, 0).rgb;
+        float RawLuma = dot(Raw, McNightPostLuma);
+        // Restore pre-tonemap hue without applying the SDR shoulder a second
+        // time to calibrated HDR highlights. Preserve display luminance.
+        if (RawLuma > 1e-5)
+            Color = lerp(Color, Raw * (Luma / RawLuma), 0.30 * NightWeights.y * Sky * smoothstep(0.047, 0.393, Luma));
+    }
+    [branch] if (NightWeights.z > 0)
+        Color += NightHalo(UV, ViewMin, ViewSize, InvTexSize) * NightWeights.z * Sky;
+    return Color;
+}
+
+float3 RainbowDisplay(float3 Color, float2 UV, float DepthCm)
+{
+    // Follow the same antisolar geometry and gradient as the Fab SDR material.
+    float4 Clip = float4(UV * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    float4 World = mul(Clip, View.ClipToTranslatedWorld);
+    float3 Direction = normalize(World.xyz - View.TranslatedWorldCameraOrigin * World.w);
+    float U = (0.778246 - dot(Direction, RainbowParams.xyz)) / (0.778246 - 0.736097);
+    if (U <= 0 || U >= 1 || Direction.z <= 0) return Color;
+    float DistanceCm = DepthCm / max(dot(Direction, View.ViewForward), 0.1);
+    float4 Spectrum = RainbowSpectrum.SampleLevel(SceneColorSampler, float2(0.5, 1.0 - U), 0);
+    float Fade = 0.32 * Spectrum.a * RainbowParams.w * smoothstep(130000.0, 180000.0, DistanceCm)
+        * smoothstep(0.0, 0.022, Direction.z);
+    return Color + (1.0 - saturate(Color)) * Spectrum.rgb * Fade;
+}
+#endif
 
 float4 SampleFireSheet(float2 UV01, float OffsetX, float Tilt, float Clock, bool bHasAtlasFire)
 {
@@ -70,7 +205,7 @@ float4 SampleFireSheet(float2 UV01, float OffsetX, float Tilt, float Clock, bool
     float EdgeX = smoothstep(0.0, 0.14, SheetUV.x) * (1.0 - smoothstep(0.86, 1.0, SheetUV.x));
     float Alpha = saturate((1.0 - smoothstep(0.32, 0.96, FromBottom + Wave)) * EdgeX);
     float3 FlameCol = lerp(float3(1.0, 0.88, 0.30), float3(0.95, 0.26, 0.04), saturate(FromBottom));
-    return float4(FlameCol, Alpha);
+    return float4(OverlayColor(FlameCol), Alpha);
 }
 
 float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
@@ -84,6 +219,13 @@ float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput
     float2 ColorSv = UVAndScreenPos.xy * float2(ColorWidth, ColorHeight);
     float2 UV01 = saturate((ColorSv - ViewMin) / ViewSize);
     float Aspect = ViewSize.x / max(ViewSize.y, 1.0);
+#if MC_DISPLAY_ENCODING
+    [branch] if (CalibrationNits.x > 0.0)
+    {
+        float Nits = CalibrationPattern(UV01, Aspect);
+        return float4(DisplayFromNits(Nits.xxx), 1.0);
+    }
+#endif
 
     // 1. Portal / Nausea screen-space warp (post-TSR so temporal history and water optics stay intact).
     float2 SampleUV = UV01;
@@ -167,15 +309,19 @@ float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput
     }
 
     float3 Color = Scene.rgb;
+#if MC_DISPLAY_ENCODING
+    // Color is now linear relative to the display's calibrated diffuse white.
+    Color *= UE_SCRGB_WHITE_NITS / DisplayPaperWhiteNits;
+#endif
     if ((FlagsMask & 1u) != 0u)
     {
         float SnowOpacity = 1.0 - exp(-2.2 * Distance);
-        Color = lerp(Color, float3(0.79, 0.87, 0.93), SnowOpacity);
+        Color = lerp(Color, OverlayColor(float3(0.79, 0.87, 0.93)), SnowOpacity);
     }
     if ((FlagsMask & 16u) != 0u)
     {
         float FluidOpacity = 1.0 - exp(-0.35 * Distance);
-        Color = lerp(Color, FluidAndFogParams.yzw, saturate(FluidOpacity * 0.85));
+        Color = lerp(Color, OverlayColor(FluidAndFogParams.yzw), saturate(FluidOpacity * 0.85));
     }
     if (Effects.w > 0.0)
     {
@@ -194,9 +340,13 @@ float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput
     // 5. Spectator color filters (Creeper phosphor green, Spider slight tint, Enderman invert).
     if (PostFilterId == 1u)
     {
+#if MC_DISPLAY_ENCODING
+        float Luma = dot(Color, float3(0.2126, 0.7152, 0.0722));
+#else
         float Luma = dot(Color, float3(0.299, 0.587, 0.114));
+#endif
         Luma = floor(saturate(Luma) * 5.0 + 0.5) / 5.0;
-        Color = float3(0.24, 0.95, 0.28) * (0.12 + 0.88 * Luma);
+        Color = OverlayColor(float3(0.24, 0.95, 0.28)) * (0.12 + 0.88 * Luma);
     }
     else if (PostFilterId == 2u)
     {
@@ -212,7 +362,7 @@ float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput
     {
         float GreenStrength = DistortionParams.y * (1.0 - DistortionParams.z);
         float Edge = smoothstep(0.15, 1.05, length((UV01 - 0.5) * 1.65));
-        Color += float3(0.09, 0.26, 0.09) * GreenStrength * (0.20 + 0.80 * Edge);
+        Color += OverlayColor(float3(0.09, 0.26, 0.09)) * GreenStrength * (0.20 + 0.80 * Edge);
     }
 
     // 7. Suffocation block overlay (MC ScreenEffectRenderer.submitBlockSprite: 0x19/0xFF ~= 0.098 darken).
@@ -252,7 +402,7 @@ float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput
     {
         float Border = saturate(ScreenOverlayParams.y);
         Color *= lerp(float3(1.0, 1.0, 1.0), float3(1.0, 1.0 - 0.82 * Border, 1.0 - 0.82 * Border), VigMask);
-        Color += float3(0.22, 0.02, 0.02) * Border * VigMask * VigMask;
+        Color += OverlayColor(float3(0.22, 0.02, 0.02)) * Border * VigMask * VigMask;
     }
     else if (ScreenOverlayParams.x > 1e-4)
     {
@@ -260,8 +410,17 @@ float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput
     }
     if (ScreenOverlayParams.w > 1e-4)
     {
-        Color += float3(0.22, 0.015, 0.015) * saturate(ScreenOverlayParams.w) * VigMask * VigMask;
+        Color += OverlayColor(float3(0.22, 0.015, 0.015)) * saturate(ScreenOverlayParams.w) * VigMask * VigMask;
     }
 
+#if MC_DISPLAY_ENCODING
+    float DepthCm = IsSky ? 1e9 : ConvertFromDeviceZ(Depth);
+    [branch] if (any(NightWeights > 0.0) && DepthCm > 120000.0)
+        Color = NightSkyDisplay(Color, SampleUV, ViewMin, ViewSize, InvTexSize, smoothstep(120000.0, 250000.0, DepthCm));
+    [branch] if (RainbowParams.w > 0.0)
+        Color = RainbowDisplay(Color, SampleUV, DepthCm);
+    return float4(DisplayFromNits(Color * DisplayPaperWhiteNits), Scene.a);
+#else
     return float4(saturate(Color), Scene.a);
+#endif
 }

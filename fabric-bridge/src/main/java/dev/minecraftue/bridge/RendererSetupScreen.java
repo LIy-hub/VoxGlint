@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 
 public final class RendererSetupScreen extends McScreen {
     private static final Logger LOGGER = LogUtils.getLogger();
@@ -23,6 +24,8 @@ public final class RendererSetupScreen extends McScreen {
             "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/";
     private static boolean missingNoticeShown;
     private static InstallJob currentJob;
+    private static volatile long nextTitleCheck;
+    private static boolean titleInstalled;
 
     private final Screen parent;
     private Component initialStatus;
@@ -51,11 +54,23 @@ public final class RendererSetupScreen extends McScreen {
     }
 
     public static boolean showTitleEntry() {
-        return available() && (!RendererProcess.installed() || RenderModeController.INSTANCE.lastFailure() != null);
+        return available() && (!installedForTitle() || RenderModeController.INSTANCE.lastFailure() != null);
+    }
+
+    // The title screen polls every tick. Only this display hint may use a cached
+    // result. The setup screen and every launch re-check the actual files.
+    private static boolean installedForTitle() {
+        long now = System.nanoTime();
+        long deadline = nextTitleCheck;
+        if (deadline == 0 || now - deadline >= 0) {
+            nextTitleCheck = now + TimeUnit.SECONDS.toNanos(2);
+            titleInstalled = RendererProcess.installed();
+        }
+        return titleInstalled;
     }
 
     public static void showMissingNotice(Minecraft minecraft) {
-        if (missingNoticeShown || RendererProcess.installed()) {
+        if (missingNoticeShown || installedForTitle()) {
             return;
         }
         missingNoticeShown = true;
@@ -92,8 +107,7 @@ public final class RendererSetupScreen extends McScreen {
         if (canInstall && currentJob != null && currentJob.finished && currentJob.installed) {
             currentJob = null;
         }
-        boolean incomplete = canInstall && (Files.exists(RendererInstaller.installedDirectory(gameDir, release))
-                || Files.exists(gameDir.resolve(RendererInstaller.MANUAL_DIRECTORY)));
+        boolean incomplete = canInstall && Files.exists(RendererInstaller.installedDirectory(gameDir, release));
         if (needsRuntimeHelp) {
             initialStatus = text("missing_dll");
         } else if (incompatibleProtocol != null) {
@@ -187,7 +201,7 @@ public final class RendererSetupScreen extends McScreen {
                             progress -> job.progress = progress);
                     LOGGER.info("Installed VoxGlint renderer {} for {}", RendererInstaller.RELEASE.version(), gameDir);
                     job.installed = true;
-                    job.message = text("installed");
+                    job.message = text("restart");
                 } else {
                     job.message = null;
                 }
@@ -203,6 +217,7 @@ public final class RendererSetupScreen extends McScreen {
                 job.message = text("install_failed", reason);
             } finally {
                 job.finished = true;
+                nextTitleCheck = 0;
             }
         });
     }

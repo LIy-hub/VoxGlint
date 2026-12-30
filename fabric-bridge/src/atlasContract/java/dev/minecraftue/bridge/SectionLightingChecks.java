@@ -8,6 +8,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
@@ -29,6 +30,7 @@ abstract class SectionLightingChecks {
     static BlockPos checkWorld() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        FluidProfileContract.verifyPacks();
         BlockPos origin = new BlockPos(15, 31, -1);
         BlockState stone = Blocks.STONE.defaultBlockState();
         BlockState lantern = Blocks.SEA_LANTERN.defaultBlockState();
@@ -110,7 +112,70 @@ abstract class SectionLightingChecks {
         return origin;
     }
 
+    private static void checkStaticProxy(BlockPos origin) {
+        // Stand in for an already validated MI block. The surrogate's MC fluid state
+        // stays empty; the falling cell above would otherwise generate an impact.
+        var world = new Fixture();
+        var wet = Blocks.WATER.defaultBlockState().getFluidState();
+        var profile = new FluidRuns.Profile("lab:proxy", 2, 0x123456, 255, 0, 0x123456);
+        var profiles = new FluidProfiles(Map.of(wet.getType(), profile), Map.of(Blocks.STONE, wet.getType()));
+        world.states.put(origin, Blocks.STONE.defaultBlockState());
+        world.states.put(origin.above(), Blocks.WATER.defaultBlockState()
+                .setValue(LiquidBlock.LEVEL, 8));
+        var capture = new WaterCapture();
+        capture.profiles = profiles;
+        capture.useRegion(world);
+        var cell = capture.cell(origin);
+        check(world.getFluidState(origin).isEmpty() && profiles.get(cell.fluid().getType()) == profile
+                && profiles.proxy(world.getBlockState(origin.above())) == null, "proxy optical identity only");
+        check(!cell.falling() && cell.flow().lengthSqr() == 0 && cell.strength() == 0 && cell.turbulence() == 0
+                && cell.impact() == 0 && cell.drop() == 0 && cell.corners()[0] == 1, "static proxy motion");
+    }
+
+    private static void checkFluidRoutes(BlockPos origin, ChunkSectionLayer layer) {
+        checkStaticProxy(origin);
+        var world = new Fixture();
+        var water = Blocks.WATER.defaultBlockState();
+        var lava = Blocks.LAVA.defaultBlockState();
+        var wet = water.getFluidState();
+        var hot = lava.getFluidState();
+        for (int family : new int[]{1, 2}) {
+            var profiles = new FluidProfiles(Map.of(
+                    wet.getType(), new FluidRuns.Profile("lab:water", family, 0xaabbff, 255),
+                    hot.getType(), new FluidRuns.Profile("lab:lava", family == 1 ? 1 : 3, 0xffffff, 192)));
+            var capture = SectionCapture.begin(Map.of());
+            try {
+                capture.lavaFaces = true;
+                capture.profiles = profiles;
+                capture.water().profiles = profiles;
+                world.states.put(origin, water);
+                capture.beginBlock(world, origin, water);
+                capture.setFluid(wet);
+                capture.selectLayer(layer, 0);
+                capture.setFluid(null);
+                var other = origin.east();
+                world.states.put(other, lava);
+                capture.beginBlock(world, other, lava);
+                capture.setFluid(hot);
+                capture.selectLayer(layer, 4);
+                capture.setFluid(null);
+                var buckets = capture.bucketsFor(layer, 8, new int[BridgeWire.TERRAIN_BUCKETS]);
+                check(capture.fluidRuns != null, "fluid source ranges");
+                check((buckets[0] & SectionCapture.BUCKET_MASK) ==
+                        (family == 1 ? BridgeWire.CUTOUT : BridgeWire.WATER), "water routing");
+                check((buckets[1] & SectionCapture.BUCKET_MASK) ==
+                        (family == 1 ? BridgeWire.CUTOUT : BridgeWire.SOLID), "lava routing");
+                check(((buckets[1] & 0x80) != 0) == (family == 2), "lava velocity encoding");
+                check(profiles.get(wet.getType()).family() == family && profiles.get(hot.getType()).family() == (family == 1 ? 1 : 3),
+                        "camera follows profile ownership");
+            } finally {
+                SectionCapture.end();
+            }
+        }
+    }
+
     static void testVegetationBuckets(BlockPos origin, ChunkSectionLayer cutout) {
+        checkFluidRoutes(origin, cutout);
         var world = new Fixture();
         BlockState[] plants = {
                 McTerrain.shortGrass().defaultBlockState(),

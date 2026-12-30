@@ -226,5 +226,118 @@ bool FExternalDhSolidQuadDrawTest::RunTest(const FString&)
     ADD_LATENT_AUTOMATION_COMMAND(FDhQuadDrawCheck(*this, *World, MoveTemp(Arena)));
     return true;
 }
+namespace
+{
+// Uses real queue uploads and GPU fences without relying on a rendered frame as
+// completion proof. No draw proxy is attached, so every retirement is legal.
+class FArenaRetirementCheck final : public IAutomationLatentCommand
+{
+public:
+    FArenaRetirementCheck(FAutomationTestBase& InTest, UWorld& InWorld, FClipmapArena::FPtr InArena)
+        : Test(InTest), World(InWorld), Arena(MoveTemp(InArena))
+    {
+        BaselineBytes = Arena->GetUsedBytes();
+        auto FirstMesh = MakeDhRenderFixture(false);
+        auto SecondMesh = MakeDhRenderFixture(false);
+        if (!Arena->Allocate(FirstMesh, First) || !Arena->Allocate(SecondMesh, Second)) return;
+        const uint32 Bytes = uint32(FirstMesh.GetGpuBytes() + SecondMesh.GetGpuBytes());
+        TArray<FClipmapArenaUpload> Uploads;
+        Uploads.Emplace(First, MoveTemp(FirstMesh));
+        Uploads.Emplace(Second, MoveTemp(SecondMesh));
+        const int32 Slot = Arena->FindAvailableStagingSlot();
+        if (Slot == INDEX_NONE) return;
+        Arena->QueueUploads(Slot, MoveTemp(Uploads), Bytes);
+        const int64 BeforeRetire = Arena->GetUsedBytes();
+        TArray<FClipmapArenaAllocation> FirstRanges{First};
+        Arena->Retire(MoveTemp(FirstRanges), FClipmapArena::ERetirementSource::Published);
+        const auto Evidence = Arena->GetRetirementEvidence();
+        Test.TestEqual(TEXT("One published group awaiting actual reclamation"), Evidence.PublishedGroups, 1);
+        Test.TestEqual(TEXT("One pending allocation"), Evidence.PendingAllocations, 1);
+        Test.TestEqual(TEXT("Retirement holds geometry bytes"), Evidence.PendingGeometryBytes, int64(First.QuadBytes.Size));
+        Test.TestEqual(TEXT("Retirement holds brick indices"), Evidence.PendingBrickIndices, int64(First.BrickIndices.Size));
+        Test.TestEqual(TEXT("Retiring allocation still charged before Pump"), Arena->GetUsedBytes(), BeforeRetire);
+        auto ProbeMesh = MakeDhRenderFixture(false);
+        FClipmapArenaAllocation Probe;
+        if (!Arena->Allocate(ProbeMesh, Probe)) return;
+        Test.TestTrue(TEXT("Before Pump neither geometry nor brick range may be reused"),
+            (Probe.Slab != First.Slab || Probe.QuadBytes.Start != First.QuadBytes.Start)
+                && Probe.BrickIndices.Start != First.BrickIndices.Start);
+        Arena->FreeUnsubmitted(Probe);
+        bReady = true;
+    }
+
+    ~FArenaRetirementCheck() override { World.DestroyWorld(false); }
+
+    bool Update() override
+    {
+        if (!Test.TestTrue(TEXT("Created retirement fixture"), bReady)) return true;
+        const bool bPublished = Arena->Pump();
+        const auto Evidence = Arena->GetRetirementEvidence();
+        if (Phase == 0)
+        {
+            bSawPublished |= bPublished;
+            if (Evidence.PendingAllocations == 0)
+            {
+                Test.TestTrue(TEXT("Actual published reclamation emitted feedback"), bSawPublished);
+                auto Mesh = MakeDhRenderFixture(false);
+                FClipmapArenaAllocation Reused;
+                if (!Test.TestTrue(TEXT("Reallocate after real completion"), Arena->Allocate(Mesh, Reused))) return true;
+                Test.TestTrue(TEXT("Exact geometry and brick ranges available again"),
+                    Reused.Slab == First.Slab && Reused.QuadBytes.Start == First.QuadBytes.Start
+                        && Reused.BrickIndices.Start == First.BrickIndices.Start);
+                Arena->FreeUnsubmitted(Reused);
+                TArray<FClipmapArenaAllocation> Ranges{Second};
+                Arena->Retire(MoveTemp(Ranges), FClipmapArena::ERetirementSource::Unpublished);
+                const auto Pending = Arena->GetRetirementEvidence();
+                Test.TestEqual(TEXT("Unpublished group separately tracked"), Pending.UnpublishedGroups, 1);
+                Test.TestEqual(TEXT("Unpublished allocation still charged"), Pending.PendingAllocations, 1);
+                Phase = 1;
+            }
+        }
+        else
+        {
+            Test.TestFalse(TEXT("Unpublished reclamation does not report published capacity"), bPublished);
+            if (Evidence.PendingAllocations == 0 && Arena->GetOutstandingStagingBytes() == 0)
+            {
+                Test.TestEqual(TEXT("No retiring tiles remain"), Arena->GetRetiringTiles(), 0);
+                Test.TestEqual(TEXT("Physical used bytes return to baseline"), Arena->GetUsedBytes(), BaselineBytes);
+                return true;
+            }
+        }
+        if (FPlatformTime::Seconds() - Started < 15.0) return false;
+        Test.AddError(TEXT("Actual arena retirement or staging fences did not drain."));
+        return true;
+    }
+
+private:
+    FAutomationTestBase& Test;
+    UWorld& World;
+    FClipmapArena::FPtr Arena;
+    FClipmapArenaAllocation First, Second;
+    int64 BaselineBytes = 0;
+    bool bReady = false, bSawPublished = false;
+    int32 Phase = 0;
+    const double Started = FPlatformTime::Seconds();
+};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FExternalArenaRetirementTest, "MinecraftVoxelClipmap.ExternalLod.ArenaRetirement",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FExternalArenaRetirementTest::RunTest(const FString&)
+{
+    if (!TestTrue(TEXT("Requires real D3D12 SM6 GPU fences"), !GUsingNullRHI && GMaxRHIShaderPlatform == SP_PCD3D_SM6))
+        return false;
+    UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+    auto Arena = FClipmapArena::Create(8 * 1024 * 1024, 32, World->GetFeatureLevel(), FClipmapArena::EGeometryLayout::ExternalLod);
+    if (!TestTrue(TEXT("Created isolated arena"), World->Scene && Arena.IsValid()))
+    {
+        World->DestroyWorld(false);
+        return false;
+    }
+    ADD_LATENT_AUTOMATION_COMMAND(FArenaRetirementCheck(*this, *World, MoveTemp(Arena)));
+    return true;
+}
+
 }
 #endif

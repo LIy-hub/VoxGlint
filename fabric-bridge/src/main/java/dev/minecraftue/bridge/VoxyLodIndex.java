@@ -67,6 +67,7 @@ final class VoxyLodIndex {
         int at = LEVEL_START[depth] + path;
         root.present.clear(at);
         root.stored.clear(at);
+        if (root.deferred != null) root.deferred.clear(at);
         for (; depth >= 0; depth--, path >>>= 3) {
             at = LEVEL_START[depth] + path;
             if (root.present.get(at) || children(root, depth, path) != 0) break;
@@ -96,6 +97,25 @@ final class VoxyLodIndex {
         int at = LEVEL_START[depth] + path(key, depth);
         if (root.stored.get(at)) return ExternalLodEncoder.DB;
         return root.present.get(at) ? -1 : 0;
+    }
+
+    // Overflow from the unpublished FIFO stays in the existing spatial
+    // index, at one bit per section. A live change supersedes stored data.
+    void deferDirty(long key) {
+        Root root = roots.get(root(key));
+        int depth = ROOT_DETAIL - VoxyLodProvider.detail(key);
+        if (root.deferred == null) root.deferred = new BitSet();
+        root.deferred.set(LEVEL_START[depth] + path(key, depth));
+    }
+
+    boolean takeDirty(long key) {
+        Root root = roots.get(root(key));
+        if (root == null || root.deferred == null) return false;
+        int depth = ROOT_DETAIL - VoxyLodProvider.detail(key);
+        int at = LEVEL_START[depth] + path(key, depth);
+        if (!root.deferred.get(at)) return false;
+        root.deferred.clear(at);
+        return true;
     }
 
     int children(long key) {
@@ -142,6 +162,7 @@ final class VoxyLodIndex {
     }
 
     private static final class Root {
+        BitSet deferred;
         final BitSet present = new BitSet();
         final BitSet stored = new BitSet();
         final BitSet branches = new BitSet();

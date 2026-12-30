@@ -10,7 +10,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -136,6 +135,7 @@ final class VoxGlintOptionCatalog {
         void saveVanillaOptions();
         void notifyInfo(String zh, String en);
         void notifyError(String zh, String en, Throwable error);
+        void startHdrCalibration();
         void closeForPhoto();
         void rebuildList();
     }
@@ -355,7 +355,7 @@ final class VoxGlintOptionCatalog {
                 () -> null, () -> {
                     if (!RemoteChunkCache.permitted()) return txt(h, "启动参数已停用缓存。", "Disabled by launch options.");
                     if (!settings.get().cacheMultiplayer()) return null;
-                    var cache = WorldBridge.INSTANCE.remoteCache().stats();
+                    var cache = WorldBridge.INSTANCE.remoteCacheStats();
                     if (!cache.recording()) return txt(h, "未记录联机地形。", "Recording inactive.");
                     long mib = cache.estimatedDiskBytes() >> 20;
                     return txt(h, "缓存目录估算占用 " + mib + " MiB", "Estimated cache usage " + mib + " MiB");
@@ -468,10 +468,10 @@ final class VoxGlintOptionCatalog {
         list.add(cycle("quality_preset", Category.GENERAL, g1Zh, g1En,
                 "总画质预设", "Quality Preset",
                 Platform.isMac()
-                        ? "手动选择性能档时，默认以原生分辨率光栅化，保留电影级阴影、云和水体。自动模式按显存预算选档。切档会清除画质和专家覆盖项，保留个人偏好。"
+                        ? "手动选择性能档时，默认以原生分辨率光栅化，保留电影级阴影和水体，区域体积云默认自适应采样。自动模式按显存预算选档。切档会清除画质和专家覆盖项，保留个人偏好。"
                         : "自动按启动时的光追支持和显存预算选择性能、均衡或高。也可手动选择六档画质，包括纯光栅高。切换档位会清除画质和专家覆盖项，保留个人偏好。",
                 Platform.isMac()
-                        ? "Selecting Performance uses native-resolution rasterization with Cinematic shadows, clouds and water. Auto follows the VRAM budget. Switching clears quality and expert overrides and keeps personal preferences."
+                        ? "Selecting Performance uses native-resolution rasterization with Cinematic shadows and water. Regional volumetric clouds use adaptive sampling by default. Auto follows the VRAM budget. Switching clears quality and expert overrides and keeps personal preferences."
                         : "Auto chooses Performance, Balanced, or High from ray-tracing support and the startup VRAM budget. You can also select a preset directly. Switching clears quality and expert overrides while keeping personal preferences.",
                 "preset quality tier auto performance rasterhigh raster balanced high ultra cinematic 2K RTX 3060 自动 性能 纯光栅高 均衡 高 极高 电影级 画质 预设",
                 Impact.EXTREME, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false, Set.of(), null,
@@ -784,12 +784,13 @@ final class VoxGlintOptionCatalog {
                 () -> null,
                 () -> reportPercentFloat(h, "r.Tonemapper.Sharpen")));
 
-        // Synced vanilla display controls
+        addHdrDisplay(list, h);
+
         String fgZh = "帧生成", fgEn = "Frame Generation";
         list.add(cycle("frame_gen_backend", Category.GENERAL, fgZh, fgEn,
                 "帧生成后端", "Frame Generation Backend",
-                "重启渲染器后切换帧生成后端。兼容性由显卡和驱动决定。",
-                "Switches the backend on renderer restart. Availability depends on the GPU and driver.",
+                "重启渲染器后切换。HDR 输出下禁用 XeSS 帧生成，scRGB 下也禁用 DLSS 帧生成。",
+                "Switches on renderer restart. HDR disables XeSS frame generation. scRGB also disables DLSS frame generation.",
                 "frame generation fsr xess dlss 插帧",
                 Impact.MEDIUM, ApplyTiming.RESTART_UE, Persistence.KEPT_ON_PRESET, false,
                 Set.of(Setting.FRAME_GEN_BACKEND), Setting.FRAME_GEN_BACKEND.effectiveKey, List.of(FOLLOW, 1, 3),
@@ -949,6 +950,73 @@ final class VoxGlintOptionCatalog {
                     String out = h.effective().get("RenderOutput");
                     return out != null && !out.equals("0x0") ? out.replace('x', '×') : null;
                 }));
+    }
+
+    private static void addHdrDisplay(List<OptionEntry> list, Host h) {
+        String zh = "原生 HDR", en = "Native HDR";
+        list.add(cycle("hdr_output", Category.GENERAL, zh, en,
+                "HDR 输出", "HDR Output",
+                "默认关闭。自动模式按系统和显示器报告选择输出。已在系统启用 HDR、但屏幕未报告峰值时可选开启。不支持时保留 SDR。",
+                "Off by default. Auto checks the display and OS. Use On if system HDR is enabled but peak data is missing. Unsupported displays keep SDR.",
+                "hdr sdr scrgb hdr10 pq 高动态范围 显示器", Impact.LOW, ApplyTiming.INSTANT,
+                Persistence.KEPT_ON_PRESET, false, Set.of(Setting.HDR_OUTPUT), Setting.HDR_OUTPUT.effectiveKey,
+                List.of(0, 1, 2), () -> h.graphics().getOrDefault(Setting.HDR_OUTPUT, 0),
+                v -> h.saveGraphics(Map.of(Setting.HDR_OUTPUT, v)),
+                v -> {
+                    String mode = v == 1 ? txt(h, "自动", "Auto") : onOff(h, v);
+                    String format = h.effective().get("HdrFormat");
+                    if (HdrDisplay.active(h.effective()) || "SDR".equals(format)) return mode + " · " + format;
+                    return mode;
+                },
+                () -> h.graphics().getOrDefault(Setting.HDR_OUTPUT, 0) != 0,
+                () -> h.saveGraphics(Map.of(Setting.HDR_OUTPUT, FOLLOW)),
+                () -> null, () -> HdrDisplay.report(h.effective(), h.chinese())));
+        list.add(hdrSlider(h, Setting.HDR_PEAK_NITS, "HDR 峰值亮度", "Peak Brightness",
+                "最左为自动。按显示器峰值设置，过高会丢失亮部细节。左右方向键可微调。",
+                "Drag to the left edge for Auto. Match the display's peak to preserve bright detail. Use arrow keys to fine-tune."));
+        list.add(hdrSlider(h, Setting.HDR_PAPER_WHITE_NITS, "场景参考白", "Paper White",
+                "设置场景中普通白色表面的亮度。调低可为阳光、火焰和反光留出更多亮度空间。",
+                "Sets the brightness of diffuse white surfaces. Lower values leave more room for bright highlights."));
+        list.add(hdrSlider(h, Setting.HDR_UI_NITS, "界面亮度", "UI Brightness",
+                "独立调节菜单、文字和物品栏的白色亮度。只在 HDR 输出时生效。",
+                "Adjusts white in menus, text and the inventory independently of the world. Only affects HDR output."));
+        list.add(action("hdr_calibration", Category.GENERAL, zh, en,
+                "HDR 亮度校准", "Calibrate HDR",
+                "进入世界并启用 HDR 后可用。对照测试图调节亮度，12 秒后自动返回，按 Esc 提前退出。",
+                "Available in a world with HDR active. Adjust brightness against the chart. Returns after 12 seconds or on Esc.",
+                "hdr calibration nits white black levels 亮度 校准 暗阶 测试图", Impact.NONE, ApplyTiming.INSTANT,
+                Persistence.ACTION, false, h::startHdrCalibration, () -> {
+                    if (h.minecraft().level == null) return txt(h, "请先进入世界", "Enter a world first");
+                    if (RenderModeController.INSTANCE.available() && !RenderModeController.INSTANCE.active()) {
+                        return txt(h, "请先启用 VoxGlint", "Enable VoxGlint first");
+                    }
+                    if (h.graphics().getOrDefault(Setting.HDR_OUTPUT, 0) == 0) return txt(h, "请先启用 HDR", "Enable HDR first");
+                    if (!HdrDisplay.active(h.effective())) return HdrDisplay.report(h.effective(), h.chinese());
+                    if (!"0".equals(h.effective().get(Setting.HDR_CALIBRATION_REQUEST.effectiveKey))) {
+                        return txt(h, "等待渲染器就绪", "Waiting for renderer");
+                    }
+                    return null;
+                }));
+    }
+
+    private static OptionEntry hdrSlider(Host h, Setting setting, String zh, String en, String descZh, String descEn) {
+        boolean peak = setting == Setting.HDR_PEAK_NITS;
+        int defaultValue = peak ? 0 : HdrDisplay.DEFAULT_WHITE_NITS;
+        return slider(setting.key, Category.GENERAL, "原生 HDR", "Native HDR", zh, en, descZh, descEn,
+                "hdr nits luminance peak brightness paper white ui 亮度 尼特 校准", Impact.NONE,
+                ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false, true, Set.of(setting), setting.effectiveKey,
+                setting.min, setting.max, peak ? 10 : 1,
+                () -> h.graphics().getOrDefault(setting, defaultValue),
+                v -> h.saveGraphics(Map.of(setting, v)),
+                v -> v == 0 ? txt(h, "自动", "Auto") : v + txt(h, " 尼特", " nits"),
+                () -> h.graphics().getOrDefault(setting, defaultValue) != defaultValue,
+                () -> h.saveGraphics(Map.of(setting, FOLLOW)),
+                () -> h.graphics().getOrDefault(Setting.HDR_OUTPUT, 0) == 0 ? txt(h, "请先启用 HDR", "Enable HDR first") : null,
+                () -> {
+                    if (!HdrDisplay.active(h.effective())) return HdrDisplay.report(h.effective(), h.chinese());
+                    int value = effectiveInt(h, setting.effectiveKey, 0);
+                    return value > 0 ? value + txt(h, " 尼特", " nits") : null;
+                });
     }
 
     // -------------------------------------------------------------------------
@@ -1619,15 +1687,15 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("water_refl_denoising", Category.LIGHTING, gLumenZh, gLumenEn,
                 "水面反射时域降噪", "Water Reflection Denoising",
-                "启用单层水面反射时域降噪，抑制水面高频反射颗粒噪点与闪烁（全部画质档默认开启）。",
-                "Enables temporal denoising for single-layer water reflections to suppress specular shimmer and speckle noise (on by default across all presets).",
+                "减少水面反射中的颗粒和闪烁。默认跟随「水面平滑」，也可以单独开关。",
+                "Reduces speckle and shimmer in water reflections. Follows Water Surface Smoothing unless overridden here.",
                 "water reflection denoising temporal slw 水面 反射 降噪 时域",
                 Impact.LOW, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.HIGH_VISUAL_WATER_REFLECTION_DENOISING), Setting.HIGH_VISUAL_WATER_REFLECTION_DENOISING.effectiveKey,
                 List.of(FOLLOW, 0, 1),
                 () -> h.graphics().get(Setting.HIGH_VISUAL_WATER_REFLECTION_DENOISING),
                 v -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_WATER_REFLECTION_DENOISING, v)),
-                v -> v == FOLLOW ? follow(h) : onOff(h, v),
+                v -> v == FOLLOW ? txt(h, "跟随水面平滑", "Follow Water Smoothing") : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.HIGH_VISUAL_WATER_REFLECTION_DENOISING),
                 () -> h.saveGraphics(Map.of(Setting.HIGH_VISUAL_WATER_REFLECTION_DENOISING, FOLLOW)),
                 () -> null,
@@ -1735,19 +1803,38 @@ final class VoxGlintOptionCatalog {
         String g4Zh = "实验性光照特性", g4En = "Experimental Lighting";
         list.add(cycle("experimental_glass_lighting", Category.LIGHTING, g4Zh, g4En,
                 "染色玻璃透光（实验性）", "Stained Glass Light Filter (Experimental)",
-                "阳光和附近的方块光源穿过染色玻璃或玻璃板后，会在墙面和地面投下彩光。透过玻璃看到的景物也会随玻璃的颜色和厚度染色。默认关闭。",
-                "Sunlight and nearby block lights cast colored light through stained glass blocks and panes. The view through the glass is also tinted by its color and thickness. Off by default.",
-                "glass stained colored light filter experimental 玻璃 染色玻璃 彩光 透光 实验",
+                "性能、均衡、高和纯光栅高默认用轻量模式投射单层彩窗的阳光。极高和电影级默认用物理模式，按玻璃厚度过滤光照和视野。手动选择增强可为部分近灯投色。手动选择跨档保留，不支持投影时沿用原透光路径。",
+                "Performance, Balanced, High and Raster High use Lightweight for single-layer sunlight. Ultra and Cinematic use Physical to filter light and the view by glass thickness. Choose Enhanced to tint selected nearby lights. Overrides persist across presets. Unsupported renderers use the original filter.",
+                "glass stained colored light filter lightweight enhanced physical experimental 玻璃 染色玻璃 彩光 透光 轻量 增强 物理 实验",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
                 Set.of(Setting.GLASS_LIGHTING), Setting.GLASS_LIGHTING.effectiveKey,
-                List.of(0, 1),
-                () -> h.graphics().getOrDefault(Setting.GLASS_LIGHTING, BridgeGraphicsSettings.DEFAULT_GLASS_LIGHTING),
+                List.of(FOLLOW, 0, 2, 3, 1),
+                () -> h.graphics().get(Setting.GLASS_LIGHTING),
                 v -> h.saveGraphics(Map.of(Setting.GLASS_LIGHTING, v)),
-                v -> onOff(h, v),
+                v -> glassModeLabel(h, v),
                 () -> h.graphics().isOverridden(Setting.GLASS_LIGHTING),
                 () -> h.saveGraphics(Map.of(Setting.GLASS_LIGHTING, FOLLOW)),
                 () -> null,
-                () -> reportRawOnOff(h, Setting.GLASS_LIGHTING.effectiveKey)));
+                () -> {
+                    int mode = effectiveInt(h, Setting.GLASS_LIGHTING.effectiveKey, FOLLOW);
+                    if (mode == FOLLOW) return null;
+                    if (mode == 1 && "0".equals(h.effective().get("GlassProjectionAvailable"))
+                            && h.graphics().get(Setting.GLASS_LIGHTING) >= 2) {
+                        return txt(h, "原透光路径（不支持彩窗投影）", "Original filter (projection unavailable)");
+                    }
+                    return glassModeLabel(h, mode);
+                }));
+    }
+
+    private static String glassModeLabel(Host h, int mode) {
+        return switch (mode) {
+            case FOLLOW -> follow(h);
+            case 0 -> off(h);
+            case 1 -> txt(h, "物理", "Physical");
+            case 2 -> txt(h, "轻量", "Lightweight");
+            case 3 -> txt(h, "增强", "Enhanced");
+            default -> Integer.toString(mode);
+        };
     }
 
     // -------------------------------------------------------------------------
@@ -1760,40 +1847,13 @@ final class VoxGlintOptionCatalog {
                 "开启后请求使用 Ultra Dynamic Sky 的体积云。缺少兼容的本地资产时使用内置体积云。",
                 "Requests Ultra Dynamic Sky volumetric clouds. Falls back to built-in clouds if compatible local assets are unavailable.",
                 "uds ultra dynamic sky cloud backend 体积云 云渲染", Impact.HIGH));
-        list.add(cycle("cloud_render_mode", Category.SKY, g1Zh, g1En,
-                "实时云渲染档", "Real-Time Cloud Preset",
-                "均衡默认使用 Mode 0，高与极高默认使用 Mode 1，电影级默认使用全分辨率 Mode 3。极高默认采样比例为 100%，可手动选择 Mode 3。",
-                "Balanced defaults to Mode 0, High and Ultra to Mode 1, and Cinematic to full-resolution Mode 3. Ultra uses 100% sampling by default and can be switched to Mode 3.",
-                "cloud realtime reconstruction mode performance quality cinematic 体积云 实时云 画质 重建 电影级",
-                Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
-                Set.of(Setting.CLOUD_RENDER_MODE), Setting.CLOUD_RENDER_MODE.effectiveKey,
-                List.of(FOLLOW, 0, 1, 2),
-                () -> h.graphics().get(Setting.CLOUD_RENDER_MODE),
-                v -> h.saveGraphics(Map.of(Setting.CLOUD_RENDER_MODE, v)),
-                v -> switch (v) {
-                    case FOLLOW -> follow(h);
-                    case 1 -> txt(h, "实时画质 (Mode 1)", "Realtime_Quality (Mode 1)");
-                    case 2 -> txt(h, "电影全分 (Mode 3)", "Cinematic Full-Res (Mode 3)");
-                    default -> txt(h, "实时性能 (Mode 0)", "Realtime_Performance (Mode 0)");
-                },
-                () -> h.graphics().isOverridden(Setting.CLOUD_RENDER_MODE),
-                () -> h.saveGraphics(Map.of(Setting.CLOUD_RENDER_MODE, FOLLOW)),
-                () -> isCloudsDisabled(h) ? txt(h, "体积云已关闭", "Volumetric clouds disabled") : null,
-                () -> {
-                    String raw = h.effective().get(Setting.CLOUD_RENDER_MODE.effectiveKey);
-                    if ("3".equals(raw)) return txt(h, "电影全分 (Mode 3)", "Cinematic (Mode 3)");
-                    if ("1".equals(raw)) return txt(h, "实时画质 (Mode 1)", "Realtime_Quality (Mode 1)");
-                    if ("0".equals(raw)) return txt(h, "实时性能 (Mode 0)", "Realtime_Performance (Mode 0)");
-                    return raw;
-                }));
-
         list.add(cycle("cloud_quality", Category.SKY, g1Zh, g1En,
                 "体积云采样比例", "Volumetric Cloud Sample Scale",
-                "按当前实时云渲染档的采样上限缩放光线步进次数。关闭后由天空穹顶绘制轻量云层。",
-                "Scales the ray-march sample caps of the current real-time preset. Turning it off uses lightweight sky-dome clouds.",
+                "体积云固定使用 Mode 3 全分辨率。手动选择比例会固定采样预算。自适应时显示当前视线与自阴影的采样上限。关闭后使用轻量云层。",
+                "Clouds use full-resolution Mode 3. Choosing a percentage pins the sample budget. Adaptive mode shows current view and self-shadow sample caps. Off uses lightweight sky-dome clouds.",
                 "cloud volumetric sky 体积云 云 云层 性能",
                 Impact.HIGH, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
-                Set.of(Setting.CLOUD_SCALE), Setting.CLOUD_SCALE.effectiveKey,
+                Set.of(Setting.CLOUD_SCALE, Setting.CLOUD_RENDER_MODE), Setting.CLOUD_SCALE.effectiveKey,
                 List.of(FOLLOW, 0, 35, 65, 100),
                 () -> {
                     int s = h.graphics().get(Setting.CLOUD_SCALE);
@@ -1809,17 +1869,61 @@ final class VoxGlintOptionCatalog {
                     default -> txt(h, "高 (100%)", "High (100%)");
                 },
                 () -> h.graphics().isOverridden(Setting.CLOUD_SCALE),
-                () -> h.saveGraphics(Map.of(Setting.CLOUD_SCALE, FOLLOW)),
+                () -> h.saveGraphics(Map.of(Setting.CLOUD_SCALE, FOLLOW, Setting.CLOUD_RENDER_MODE, FOLLOW)),
                 () -> null,
                 () -> {
                     if ("0".equals(h.effective().get("r.VolumetricCloud"))) return off(h);
+                    if ("1".equals(h.effective().get("CloudAdaptive"))) {
+                        String view = h.effective().get("r.VolumetricCloud.ViewRaySampleMaxCount");
+                        String shadow = h.effective().get("r.VolumetricCloud.Shadow.ViewRaySampleMaxCount");
+                        if (view != null && shadow != null) return txt(h, "自适应 ", "Adaptive ") + view + " / " + shadow;
+                    }
                     return reportPercentFloat(h, "CloudSamples");
                 }));
 
+        list.add(action("restore_cloud_sampling", Category.SKY, g1Zh, g1En,
+                "恢复预设云采样", "Restore Preset Cloud Sampling",
+                "恢复预设采样比例，保持 Mode 3。均衡、高、纯光栅高和极高的内置云将自动调节采样，Mac 还支持电影级和手选性能档。保留云量、云层数、云影和局部低云偏好。",
+                "Restore preset sampling without changing Mode 3. Built-in clouds adapt on Balanced, High, Raster High and Ultra, plus Cinematic and manually selected Performance on Mac. Keeps coverage, layers, shadows and low clouds.",
+                "cloud adaptive reset automatic 自动 自适应 跟随画质档 帧率",
+                Impact.HIGH, ApplyTiming.INSTANT, Persistence.ACTION, false,
+                () -> {
+                    try {
+                        h.graphics().restoreCloudSampling();
+                        h.notifyInfo("云采样已跟随画质档", "Cloud sampling now follows the preset");
+                        h.rebuildList();
+                    } catch (IOException e) {
+                        h.notifyError("无法恢复预设云采样", "Could not restore preset cloud sampling", e);
+                    }
+                }, () -> {
+                    if (isCloudsDisabled(h)) return txt(h, "体积云已关闭", "Volumetric clouds disabled");
+                    if (h.graphics().isOverridden(Setting.CLOUD_SCALE))
+                        return null;
+                    return txt(h, "已跟随画质档", "Already using preset sampling");
+                }));
+
+        list.add(cycle("local_clouds", Category.SKY, g1Zh, g1En,
+                "局部低云", "Local Low Clouds",
+                "在山坡和潮湿区域生成能飞入的碎云。需要内置体积云和体积雾。晴天无湿区时不会铺满天空。",
+                "Fly through patches of low cloud on slopes and in moist areas. Requires built-in volumetric clouds and volumetric fog.",
+                "local cloud valley fog mist 低云 山雾 穿云 局部",
+                Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Set.of(Setting.LOCAL_CLOUDS), Setting.LOCAL_CLOUDS.effectiveKey, List.of(1, 0),
+                () -> h.graphics().getOrDefault(Setting.LOCAL_CLOUDS, 1),
+                v -> h.saveGraphics(Map.of(Setting.LOCAL_CLOUDS, v)), v -> onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.LOCAL_CLOUDS),
+                () -> h.saveGraphics(Map.of(Setting.LOCAL_CLOUDS, FOLLOW)),
+                () -> {
+                    if (isCloudsDisabled(h)) return txt(h, "体积云已关闭", "Volumetric clouds disabled");
+                    if ("0".equals(h.effective().get("mcue.Clouds.ScaleMode")))
+                        return txt(h, "调试模式已停用低云", "Disabled by the cloud test mode");
+                    return "0".equals(h.effective().get("r.VolumetricFog"))
+                            ? txt(h, "需要开启体积雾", "Requires volumetric fog") : null;
+                }, () -> reportRawOnOff(h, Setting.LOCAL_CLOUDS.effectiveKey)));
         list.add(cycle("cloud_layers", Category.SKY, g1Zh, g1En,
                 "云层结构", "Cloud Layer Structure",
-                "晴天可显示低空积云与高空卷云，也可选择单层积云或启用原有的中层云幕。降雨时随游戏天气切换到多层雨云。",
-                "Choose low cumulus with high cirrus, cumulus alone, or the existing middle cloud deck. Rain uses the layered weather clouds.",
+                "一层显示主云，两层加高积云，三层再加卷云。雷雨时积雨云保持完整，局部低云单独控制。",
+                "One layer shows the main deck, two add altocumulus, three include cirrus. Storm towers remain intact. Low clouds have a separate control.",
                 "cirrus cumulus mid layer cloud 卷云 积云 三层云 云层",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.CLOUD_LAYERS), Setting.CLOUD_LAYERS.effectiveKey,
@@ -1828,18 +1932,18 @@ final class VoxGlintOptionCatalog {
                 v -> h.saveGraphics(Map.of(Setting.CLOUD_LAYERS, v)),
                 v -> switch (v) {
                     case FOLLOW -> follow(h);
-                    case 1 -> txt(h, "单层积云", "Single Cumulus");
-                    case 2 -> txt(h, "双层（积云 + 中层云）", "Dual (Cumulus + Mid)");
-                    default -> txt(h, "积云与卷云", "Cumulus + Cirrus");
+                    case 1 -> txt(h, "主云", "Main deck");
+                    case 2 -> txt(h, "主云 + 高积云", "Main + altocumulus");
+                    default -> txt(h, "主云 + 高积云 + 卷云", "Main + altocumulus + cirrus");
                 },
                 () -> h.graphics().isOverridden(Setting.CLOUD_LAYERS),
                 () -> h.saveGraphics(Map.of(Setting.CLOUD_LAYERS, FOLLOW)),
                 () -> isCloudsDisabled(h) ? txt(h, "体积云已关闭", "Volumetric clouds disabled") : null,
                 () -> {
                     String raw = h.effective().get("CloudLayers");
-                    if ("1".equals(raw)) return txt(h, "单层积云", "Single Cumulus");
-                    if ("2".equals(raw)) return txt(h, "双层（积云 + 中层云）", "Dual (Cumulus + Mid)");
-                    if ("3".equals(raw)) return txt(h, "积云与卷云", "Cumulus + Cirrus");
+                    if ("1".equals(raw)) return txt(h, "主云", "Main deck");
+                    if ("2".equals(raw)) return txt(h, "主云 + 高积云", "Main + altocumulus");
+                    if ("3".equals(raw)) return txt(h, "主云 + 高积云 + 卷云", "Main + altocumulus + cirrus");
                     return raw;
                 }));
 
@@ -1878,10 +1982,8 @@ final class VoxGlintOptionCatalog {
         String g2Zh = "大气与雾效", g2En = "Atmosphere & Fog";
         list.add(cycle("volumetric_fog", Category.SKY, g2Zh, g2En,
                 "体积雾与丁达尔光", "Volumetric Fog & God Rays",
-                Platform.isMac() ? "在主世界模拟立体光柱和雾气。手动选择性能档时，雾格默认 4 px，光栅模式下仅用于 P3 瀑布附近的水雾。"
-                        : "在主世界空气中模拟阳光穿透林间与云隙的立体光柱与近景雾气（性能关 / 均衡 16px / 高与极高 8px / 电影级 4px）。",
-                Platform.isMac() ? "Renders sunlight shafts and fog in the Overworld. Manually selected Performance uses a 4 px grid. Raster mode only uses it for mist near P3 waterfalls."
-                        : "Renders 3D sunlight shafts and atmospheric depth fog in the Overworld (Performance off, Balanced 16px, High/Ultra 8px, Cinematic 4px).",
+                "调整主世界体积雾的精细度。纯光栅下，出现局部低云或附近有启用水面交互（P3）的瀑布时才使用雾格。关闭后也会停用局部低云。",
+                "Sets Overworld fog detail. Raster uses the grid for local low clouds or nearby waterfalls with P3 enabled. Off also disables local low clouds.",
                 "volumetric fog god rays tyndall cinematic 体积雾 丁达尔 光柱 耶稣光 电影级",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.FOG_GRID), Setting.FOG_GRID.effectiveKey,
@@ -1903,8 +2005,8 @@ final class VoxGlintOptionCatalog {
                 },
                 () -> h.graphics().isOverridden(Setting.FOG_GRID),
                 () -> h.saveGraphics(Map.of(Setting.FOG_GRID, FOLLOW)),
-                () -> fogDisabledReason(h),
-                () -> reportFogGrid(h)));
+                () -> null,
+                () -> reportFogGrid(h.effective(), h.chinese())));
 
         list.add(slider("fog_density", Category.SKY, g2Zh, g2En,
                 "大气雾浓度", "Atmospheric Fog Density",
@@ -2131,6 +2233,29 @@ final class VoxGlintOptionCatalog {
                 () -> null,
                 () -> reportRawOnOff(h, "mc.Water.P2")));
 
+        if (Platform.isWindows()) {
+            list.add(cycle("natural_water", Category.WATER, g1Zh, g1En,
+                    "自然水体", "Natural Water",
+                    "重启渲染器后启用连续流场、曲面、随流泡沫、瀑布、水花和岸边环境响应。跟随画质时，高、纯光栅高、极高和电影级默认开启。水花还需开启 P3 和「瀑布雾气与水花」。",
+                    "Enables flow, curved surfaces, foam transport, waterfalls, splashes and shoreline effects on renderer restart. Defaults on for High, Raster High, Ultra and Cinematic. Splashes also require P3 and Waterfall Mist & Splashes.",
+                    "natural water flow waterfall foam splash 自然水体 流场 曲面 瀑布 泡沫 水花",
+                    Impact.HIGH, ApplyTiming.RESTART_UE, Persistence.KEPT_ON_PRESET, false,
+                    Set.of(Setting.NATURAL_WATER), Setting.NATURAL_WATER.effectiveKey,
+                    List.of(FOLLOW, 1, 0),
+                    () -> h.graphics().get(Setting.NATURAL_WATER),
+                    v -> h.saveGraphics(Map.of(Setting.NATURAL_WATER, v)),
+                    v -> v == FOLLOW ? follow(h) : onOff(h, v),
+                    () -> h.graphics().isOverridden(Setting.NATURAL_WATER),
+                    () -> h.saveGraphics(Map.of(Setting.NATURAL_WATER, FOLLOW)),
+                    () -> null,
+                    () -> {
+                        String actual = reportRawOnOff(h, Setting.NATURAL_WATER.effectiveKey);
+                        if (actual == null) return null;
+                        return naturalWaterRestart(h.effective(), WorldBridge.INSTANCE.connectedWithoutFluidHabitat())
+                                ? actual + txt(h, "（待重启）", " (restart pending)") : actual;
+                    }));
+        }
+
         list.add(cycle("water_p3", Category.WATER, g1Zh, g1En,
                 "水面交互涟漪 (P3)", "Interactive Water Ripples (P3)",
                 "模拟玩家、生物、船尾迹、雨滴和瀑布在浅水激起的实时涟漪（高及以上默认开启；电影级升级至 1024² 高精度模拟）。",
@@ -2197,8 +2322,8 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("water_particles", Category.WATER, g1Zh, g1En,
                 "水下浮游微粒与气泡柱", "Plankton & Bubble Columns",
-                "在潜入水中时显示悬浮微生物微粒，以及灵魂沙/岩浆块产生的 3D 气泡柱。",
-                "Renders floating underwater plankton particles and 3D Niagara bubble columns.",
+                "显示水下浮游微粒和气泡柱。关闭后如需保留水面飞溅，请单独开启「瀑布雾气与水花」。",
+                "Shows underwater plankton and bubble columns. To keep surface spray when this is off, explicitly enable Waterfall Mist & Splashes.",
                 "plankton bubbles underwater particles 浮游 气泡 水下粒子",
                 Impact.LOW, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, false,
                 Set.of(Setting.WATER_PARTICLES), Setting.WATER_PARTICLES.effectiveKey,
@@ -2212,17 +2337,32 @@ final class VoxGlintOptionCatalog {
                 () -> reportRawOnOff(h, "mc.Water.P2.Plankton")));
 
         String g2Zh = "水体外观偏好（切档保留）", g2En = "Water Appearance (Kept Across Presets)";
+        list.add(cycle("water_smoothing", Category.WATER, g2Zh, g2En,
+                "水面平滑", "Water Surface Smoothing",
+                "默认关闭，保留细密的波纹和较强的折射。开启后减弱细波和折射，减少反光闪烁。反射时域降噪可在光照设置中单独调整。",
+                "Off by default for detailed ripples and stronger refraction. Turn on to soften fine waves and refraction and reduce shimmer. Lighting settings can override reflection denoising.",
+                "water surface smoothing waves refraction denoising 水面 平滑 光滑 模糊 波纹 折射 降噪",
+                Impact.LOW, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
+                Set.of(Setting.WATER_SMOOTHING), Setting.WATER_SMOOTHING.effectiveKey, List.of(0, 1),
+                () -> h.graphics().getOrDefault(Setting.WATER_SMOOTHING, 0),
+                v -> h.saveGraphics(Map.of(Setting.WATER_SMOOTHING, v)),
+                v -> onOff(h, v),
+                () -> h.graphics().isOverridden(Setting.WATER_SMOOTHING),
+                () -> h.saveGraphics(Map.of(Setting.WATER_SMOOTHING, FOLLOW)),
+                () -> null,
+                () -> reportRawOnOff(h, Setting.WATER_SMOOTHING.effectiveKey)));
+
         list.add(cycle("water_surface_particles", Category.WATER, g2Zh, g2En,
                 "瀑布雾气与水花", "Waterfall Mist & Splashes",
-                "显示瀑布落点的雾气和飞溅，以及入水和雨滴打在水面时的水花。",
-                "Shows mist and spray at waterfall impacts, splashes on water entry, and rain crowns.",
+                "显示瀑布落点的雾气、入水飞溅和雨滴水花。跟随设置时，高及以上沿用水下粒子的开关，低档默认关闭。",
+                "Shows waterfall mist, entry splashes and rain crowns. Follows underwater particles on High and above. Defaults off on lower tiers.",
                 "water mist fog spray splash rain crown 瀑布 水雾 雾气球 水花 飞溅",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.KEPT_ON_PRESET, false,
                 Set.of(Setting.WATER_SURFACE_PARTICLES), Setting.WATER_SURFACE_PARTICLES.effectiveKey,
                 List.of(FOLLOW, 1, 0),
                 () -> h.graphics().get(Setting.WATER_SURFACE_PARTICLES),
                 v -> h.saveGraphics(Map.of(Setting.WATER_SURFACE_PARTICLES, v)),
-                v -> v == FOLLOW ? txt(h, "默认（关）", "Default (Off)") : onOff(h, v),
+                v -> v == FOLLOW ? follow(h) : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.WATER_SURFACE_PARTICLES),
                 () -> h.saveGraphics(Map.of(Setting.WATER_SURFACE_PARTICLES, FOLLOW)),
                 () -> isWaterP3Disabled(h) ? txt(h, "需先开启「水面交互涟漪 (P3)」", "Requires Interactive Water Ripples (P3)") : null,
@@ -2238,7 +2378,7 @@ final class VoxGlintOptionCatalog {
                 List.of(FOLLOW, 1, 0),
                 () -> h.graphics().get(Setting.WATER_FOAM),
                 v -> h.saveGraphics(Map.of(Setting.WATER_FOAM, v)),
-                v -> v == FOLLOW ? txt(h, "默认（关）", "Default (Off)") : onOff(h, v),
+                v -> v == FOLLOW ? txt(h, "自动", "Auto") : onOff(h, v),
                 () -> h.graphics().isOverridden(Setting.WATER_FOAM),
                 () -> h.saveGraphics(Map.of(Setting.WATER_FOAM, FOLLOW)),
                 () -> null,
@@ -3089,8 +3229,8 @@ final class VoxGlintOptionCatalog {
 
         list.add(cycle("exp_fog_grid_exact", Category.PHOTO_ADVANCED, gZh, gEn,
                 "体积雾精确体素格宽", "Exact Volumetric Fog Grid",
-                "直接指定 r.VolumetricFog.GridPixelSize（格宽越小越精细，电影级默认 4 px，0 关闭）。",
-                "Direct control over r.VolumetricFog.GridPixelSize (smaller = finer, Cinematic 4 px, 0 = off).",
+                "格宽越小，雾气越精细。纯光栅下按局部低云和 P3 瀑布水雾的需要使用雾格。设为 0 关闭体积雾和局部低云。",
+                "Smaller cells give finer fog. Raster uses the grid for local low clouds and P3 waterfall mist as needed. Zero disables volumetric fog and local low clouds.",
                 "fog grid pixel size froxel 体积雾 格宽",
                 Impact.MEDIUM, ApplyTiming.INSTANT, Persistence.PRESET_CONTROLLED, true,
                 Set.of(Setting.FOG_GRID), Setting.FOG_GRID.effectiveKey,
@@ -3100,32 +3240,21 @@ final class VoxGlintOptionCatalog {
                 v -> v == FOLLOW ? follow(h) : (v == 0 ? off(h) : v + " px"),
                 () -> h.graphics().isOverridden(Setting.FOG_GRID),
                 () -> h.saveGraphics(Map.of(Setting.FOG_GRID, FOLLOW)),
-                () -> fogDisabledReason(h),
-                () -> macPerformance(h) ? reportFogGrid(h) : h.effective().get("r.VolumetricFog.GridPixelSize")));
+                () -> null,
+                () -> reportFogGrid(h.effective(), h.chinese())));
     }
 
     // -------------------------------------------------------------------------
     // Composite Preset Mappers
     // -------------------------------------------------------------------------
     static int presetIndex(BridgeQuality quality) {
-        return switch (quality) {
-            case Performance -> 0;
-            case Balanced -> 1;
-            case High -> 2;
-            case Ultra -> 3;
-            case Cinematic -> 4;
-            case RasterHigh -> 5;
-            case Startup -> 6;
-        };
+        return VoxGlintPresetPolicy.presetIndex(quality);
     }
 
     // Auto can resolve to the lightweight Performance tier. Only the explicit Mac
     // choice borrows Cinematic visuals, and its preset ID and raster path stay unchanged.
     static boolean macPerformance(BridgeQuality requested, boolean mac, Map<String, String> effective) {
-        if (!mac || requested != BridgeQuality.Performance) return false;
-        // The renderer can still be reporting the previous preset for a few frames.
-        String previous = effective.getOrDefault("RequestedQuality", effective.get("QualityPreset"));
-        return !requested.id().equals(previous) || "4".equals(effective.get("VisualTier"));
+        return VoxGlintPresetPolicy.macPerformance(requested, mac, effective);
     }
 
     private static boolean macPerformance(Host h) {
@@ -3133,15 +3262,7 @@ final class VoxGlintOptionCatalog {
     }
 
     static BridgeQuality presetFromIndex(int index) {
-        return switch (index) {
-            case 0 -> BridgeQuality.Performance;
-            case 1 -> BridgeQuality.Balanced;
-            case 3 -> BridgeQuality.Ultra;
-            case 4 -> BridgeQuality.Cinematic;
-            case 5 -> BridgeQuality.RasterHigh;
-            case 6 -> BridgeQuality.Startup;
-            default -> BridgeQuality.High;
-        };
+        return VoxGlintPresetPolicy.presetFromIndex(index);
     }
 
     static String qualityName(BridgeQuality quality, boolean zh) {
@@ -3157,102 +3278,19 @@ final class VoxGlintOptionCatalog {
     }
 
     private static int inferBlockLightTier(Host h) {
-        int mega = h.graphics().get(Setting.MEGA_LIGHT_BUDGET);
-        int fb = h.graphics().get(Setting.FALLBACK_LIGHT_BUDGET);
-        if (mega == FOLLOW && fb == FOLLOW) return FOLLOW;
-        int ref = mega != FOLLOW ? mega : (fb * 16);
-        if (ref == 0) return 0;
-        if (ref <= 256) return 1;
-        if (ref <= 512) return 2;
-        if (ref <= 1024) return 3;
-        return 4;
+        return VoxGlintPresetPolicy.inferBlockLightTier(h.graphics());
     }
 
     private static void applyBlockLightTier(Host h, int tier) {
-        var map = new LinkedHashMap<Setting, Integer>();
-        switch (tier) {
-            case FOLLOW -> {
-                map.put(Setting.MEGA_LIGHT_BUDGET, FOLLOW);
-                map.put(Setting.FALLBACK_LIGHT_BUDGET, FOLLOW);
-                map.put(Setting.MEGA_LIGHT_SAMPLES, FOLLOW);
-            }
-            case 0 -> {
-                map.put(Setting.MEGA_LIGHT_BUDGET, 0);
-                map.put(Setting.FALLBACK_LIGHT_BUDGET, 0);
-            }
-            case 1 -> {
-                map.put(Setting.MEGA_LIGHT_BUDGET, 256);
-                map.put(Setting.FALLBACK_LIGHT_BUDGET, 24);
-                map.put(Setting.MEGA_LIGHT_SAMPLES, 1);
-            }
-            case 2 -> {
-                map.put(Setting.MEGA_LIGHT_BUDGET, 512);
-                map.put(Setting.FALLBACK_LIGHT_BUDGET, 48);
-                map.put(Setting.MEGA_LIGHT_SAMPLES, 2);
-            }
-            case 3 -> {
-                map.put(Setting.MEGA_LIGHT_BUDGET, 1024);
-                map.put(Setting.FALLBACK_LIGHT_BUDGET, 80);
-                map.put(Setting.MEGA_LIGHT_SAMPLES, 2);
-            }
-            default -> {
-                map.put(Setting.MEGA_LIGHT_BUDGET, 2048);
-                map.put(Setting.FALLBACK_LIGHT_BUDGET, 128);
-                map.put(Setting.MEGA_LIGHT_SAMPLES, 4);
-            }
-        }
-        h.saveGraphics(map);
+        h.saveGraphics(VoxGlintPresetPolicy.blockLightUpdates(tier));
     }
 
     private static int inferWaterPreset(Host h) {
-        var g = h.graphics();
-        if (!g.isOverridden(Setting.WATER_P1) && !g.isOverridden(Setting.WATER_P2)
-                && !g.isOverridden(Setting.WATER_P3) && !g.isOverridden(Setting.WATER_WAVES)) {
-            return FOLLOW;
-        }
-        if (g.getOrDefault(Setting.WATER_P3, 0) == 1) return 2;
-        if (g.getOrDefault(Setting.WATER_P2, 0) == 1) return 1;
-        return 0;
+        return VoxGlintPresetPolicy.inferWaterPreset(h.graphics());
     }
 
     private static void applyWaterPreset(Host h, int preset) {
-        var map = new LinkedHashMap<Setting, Integer>();
-        switch (preset) {
-            case FOLLOW -> {
-                for (Setting s : List.of(Setting.WATER_P1, Setting.WATER_P2, Setting.WATER_P3,
-                        Setting.WATER_WAVES, Setting.WATER_VOLUME, Setting.WATER_CAUSTICS, Setting.WATER_PARTICLES)) {
-                    map.put(s, FOLLOW);
-                }
-            }
-            case 0 -> {
-                map.put(Setting.WATER_P1, 1);
-                map.put(Setting.WATER_P2, 0);
-                map.put(Setting.WATER_P3, 0);
-                map.put(Setting.WATER_WAVES, 0);
-                map.put(Setting.WATER_VOLUME, 0);
-                map.put(Setting.WATER_CAUSTICS, 0);
-                map.put(Setting.WATER_PARTICLES, 0);
-            }
-            case 1 -> {
-                map.put(Setting.WATER_P1, 1);
-                map.put(Setting.WATER_P2, 1);
-                map.put(Setting.WATER_P3, 0);
-                map.put(Setting.WATER_WAVES, 0);
-                map.put(Setting.WATER_VOLUME, 1);
-                map.put(Setting.WATER_CAUSTICS, 1);
-                map.put(Setting.WATER_PARTICLES, 1);
-            }
-            default -> {
-                map.put(Setting.WATER_P1, 1);
-                map.put(Setting.WATER_P2, 1);
-                map.put(Setting.WATER_P3, 1);
-                map.put(Setting.WATER_WAVES, 1);
-                map.put(Setting.WATER_VOLUME, 1);
-                map.put(Setting.WATER_CAUSTICS, 1);
-                map.put(Setting.WATER_PARTICLES, 1);
-            }
-        }
-        h.saveGraphics(map);
+        h.saveGraphics(VoxGlintPresetPolicy.waterUpdates(preset));
     }
 
     static int inferColorStyle(Host h) {
@@ -3263,20 +3301,11 @@ final class VoxGlintOptionCatalog {
     }
 
     static int inferColorStyle(int sat, int con, int temp) {
-        if (sat == 100 && con == 100 && temp == 6500) return 0;
-        if (sat == 106 && con == 106 && temp == 7100) return 1;
-        if (sat == 118 && con == 104 && temp == 6400) return 2;
-        if (sat == 94 && con == 112 && temp == 5900) return 3;
-        return -1;
+        return VoxGlintPresetPolicy.inferColorStyle(sat, con, temp);
     }
 
     private static void applyColorStyle(Host h, int style) {
-        switch (style) {
-            case 1 -> h.saveGraphics(Map.of(Setting.SATURATION, 106, Setting.CONTRAST, 106, Setting.COLOR_TEMP, 7100));
-            case 2 -> h.saveGraphics(Map.of(Setting.SATURATION, 118, Setting.CONTRAST, 104, Setting.COLOR_TEMP, 6400));
-            case 3 -> h.saveGraphics(Map.of(Setting.SATURATION, 94, Setting.CONTRAST, 112, Setting.COLOR_TEMP, 5900));
-            default -> h.saveGraphics(Map.of(Setting.SATURATION, FOLLOW, Setting.CONTRAST, FOLLOW, Setting.COLOR_TEMP, FOLLOW));
-        }
+        h.saveGraphics(VoxGlintPresetPolicy.colorUpdates(style));
     }
 
     static int inferReliefPreset(Host h) {
@@ -3400,25 +3429,30 @@ final class VoxGlintOptionCatalog {
         return "0".equals(h.effective().get("WaterP3"));
     }
 
-    private static String fogDisabledReason(Host h) {
-        if (!isRasterPath(h)) return null;
-        if (macPerformance(h)) {
-            return isWaterP3Disabled(h) ? txt(h, "瀑布水雾需开启水面交互 (P3)", "Waterfall mist requires P3") : null;
-        }
-        return txt(h, "体积雾需启用硬件或软件光追", "Volumetric fog requires hardware or software tracing");
+    static boolean naturalWaterRestart(Map<String, String> effective, boolean missingHabitat) {
+        // A forced-on session can start on Performance without the habitat capability.
+        // Changing tiers cannot renegotiate it even if the profile bit remains on.
+        return "1".equals(effective.get("NaturalWaterRestart"))
+                || (missingHabitat && "1".equals(effective.get("NaturalWater"))
+                && "1".equals(effective.get("mc.Water.Habitat")) && effectiveInt(effective, "VisualTier", 0) > 0);
     }
 
-    private static String reportFogGrid(Host h) {
-        boolean localMist = macPerformance(h) && !isWaterP3Disabled(h);
-        if ("0".equals(h.effective().get("r.VolumetricFog"))
-                || (!localMist && "0".equals(h.effective().get("HWRT"))
-                        && !isVoxelGiActive(h) && !"1".equals(h.effective().get("LumenGi")))) return off(h);
-        String grid = h.effective().get("r.VolumetricFog.GridPixelSize");
-        return grid == null ? null : grid + " px";
+    static String reportFogGrid(Map<String, String> effective, boolean chinese) {
+        // UE retains the grid size when disabled. Its availability alone does not imply visible fog.
+        if ("0".equals(effective.get("r.VolumetricFog"))) return chinese ? "关闭" : "Off";
+        String grid = effective.get("r.VolumetricFog.GridPixelSize");
+        if (grid == null) return null;
+        boolean localOnly = "0".equals(effective.get("HWRT")) && !"1".equals(effective.get("VoxelGi"))
+                && !"1".equals(effective.get("LumenGi"));
+        return grid + " px" + (localOnly ? (chinese ? " · 局部按需" : " · Local, as needed") : "");
     }
 
     private static int effectiveInt(Host h, String key, int fallback) {
-        String raw = h.effective().get(key);
+        return effectiveInt(h.effective(), key, fallback);
+    }
+
+    private static int effectiveInt(Map<String, String> effective, String key, int fallback) {
+        String raw = effective.get(key);
         if (raw == null) return fallback;
         try {
             return (int) Math.round(Double.parseDouble(raw));

@@ -1,5 +1,8 @@
 #include "BridgeWaterOptics.h"
 
+#include "BridgeDisplayColor.h"
+#include "BridgeDisplayEffect.h"
+#include "BridgeHdr.h"
 #include "BridgeQuality.h"
 #include "BridgeWire.h"
 #include "BridgeWaterSun.h"
@@ -8,6 +11,7 @@
 #include "Engine/Texture2D.h"
 #include "GlobalShader.h"
 #include "RHIGPUReadback.h"
+#include "RHITextureReference.h"
 #include "TextureResource.h"
 #include "HAL/IConsoleManager.h"
 #include "PostProcess/PostProcessInputs.h"
@@ -16,6 +20,11 @@
 #include "RenderUtils.h"
 #include "SceneViewExtension.h"
 #include "ScreenPass.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Math/Float16Color.h"
+#include "Misc/AutomationTest.h"
+#include "RenderingThread.h"
+#endif
 
 namespace
 {
@@ -51,6 +60,7 @@ namespace
         FBridgeWaterSunFrame Sun;
         TArray<FBridgeWaterLocalLight, TInlineAllocator<4>> LocalLights;
         FVector Origin = FVector::ZeroVector;
+        uint32 FluidOptics = 0;
         FVector3f Tint = FVector3f(0.0497f, 0.183f, 0.955f);
         FVector2f OpticalScale = FVector2f(1.0f, 1.0f);
         FVector3f Ambient = FVector3f::ZeroVector;
@@ -66,9 +76,60 @@ namespace
         bool bDistortion = false;
     };
 
+    // A curved patch can exhaust the shader's triangle budget before the
+    // traversal even reaches the eye's cell. Keep the actual closest faces,
+    // preserving the original packed order while all candidates fit.
+    struct FNearTriangleBudget
+    {
+        struct FEntry { float DistanceSq; int32 Slot; };
+        TArray<FEntry, TInlineAllocator<MaxTriangles>> Entries;
+
+        FNearTriangle* Acquire(FOpticsFrame& Frame, float DistanceSq)
+        {
+            if (DistanceSq > FMath::Square(100.0f)) return nullptr;
+            const auto Farthest = [](const FEntry& A, const FEntry& B)
+            {
+                return A.DistanceSq > B.DistanceSq;
+            };
+            if (Entries.Num() < MaxTriangles)
+            {
+                Entries.Add({DistanceSq, Frame.Triangles.Num()});
+                if (Entries.Num() == MaxTriangles) Entries.Heapify(Farthest);
+                return &Frame.Triangles.AddDefaulted_GetRef();
+            }
+            if (DistanceSq >= Entries.HeapTop().DistanceSq) return nullptr;
+            const int32 Slot = Entries.HeapTop().Slot;
+            Entries.HeapPopDiscard(Farthest, EAllowShrinking::No);
+            Entries.HeapPush({DistanceSq, Slot}, Farthest);
+            return &Frame.Triangles[Slot];
+        }
+    };
+
+    // Boundary tint keys describe whole one-block edges. Subdivided edges
+    // cannot provide those keys; use the immutable pre-subdivision stream.
+    void AppendWaterSourceEdges(TArray<FBridgeWaterTintEdge>& Edges, const FIntVector& Section,
+        const FVector3f& Offset, const McTerrain::FLayerData& Source)
+    {
+        for (const auto& Face : Source.WetFaces)
+        {
+            if ((Face.Data.Words[0] & 3) != 0) continue;
+            const int32 First = Face.Quad * 4;
+            const FVector3f* V = Source.Positions.GetData() + First;
+            if (FVector3f::CrossProduct(V[2] - V[0], V[1] - V[0]).Z <= 0.0f) continue;
+            FVector3f Local[4];
+            FBox3f Bounds(ForceInit);
+            for (int32 I = 0; I < 4; ++I)
+            {
+                Local[I] = V[I] - Offset;
+                Bounds += Local[I];
+            }
+            FBridgeWaterBoundaryTint::Append(Edges, Section, Bounds, Local, Source.Colors.GetData() + First);
+        }
+    }
+
     struct FGameplayViewEffects
     {
-        FVector4f Strengths = FVector4f(0.0f);
+        FVector4f Strengths = FVector4f::Zero();
         float FogRangeBlocks = 128.0f;
         bool bPowderSnow = false;
         bool bUnderwater = false;
@@ -84,8 +145,8 @@ namespace
         float MenuBlurRadius = 0.0f;
         float HurtFlash = 0.0f;
         float FireOpacity = 0.0f;
-        FVector4f FireUV = FVector4f(0.0f);
-        FVector4f SuffocateUV = FVector4f(0.0f);
+        FVector4f FireUV = FVector4f::Zero();
+        FVector4f SuffocateUV = FVector4f::Zero();
         uint32 PostFilterId = 0;
         float EffectClock = 0.0f;
         FTextureRHIRef BlockAtlasRHI;
@@ -107,11 +168,32 @@ namespace
         }
     };
 
+    class FGameplayDecodePQPS final : public FGlobalShader
+    {
+    public:
+        DECLARE_GLOBAL_SHADER(FGameplayDecodePQPS);
+        SHADER_USE_PARAMETER_STRUCT(FGameplayDecodePQPS, FGlobalShader);
+
+        BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneColor)
+            RENDER_TARGET_BINDING_SLOTS()
+        END_SHADER_PARAMETER_STRUCT()
+
+        static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+        {
+            return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+        }
+    };
+
+    IMPLEMENT_GLOBAL_SHADER(FGameplayDecodePQPS, "/MinecraftUEViewer/Private/McGameplayVision.usf", "DecodePQPS", SF_Pixel);
+
     class FGameplayVisionPS final : public FGlobalShader
     {
     public:
         DECLARE_GLOBAL_SHADER(FGameplayVisionPS);
         SHADER_USE_PARAMETER_STRUCT(FGameplayVisionPS, FGlobalShader);
+        class FEncoding : SHADER_PERMUTATION_INT("MC_DISPLAY_ENCODING", 3);
+        using FPermutationDomain = TShaderPermutationDomain<FEncoding>;
 
         BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
             SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
@@ -131,6 +213,13 @@ namespace
             SHADER_PARAMETER(FVector4f, FluidAndFogParams)
             SHADER_PARAMETER(uint32, FlagsMask)
             SHADER_PARAMETER(uint32, PostFilterId)
+            SHADER_PARAMETER(float, DisplayPaperWhiteNits)
+            SHADER_PARAMETER(FVector3f, CalibrationNits)
+            SHADER_PARAMETER(FVector3f, NightWeights)
+            SHADER_PARAMETER(FVector4f, RainbowParams)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D, RainbowSpectrum)
+            SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SkyBeforeTonemap)
+            SHADER_PARAMETER(FVector4f, SkyBeforeTonemapUV)
             RENDER_TARGET_BINDING_SLOTS()
         END_SHADER_PARAMETER_STRUCT()
 
@@ -214,6 +303,7 @@ namespace
             SHADER_PARAMETER_SAMPLER(SamplerState, CausticSampler)
             SHADER_PARAMETER(FVector2f, PatternPhaseM)
             SHADER_PARAMETER(FVector3f, WaterTint)
+            SHADER_PARAMETER(uint32, FluidOptics)
             SHADER_PARAMETER(FVector2f, WaterOpticalScale)
             SHADER_PARAMETER(FVector3f, EyeInGridM)
             SHADER_PARAMETER(FVector3f, SunAir)
@@ -258,6 +348,7 @@ namespace
             SHADER_PARAMETER(FIntPoint, PixelMin)
             SHADER_PARAMETER(FIntPoint, PixelMax)
             SHADER_PARAMETER(FVector3f, WaterTint)
+            SHADER_PARAMETER(uint32, FluidOptics)
             SHADER_PARAMETER(FVector2f, WaterOpticalScale)
             SHADER_PARAMETER(FVector3f, AmbientRadiance)
             SHADER_PARAMETER(float, Clock)
@@ -309,7 +400,8 @@ public:
 
     virtual bool IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const override
     {
-        return (bPendingCameraCut || GameFrame.bActive || GameFrame.Sun.IsActive() || GameEffects.IsActive()) &&
+        return (bPendingCameraCut || GameFrame.bActive || GameFrame.Sun.IsActive() || GameEffects.IsActive() ||
+            (Context.Viewport && Context.Viewport->GetSceneHDREnabled())) &&
             FWorldSceneViewExtension::IsActiveThisFrame_Internal(Context);
     }
 
@@ -335,6 +427,9 @@ public:
 
     virtual void PreRenderViewFamily_RenderThread(FRDGBuilder& Graph, FSceneViewFamily& Family) override
     {
+        Calibration = BridgeHdr::GetCalibration();
+        Calibration.bShow &= Family.RenderTarget && Family.RenderTarget->GetSceneHDREnabled() &&
+            BridgeDisplayColor::Encoding(Family.RenderTarget->GetDisplayOutputFormat()) != BridgeDisplayColor::EEncoding::SDR;
         Depths.Reset();
         SunTextures = SunState.Prepare(Graph, Family, RenderFrame.Sun);
     }
@@ -363,10 +458,13 @@ public:
         {
             return;
         }
-        FViewDepths* Buffers = RenderEffects.HasPostTonemapEffects() ? &Depths.FindOrAdd(&View) : Depths.Find(&View);
+        FBlendableEntry* Iterator = nullptr;
+        const auto* Sky = View.FinalPostProcessSettings.BlendableManager.IterateBlendables<FBridgeHdrSkyEffects>(Iterator);
+        FViewDepths* Buffers = (RenderEffects.HasPostTonemapEffects() || Sky) ? &Depths.FindOrAdd(&View) : Depths.Find(&View);
         if (Buffers)
         {
             Buffers->Merged = Inputs.SceneTextures->GetParameters()->SceneDepthTexture;
+            if (Sky) Buffers->Sky = *Sky;
         }
     }
 
@@ -379,16 +477,32 @@ public:
         {
             Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FBridgeUnderwaterView::CompositeNightVision));
         }
+        if (Pass == EPostProcessingPass::Tonemap && Calibration.bShow && View.bIsGameView && !View.bIsSceneCapture)
+        {
+            // The reference chart is independent of scene depth or GBuffer availability.
+            Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FBridgeUnderwaterView::CompositeGameplayEffects));
+            return;
+        }
         const FViewDepths* Buffers = Depths.Find(&View);
         if (!Buffers || !Buffers->Merged)
         {
             return;
         }
-        if (Pass == EPostProcessingPass::BeforeDOF && Buffers->Opaque)
+        if (Pass == EPostProcessingPass::MotionBlur && Buffers->Sky.Night.Y > 0.f && !Calibration.bShow)
+        {
+            Callbacks.Add(FPostProcessingPassDelegate::CreateLambda(
+                [this](FRDGBuilder& Graph, const FSceneView& V, const FPostProcessMaterialInputs& Inputs)
+                {
+                    FScreenPassTexture Color = Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
+                    Depths.FindChecked(&V).SkyBeforeTonemap = Color;
+                    return Color;
+                }));
+        }
+        else if (Pass == EPostProcessingPass::BeforeDOF && Buffers->Opaque)
         {
             Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FBridgeUnderwaterView::Composite));
         }
-        else if (Pass == EPostProcessingPass::Tonemap && RenderEffects.HasPostTonemapEffects())
+        else if (Pass == EPostProcessingPass::Tonemap && (RenderEffects.HasPostTonemapEffects() || Buffers->Sky.IsActive()))
         {
             Callbacks.Add(FPostProcessingPassDelegate::CreateRaw(this, &FBridgeUnderwaterView::CompositeGameplayEffects));
         }
@@ -399,6 +513,8 @@ private:
     {
         FRDGTextureRef Opaque = nullptr;
         FRDGTextureRef Merged = nullptr;
+        FBridgeHdrSkyEffects Sky;
+        FScreenPassTexture SkyBeforeTonemap;
     };
 
     FScreenPassTexture CompositeNightVision(FRDGBuilder& Graph, const FSceneView& View,
@@ -434,18 +550,59 @@ private:
         const FPostProcessMaterialInputs& Inputs)
     {
         // Composite after tonemapping so status effects never feed back into the auto-exposure histogram.
-        const FScreenPassTexture Scene = FScreenPassTexture::CopyFromSlice(Graph, Inputs.GetInput(EPostProcessMaterialInput::SceneColor));
+        FScreenPassTexture Scene = FScreenPassTexture::CopyFromSlice(Graph, Inputs.GetInput(EPostProcessMaterialInput::SceneColor));
         FScreenPassRenderTarget Output = Inputs.OverrideOutput;
         if (!Output.IsValid())
         {
             Output = FScreenPassRenderTarget::CreateFromInput(Graph, Scene, ERenderTargetLoadAction::ENoAction,
                 TEXT("Minecraft.GameplayVision"));
         }
+        const FRenderTarget& Target = *View.Family->RenderTarget;
+        const auto Encoding = BridgeDisplayColor::Encoding(Target.GetDisplayOutputFormat());
+        const auto* ShaderMap = GetGlobalShaderMap(View.GetShaderPlatform());
+        if (Encoding == BridgeDisplayColor::EEncoding::PQ && !Calibration.bShow)
+        {
+            auto* Decoded = Graph.CreateTexture(FRDGTextureDesc::Create2D(Scene.Texture->Desc.Extent,
+                PF_FloatRGBA, FClearValueBinding::None, TexCreate_RenderTargetable | TexCreate_ShaderResource),
+                TEXT("Minecraft.GameplayLinear"));
+            auto* Decode = Graph.AllocParameters<FGameplayDecodePQPS::FParameters>();
+            Decode->SceneColor = Scene.Texture;
+            Decode->RenderTargets[0] = FRenderTargetBinding(Decoded, ERenderTargetLoadAction::ENoAction);
+            const FScreenPassTextureViewport Viewport(Scene);
+            AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.GameplayDecodePQ"), View, Viewport,
+                Viewport, TShaderMapRef<FGameplayDecodePQPS>(ShaderMap), Decode);
+            Scene = FScreenPassTexture(Decoded, Scene.ViewRect);
+        }
         auto* Parameters = Graph.AllocParameters<FGameplayVisionPS::FParameters>();
+        Parameters->DisplayPaperWhiteNits = FMath::Max(1.0f, Target.GetHDRPaperWhiteInNits());
+        Parameters->CalibrationNits = Calibration.bShow
+            ? FVector3f(Calibration.PeakNits, Calibration.PaperWhiteNits, Calibration.UiNits) : FVector3f::ZeroVector;
         Parameters->View = View.ViewUniformBuffer;
         Parameters->SceneColor = Scene.Texture;
         Parameters->SceneColorSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
-        Parameters->SceneDepth = Depths.FindChecked(&View).Merged;
+        const auto* Buffers = Calibration.bShow ? nullptr : &Depths.FindChecked(&View);
+        Parameters->SceneDepth = Buffers ? Buffers->Merged : GSystemTextures.GetBlackDummy(Graph);
+        Parameters->NightWeights = Buffers ? Buffers->Sky.Night : FVector3f::ZeroVector;
+        Parameters->RainbowParams = FVector4f::Zero();
+        Parameters->RainbowSpectrum = GSystemTextures.GetBlackDummy(Graph);
+        Parameters->SkyBeforeTonemap = GSystemTextures.GetBlackDummy(Graph);
+        Parameters->SkyBeforeTonemapUV = FVector4f::Zero();
+        if (Buffers && Buffers->SkyBeforeTonemap.IsValid())
+        {
+            const auto& Sky = Buffers->SkyBeforeTonemap;
+            const FVector2f Extent(Sky.Texture->Desc.Extent);
+            Parameters->SkyBeforeTonemap = Sky.Texture;
+            Parameters->SkyBeforeTonemapUV = FVector4f(Sky.ViewRect.Width() / Extent.X, Sky.ViewRect.Height() / Extent.Y,
+                Sky.ViewRect.Min.X / Extent.X, Sky.ViewRect.Min.Y / Extent.Y);
+        }
+        if (Buffers && Buffers->Sky.Gradient && Buffers->Sky.Gradient->TextureReferenceRHI)
+        {
+            if (FRHITexture* Spectrum = Buffers->Sky.Gradient->TextureReferenceRHI->GetReferencedTexture())
+            {
+                Parameters->RainbowSpectrum = RegisterExternalTexture(Graph, Spectrum, TEXT("Minecraft.RainbowSpectrum"));
+                Parameters->RainbowParams = Buffers->Sky.Rainbow;
+            }
+        }
         FRDGTextureRef AtlasTexture = GSystemTextures.GetBlackDummy(Graph);
         bool bHasBlockAtlas = false;
         if (RenderEffects.BlockAtlasRHI.IsValid())
@@ -476,8 +633,10 @@ private:
         Parameters->FlagsMask = FlagsMask;
         Parameters->PostFilterId = RenderEffects.PostFilterId;
         Parameters->RenderTargets[0] = Output.GetRenderTargetBinding();
+        FGameplayVisionPS::FPermutationDomain Permutation;
+        Permutation.Set<FGameplayVisionPS::FEncoding>(int32(Encoding));
         AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.GameplayVision"), View, FScreenPassTextureViewport(Output),
-            FScreenPassTextureViewport(Scene), TShaderMapRef<FGameplayVisionPS>(GetGlobalShaderMap(View.GetShaderPlatform())), Parameters);
+            FScreenPassTextureViewport(Scene), TShaderMapRef<FGameplayVisionPS>(ShaderMap, Permutation), Parameters);
         return MoveTemp(Output);
     }
 
@@ -564,6 +723,7 @@ private:
             P->ShadowCenterM = Frame.Sun.CenterM;
             P->ShadowRadiusM = Frame.Sun.RadiusM;
             P->WaterTint = Frame.Tint;
+            P->FluidOptics = Frame.FluidOptics;
             P->WaterOpticalScale = Frame.OpticalScale;
             P->PixelMin = Scene.ViewRect.Min;
             P->PixelMax = Scene.ViewRect.Max - FIntPoint(1, 1);
@@ -595,6 +755,7 @@ private:
         Parameters->PixelMin = Scene.ViewRect.Min;
         Parameters->PixelMax = Scene.ViewRect.Max - FIntPoint(1, 1);
         Parameters->WaterTint = Frame.Tint;
+        Parameters->FluidOptics = Frame.FluidOptics;
         Parameters->WaterOpticalScale = Frame.OpticalScale;
         Parameters->AmbientRadiance = Frame.Ambient;
         Parameters->Clock = Frame.Clock;
@@ -660,6 +821,7 @@ private:
     FOpticsFrame RenderFrame;
     FGameplayViewEffects GameEffects;
     FGameplayViewEffects RenderEffects;
+    BridgeHdr::FCalibration Calibration{};
     TMap<const FSceneView*, FViewDepths> Depths;
     FBridgeWaterSunRenderState SunState;
     FBridgeWaterSunTextures SunTextures;
@@ -774,7 +936,9 @@ void FBridgeWaterOptics::CommitSection(const FIntVector& Section, int32 RegionWi
         }
         if (Role == 1 || Role == 2)
         {
-            const FVector3f Center = (Vertices[0] + Vertices[1] + Vertices[2] + Vertices[3]) * 0.25f;
+            // Sum opposite corners together so reversed winding and rotated
+            // starts give the same floating-point key on non-planar sides.
+            const FVector3f Center = ((Vertices[0] + Vertices[2]) + (Vertices[1] + Vertices[3])) * 0.25f;
             bool bDuplicate = false;
             SideCenters.Add(Center, &bDuplicate);
             if (bDuplicate)
@@ -790,12 +954,13 @@ void FBridgeWaterOptics::CommitSection(const FIntVector& Section, int32 RegionWi
             Quad.Vertices[Index] = Vertices[Index] - Offset;
             Quad.Bounds += Quad.Vertices[Index];
         }
-        if (Role == 0)
+        if (Role == 0 && !Data.WaterSource)
         {
             FBridgeWaterBoundaryTint::Append(BoundaryEdges, Section, Quad.Bounds,
                 Quad.Vertices, Water.Colors.GetData() + First);
         }
     }
+    if (Data.WaterSource) AppendWaterSourceEdges(BoundaryEdges, Section, Offset, *Data.WaterSource);
     BoundaryTint.CommitSection(Section, MoveTemp(BoundaryEdges));
 }
 
@@ -813,22 +978,26 @@ void FBridgeWaterOptics::Reset()
     Sun->Reset();
     bSceneCaustics = false;
     Tint = FVector3f(0.0497f, 0.183f, 0.955f);
-    SetGameplayViewEffects(FVector4f(0.0f), false, false, 128.0f, 0.0f);
+    // FVector4f(0.f) defaults W to one and would enable boss fog on disconnect.
+    SetGameplayViewEffects(FVector4f::Zero(), false, false, 128.0f, 0.0f);
     ResetCamera();
 }
 
 void FBridgeWaterOptics::ResetCamera()
 {
+    AmbientRadiance = OpenRadiance = FVector3f::ZeroVector;
     ExposureWeight = FilmSeconds = 0.0f;
     bHasCamera = bEyeWet = bFilmArmed = false;
     Extension->SetFrame({});
 }
 
 void FBridgeWaterOptics::UpdateCamera(const FVector& EyeCm, bool bMinecraftWet, uint32 Column, int32 MinY,
-    float DeltaSeconds, const FVector3f& Ambient, float Clock, int32 Tier)
+    float DeltaSeconds, const FVector3f& Ambient, const FVector3f& OpenLight, float Clock, int32 Tier,
+    const BridgeWire::FEnvironmentState* Fluid)
 {
     if (!IsEnabled())
     {
+        AmbientRadiance = OpenRadiance = FVector3f::ZeroVector;
         ExposureWeight = bMinecraftWet ? 1.0f : 0.0f;
         bEyeWet = bMinecraftWet;
         bHasCamera = bFilmArmed = false;
@@ -845,7 +1014,9 @@ void FBridgeWaterOptics::UpdateCamera(const FVector& EyeCm, bool bMinecraftWet, 
     Frame.Origin = SectionOrigin(EyeSection);
     Frame.Debug = FMath::Clamp(CVarWaterP2Debug.GetValueOnGameThread(), 0, 6);
     Frame.OpticalScale = BridgeQuality::WaterOpticalScale();
-    Frame.Ambient = Ambient;
+    AmbientRadiance = Ambient;
+    OpenRadiance = OpenLight;
+    Frame.Ambient = AmbientRadiance;
     Frame.Clock = Clock;
     Frame.MaxPathM = Tier == 0 ? 45.0f : 80.0f;
     Frame.bDistortion = CVarWaterP2Distortion.GetValueOnGameThread() != 0;
@@ -872,6 +1043,7 @@ void FBridgeWaterOptics::UpdateCamera(const FVector& EyeCm, bool bMinecraftWet, 
         }
     }
 
+    FNearTriangleBudget Budget;
     for (int32 Z = MinSection.Z; Z <= MaxSection.Z; ++Z)
     {
         for (int32 X = MinSection.X; X <= MaxSection.X; ++X)
@@ -913,12 +1085,12 @@ void FBridgeWaterOptics::UpdateCamera(const FVector& EyeCm, bool bMinecraftWet, 
                             Frame.Source = ENearSource::Interface;
                             const float HeightDelta = float(WorldOrigin.Z + Closest.Z - Frame.Origin.Z);
                             MatchingTopCm = Quad.Role == 0 ? HeightDelta : -NoBoundary;
-                            TargetTint = FVector3f(Quad.Tint.R, Quad.Tint.G, Quad.Tint.B) / 255.0f;
+                            if ((Quad.Tint.A & 128) == 0) TargetTint = FVector3f(Quad.Tint.R, Quad.Tint.G, Quad.Tint.B) / 255.0f;
                         }
-                        if (DistanceSq <= FMath::Square(100.0f) && Frame.Triangles.Num() < MaxTriangles)
+                        if (FNearTriangle* Triangle = Budget.Acquire(Frame, DistanceSq))
                         {
-                            Frame.Triangles.Add({FVector4f(A + Offset, float(Quad.Role)),
-                                FVector4f(B + Offset, Normal.X), FVector4f(C + Offset, Normal.Y)});
+                            *Triangle = {FVector4f(A + Offset, float(Quad.Role)),
+                                FVector4f(B + Offset, Normal.X), FVector4f(C + Offset, Normal.Y)};
                         }
                     }
                 }
@@ -937,7 +1109,9 @@ void FBridgeWaterOptics::UpdateCamera(const FVector& EyeCm, bool bMinecraftWet, 
         }
     }
     Tint = bCut ? TargetTint : FMath::Lerp(Tint, TargetTint, FMath::Clamp(DeltaSeconds * 5.0f, 0.0f, 1.0f));
-    Frame.Tint = Tint;
+    // Do not accumulate custom liquids into the vanilla biome smoothing history.
+    Frame.Tint = Fluid ? Fluid->FluidTransmission : Tint;
+    Frame.FluidOptics = Fluid ? 0x10000u | Fluid->FluidSettings : 0;
     const float Weight = 1.0f - FMath::SmoothStep(-35.0f, 35.0f, Frame.EyeSignedCm);
     ExposureWeight = bCut ? Weight : FMath::FInterpTo(ExposureWeight, Weight, DeltaSeconds, 6.0f);
     if (bCut || Frame.EyeSignedCm < -6.0f)
@@ -957,3 +1131,98 @@ void FBridgeWaterOptics::UpdateCamera(const FVector& EyeCm, bool bMinecraftWet, 
     bHasCamera = true;
     Extension->SetFrame(MoveTemp(Frame));
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeGameplayDecodePQTest, "MinecraftUEViewer.HDR.GameplayDecodePQ",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::NonNullRHI | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeGameplayDecodePQTest::RunTest(const FString&)
+{
+    TestFalse(TEXT("New gameplay state has no post effects"), FGameplayViewEffects{}.HasPostTonemapEffects());
+    TestFalse(TEXT("New sky state has no rainbow"), FBridgeHdrSkyEffects{}.IsActive());
+    const FBridgeScreenEffects Frame;
+    TestEqual(TEXT("No boss fog on a new frame"), Frame.Strengths.W, 0.f);
+    TestTrue(TEXT("Empty fire and suffocation texture bounds"),
+        Frame.FireUV == FVector4f::Zero() && Frame.SuffocateUV == FVector4f::Zero());
+
+    // Exercise the production ScreenPassVS/DecodePQPS linkage and the viewport
+    // offset, even on an SDR desktop. A 200 nit PQ patch is 2.5 in scRGB.
+    const FIntPoint Size(6, 4);
+    const FIntRect Region(1, 1, 5, 3);
+    TArray<FFloat16Color> Pixels;
+    ENQUEUE_RENDER_COMMAND(TestMinecraftGameplayDecodePQ)(
+        [Size, Region, &Pixels](FRHICommandListImmediate& Cmd)
+        {
+            const auto Flags = TexCreate_ShaderResource | TexCreate_RenderTargetable;
+            FTextureRHIRef Target = Cmd.CreateTexture(FRHITextureCreateDesc::Create2D(
+                TEXT("Minecraft.TestGameplayLinear"), Size, PF_FloatRGBA).SetFlags(Flags));
+            FRDGBuilder Graph(Cmd);
+            FRDGTextureRef Output = RegisterExternalTexture(Graph, Target, TEXT("Minecraft.TestGameplayLinear"));
+            FRDGTextureRef Input = Graph.CreateTexture(FRDGTextureDesc::Create2D(Size, PF_A2B10G10R10,
+                FClearValueBinding::Black, Flags), TEXT("Minecraft.TestGameplayPQ"));
+            AddClearRenderTargetPass(Graph, Input, FLinearColor::Black);
+            AddClearRenderTargetPass(Graph, Input, FLinearColor(0.579133f, 0.579133f, 0.579133f, 1.f), Region);
+            AddClearRenderTargetPass(Graph, Output, FLinearColor::Transparent);
+            auto* Decode = Graph.AllocParameters<FGameplayDecodePQPS::FParameters>();
+            Decode->SceneColor = Input;
+            Decode->RenderTargets[0] = FRenderTargetBinding(Output, ERenderTargetLoadAction::ELoad);
+            const FScreenPassTextureViewport Viewport(Size, Region);
+            const FScreenPassViewInfo ViewInfo(GMaxRHIFeatureLevel);
+            AddDrawScreenPass(Graph, RDG_EVENT_NAME("Minecraft.TestGameplayDecodePQ"), ViewInfo,
+                Viewport, Viewport, TShaderMapRef<FGameplayDecodePQPS>(GetGlobalShaderMap(GMaxRHIFeatureLevel)), Decode);
+            Graph.Execute();
+            Cmd.ReadSurfaceFloatData(Target, FIntRect(FIntPoint::ZeroValue, Size), Pixels, FReadSurfaceDataFlags(RCM_MinMax));
+        });
+    FlushRenderingCommands();
+    if (!TestEqual(TEXT("PQ decode readback"), Pixels.Num(), Size.X * Size.Y)) return false;
+    for (int32 Y = 0; Y < Size.Y; ++Y)
+    for (int32 X = 0; X < Size.X; ++X)
+    {
+        const FLinearColor Expected = Region.Contains(FIntPoint(X, Y))
+            ? FLinearColor(2.5f, 2.5f, 2.5f, 1.f) : FLinearColor::Transparent;
+        const FLinearColor Pixel = Pixels[Y * Size.X + X].GetFloats();
+        TestTrue(FString::Printf(TEXT("PQ decode (%d, %d), observed %s"), X, Y, *Pixel.ToString()),
+            Pixel.Equals(Expected, 0.025f));
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWaterCurveOpticsTest, "MinecraftUEViewer.Water.CurveOptics",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeWaterCurveOpticsTest::RunTest(const FString&)
+{
+    FNearTriangleBudget Budget;
+    FOpticsFrame Frame;
+    TestNull(TEXT("Reject distant geometry"), Budget.Acquire(Frame, 10001.0f));
+    for (int32 I = MaxTriangles * 3 - 1; I >= 0; --I)
+    {
+        FNearTriangle* Slot = Budget.Acquire(Frame, float(I));
+        if (!TestNotNull(TEXT("Always accept a nearer candidate"), Slot)) return false;
+        Slot->A = FVector4f(float(I));
+    }
+    TestNull(TEXT("Farther candidates cannot displace the eye interface"), Budget.Acquire(Frame, float(MaxTriangles)));
+    TestEqual(TEXT("No extra shader slots"), Frame.Triangles.Num(), MaxTriangles);
+    TSet<int32> Retained;
+    for (const auto& T : Frame.Triangles) Retained.Add(int32(T.A.X));
+    for (int32 I = 0; I < MaxTriangles; ++I)
+        TestTrue(TEXT("Late nearest triangles remain available to P2"), Retained.Contains(I));
+
+    McTerrain::FLayerData Source;
+    const FVector3f Offset(1600, -3200, 9600);
+    const FVector3f A(100, -1600, 87.5f), B(100, -1500, 87.5f), C(200, -1500, 75), D(200, -1600, 75);
+    Source.Positions = {A + Offset, B + Offset, C + Offset, D + Offset,
+        A + Offset, D + Offset, C + Offset, B + Offset};
+    Source.Colors = {FColor::Red, FColor::White, FColor::White, FColor::Blue,
+        FColor::Red, FColor::Blue, FColor::White, FColor::White};
+    Source.WetFaces = {{0, {}}, {1, {}}};
+    TArray<FBridgeWaterTintEdge> Edges;
+    AppendWaterSourceEdges(Edges, FIntVector(12, 4, -3), Offset, Source);
+    if (!TestEqual(TEXT("The reversed underside contributes no duplicate edge"), Edges.Num(), 1)) return false;
+    TestEqual(TEXT("The seam spans the original block"), Edges[0].Corner, FIntPoint(208, -47));
+    TestEqual(TEXT("Preserve the source slope"), Edges[0].Top, FVector2f(0.875f, 0.75f));
+    TestEqual(TEXT("Preserve both source colors"), Edges[0].First, FColor::Red);
+    TestEqual(TEXT("Preserve the far color"), Edges[0].Last, FColor::Blue);
+    return true;
+}
+#endif

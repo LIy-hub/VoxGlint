@@ -143,7 +143,7 @@ sourceSets.configureEach { source ->
     source.resources.setSrcDirs([rootProject.file("src/$source.name/resources")])
 }
 def portableTests = ['verifyApiContract', 'verifySharedRuntime', 'verifyBridgeHandshake',
-                     'verifyRendererInstall', 'verifyRenderHandoff', 'verifyRigidPose']
+                     'verifyRendererInstall', 'verifyRenderHandoff', 'verifyControlHistory', 'verifySettingsRestoreTransaction', 'verifyCameraPoseBuffer', 'verifySceneCaptureHistory', 'verifyVisualEffectsHistory', 'verifyConnectionBinding', 'verifyLodPublicationHistory', 'verifyRigidPose', 'verifyConnectionAdvertisements', 'verifyScenePublication']
 def portableJava = (project.findProperty('bridgeCoreJava') ?: targetJava).toInteger()
 tasks.register('verifySharedBridge') {
     group = 'verification'
@@ -285,6 +285,69 @@ tasks.register('apiJar', Jar) {
     from sourceSets.api.output
 }
 
+tasks.register('verifyConnectionAdvertisements', JavaExec) {
+    group = 'verification'
+    description = 'Check reliable settings advertisements and queue rejection without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.ConnectionAdvertisementsContract'
+}
+
+tasks.register('verifyScenePublication', JavaExec) {
+    group = 'verification'
+    description = 'Check reliable scene publication facts and write admission without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.ScenePublicationContract'
+}
+
+tasks.register('verifyControlHistory', JavaExec) {
+    group = 'verification'
+    description = 'Check control and camera history transitions without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.ControlHistoryContract'
+}
+
+tasks.register('verifyLodPublicationHistory', JavaExec) {
+    group = 'verification'
+    description = 'Check LOD contract publication history and heartbeat without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.LodPublicationHistoryContract'
+}
+
+tasks.register('verifyConnectionBinding', JavaExec) {
+    group = 'verification'
+    description = 'Check phased transport binding and identity/presentation gating without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.ConnectionBindingContract'
+}
+
+tasks.register('verifyVisualEffectsHistory', JavaExec) {
+    group = 'verification'
+    description = 'Verify visual-effect snapshot history and camera authority deltas without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.VisualEffectsHistoryContract'
+}
+
+tasks.register('verifySceneCaptureHistory', JavaExec) {
+    group = 'verification'
+    description = 'Check near scene basis identity and environment publication history without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.SceneCaptureHistoryContract'
+}
+
+tasks.register('verifyCameraPoseBuffer', JavaExec) {
+    group = 'verification'
+    description = 'Check the camera SHM slot byte layout and projection/viewport guards without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.CameraPoseBufferContract'
+}
+
+tasks.register('verifySettingsRestoreTransaction', JavaExec) {
+    group = 'verification'
+    description = 'Check settings write and compensation order through fault injection without Minecraft.'
+    classpath = sourceSets.coreContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.SettingsRestoreTransactionContract'
+}
+
 tasks.register('verifyApiContract', JavaExec) {
     group = 'verification'
     classpath = sourceSets.apiContract.runtimeClasspath
@@ -309,12 +372,48 @@ tasks.register('verifyDiagnostics', JavaExec) {
     if (providers.gradleProperty('diagnosticsWireSmoke').isPresent()) args 'wire'
 }
 
+tasks.register('verifyPbrContainer', JavaExec) {
+    group = 'verification'
+    description = 'Validate legacy and expanded PBR containers and exact cache digests.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.PbrContainerContract'
+    args rootProject.file('src/main/resources/assets/minecraft_ue_bridge/vanilla.pbr').absolutePath
+}
+
+tasks.register('verifyHeightPlane', JavaExec) {
+    group = 'verification'
+    description = 'Validate optional VGH1 height maps and bounded sprite-local R8 rows.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.HeightPlaneContract'
+    args rootProject.file('src/main/resources/assets/minecraft_ue_bridge/vanilla.height').absolutePath
+}
+
+tasks.register('verifyAtlasPromotionBudget', JavaExec) {
+    group = 'verification'
+    description = 'Check deterministic optional atlas promotion budget and native-probe admission.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.AtlasPromotionBudgetContract'
+}
+
+tasks.register('verifyAuxAtlasLayout', JavaExec) {
+    group = 'verification'
+    description = 'Check independent auxiliary layout, mapping, mips and bounded rows.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.AuxAtlasLayoutContract'
+}
+
 tasks.register('verifyTerrainAtlas', JavaExec) {
+    dependsOn tasks.named('verifyPbrContainer'), tasks.named('verifyHeightPlane'), tasks.named('verifyAtlasPromotionBudget'), tasks.named('verifyAuxAtlasLayout')
     group = 'verification'
     description = 'Check the terrain atlas wire format and LabPBR resource handling without a game window.'
     dependsOn tasks.named('atlasContractClasses')
     classpath = sourceSets.atlasContract.runtimeClasspath
     mainClass = 'dev.minecraftue.bridge.TerrainAtlasContract'
+    systemProperty 'minecraftue.pbrContractTarget', mcTarget
     jvmArgs '--enable-native-access=ALL-UNNAMED'
     systemProperty 'minecraftue.gradientNormals', providers.systemProperty('minecraftue.gradientNormals').getOrElse('true')
     args temporaryDir.absolutePath
@@ -501,6 +600,14 @@ tasks.register('verifyRemoteChunkCache', JavaExec) {
     args temporaryDir.absolutePath
 }
 
+tasks.register('verifyFarCacheLifecycle', JavaExec) {
+    group = 'verification'
+    description = 'Check cache World publication transaction and cache-monitor ordering.'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.FarCacheLifecycleContract'
+}
+
 tasks.register('verifyRenderHandoff', JavaExec) {
     group = 'verification'
     description = 'Verify presentation ownership, cancellation, foreground checks and recovery.'
@@ -542,21 +649,19 @@ tasks.register('verifyMinecraftTarget', JavaExec) {
 }
 
 tasks.named('check') {
-    dependsOn tasks.named('verifyMinecraftTarget'), tasks.named('verifyBridgeArtifact'), tasks.named('verifySharedRuntime')
+    dependsOn tasks.named('verifyMinecraftTarget'), tasks.named('verifyBridgeArtifact'), tasks.named('verifySharedBridge')
     dependsOn tasks.named('verifyNearWindow')
-    dependsOn tasks.named('verifyRenderHandoff')
     dependsOn tasks.named('verifyDiagnostics')
-    dependsOn tasks.named('verifyApiContract'), tasks.named('verifyTranslatorHost')
+    dependsOn tasks.named('verifyTranslatorHost')
     dependsOn tasks.named('translatorFixtureJar')
-    dependsOn tasks.named('verifyRemoteChunkCache')
+    dependsOn tasks.named('verifyRemoteChunkCache'), tasks.named('verifyFarCacheLifecycle')
     dependsOn tasks.named('verifySectionGlass'), tasks.named('verifyWeatherTransport'), tasks.named('verifyDynamicOverlays')
-    dependsOn tasks.named('verifyRigidPose')
     dependsOn tasks.named('verifyTerrainAtlas'), tasks.named('verifySectionLighting'),
         tasks.named('verifyProtocolParity'),
         tasks.named('verifyClipmapMaterials'), tasks.named('verifyExternalLod'),
             tasks.named('verifyHudProgress'), tasks.named('verifyTerrainSharedMemory'),
             tasks.named('verifyVisualEffectsSharedMemory'),
-            tasks.named('verifySettings'), tasks.named('verifyRendererInstall'), tasks.named('verifyBridgeHandshake')
+            tasks.named('verifySettings')
 }
 
 tasks.named('jar', Jar) {
@@ -573,6 +678,14 @@ tasks.named('jar', Jar) {
 }
 
 processResources {
+    // Explicit production allow-list. Do not package the audit artifacts or raw game textures.
+    from(rootProject.file('../candidate')) {
+        include 'vanilla-special-01.pbr', 'vanilla-special-02.pbr', 'vanilla-special-03.pbr',
+                'vanilla-special-delta.pbr', 'special-entity-static.pbr', 'potent-sulfur.pbr',
+                'native-special-wood.dyn', 'native-special-ghast.dyn', 'native-special-final.dyn',
+                'animated-candidate.vgf', 'animated-more-candidate.vgf', 'animated-final-candidate.vgf'
+        into 'assets/minecraft_ue_bridge'
+    }
     inputs.property 'minecraftVersion', mcTarget
     inputs.property 'version', project.version
     inputs.property 'bridgeProtocol', bridge_protocol
@@ -600,4 +713,16 @@ tasks.named('processTranslatorFixtureResources') {
     inputs.property 'loaderVersion', loaderMinimum
     inputs.property 'javaVersion', targetJava
     filesMatching('fabric.mod.json') { expand minecraftVersion: mcTarget, loaderVersion: loaderMinimum, javaVersion: targetJava }
+}
+
+tasks.register('exportMaterialGallery', JavaExec) {
+    group = 'verification'
+    dependsOn tasks.named('atlasContractClasses')
+    classpath = sourceSets.atlasContract.runtimeClasspath
+    mainClass = 'dev.minecraftue.bridge.MaterialGallery'
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    workingDir temporaryDir
+    if (project.hasProperty('galleryPack')) systemProperty 'galleryPack', project.property('galleryPack')
+    if (project.hasProperty('galleryBatch')) systemProperty 'galleryBatch', project.property('galleryBatch')
+    args project.findProperty('galleryFile') ?: new File(temporaryDir, 'gallery.bin').absolutePath
 }

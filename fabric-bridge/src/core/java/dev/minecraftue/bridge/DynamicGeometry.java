@@ -18,12 +18,22 @@ record DynamicGeometry(int texture, int secondaryTexture, int shaderKind, int bl
         return vertices.remaining() / DYNAMIC_VERTEX_BYTES;
     }
 
+    // Only negotiated particle quads use this topology code on the wire.
+    // Internally they are ordinary quads, including during sorting and batching.
+    static final int PARTICLE_KIND_QUADS = 0x84;
+
     ByteBuffer encode(int scene, int space, int meshId) {
+        return encode(scene, space, meshId, false);
+    }
+
+    ByteBuffer encode(int scene, int space, int meshId, boolean waterParticleKinds) {
+        int wireTopology = waterParticleKinds && space == DYNAMIC_PARTICLES && topology == 4
+                ? PARTICLE_KIND_QUADS : topology;
         boolean hasSpecial = shaderKind != DYNAMIC_SHADER_STANDARD || secondaryTexture != DYNAMIC_WHITE;
         int headerBytes = DYNAMIC_MESH_HEADER_BYTES + (hasSpecial ? DYNAMIC_MESH_SPECIAL_EXT_BYTES : 0);
         ByteBuffer packet = frame(DYNAMIC_MESH, headerBytes + vertices.remaining())
                 .putInt(scene).put((byte) space).putInt(meshId).putInt(texture)
-                .put((byte) blend).put((byte) topology).putInt(vertexCount());
+                .put((byte) blend).put((byte) wireTopology).putInt(vertexCount());
         if (hasSpecial) {
             packet.put((byte) shaderKind).putInt(secondaryTexture);
         }

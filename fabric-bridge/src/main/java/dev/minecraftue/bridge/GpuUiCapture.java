@@ -2,6 +2,8 @@ package dev.minecraftue.bridge;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.logging.LogUtils;
+import com.sun.jna.Pointer;
+import com.sun.jna.platform.win32.User32;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.EXTMemoryObject;
 import org.lwjgl.opengl.EXTMemoryObjectWin32;
@@ -29,6 +31,7 @@ final class GpuUiCapture {
     private static final long CAPTURE_GAP_NS = 500_000_000L;
     private static final int MAILBOX_BYTES = 208;
     private static final int RENDERER_PID = 40;
+    private static final int CONSUMER_POLL = 44;
     private static final int TEXTURE_HANDLE_BASE = 160;
     private static final int FENCE_HANDLE_BASE = 184;
     private static final int STATUS = 0;
@@ -63,7 +66,7 @@ final class GpuUiCapture {
                 closePool();
             }
             if (pool == null) {
-                pool = new Pool(connection, target.width, target.height, generation, now, target);
+                pool = new Pool(connection, target.width, target.height, generation, target);
             }
             Pool current = pool;
             INT.setRelease(current.mailbox, DRAWN, ++current.drawn);
@@ -72,7 +75,7 @@ final class GpuUiCapture {
                 throw new IllegalStateException("D3D12 did not offer compatible shared textures");
             }
             if (status == 0) {
-                if (now - current.offeredAt > TIMEOUT_NS) {
+                if (current.watchdog.waiting(now, 0, foreground(connection)) != Stall.NONE) {
                     throw new TransientInteropException("D3D12 shared HUD offer timed out");
                 }
                 return false;
@@ -80,7 +83,7 @@ final class GpuUiCapture {
             if (!current.imported) {
                 current.importObjects();
             }
-            boolean submitted = current.submit(target, opaque, now, timing, contentAt);
+            boolean submitted = current.submit(connection, target, opaque, now, timing, contentAt);
             if (current.reclaimed && retryPolicy.hasPendingRetries()) {
                 retryPolicy.succeeded();
                 LOGGER.info("Minecraft UE HUD: recovered {}/D3D12 shared textures {}x{}",
@@ -115,6 +118,17 @@ final class GpuUiCapture {
     }
 
     record Adapter(int luidLow, int luidHigh, int nodes) {}
+
+    private static boolean foreground(LocalTransport.Connection connection) {
+        var mode = RenderModeController.INSTANCE;
+        // Managed input ownership excludes a minimized/background renderer and both handoff phases.
+        // Mouse capture alone is not useful here: a menu in the foreground also releases it.
+        if (mode.managesWindow()) return mode.acceptsRemoteInput(connection);
+        if (!BridgePresentation.legacySingleWindow()) return true;
+        if (!BridgePresentation.hasHandedOff(connection)) return false;
+        var window = User32.INSTANCE.GetForegroundWindow();
+        return window != null && Pointer.nativeValue(window.getPointer()) == connection.presentingWindow;
+    }
 
     private static boolean supportsOpenGl() {
         var caps = GL.getCapabilities();
@@ -189,19 +203,41 @@ final class GpuUiCapture {
         }
     }
 
+    enum Stall { NONE, FENCES, CONSUMER }
+
     static final class ProgressWatchdog {
+        static final long MAX_BLOCKED_NS = 20_000_000_000L;
         private boolean blocked;
         private long blockedSince;
+        private long activeSince;
         private long lastAttempt;
+        private long lastPollAt;
+        private int lastPoll;
 
-        boolean waiting(long now) {
-            // Resource reload and world startup can pause capture with all slots occupied.
+        Stall waiting(long now, int consumerPoll, boolean foreground) {
+            if (!foreground) {
+                progressed();
+                return Stall.NONE;
+            }
             if (!blocked || now - lastAttempt >= CAPTURE_GAP_NS) {
                 blocked = true;
-                blockedSince = now;
+                blockedSince = activeSince = lastPollAt = now;
+                lastPoll = consumerPoll;
             }
             lastAttempt = now;
-            return now - blockedSince >= TIMEOUT_NS;
+            if (consumerPoll == 0) {
+                // Legacy renderer, or an offer that has not yet been accepted.
+                return now - blockedSince >= TIMEOUT_NS ? Stall.FENCES : Stall.NONE;
+            }
+            if (consumerPoll != lastPoll) {
+                // UE's first world frame can pause polling for seconds while Minecraft keeps drawing.
+                if (now - lastPollAt >= CAPTURE_GAP_NS) activeSince = now;
+                lastPollAt = now;
+                lastPoll = consumerPoll;
+                if (now - activeSince >= TIMEOUT_NS) return Stall.FENCES;
+            }
+            // Even a dead consumer or one polling very sporadically gets a bounded recovery attempt.
+            return now - blockedSince >= MAX_BLOCKED_NS ? Stall.CONSUMER : Stall.NONE;
         }
 
         void progressed() {
@@ -221,7 +257,6 @@ final class GpuUiCapture {
         long sequence;
         long dropped;
         int usedSlots;
-        final long offeredAt;
         final ProgressWatchdog watchdog = new ProgressWatchdog();
         boolean imported;
         boolean reclaimed;
@@ -232,7 +267,7 @@ final class GpuUiCapture {
         long pendingContentAt;
         final long timingPool;
 
-        Pool(LocalTransport.Connection connection, int width, int height, int generation, long now, RenderTarget source) {
+        Pool(LocalTransport.Connection connection, int width, int height, int generation, RenderTarget source) {
             Adapter adapter;
             vulkan = McGpu.vulkanInterop(source).orElse(null);
             if (vulkan != null) {
@@ -250,7 +285,6 @@ final class GpuUiCapture {
             this.width = width;
             this.height = height;
             this.generation = generation;
-            offeredAt = now;
             UUID id = UUID.randomUUID();
             timingPool = id.getMostSignificantBits();
             String guid = id.toString().toUpperCase(Locale.ROOT);
@@ -299,11 +333,14 @@ final class GpuUiCapture {
             }
         }
 
-        boolean submit(RenderTarget source, boolean opaque, long now, BridgeLatencyCapture.Session timing, long contentAt) {
+        boolean submit(LocalTransport.Connection connection, RenderTarget source, boolean opaque, long now,
+                       BridgeLatencyCapture.Session timing, long contentAt) {
             if (pendingSlot >= 0) {
                 if (timing != null) timing.event("hudGpuPending", 0, timingPool, 0);
                 return true;
             }
+            // Acquire the completed poll before sampling releases from that poll.
+            int consumerPoll = (int) INT.getAcquire(mailbox, CONSUMER_POLL);
             for (int index = 0; index < slots.length; index++) {
                 Slot slot = slots[index];
                 int offset = SLOT_BASE + index * SLOT_BYTES;
@@ -344,8 +381,13 @@ final class GpuUiCapture {
             }
             LONG.setRelease(mailbox, DROPPED, ++dropped);
             if (timing != null) timing.event("hudGpuNoSlot", 0, timingPool, 0);
-            if (watchdog.waiting(now)) {
-                throw new TransientInteropException("shared HUD fences stopped making progress");
+            Stall stall = watchdog.waiting(now, consumerPoll, foreground(connection));
+            if (stall != Stall.NONE) {
+                String reason = stall == Stall.FENCES ? "shared HUD fences stopped making progress"
+                        : "shared HUD consumer unresponsive or polling too slowly";
+                throw new TransientInteropException(reason + " (generation=" + generation + ", published=" + sequence
+                        + ", poll=" + Integer.toUnsignedString(consumerPoll) + ", blockedMs="
+                        + (now - watchdog.blockedSince) / 1_000_000L + ")");
             }
             return true;
         }

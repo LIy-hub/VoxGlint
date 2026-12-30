@@ -5,6 +5,7 @@ import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.GpuTexture;
 import com.mojang.logging.LogUtils;
+import dev.minecraftue.bridge.mixin.AnimationFrameAccessor;
 import dev.minecraftue.bridge.mixin.TextureAtlasAccessor;
 import dev.minecraftue.bridge.mixin.TextureAtlasSpriteAccessor;
 import net.minecraft.client.renderer.texture.SpriteContents;
@@ -99,6 +100,10 @@ final class AtlasPatchStream extends AtlasPatchCodec {
             List<Region> regions = regions(sprite.getX(), sprite.getY(), sprite.contents().width(),
                     sprite.contents().height(), padding, atlasW, atlasH, gpuMips, mipCount, scaleShift);
             atlas.slots.add(new Slot(animations.get(i), regions));
+            if (id == DYNAMIC_BLOCK_ATLAS) {
+                var clock = (AnimationFrameAccessor) (Object) animations.get(i);
+                atlas.aux.track(sprite, regions, scaleShift, clock::minecraftUe$frame, true);
+            }
             // The base atlas upload uses the first frame. Bring it to the current frame once.
             atlas.dirty.addAll(regions);
         }
@@ -160,6 +165,7 @@ final class AtlasPatchStream extends AtlasPatchCodec {
                 dirty.add(atlas);
             }
             readback = new Readback(atlas, regions);
+            readback.aux = atlas.aux.snapshot(scene, regions);
             try {
                 readback.copy(scene, pixelBytes, plan(sources, stagingBytes));
             } catch (RuntimeException failure) {
@@ -185,7 +191,8 @@ final class AtlasPatchStream extends AtlasPatchCodec {
 
     boolean publish(LocalTransport.Connection connection) {
         if (readback == null || readback.failure != null || readback.frame == null || !readback.atlas.isCurrent()
-                || !connection.sendDynamic(DYNAMIC_TEXTURE_TRANSFER, List.of(readback.frame))) {
+                || !connection.sendDynamic(DYNAMIC_TEXTURE_TRANSFER, AnimatedPbr.group(readback.frame, readback.aux,
+                        connection.controlShm.peerCapabilities()))) {
             return false;
         }
         readback.atlas.retry.reset();
@@ -209,6 +216,7 @@ final class AtlasPatchStream extends AtlasPatchCodec {
         final int id;
         final TextureAtlas source;
         final GpuTexture gpu;
+        final AnimatedPbr aux = new AnimatedPbr();
         final List<Slot> slots = new ArrayList<>();
         final LinkedHashSet<Region> dirty = new LinkedHashSet<>();
         final TextureReadbackRetry retry = new TextureReadbackRetry();
@@ -225,6 +233,7 @@ final class AtlasPatchStream extends AtlasPatchCodec {
     private final class Readback {
         final Atlas atlas;
         final List<Region> regions;
+        List<ByteBuffer> aux;
         volatile ByteBuffer frame;
         volatile RuntimeException failure;
 

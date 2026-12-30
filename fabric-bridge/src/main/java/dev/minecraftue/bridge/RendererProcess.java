@@ -278,23 +278,18 @@ final class RendererProcess {
         String configured = System.getProperty(DIRECTORY_PROPERTY);
         try {
             Path instance = FabricLoader.getInstance().getGameDir().toAbsolutePath().normalize();
-            if (configured == null) {
-                Path installed = RendererInstaller.installedExecutable(instance, compatibleRelease());
-                if (installed != null) {
-                    return installed;
-                }
-                Path manual = instance.resolve(RendererInstaller.MANUAL_DIRECTORY);
-                if (RendererInstaller.hasShippingLayout(manual)) {
-                    return manual.resolve(RendererInstaller.EXECUTABLE);
-                }
-                LOGGER.info("Minecraft UE Bridge renderer is missing or incomplete at {}", manual);
-            } else {
-                Path candidate = instance.resolve(configured).resolve(RendererInstaller.EXECUTABLE).normalize();
-                if (Files.isRegularFile(candidate)) {
-                    return candidate;
-                }
-                LOGGER.info("Minecraft UE Bridge configured renderer missing at {}", candidate);
+            RendererInstaller.Release release = compatibleRelease();
+            if (release == null) {
+                LOGGER.warn("Missing or incompatible VoxGlint renderer release metadata");
+                return null;
             }
+            Path executable = RendererInstaller.selectedExecutable(instance, release, configured);
+            if (executable == null && configured != null) {
+                LOGGER.warn("Configured renderer at {} is missing, incomplete or incompatible. Check {} for version {} "
+                                + "(protocol {}) or remove -D{} to use the installer.",
+                        configured, RendererInstaller.MANIFEST_NAME, release.version(), release.protocol(), DIRECTORY_PROPERTY);
+            }
+            return executable;
         } catch (InvalidPathException e) {
             LOGGER.warn("Invalid Minecraft UE Bridge renderer directory: {}", configured, e);
         }

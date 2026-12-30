@@ -13,6 +13,7 @@ final class DynamicOverlayContract {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         TextureReadbackRetryContract.main(args);
+        ParticleLightingContract.verify();
         var capture = new DynamicMeshCapture(new DynamicTextureStream());
         capture.setDynamicRenderStates(true);
         capture.setDynamicSpecialMaterials(true);

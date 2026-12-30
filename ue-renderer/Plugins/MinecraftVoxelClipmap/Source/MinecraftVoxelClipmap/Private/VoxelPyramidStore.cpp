@@ -11,9 +11,11 @@
 #include "Compression/lz4.h"
 #include "GenericPlatform/GenericPlatformFile.h"
 #include "HAL/PlatformFileManager.h"
+#include "HAL/PlatformMisc.h"
 #include "Misc/Crc.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "Misc/ScopeLock.h"
 
 namespace MinecraftVoxelClipmap
 {
@@ -23,7 +25,10 @@ static FPyramidCell ReducePyramidCellWithLut(const FPyramidCell (&Children)[8],
 namespace
 {
 using namespace MinecraftAnvil;
-constexpr uint32 FormatVersion = 7; // Wet cells retain their source water elevation.
+DEFINE_LOG_CATEGORY_STATIC(LogVoxelPyramid, Log, All);
+constexpr uint32 LeafOnlyVersion = 10;
+constexpr uint32 FormatVersion = 11; // Adds dry, unlit vertical log occupancy at L1.
+constexpr uint8 EmptyProtochunk = 1u << 7; // Extra flag on a successfully decoded, present column.
 constexpr char Magic[8] = {'V', 'G', 'P', 'Y', 'R', '0', '0', '1'};
 constexpr uint64 MaterialFooterMagic = 0x324C4F434D444756ull;
 constexpr int32 RegionBlocks = RegionEdge * ChunkEdge;
@@ -43,6 +48,8 @@ struct FDiskHeader
     uint64 Generation = 0;
     uint32 DirectoryCRC32 = 0;
     uint8 Columns[RegionColumnCount]{};
+
+    bool HasColumn(int32 Index) const { return (Columns[Index] & ~EmptyProtochunk) == uint8(EChunkStatus::Loaded); }
 };
 
 struct FDiskMaterialFooter
@@ -68,6 +75,13 @@ struct FDirectoryEntry
 };
 #pragma pack(pop)
 static_assert(sizeof(FDirectoryEntry) == 32);
+
+FDirectoryEntry StreamEntry(FDirectoryEntry Entry)
+{
+    Entry.Offset = 0; // A different brick can shift file offsets.
+    if (Entry.Kind == EBrickKind::OccludedSolid) Entry.Kind = EBrickKind::Uniform;
+    return Entry;
+}
 
 struct FEncodedBrick
 {
@@ -146,11 +160,11 @@ struct FColorAccumulator
     int32 CanonTint[8][3]{};
     int32 CanonCount = 0;
 
-    void Add(uint32 Material, int32 Height, TConstArrayView<FPackedClipmapMaterialGpu> DynamicLut)
+    void Add(uint32 Material, int32 Height, TConstArrayView<FPackedClipmapMaterialGpu> DynamicLut, int32 Coverage = 1)
     {
         if (!(Material & PyramidPresent)) return;
         const bool bSurface = (Material & PyramidSurface) != 0;
-        const int32 W = bSurface ? 4 : 1;
+        const int32 W = (bSurface ? 4 : 1) * Coverage;
         const uint32 Id = Material & 4095u;
         uint32 Albedo = 0;
         if (!(Material & PyramidWater) && IsCanonicalVisualMaterialId(Id))
@@ -231,8 +245,90 @@ struct FColorAccumulator
     }
 };
 
-bool IsValidCell(const FPyramidCell& Cell)
+struct FCanopyCoverage
 {
+    int32 Lower = 0, Upper = 0, Peak = 0;
+    uint32 Footprint = 0;
+
+    void Add(int32 Octant, int32 Coverage)
+    {
+        (Octant < 4 ? Lower : Upper) += Coverage;
+        Peak = FMath::Max(Peak, Coverage);
+        Footprint |= 1u << (Octant & 3);
+    }
+
+    bool Keep(const FPyramidCell (&Children)[8], int32 ChildSize, int32 SolidCount) const
+    {
+        // Only the first reduction sees individual blocks. Cull isolated leaves
+        // and vertical strands here. At later levels a single dense child is a
+        // real cluster, and a crown's volume fraction falls as cells get taller.
+        const bool bBroad = (Footprint & (Footprint - 1)) != 0;
+        const int32 HeightScore = Lower + 2 * Upper;
+        if (ChildSize == 1)
+        {
+            if (!bBroad || HeightScore < 21 || Lower + Upper < 5 * SolidCount) return false;
+        }
+        else
+        {
+            const int32 Minimum = ChildSize == 2 ? 5 : ChildSize == 4 ? 4 : 3;
+            // A trunk cell is itself a conservative union, not a full cube of
+            // wood. Allow an attached leaf cluster to represent the crown.
+            const bool bAttached = SolidCount > 0 && SolidCount <= 3 && Lower + Upper >= 2;
+            if (!bAttached && ((!bBroad && Peak < 3) || HeightScore < Minimum)) return false;
+        }
+        if (!SolidCount) return true;
+        if (SolidCount > 4) return false;
+
+        // Only unstripped log states (including horizontal branches) qualify.
+        // Roofs, terrain, emissives and non-canonical solids still win intact.
+        for (const FPyramidCell& Child : Children)
+        {
+            if (!(Child.Solid & PyramidPresent) || GetPyramidLeafCoverage(Child)) continue;
+            const int32 Visual = CanonicalVisualIndexFromMaterialId(Child.Solid & 4095u);
+            if (Visual == INDEX_NONE) return false;
+            FAnsiStringView Name = GetCanonicalBlockVisualKey(Visual);
+            int32 State;
+            if (Name.FindChar('[', State)) Name = Name.Left(State);
+            if (!Name.EndsWith("_log") || Name.StartsWith("minecraft:stripped_")) return false;
+        }
+        return true;
+    }
+};
+
+const bool* PyramidLogIds()
+{
+    // No dynamic IDs, horizontal axis states, stripped logs, wood or planks.
+    struct FLogTable
+    {
+        bool IsLog[ClipmapMaterialCount]{};
+        FLogTable()
+        {
+            for (int32 I = 0; I < GetCanonicalBlockVisualCount(); ++I)
+            {
+                const FAnsiStringView Name = GetCanonicalBlockVisualKey(I);
+                IsLog[CanonicalVisualIdBase + I] = Name.StartsWith("minecraft:") && Name.EndsWith("_log")
+                    && !Name.StartsWith("minecraft:stripped_");
+            }
+        }
+    };
+    static const FLogTable Logs;
+    return Logs.IsLog;
+}
+
+bool IsPyramidVerticalLog(uint32 Solid)
+{
+    return (Solid & (PyramidPresent | PyramidOpaque)) == (PyramidPresent | PyramidOpaque)
+        && PyramidLogIds()[Solid & 4095u];
+}
+
+bool IsValidCell(const FPyramidCell& Cell, int32 Lod, uint32 DiskVersion)
+{
+    if ((Cell.Solid & (PyramidLeafShape | PyramidOpaque)) == (PyramidLeafShape | PyramidOpaque))
+        return Lod == 1 && DiskVersion == 11 && IsPyramidVerticalLog(Cell.Solid)
+            && uint8(Cell.Water) != 0 && Cell.Water < (PyramidMixedLog | 255u);
+    if (Cell.Solid & PyramidLeafShape)
+        return (Cell.Solid & (PyramidPresent | PyramidOpaque)) == PyramidPresent && GetPyramidLeafCoverage(Cell)
+            && (Cell.Water & PyramidDryLightMask) > 0 && (Cell.Water & PyramidDryLightMask) < 255;
     const bool bValidSolid = !Cell.Solid || (Cell.Solid & (PyramidPresent | PyramidWater)) == PyramidPresent
         || ((Cell.Solid & (PyramidKnownAirSky | PyramidKnownAirBlock))
             && !(Cell.Solid & ~(PyramidSkyMask | PyramidKnownAirSky | PyramidKnownAirBlock)));
@@ -240,8 +336,8 @@ bool IsValidCell(const FPyramidCell& Cell)
     if (Cell.Water & PyramidPresent)
         return (Cell.Water & 31u) < WetColorCount && ((Cell.Water >> 5) & 31u) < WetColorCount
             && ((Cell.Water >> 10) & 31u) < WetColorCount;
-    return !(Cell.Water & ~PyramidDryLightMask)
-        && (!(Cell.Water >> 4) || (Cell.Solid & PyramidPresent))
+    return (!GetPyramidLeafCoverage(Cell) || (Cell.Solid & (PyramidPresent | PyramidOpaque)) == PyramidPresent)
+        && (!(GetPyramidLight(Cell) >> 4) || (Cell.Solid & PyramidPresent))
         && (!(Cell.Water & 15) || ((Cell.Solid & PyramidPresent) ? !(Cell.Solid & PyramidOpaque)
             : (Cell.Solid & PyramidKnownAirBlock) != 0));
 }
@@ -313,11 +409,13 @@ void BakeBrick(FEncodedBrick& Out, TConstArrayView<FPyramidCell> Cells)
     Out.Entry.AllOpaque = bAllOpaque;
 }
 
-bool UnpackBrick(const FDirectoryEntry& Entry, TConstArrayView<uint8> Encoded, FPyramidBrick& Brick, TArray<uint8>& Raw)
+bool UnpackBrick(const FDirectoryEntry& Entry, TConstArrayView<uint8> Encoded, FPyramidBrick& Brick, TArray<uint8>& Raw,
+    int32 Lod, uint32 DiskVersion, bool* HasLogs = nullptr)
 {
     Brick.Cells.Reset();
     Brick.Uniform = Entry.Uniform;
     Brick.bAllOpaque = Entry.AllOpaque != 0;
+    if (HasLogs) *HasLogs = !Entry.Uniform.Water && IsPyramidVerticalLog(Entry.Uniform.Solid);
     if (Entry.Kind != EBrickKind::Palette) return true;
     Raw.SetNumUninitialized(Entry.RawBytes, EAllowShrinking::No);
     if (LZ4_decompress_safe(reinterpret_cast<const char*>(Encoded.GetData()), reinterpret_cast<char*>(Raw.GetData()),
@@ -331,7 +429,11 @@ bool UnpackBrick(const FDirectoryEntry& Entry, TConstArrayView<uint8> Encoded, F
     TArray<FPyramidCell, TInlineAllocator<256>> Palette;
     Palette.SetNumUninitialized(PaletteCount);
     FMemory::Memcpy(Palette.GetData(), Raw.GetData() + sizeof(PaletteCount), PaletteBytes);
-    if (!Algo::AllOf(Palette, IsValidCell)) return false;
+    for (const FPyramidCell& Cell : Palette)
+    {
+        if (!IsValidCell(Cell, Lod, DiskVersion)) return false;
+        if (HasLogs && !Cell.Water && IsPyramidVerticalLog(Cell.Solid)) *HasLogs = true;
+    }
     const uint8* IndexBytes = Raw.GetData() + sizeof(PaletteCount) + PaletteBytes;
     Brick.Cells.SetNumUninitialized(PyramidCellCount, EAllowShrinking::No);
     for (int32 I = 0; I < PyramidCellCount; ++I)
@@ -344,9 +446,56 @@ bool UnpackBrick(const FDirectoryEntry& Entry, TConstArrayView<uint8> Encoded, F
     return true;
 }
 
+// All eight children exist. A pattern *inside* each child must not be
+// mistaken for a pattern of missing children one level higher.
+FPyramidCell UniformParent(FPyramidCell Cell)
+{
+    if (Cell.Solid & PyramidLeafShape)
+    {
+        Cell.Solid &= ~PyramidLeafShape;
+        Cell.Water &= PyramidDryLeafMask;
+    }
+    return Cell;
+}
+
+// Only a dry L1 log can spend its absent light on shape. Do not
+// infer a column from the winning material alone. Other solid children
+// still establish a mixed contact, never a candidate for shrinking.
+void RecordLogShape(FPyramidCell& Parent, const FPyramidCell (&Children)[8])
+{
+    if (Parent.Water || !(Parent.Solid & PyramidOpaque)) return;
+    uint32 Detail = 0;
+    for (int32 I = 0; I < 8; ++I)
+    {
+        const FPyramidCell& Child = Children[I];
+        if ((Child.Water & PyramidPresent) || GetPyramidLight(Child)) return;
+        if (!(Child.Solid & PyramidPresent)) continue;
+        const bool bMatching = (Child.Solid & (PyramidOpaque | 4095u)) == (Parent.Solid & (PyramidOpaque | 4095u));
+        Detail |= bMatching ? (1u << I) : PyramidMixedLog;
+    }
+    if (uint8(Detail))
+    {
+        Parent.Solid |= PyramidLeafShape;
+        Parent.Water = Detail;
+    }
+}
+
+// At L2 restore exactly the v10 inputs before equality or material
+// testing. A retained bit 29 would read as water to the accumulator.
+void ClearLogShapes(FPyramidCell (&Children)[8])
+{
+    for (FPyramidCell& Cell : Children)
+        if (GetPyramidLogShape(Cell)) Cell = {Cell.Solid & ~PyramidLeafShape, 0};
+}
+
 void ReduceBrickOctant(TArray<FPyramidCell>& Output, FIntVector Octant, const FPyramidBrick& Child,
     int32 ChildSize, TConstArrayView<FPackedClipmapMaterialGpu> DynamicLut = {}, TArrayView<uint8> WideWaterTopDrops = {})
 {
+    // Resolve the table once per octant, outside the 4096-cell loop.
+    const bool* Logs = ChildSize == 1 ? PyramidLogIds() : nullptr;
+    FPyramidCell Uniform = Child.Cells.IsEmpty() ? UniformParent(Child.Uniform) : FPyramidCell{};
+    if (Child.Cells.IsEmpty() && Logs && !Uniform.Water && IsPyramidVerticalLog(Uniform.Solid))
+        Uniform = {Uniform.Solid | PyramidLeafShape, 255u};
     for (int32 Y = 0; Y < TileEdge / 2; ++Y)
     {
         for (int32 Z = 0; Z < TileEdge / 2; ++Z)
@@ -358,17 +507,19 @@ void ReduceBrickOctant(TArray<FPyramidCell>& Output, FIntVector Octant, const FP
                 uint8* WideDrop = WideWaterTopDrops.IsEmpty() ? nullptr : &WideWaterTopDrops[Index];
                 if (Child.Cells.IsEmpty())
                 {
-                    Dest = Child.Uniform;
+                    Dest = Uniform;
                     if (WideDrop) *WideDrop = GetPyramidWaterTopDrop(Dest);
                     continue;
                 }
                 const int32 At = IndexInBrick(2 * X, 2 * Y, 2 * Z);
                 constexpr int32 ZStride = TileEdge, YStride = TileEdge * TileEdge;
-                const FPyramidCell C[8] = {Child.Cells[At], Child.Cells[At + 1],
+                FPyramidCell C[8] = {Child.Cells[At], Child.Cells[At + 1],
                     Child.Cells[At + ZStride], Child.Cells[At + ZStride + 1],
                     Child.Cells[At + YStride], Child.Cells[At + YStride + 1],
                     Child.Cells[At + YStride + ZStride], Child.Cells[At + YStride + ZStride + 1]};
+                if (ChildSize == 2) ClearLogShapes(C);
                 Dest = ReducePyramidCellWithLut(C, ChildSize, DynamicLut, WideDrop);
+                if (Logs && Logs[Dest.Solid & 4095u]) RecordLogShape(Dest, C);
             }
         }
     }
@@ -481,7 +632,16 @@ uint32 DecodePyramidMaterial(uint32 Material)
 
 FPyramidCell ReducePyramidCell(const FPyramidCell (&Children)[8], int32 ChildSize)
 {
-    return ReducePyramidCellWithLut(Children, ChildSize, {});
+    if (ChildSize == 2)
+    {
+        FPyramidCell Plain[8];
+        FMemory::Memcpy(Plain, Children, sizeof(Plain));
+        ClearLogShapes(Plain);
+        return ReducePyramidCellWithLut(Plain, ChildSize, {});
+    }
+    FPyramidCell Parent = ReducePyramidCellWithLut(Children, ChildSize, {});
+    if (ChildSize == 1 && IsPyramidVerticalLog(Parent.Solid)) RecordLogShape(Parent, Children);
+    return Parent;
 }
 
 static FPyramidCell ReducePyramidCellWithLut(const FPyramidCell (&Children)[8],
@@ -491,15 +651,19 @@ static FPyramidCell ReducePyramidCellWithLut(const FPyramidCell (&Children)[8],
         && Children[0] == Children[4] && Children[0] == Children[5] && Children[0] == Children[6] && Children[0] == Children[7])
     {
         if (WideWaterTopDrop) *WideWaterTopDrop = GetPyramidWaterTopDrop(Children[0]);
-        return Children[0];
+        return UniformParent(Children[0]);
     }
     FColorAccumulator Solid, Water;
+    FCanopyCoverage Canopy;
     int32 HighestWaterTop = 0;
     uint32 AirSkySum = 0, KnownAir = 0, KnownLight = 0, LightEnergy = 0;
     uint32 ChildLight[8];
     for (int32 I = 0; I < 8; ++I)
     {
-        Solid.Add(Children[I].Solid, I / 4, DynamicLut);
+        if (const uint32 Coverage = GetPyramidLeafCoverage(Children[I]))
+            Canopy.Add(I, int32(Coverage));
+        else
+            Solid.Add(Children[I].Solid, I / 4, DynamicLut);
         const bool bWet = (Children[I].Water & PyramidPresent) != 0;
         if (bWet)
         {
@@ -521,6 +685,24 @@ static FPyramidCell ReducePyramidCellWithLut(const FPyramidCell (&Children)[8],
             ++KnownLight;
         }
     }
+    uint32 LeafWord = 0, OccupiedOctants = 0;
+    if (Canopy.Footprint && !Water.Count && Canopy.Keep(Children, ChildSize, Solid.Count))
+    {
+        // Reuse the accumulator only for the winning class. A trunk's opacity
+        // and sky level must not cross over to the selected leaf material.
+        if (Solid.Count) Solid = {};
+        for (int32 I = 0; I < 8; ++I)
+        {
+            // Include enclosed logs in the silhouette even when the canopy
+            // won the material vote. Never trim a sampled branch.
+            if (Children[I].Solid & PyramidPresent) OccupiedOctants |= 1u << I;
+            if (const uint32 Coverage = GetPyramidLeafCoverage(Children[I]))
+                Solid.Add(SelectPyramidMaterial(Children[I]), I / 4, DynamicLut, int32(Coverage));
+        }
+        // A selected thin crown still needs a nonzero leaf tag. Otherwise the
+        // next reduction would promote it to an ordinary, uncullable solid.
+        LeafWord = uint32(FMath::Max(1, (Canopy.Lower + Canopy.Upper + 4) / 8)) << 29;
+    }
     // Round the mean of the cubic receiver curve to a saved level. Known dark cells
     // count; missing or out-of-height air does not. No transcendental in the mip loop.
     uint32 Medium = 0;
@@ -539,6 +721,17 @@ static FPyramidCell ReducePyramidCellWithLut(const FPyramidCell (&Children)[8],
     if (WideWaterTopDrop) *WideWaterTopDrop = uint8(Drop);
     if (!Solid.Count && !Water.Count)
     {
+        if (!KnownAir && Canopy.Footprint)
+        {
+            // If only foliage and unknown samples were present, keep its
+            // measured light when the coarse geometry becomes air.
+            for (const FPyramidCell& Child : Children)
+                if (GetPyramidLeafCoverage(Child))
+                {
+                    AirSkySum += GetPyramidNeighborSky(Child);
+                    ++KnownAir;
+                }
+        }
         // Average over known air samples so missing/out-of-bounds chunks do not decay daylight to black,
         // while explicit dark caves (PyramidKnownAirSky with Sky=0) still pull down the average.
         const uint32 Sky = KnownAir ? PyramidKnownAirSky | (((AirSkySum + KnownAir / 2) / KnownAir) << 24) : 0;
@@ -550,7 +743,7 @@ static FPyramidCell ReducePyramidCellWithLut(const FPyramidCell (&Children)[8],
         Water.Sky = FMath::Max(Water.Sky, AvgAirSky * Water.Weight);
     }
     FPyramidCell Parent{Solid.Pack(false, Solid.SurfaceTop >= 0 && !bWaterSurface),
-        Water.Pack(true, bWaterSurface) | ((uint32(Drop) << 15) & PyramidWetTopMask)};
+        Water.Pack(true, bWaterSurface) | ((uint32(Drop) << 15) & PyramidWetTopMask) | LeafWord};
     uint32 Light = IsOpaque(Parent) ? 0 : Medium;
     if (Solid.Count && !Water.Count && (ChildLight[0] | ChildLight[1] | ChildLight[2] | ChildLight[3]
         | ChildLight[4] | ChildLight[5] | ChildLight[6] | ChildLight[7]))
@@ -575,6 +768,11 @@ static FPyramidCell ReducePyramidCellWithLut(const FPyramidCell (&Children)[8],
         }
     }
     SetPyramidLight(Parent, Light);
+    if (LeafWord && !Light && OccupiedOctants != 0xff)
+    {
+        Parent.Solid |= PyramidLeafShape;
+        Parent.Water |= OccupiedOctants;
+    }
     return Parent;
 }
 
@@ -638,6 +836,60 @@ struct FVoxelPyramidStore::FRegion
         return Starts[Lod] + (Local.Y * Edge + Local.Z) * Edge + Local.X;
     }
 
+    bool NeedsUpgrade() const { return File && Disk.Version == LeafOnlyVersion; }
+
+    int32 LevelOf(int32 At) const
+    {
+        int32 Lod = 0;
+        while (Lod + 1 < LevelCount && At >= Starts[Lod + 1]) ++Lod;
+        return Lod;
+    }
+
+    // The I/O owner only needs a bit per sampled brick. The old directory is
+    // still available at publication, including for a deferred region repair.
+    void ObserveBrick(int32 At, bool bMissing)
+    {
+        if (ObservedBricks.IsEmpty()) ObservedBricks.Init(false, EntryCount);
+        if (bObservedMissing != bMissing)
+        {
+            InvalidateObserved();
+            bObservedMissing = bMissing;
+        }
+        ObservedBricks[At] = true;
+    }
+
+    void InvalidateObserved(TConstArrayView<FDirectoryEntry> Updated = {})
+    {
+        for (TConstSetBitIterator<> Bit(ObservedBricks); Bit; ++Bit)
+        {
+            const int32 At = Bit.GetIndex();
+            if (!Updated.IsEmpty() && !bObservedMissing && Entries.IsValidIndex(At))
+            {
+                const auto Before = StreamEntry(Entries[At]);
+                const auto After = StreamEntry(Updated[At]);
+                if (FMemory::Memcmp(&Before, &After, sizeof(Before)) == 0) continue;
+            }
+            if (ChangedBricks.IsEmpty()) ChangedBricks.Init(false, EntryCount);
+            ChangedBricks[At] = true;
+            ObservedBricks[At] = false;
+        }
+    }
+
+    void TakeBrickChanges(TArray<FTileKey>& Out)
+    {
+        int32 Lod = 0;
+        for (TConstSetBitIterator<> Bit(ChangedBricks); Bit; ++Bit)
+        {
+            const int32 At = Bit.GetIndex();
+            while (Lod + 1 < LevelCount && At >= Starts[Lod + 1]) ++Lod;
+            const int32 Edge = BaseBricks >> Lod;
+            const int32 Local = At - Starts[Lod];
+            Out.Add({FIntVector(Coordinate.X * Edge + Local % Edge, Local / (Edge * Edge),
+                Coordinate.Y * Edge + (Local / Edge) % Edge), uint8(Lod)});
+        }
+        ChangedBricks.Reset();
+    }
+
     bool LoadHeader(const int32 ExpectedMinY, const int32 ExpectedHeight)
     {
         MaterialFooter = {};
@@ -646,7 +898,8 @@ struct FVoxelPyramidStore::FRegion
         const auto Read = [this, ExpectedMinY, ExpectedHeight]
         {
             if (!File->Read(reinterpret_cast<uint8*>(&Disk), sizeof(Disk))
-                || FMemory::Memcmp(Disk.MagicBytes, Magic, sizeof(Magic)) != 0 || Disk.Version != FormatVersion
+                || FMemory::Memcmp(Disk.MagicBytes, Magic, sizeof(Magic)) != 0
+                || (Disk.Version != FormatVersion && Disk.Version != LeafOnlyVersion)
                 || (Disk.MaterialLutHash != GetPyramidMaterialLutHash() && Disk.MaterialLutHash != GetLegacyPyramidMaterialLutHash())
                 || Disk.MinY != ExpectedMinY || Disk.MaxY != ExpectedMinY + ExpectedHeight - 1
                 || Disk.Generation == 0 || Disk.HeaderCRC32 != HeaderCRC(Disk)) return false;
@@ -659,7 +912,7 @@ struct FVoxelPyramidStore::FRegion
             {
                 const uint8 State = Disk.Columns[I];
                 const bool bPresent = FMemory::Memcmp(Disk.AnvilHeader + I * 4, "\0\0\0", 4) != 0;
-                if (State != uint8(bPresent ? EChunkStatus::Loaded : EChunkStatus::Missing)) return false;
+                if (bPresent ? !Disk.HasColumn(I) : State != uint8(EChunkStatus::Missing)) return false;
             }
             if (Size - DirectoryEnd >= int64(sizeof(FDiskMaterialFooter)))
             {
@@ -689,10 +942,11 @@ struct FVoxelPyramidStore::FRegion
                 || FCrc::MemCrc32(Entries.GetData(), DirBytes) != Disk.DirectoryCRC32) return false;
             uint64 Next = sizeof(Disk) + DirBytes;
             const uint64 End = File->Size() - (MaterialFooter.SceneStamp ? sizeof(MaterialFooter) : 0);
-            for (const FDirectoryEntry& Entry : Entries)
+            for (int32 At = 0; At < Entries.Num(); ++At)
             {
+                const FDirectoryEntry& Entry = Entries[At];
                 if (Entry.HasGeometry > 1 || Entry.AllOpaque > 1 || Entry.Kind > EBrickKind::Palette
-                    || !IsValidCell(Entry.Uniform)) return false;
+                    || !IsValidCell(Entry.Uniform, LevelOf(At), Disk.Version)) return false;
                 if (Entry.Kind != EBrickKind::Palette)
                 {
                     if (Entry.Offset || Entry.Bytes || Entry.RawBytes || Entry.CRC32
@@ -724,7 +978,109 @@ struct FVoxelPyramidStore::FRegion
 
     bool Read(int32 At, FPyramidBrick& Brick)
     {
-        return ReadPayload(At, Compressed) && UnpackBrick(Entries[At], Compressed, Brick, Raw);
+        return ReadPayload(At, Compressed) && UnpackBrick(Entries[At], Compressed, Brick, Raw, LevelOf(At), Disk.Version);
+    }
+
+    // A cold bake fills an absent child with default sky, but the unused
+    // directory slot itself stays all zero. Recreate that input only for an
+    // empty slot whose entire *old* footprint had no columns. The current
+    // header may already include a newly generated quarter of a base brick.
+    bool OldStackHasColumns(int32 At) const
+    {
+        const int32 Lod = LevelOf(At);
+        const int32 Edge = BaseBricks >> Lod;
+        const int32 Span = RegionEdge / Edge;
+        const int32 Local = At - Starts[Lod];
+        const int32 First = (Local / Edge % Edge) * Span * RegionEdge + (Local % Edge) * Span;
+        for (int32 Z = 0; Z < Span; ++Z)
+            for (int32 X = 0; X < Span; ++X)
+                if (Disk.HasColumn(First + Z * RegionEdge + X)) return true;
+        return false;
+    }
+
+    bool IsAbsentChild(int32 At) const
+    {
+        return Entries[At].Kind == EBrickKind::Air && !OldStackHasColumns(At);
+    }
+
+    bool ReadBakeInput(int32 At, bool bSky, FPyramidBrick& Brick)
+    {
+        if (!Read(At, Brick)) return false;
+        if (bSky && IsAbsentChild(At)) Brick.Uniform = {PyramidKnownAirSky | (15u << 24), 0};
+        return true;
+    }
+
+    // Older incremental bakes could read an unallocated child slot as
+    // black air. Only a completely zero octant over an absent child proves
+    // that artifact. Rebuild that parent stack and its ancestors from the
+    // checked children. Never edit an actual light field in place.
+    bool NeedsSparseRepair(const FPyramidBrick& Parent, int32 Lod, FIntVector Base) const
+    {
+        const int32 Edge = BaseBricks >> (Lod - 1);
+        const int32 ChildHeight = (Starts[Lod] - Starts[Lod - 1]) / (Edge * Edge);
+        constexpr int32 Half = TileEdge / 2;
+        for (int32 Z : {0, 1}) for (int32 Y : {0, 1}) for (int32 X : {0, 1})
+        {
+            const FIntVector Child = Base * 2 + FIntVector(X, Y, Z);
+            if (Child.Y >= ChildHeight || !IsAbsentChild(Index(Lod - 1, Child))) continue;
+            const int32 Start = IndexInBrick(X * Half, Y * Half, Z * Half);
+            if (Parent.At(Start) != FPyramidCell{}) continue;
+            if (Parent.Cells.IsEmpty()) return true;
+            bool bEmpty = true;
+            for (int32 Row = 0; bEmpty && Row < Half; ++Row)
+                for (int32 Depth = 0; bEmpty && Depth < Half; ++Depth)
+                    for (int32 Col = 0; Col < Half; ++Col)
+                        if (Parent.At(Start + IndexInBrick(Col, Row, Depth)) != FPyramidCell{}) { bEmpty = false; break; }
+            if (bEmpty) return true;
+        }
+        return false;
+    }
+
+    // An upgrade republishes older payloads, including ones outside the requested
+    // page. Check all of them on the same read-only handle before trusting any.
+    // Only dry opaque logs in an old L1 brick can gain detail. Uniform bricks
+    // have no payload; their cells were validated by LoadEntries.
+    enum class EInspection { Valid, Corrupt, Cancelled };
+    EInspection InspectLegacy(TArray<FIntVector>& LogBricks, TArray<TSet<FIntPoint>>& SparseParents,
+        bool bSky, TFunctionRef<bool()> Stop)
+    {
+        FPyramidBrick Brick;
+        if (bSky) SparseParents.SetNum(LevelCount);
+        for (int32 At = 0; At < EntryCount; ++At)
+        {
+            if (Stop()) return EInspection::Cancelled;
+            const int32 Lod = LevelOf(At);
+            // Include uniform and Air parents. Even when a region is
+            // sparse, an entirely absent parent stays unallocated.
+            const bool bBoundaryCandidate = bSky && Lod > 0 && OldStackHasColumns(At);
+            if (Lod != 1 && !Entries[At].Bytes && !bBoundaryCandidate) continue;
+            bool bLogs = false;
+            if (!ReadPayload(At, Compressed) || !UnpackBrick(Entries[At], Compressed, Brick, Raw, Lod,
+                Disk.Version, Lod == 1 ? &bLogs : nullptr)) return EInspection::Corrupt;
+            if (bLogs || bBoundaryCandidate)
+            {
+                const int32 Edge = BaseBricks >> Lod;
+                const int32 Local = At - Starts[Lod];
+                const FIntVector Base(Local % Edge, Local / (Edge * Edge), (Local / Edge) % Edge);
+                if (bLogs) LogBricks.Add(Base);
+                if (bBoundaryCandidate && NeedsSparseRepair(Brick, Lod, Base))
+                    SparseParents[Lod].Add(FIntPoint(Base.X, Base.Z));
+            }
+        }
+        return EInspection::Valid;
+    }
+
+    bool MatchesGeneration(IFileHandle& Current) const
+    {
+        FDiskHeader HeaderOnDisk;
+        return Current.Read(reinterpret_cast<uint8*>(&HeaderOnDisk), sizeof(HeaderOnDisk))
+            && FMemory::Memcmp(&HeaderOnDisk, &Disk, sizeof(Disk)) == 0;
+    }
+
+    bool SameCacheGeneration() const
+    {
+        auto Current = OpenCacheFile(Path);
+        return Current && MatchesGeneration(*Current);
     }
 
     void Classify(TArray<FDirectoryEntry>& Out, int32 RegionHeight) const
@@ -784,6 +1140,10 @@ struct FVoxelPyramidStore::FRegion
     TArray<FDirectoryEntry> Entries;
     TArray<uint8> Compressed, Raw;
     TBitArray<> Changed, Covered;
+    TBitArray<> ObservedBricks, ChangedBricks;
+    TBitArray<> DeferredSaves; // GT only. Never read by a bake or the I/O worker.
+    TBitArray<> UpgradeSaves; // I/O owner only. Preserve forced same-slot edits through failed upgrades.
+    bool bObservedMissing = false;
     bool bPrepared = false, bStale = false, bRebuildStreamingCache = false;
     bool bQueuedBootstrapRevalidation = false;
     double RetryAt = 0.0, RetryDelay = 0.25;
@@ -815,7 +1175,7 @@ FSourceStats FVoxelPyramidStore::End()
         for (TConstSetBitIterator<> Bit(Region.Covered); Bit; ++Bit)
         {
             const int32 Index = Bit.GetIndex();
-            const bool bLoaded = Region.File && Region.Disk.Columns[Index] == uint8(EChunkStatus::Loaded);
+            const bool bLoaded = Region.File && Region.Disk.HasColumn(Index);
             if (Region.bStale)
             {
                 ++Stats.SkippedChunks;
@@ -831,6 +1191,15 @@ FSourceStats FVoxelPyramidStore::End()
     return Stats;
 }
 
+TBitArray<>* FVoxelPyramidStore::FindDeferredStreamSaves(FIntPoint Coordinate)
+{
+    // Only the map can relocate. Each region is separately owned until
+    // the session closes, after the scheduler has stopped using the reader.
+    FScopeLock Lock(&RegionIndexLock);
+    const auto* Found = Regions.Find(Coordinate);
+    return Found ? &(*Found)->DeferredSaves : nullptr;
+}
+
 FVoxelPyramidStore::FRegion& FVoxelPyramidStore::Probe(FIntPoint Coordinate)
 {
     if (const auto* Existing = Regions.Find(Coordinate))
@@ -839,8 +1208,15 @@ FVoxelPyramidStore::FRegion& FVoxelPyramidStore::Probe(FIntPoint Coordinate)
         return **Existing;
     }
     const double Start = FPlatformTime::Seconds();
-    FRegion& Region = *Regions.Add(Coordinate, MakeUnique<FRegion>(Coordinate,
-        Directory / FString::Printf(TEXT("r.%d.%d.vgpyr"), Coordinate.X, Coordinate.Y), Height));
+    auto NewRegion = MakeUnique<FRegion>(Coordinate,
+        Directory / FString::Printf(TEXT("r.%d.%d.vgpyr"), Coordinate.X, Coordinate.Y), Height);
+    FRegion& Region = *NewRegion;
+    {
+        // Publish before reading the first header, without holding a GT
+        // lock through any file operation. There is only one map writer.
+        FScopeLock Lock(&RegionIndexLock);
+        Regions.Add(Coordinate, MoveTemp(NewRegion));
+    }
     Region.DynamicMaterials = FDynamicMaterialRegistry::FindActive(Directory);
     Region.RefreshMaterialStamps();
     Region.Header = ReadColumnRegionHeader(AnvilDirectory, Coordinate);
@@ -860,6 +1236,7 @@ void FVoxelPyramidStore::RefreshHeader(FRegion& Region)
 {
     const double Start = FPlatformTime::Seconds();
     Region.Header = ReadColumnRegionHeader(AnvilDirectory, Region.Coordinate);
+    if (Region.Header.Status == EChunkStatus::Missing && !Region.bObservedMissing) Region.InvalidateObserved();
     Region.PreviousHeader = {};
     if (Region.File)
     {
@@ -873,6 +1250,11 @@ void FVoxelPyramidStore::RefreshHeader(FRegion& Region)
 bool FVoxelPyramidStore::PrepareForStream(FRegion& Region, TConstArrayView<FIntPoint> Forced, bool bRebuild)
 {
     if (Cancelled()) return false;
+    if (Region.NeedsUpgrade() && !Forced.IsEmpty())
+    {
+        if (Region.UpgradeSaves.IsEmpty()) Region.UpgradeSaves.Init(false, RegionColumnCount);
+        for (FIntPoint Chunk : Forced) Region.UpgradeSaves[FColumnRegionHeader::Index(Chunk)] = true;
+    }
     const double Now = FPlatformTime::Seconds();
     // All callers enter through the single source I/O owner. A busy physical region can reject
     // many dependent pages, but it starts at most one revalidation between retry deadlines.
@@ -910,14 +1292,23 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
 {
     FSourceStats& BuildStats = Accounting ? *Accounting : Stats;
     TBitArray<> MaterialChanges(false, RegionColumnCount);
+    const bool bUpgrade = Region.NeedsUpgrade();
+    if (bUpgrade)
+    {
+        Region.DynamicMaterials = FDynamicMaterialRegistry::FindActive(Directory);
+        Region.MaterialStamps = {};
+        Region.MaterialRevision = Region.ObservedSince = 0;
+    }
     Region.RefreshMaterialStamps(&MaterialChanges);
-    if (Region.bPrepared && Forced.IsEmpty() && !bRebuild && !Region.NeedsMaterialRevalidation()) return !Region.bStale;
+    bRebuild |= Region.bRebuildStreamingCache;
+    if (!bUpgrade && Region.bPrepared && Forced.IsEmpty() && !bRebuild && !Region.NeedsMaterialRevalidation()) return !Region.bStale;
     Region.bPrepared = true;
     Region.bStale = false;
     if (Region.Header.Status != EChunkStatus::Loaded)
     {
         if (Region.Header.Status == EChunkStatus::Missing)
         {
+            if (!Region.bObservedMissing) Region.InvalidateObserved();
             Region.File.Reset();
             Region.Entries.Reset();
             return Forced.IsEmpty();
@@ -926,9 +1317,11 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
         if (Region.File && !Region.LoadEntries()) Region.File.Reset();
         return false;
     }
-    if (Region.File && Forced.IsEmpty() && !bRebuild && !Region.NeedsMaterialRevalidation()
+    if (!bUpgrade && Region.File && Forced.IsEmpty() && !bRebuild && !Region.NeedsMaterialRevalidation()
         && Region.Header == Region.PreviousHeader) return true;
-    const bool bHasPrevious = !bRebuild && Region.LoadEntries();
+    bool bHasPrevious = !bRebuild && Region.LoadEntries();
+    TArray<FIntVector> LogBricks;
+    TArray<TSet<FIntPoint>> SparseParents;
     const bool bRevalidateMaterials = bHasPrevious && !Region.ObservedSince && Region.NeedsMaterialRevalidation();
     TBitArray<> Dirty(false, RegionColumnCount);
     FDiskHeader NewHeader;
@@ -936,7 +1329,10 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
     NewMaterialFooter.SceneStamp = Region.MaterialStamps.Scene;
     NewMaterialFooter.BiomeStamp = Region.MaterialStamps.Biomes;
     if (bHasPrevious)
+    {
+        FMemory::Memcpy(NewHeader.Columns, Region.Disk.Columns, sizeof(NewHeader.Columns));
         FMemory::Memcpy(NewMaterialFooter.DynamicColumns, Region.MaterialFooter.DynamicColumns, sizeof(NewMaterialFooter.DynamicColumns));
+    }
     for (int32 I = 0; I < RegionColumnCount; ++I)
     {
         Dirty[I] = bHasPrevious ? !Region.Header.SameColumn(Region.PreviousHeader, I)
@@ -946,19 +1342,16 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
             : Region.Header.HasColumn(I);
     }
     for (const FIntPoint At : Forced) Dirty[FColumnRegionHeader::Index(At)] = true;
-    if (bHasPrevious && !Dirty.Contains(true) && !bRevalidateMaterials)
+    for (TConstSetBitIterator<> Bit(Region.UpgradeSaves); Bit; ++Bit) Dirty[Bit.GetIndex()] = true;
+    if (!bUpgrade && bHasPrevious && !Dirty.Contains(true) && !bRevalidateMaterials)
     {
         if (Region.ObservedSince) Region.ObservedSince = Region.MaterialRevision;
         return true;
     }
 
-    // Keep compressed bricks in RAM during a region bake instead of spooling through a
-    // temporary file 3 times. A typical compressed Overworld region is ~1-3 MiB.
     const double ParseStart = FPlatformTime::Seconds();
-    const FIntPoint FirstChunk = Region.Coordinate * RegionEdge;
     const auto Guard = OpenColumnRegionReader(AnvilDirectory, Region.Coordinate, MinY, Height, bHasSky, Region.DynamicMaterials);
     if (Guard->GetHeader() != Region.Header) { Region.bStale = true; return false; }
-    const int32 BaseHeight = FMath::DivideAndRoundUp(Height, TileEdge);
     const int64 ScratchCharge = bStreaming ? RegionScratchReservation(Region.EntryCount) : 0;
     if (ScratchCharge)
     {
@@ -969,6 +1362,29 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
     {
         if (ScratchCharge) StreamingRegionScratch.AddExchange(-ScratchCharge);
     };
+    if (bUpgrade && bHasPrevious)
+    {
+        const auto Inspection = Region.InspectLegacy(LogBricks, SparseParents, bHasSky, Cancelled);
+        if (Inspection == FRegion::EInspection::Cancelled) { Region.bStale = true; return false; }
+        if (Inspection == FRegion::EInspection::Corrupt)
+        {
+            UE_LOG(LogVoxelPyramid, Display, TEXT("Rejected corrupt v10 payload region=(%d,%d); rebuilding from Anvil"),
+                Region.Coordinate.X, Region.Coordinate.Y);
+            LogBricks.Reset();
+            SparseParents.Reset();
+            bHasPrevious = false;
+            NewHeader = {};
+            FMemory::Memzero(NewMaterialFooter.DynamicColumns, sizeof(NewMaterialFooter.DynamicColumns));
+            // With no trusted base materialize every present column. Deleted
+            // columns still in Dirty are explicitly cleared to empty space.
+            for (int32 I = 0; I < RegionColumnCount; ++I)
+                if (Region.Header.HasColumn(I)) Dirty[I] = true;
+        }
+    }
+    // Keep compressed bricks in RAM during a region bake instead of spooling through a
+    // temporary file 3 times. A typical compressed Overworld region is ~1-3 MiB.
+    const FIntPoint FirstChunk = Region.Coordinate * RegionEdge;
+    const int32 BaseHeight = FMath::DivideAndRoundUp(Height, TileEdge);
 
     struct FStackPatch
     {
@@ -976,6 +1392,7 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
         TArray<FEncodedBrick> Lod0;
         int32 Decompressions = 0;
         bool bComplete = false;
+        bool bSameLod0 = false;
     };
     TArray<FStackPatch> Stacks;
     for (int32 Z = 0; Z < BaseBricks; ++Z)
@@ -991,17 +1408,43 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
     {
         Guard->PrefetchForBulkRead();
     }
+    // Only the initial streaming pass may reuse a parent. A live refresh
+    // can supersede an earlier patch even when its final bytes match disk.
+    bool bCompareLod0 = bStreaming && bHasPrevious && !bUpgrade && !Region.NeedsMaterialRevalidation()
+        && Region.MaterialFooter.SceneStamp == Region.MaterialStamps.Scene
+        && Region.MaterialFooter.BiomeStamp == Region.MaterialStamps.Biomes;
     const auto Bake = [&](IColumnRegionReader& Source, FStackPatch& Stack, TArray<FPyramidBrick>& Bricks,
         TArray<FSurfaceVoxel>& Samples, TArray<FColumnVisualInfo>& Visuals, FColumnSkyLight& Sky, FColumnBlockLight& Block)
     {
         if (Cancelled()) return;
         const FPyramidCell DefaultSkyAir = bHasSky ? FPyramidCell{PyramidKnownAirSky | (15u << 24), 0} : FPyramidCell{};
+        // Inspection has already checked the v10 payload. When all four
+        // columns will replace every row, avoid decoding that same input
+        // again. Partial top bricks still inherit their exact padding.
+        const int32 First = 2 * (Stack.At.X + Stack.At.Y * RegionEdge);
+        Stack.bSameLod0 = bCompareLod0;
+        if (Stack.bSameLod0)
+        {
+            for (int32 I : {First, First + 1, First + RegionEdge, First + RegionEdge + 1})
+                if (Dirty[I] && (!Region.Disk.HasColumn(I) || !Region.Header.HasColumn(I))) Stack.bSameLod0 = false;
+        }
+        if (Stack.bSameLod0) Stack.Lod0.SetNum(BaseHeight);
+        const bool bFullRewrite = bUpgrade && bHasPrevious && Dirty[First] && Dirty[First + 1]
+            && Dirty[First + RegionEdge] && Dirty[First + RegionEdge + 1];
         for (int32 Y = 0; Y < BaseHeight; ++Y)
         {
             FPyramidBrick& Brick = Bricks[Y];
             Brick.Uniform = DefaultSkyAir;
             Brick.Cells.Reset();
-            if (bHasPrevious && !Region.Read(Region.Index(0, FIntVector(Stack.At.X, Y, Stack.At.Y)), Brick)) return;
+            if (bHasPrevious && (!bFullRewrite || (Y + 1) * TileEdge > Height)
+                && !Region.ReadBakeInput(Region.Index(0, FIntVector(Stack.At.X, Y, Stack.At.Y)), bHasSky, Brick))
+            {
+                if (bStreaming) Region.bRebuildStreamingCache = true;
+                return;
+            }
+            // Take ownership immediately, before the next read overwrites
+            // the decoder scratch. Reuse the output slots one stack at a time.
+            if (Stack.bSameLod0) Stack.Lod0[Y].Payload = MoveTemp(Region.Compressed);
             if (Brick.Cells.IsEmpty()) Brick.Cells.Init(Brick.Uniform, PyramidCellCount);
         }
         int16 TopOpaqueY[ChunkEdge * ChunkEdge];
@@ -1019,6 +1462,8 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
                 if (Status != (Region.Header.HasColumn(FColumnRegionHeader::Index(Chunk)) ? EChunkStatus::Loaded
                     : EChunkStatus::Missing)) return;
                 NewMaterialFooter.DynamicColumns[ColumnIndex] = Status == EChunkStatus::Loaded && Source.LastColumnUsesDynamicMaterials();
+                NewHeader.Columns[ColumnIndex] = uint8(Status) | (Status == EChunkStatus::Loaded
+                    && Samples.IsEmpty() && Source.LastColumnIsEmptyProtochunk() ? EmptyProtochunk : 0);
                 const bool bColumnHasAnySky = bHasSky && Sky.ValidSections != 0;
                 if (bHasSky)
                 {
@@ -1138,14 +1583,34 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
                         Y % TileEdge, Z * 16 + ((Sample.LocalIndex >> 4) & 15))];
                     const uint32 Light = Channel == MaterialOpaque ? 0 : GetPyramidLight(Cell);
                     Cell = Channel == MaterialWater ? FPyramidCell{0, Value} : FPyramidCell{Value, 0};
+                    if (Sample.Flags & FSurfaceVoxel::Leaves) Cell.Water |= PyramidDryLeafMask;
                     SetPyramidLight(Cell, Light);
                 }
             }
         }
+        if (Stack.bSameLod0)
+        {
+            for (int32 I : {First, First + 1, First + RegionEdge, First + RegionEdge + 1})
+                if (NewHeader.Columns[I] != Region.Disk.Columns[I]
+                    || NewMaterialFooter.DynamicColumns[I] != Region.MaterialFooter.DynamicColumns[I]) Stack.bSameLod0 = false;
+        }
         Stack.Lod0.SetNum(BaseHeight);
         for (int32 Y = 0; Y < BaseHeight; ++Y)
         {
-            BakeBrick(Stack.Lod0[Y], Bricks[Y].Cells);
+            FEncodedBrick& Output = Stack.Lod0[Y];
+            if (!Stack.bSameLod0)
+            {
+                BakeBrick(Output, Bricks[Y].Cells);
+                continue;
+            }
+            TArray<uint8> Previous = MoveTemp(Output.Payload);
+            BakeBrick(Output, Bricks[Y].Cells);
+            const int32 Index = Region.Index(0, FIntVector(Stack.At.X, Y, Stack.At.Y));
+            const FDirectoryEntry Before = StreamEntry(Region.Entries[Index]);
+            // Ignore only physical location and neighbour-derived occlusion.
+            // A CRC alone cannot prove equality. Require every encoded byte.
+            Stack.bSameLod0 = FMemory::Memcmp(&Before, &Output.Entry, sizeof(Before)) == 0
+                && Previous == Output.Payload;
         }
         Stack.bComplete = true;
     };
@@ -1185,6 +1650,8 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
         Region.bStale = true;
         return false;
     }
+    bCompareLod0 = false;
+    bool bReusedParents = false;
     TMap<int32, FEncodedBrick> Patch;
     const auto MergeStacks = [&]() -> bool
     {
@@ -1193,10 +1660,11 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
         if (Region.DynamicMaterials)
             for (const auto& Props : Region.DynamicMaterials->GetVisualProps()) DynamicLut.Add(PackVisual(Props));
         int32 Built = Stacks.Num() * BaseHeight;
-        TSet<FIntPoint> DirtyStacks;
+        TSet<FIntPoint> DirtyStacks, Unchanged;
         for (FStackPatch& Stack : Stacks)
         {
-            DirtyStacks.Add(Stack.At);
+            if (Stack.bSameLod0) Unchanged.Add(Stack.At);
+            else DirtyStacks.Add(Stack.At);
             for (int32 Y = 0; Y < BaseHeight; ++Y)
                 Patch.Add(Region.Index(0, FIntVector(Stack.At.X, Y, Stack.At.Y)), MoveTemp(Stack.Lod0[Y]));
         }
@@ -1208,35 +1676,95 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
             TSet<FIntPoint> Parents;
             for (const FIntPoint At : DirtyStacks) Parents.Add(At / 2);
             DirtyStacks = MoveTemp(Parents);
+            if (SparseParents.IsValidIndex(Lod))
+            {
+                for (const FIntPoint At : SparseParents[Lod]) DirtyStacks.Add(At);
+                SparseParents[Lod].Reset(); // only the first merge corrects historical data
+            }
             const int32 Tall = FMath::DivideAndRoundUp(Height, TileEdge << Lod);
             const int32 ChildHeight = FMath::DivideAndRoundUp(Height, TileEdge << (Lod - 1));
+            if (!Unchanged.IsEmpty())
+            {
+                TSet<FIntPoint> Reuse;
+                for (FIntPoint At : Unchanged)
+                {
+                    const FIntPoint ParentAt = At / 2;
+                    if (DirtyStacks.Contains(ParentAt) || Reuse.Contains(ParentAt)) continue;
+                    // A retained ancestor must also pass the normal read
+                    // checks. Rebuild a failed ancestor and propagate it.
+                    bool bReadable = true;
+                    for (int32 Y = 0; Y < Tall && bReadable; ++Y)
+                    {
+                        if (Cancelled()) return false;
+                        bReadable = Region.Read(Region.Index(Lod, FIntVector(ParentAt.X, Y, ParentAt.Y)), Child);
+                    }
+                    if (bReadable) Reuse.Add(ParentAt);
+                    else DirtyStacks.Add(ParentAt);
+                }
+                Unchanged = MoveTemp(Reuse);
+                bReusedParents |= !Unchanged.IsEmpty();
+            }
+            const auto MergeParent = [&](FIntVector Base, bool bCleanUpgrade) -> bool
+            {
+                for (int32 Z : {0, 1}) for (int32 Layer : {0, 1}) for (int32 X : {0, 1})
+                {
+                    const FIntVector Octant(X, Layer, Z), Coord = Base * 2 + Octant;
+                    const int32 Index = Region.Index(Lod - 1, Coord);
+                    Child.Cells.Reset();
+                    Child.Uniform = bHasSky ? FPyramidCell{PyramidKnownAirSky | (15u << 24), 0} : FPyramidCell{};
+                    if (Coord.Y < ChildHeight)
+                    {
+                        bool bOk = true;
+                        if (const FEncodedBrick* New = Patch.Find(Index))
+                        {
+                            bOk = UnpackBrick(New->Entry, New->Payload, Child, Region.Raw, Lod - 1, FormatVersion);
+                        }
+                        else if (bHasPrevious) bOk = Region.ReadBakeInput(Index, bHasSky, Child);
+                        if (!bOk) { Region.bStale = true; return false; }
+                    }
+                    ReduceBrickOctant(Parent, Octant, Child, 1 << (Lod - 1), DynamicLut);
+                }
+                const int32 ParentAt = Region.Index(Lod, Base);
+                if (bCleanUpgrade)
+                {
+                    // Reusing higher levels is valid only if the whole L1 brick
+                    // (including tint, water and light) differs by shape alone.
+                    bool bSame = Region.Read(ParentAt, Child);
+                    for (int32 I = 0; bSame && I < PyramidCellCount; ++I)
+                    {
+                        const FPyramidCell Cell = Parent[I];
+                        const FPyramidCell Plain = GetPyramidLogShape(Cell)
+                            ? FPyramidCell{Cell.Solid & ~PyramidLeafShape, 0} : Cell;
+                        bSame = Child.At(I) == Plain;
+                    }
+                    if (!bSame)
+                    {
+                        Region.bRebuildStreamingCache = true;
+                        UE_LOG(LogVoxelPyramid, Display, TEXT("Inconsistent v10 L1 region=(%d,%d) brick=%d; source rebuild required"),
+                            Region.Coordinate.X, Region.Coordinate.Y, ParentAt);
+                        return false;
+                    }
+                }
+                FEncodedBrick& Brick = Patch.Add(ParentAt);
+                BakeBrick(Brick, Parent);
+                ++Built;
+                return true;
+            };
             for (const FIntPoint At : DirtyStacks)
             {
                 for (int32 Y = 0; Y < Tall; ++Y)
+                    if (!MergeParent(FIntVector(At.X, Y, At.Y), false)) return false;
+            }
+            if (Lod == 1 && !LogBricks.IsEmpty())
+            {
+                // Clean v10 parents gain detail only. Log masks are stripped
+                // before the next reduction, so only real edits propagate up.
+                for (FIntVector Base : LogBricks)
                 {
-                    const FIntVector Base(At.X, Y, At.Y);
-                    for (int32 Z : {0, 1}) for (int32 Layer : {0, 1}) for (int32 X : {0, 1})
-                    {
-                        const FIntVector Octant(X, Layer, Z), Coord = Base * 2 + Octant;
-                        const int32 Index = Region.Index(Lod - 1, Coord);
-                        Child.Cells.Reset();
-                        Child.Uniform = bHasSky ? FPyramidCell{PyramidKnownAirSky | (15u << 24), 0} : FPyramidCell{};
-                        if (Coord.Y < ChildHeight)
-                        {
-                            bool bOk = true;
-                            if (const FEncodedBrick* New = Patch.Find(Index))
-                            {
-                                bOk = UnpackBrick(New->Entry, New->Payload, Child, Region.Raw);
-                            }
-                            else if (bHasPrevious) bOk = Region.Read(Index, Child);
-                            if (!bOk) { Region.bStale = true; return false; }
-                        }
-                        ReduceBrickOctant(Parent, Octant, Child, 1 << (Lod - 1), DynamicLut);
-                    }
-                    FEncodedBrick& Brick = Patch.Add(Region.Index(Lod, Base));
-                    BakeBrick(Brick, Parent);
-                    ++Built;
+                    if (Cancelled()) return false;
+                    if (!DirtyStacks.Contains(FIntPoint(Base.X, Base.Z)) && !MergeParent(Base, true)) return false;
                 }
+                LogBricks.Reset(); // Follow-up live snapshot deltas use only dirty stacks.
             }
         }
         BuildStats.PyramidBricksBaked += Built;
@@ -1285,17 +1813,32 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
 
     TArray<FDirectoryEntry> Updated;
     uint64 Offset = 0;
-    bool bChangedDuringWrite = false;
-    const auto Publish = [&]() -> bool
+    enum class EPublish { Published, Cancelled, SnapshotChanged, InputsChanged, IoFailure };
+    const auto MaterialsCurrent = [&]
+    {
+        if (FDynamicMaterialRegistry::FindActive(Directory) != Region.DynamicMaterials) return false;
+        if (!Region.DynamicMaterials) return true;
+        const auto Live = Region.DynamicMaterials->GetAnvilMaterials(Region.Coordinate);
+        return Live.Revision == Region.MaterialRevision && Live.Fingerprints.Scene == Region.MaterialStamps.Scene
+            && Live.Fingerprints.Biomes == Region.MaterialStamps.Biomes;
+    };
+    const auto IoFailure = [&](const TCHAR* Stage, int32 BrickIndex = INDEX_NONE)
+    {
+        const uint32 LastError = FPlatformMisc::GetLastError();
+        UE_LOG(LogVoxelPyramid, Warning,
+            TEXT("Pyramid cache I/O failure stage=%s region=(%d,%d) brick=%d last_system_error=%u path=%s"),
+            Stage, Region.Coordinate.X, Region.Coordinate.Y, BrickIndex, LastError, *Region.Path);
+        return EPublish::IoFailure;
+    };
+    const auto Publish = [&]() -> EPublish
     {
         FMemory::Memcpy(NewHeader.MagicBytes, Magic, sizeof(Magic));
         NewHeader.MaterialLutHash = GetPyramidMaterialLutHash();
         NewHeader.MinY = MinY;
         NewHeader.MaxY = MinY + Height - 1;
         NewHeader.Generation = FPlatformTime::Cycles64() | 1;
+        if (bUpgrade && NewHeader.Generation == Region.Disk.Generation) NewHeader.Generation ^= 2;
         FMemory::Memcpy(NewHeader.AnvilHeader, Region.Header.Bytes, RegionHeaderBytes);
-        for (int32 Index = 0; Index < RegionColumnCount; ++Index)
-            NewHeader.Columns[Index] = uint8(Region.Header.HasColumn(Index) ? EChunkStatus::Loaded : EChunkStatus::Missing);
         for (int32 Lod = 0; Lod < LevelCount; ++Lod)
             NewHeader.LevelOffsets[Lod] = sizeof(FDiskHeader) + uint64(Region.Starts[Lod]) * sizeof(FDirectoryEntry);
         Updated.Reset();
@@ -1313,7 +1856,7 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
         NewHeader.DirectoryCRC32 = FCrc::MemCrc32(Updated.GetData(), DirectoryBytes);
         // A timestamp-only save still updates the mirrored MCA header, but can retain its
         // geometry generation if coverage and every brick record match.
-        if (bHasPrevious && NewHeader.DirectoryCRC32 == Region.Disk.DirectoryCRC32
+        if (!bUpgrade && bHasPrevious && NewHeader.DirectoryCRC32 == Region.Disk.DirectoryCRC32
             && FMemory::Memcmp(Updated.GetData(), Region.Entries.GetData(), DirectoryBytes) == 0
             && FMemory::Memcmp(NewHeader.Columns, Region.Disk.Columns, sizeof(NewHeader.Columns)) == 0)
         {
@@ -1322,49 +1865,61 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
         NewHeader.HeaderCRC32 = HeaderCRC(NewHeader);
         // Do not certify a mixed palette on disk when a material reply landed during
         // the bake. The live reader will replay its exact column delta below.
-        if (Region.DynamicMaterials && Region.DynamicMaterials->GetAnvilMaterials(Region.Coordinate).Revision != Region.MaterialRevision)
+        if ((bUpgrade || bReusedParents) && !MaterialsCurrent()) return EPublish::InputsChanged;
+        if (!bUpgrade && Region.DynamicMaterials && Region.DynamicMaterials->GetAnvilMaterials(Region.Coordinate).Revision != Region.MaterialRevision)
             NewMaterialFooter.SceneStamp = 0;
         NewMaterialFooter.Generation = NewHeader.Generation;
         NewMaterialFooter.CRC = NewMaterialFooter.ComputeCRC();
         const double WriteStart = FPlatformTime::Seconds();
         const FString Temporary = Region.Path + TEXT(".") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".tmp");
         auto& Files = CacheFiles();
-        const auto Write = [&]()
+        bool bTemporaryCreated = false;
+        const auto Write = [&]() -> EPublish
         {
-            if (Cancelled() || !Files.CreateDirectoryTree(*Directory)) return false;
+            if (Cancelled()) return EPublish::Cancelled;
+            if (!Files.CreateDirectoryTree(*Directory)) return IoFailure(TEXT("create_directory"));
             TUniquePtr<IFileHandle> File(Files.OpenWrite(*Temporary));
-            if (!File || !File->Write(reinterpret_cast<const uint8*>(&NewHeader), sizeof(NewHeader))
-                || !File->Write(reinterpret_cast<const uint8*>(Updated.GetData()), DirectoryBytes)) return false;
+            if (!File) return IoFailure(TEXT("open_temporary"));
+            bTemporaryCreated = true;
+            if (!File->Write(reinterpret_cast<const uint8*>(&NewHeader), sizeof(NewHeader))) return IoFailure(TEXT("write_header"));
+            if (!File->Write(reinterpret_cast<const uint8*>(Updated.GetData()), DirectoryBytes)) return IoFailure(TEXT("write_directory"));
             TArray<uint8> Copied;
             for (int32 Index = 0; Index < Updated.Num(); ++Index)
             {
                 if (!Updated[Index].Bytes) continue;
-                if (Cancelled()) return false;
+                if (Cancelled()) return EPublish::Cancelled;
                 if (const FEncodedBrick* New = Patch.Find(Index))
                 {
-                    if (!File->Write(New->Payload.GetData(), New->Payload.Num())) return false;
+                    if (!File->Write(New->Payload.GetData(), New->Payload.Num())) return IoFailure(TEXT("write_brick"), Index);
                 }
-                else if (!Region.ReadPayload(Index, Copied) || !File->Write(Copied.GetData(), Copied.Num())) return false;
+                else
+                {
+                    if (!Region.ReadPayload(Index, Copied)) return IoFailure(TEXT("read_previous_brick"), Index);
+                    if (!File->Write(Copied.GetData(), Copied.Num())) return IoFailure(TEXT("copy_brick"), Index);
+                }
             }
             if (NewMaterialFooter.SceneStamp
-                && !File->Write(reinterpret_cast<const uint8*>(&NewMaterialFooter), sizeof(NewMaterialFooter))) return false;
-            if (!File->Flush(false)) return false;
+                && !File->Write(reinterpret_cast<const uint8*>(&NewMaterialFooter), sizeof(NewMaterialFooter)))
+                return IoFailure(TEXT("write_footer"));
+            if (!File->Flush(false)) return IoFailure(TEXT("flush"));
             File.Reset();
-            if (Cancelled()) return false;
-            bChangedDuringWrite = !Guard->IsCurrent();
-            if (bChangedDuringWrite) return false;
-            Region.File.Reset();
-            if (ReplaceCacheFile(Temporary, Region.Path)) return true;
-            Region.File = OpenCacheFile(Region.Path);
-            return false;
+            if (Cancelled()) return EPublish::Cancelled;
+            if ((bUpgrade || bReusedParents) && (!Region.SameCacheGeneration() || !MaterialsCurrent())) return EPublish::InputsChanged;
+            if (!Guard->IsCurrent()) return EPublish::SnapshotChanged;
+            if (!bUpgrade) Region.File.Reset();
+            if (ReplaceCacheFile(Temporary, Region.Path)) return EPublish::Published;
+            const EPublish Failure = IoFailure(TEXT("replace"));
+            if (!bUpgrade) Region.File = OpenCacheFile(Region.Path);
+            return Failure;
         };
-        if (!Write())
+        const EPublish Result = Write();
+        if (Result != EPublish::Published)
         {
-            Files.DeleteFile(*Temporary);
-            return false;
+            if (bTemporaryCreated && !Files.DeleteFile(*Temporary)) return IoFailure(TEXT("delete_temporary"));
+            return Result;
         }
         BuildStats.PyramidWriteMs += (FPlatformTime::Seconds() - WriteStart) * 1000.0;
-        return true;
+        return EPublish::Published;
     };
 
     // A save can also land during serialization. Retry only source changes,
@@ -1372,20 +1927,37 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
     int32 Refreshes = 0;
     for (;;)
     {
-        if (bStreaming && (bChangedDuringWrite || !Guard->IsCurrent()))
+        const bool bChangedBeforeWrite = bStreaming && !Guard->IsCurrent();
+        const EPublish Result = bChangedBeforeWrite ? EPublish::SnapshotChanged : Publish();
+        if (Result == EPublish::Published) break;
+        if (Result == EPublish::SnapshotChanged)
         {
-            if (++Refreshes > 2 || Cancelled() || !RefreshSnapshot())
-            {
-                Region.bStale = true;
-                return false;
-            }
-            bChangedDuringWrite = false;
-            continue;
+            const bool bRetry = bStreaming && Refreshes < 2 && !Cancelled();
+            if (bRetry && RefreshSnapshot()) { ++Refreshes; continue; }
+            if (bUpgrade) Region.bRebuildStreamingCache = true; // A same-slot save may leave the header unchanged.
+            UE_LOG(LogVoxelPyramid, Display,
+                TEXT("Pyramid snapshot changed region=(%d,%d) stage=%s refreshes=%d refresh_failed=%d publication deferred"),
+                Region.Coordinate.X, Region.Coordinate.Y, bChangedBeforeWrite ? TEXT("before_write") : TEXT("during_write"),
+                Refreshes, int32(bRetry));
         }
-        if (Publish()) break;
-        if (bStreaming && bChangedDuringWrite && Refreshes < 2) continue;
+        else if (Result == EPublish::InputsChanged)
+        {
+            UE_LOG(LogVoxelPyramid, Display, TEXT("Pyramid inputs changed region=(%d,%d); publication deferred"),
+                Region.Coordinate.X, Region.Coordinate.Y);
+            if (!Region.SameCacheGeneration())
+            {
+                Region.Entries.Reset();
+                Region.LoadHeader(MinY, Height);
+                Region.bRebuildStreamingCache = true;
+            }
+        }
+        else if (Result == EPublish::Cancelled)
+        {
+            UE_LOG(LogVoxelPyramid, Display, TEXT("Pyramid publication cancelled region=(%d,%d) refreshes=%d"),
+                Region.Coordinate.X, Region.Coordinate.Y, Refreshes);
+        }
+        else ++BuildStats.CacheWriteFailures;
         Region.bStale = true;
-        ++BuildStats.CacheWriteFailures;
         return false;
     }
     for (int32 Index = 0; Index < RegionColumnCount; ++Index) Region.Changed[Index] = Dirty[Index];
@@ -1396,12 +1968,35 @@ bool FVoxelPyramidStore::Prepare(FRegion& Region, TConstArrayView<FIntPoint> For
         Region.ObservedSince = Region.MaterialRevision;
     Region.PreviousHeader = Region.Header;
     Region.MaterialFooter = NewMaterialFooter;
+    Region.InvalidateObserved(Updated);
     Region.Entries = MoveTemp(Updated);
     Region.File = OpenCacheFile(Region.Path);
+    if (bUpgrade && Region.File && !Region.MatchesGeneration(*Region.File))
+    {
+        // A concurrent publisher won the pathname after our rename.
+        // Do not pair its payload with the directory we just built.
+        UE_LOG(LogVoxelPyramid, Display, TEXT("Pyramid upgrade superseded on reopen region=(%d,%d)"),
+            Region.Coordinate.X, Region.Coordinate.Y);
+        Region.Entries.Reset();
+        Region.File.Reset();
+        Region.bStale = Region.bRebuildStreamingCache = true;
+        return false;
+    }
+    if (!Region.File)
+    {
+        IoFailure(TEXT("reopen_published"));
+        Region.Entries.Reset();
+        Region.bRebuildStreamingCache = true;
+        Region.bStale = true;
+        ++BuildStats.CacheWriteFailures;
+        return false;
+    }
+    Region.UpgradeSaves.Reset();
+    if (bUpgrade || bRebuild) Region.bRebuildStreamingCache = false;
     BuildStats.PyramidRegionsPatched += bHasPrevious;
     BuildStats.PyramidRegionsBuilt += !bHasPrevious;
     BuildStats.CacheBytes += Offset;
-    return Region.File.IsValid();
+    return true;
 }
 
 bool FVoxelPyramidStore::ReadRegionBrick(FRegion& Region, const FTileKey& Key, FPyramidBrick& Brick)
@@ -1451,7 +2046,15 @@ bool FVoxelPyramidStore::ReadBrick(const FTileKey& Key, FPyramidBrick& Brick, FS
     {
         if (!PrepareForStream(Region, {})) return false;
     }
-    else Prepare(Region, {});
+    else
+    {
+        const bool bUpgrade = Region.NeedsUpgrade();
+        if (!Prepare(Region, {}) && bUpgrade)
+        {
+            Error = FString::Printf(TEXT("Voxel pyramid upgrade deferred in region %d,%d."), Region.Coordinate.X, Region.Coordinate.Y);
+            return false;
+        }
+    }
     const double Start = FPlatformTime::Seconds();
     const bool bRead = ReadRegionBrick(Region, Key, Brick);
     Stats.PyramidReadMs += (FPlatformTime::Seconds() - Start) * 1000.0;
@@ -1479,7 +2082,7 @@ void FVoxelPyramidStore::VisitColumns(const FIntRect& Bounds, TFunctionRef<void(
                 {
                     const FIntPoint Chunk(X, Z);
                     const int32 Index = FColumnRegionHeader::Index(Chunk);
-                    const bool bLoaded = Region.File && Region.Disk.Columns[Index] == uint8(EChunkStatus::Loaded);
+                    const bool bLoaded = Region.File && !Region.NeedsUpgrade() && Region.Disk.HasColumn(Index);
                     Region.Covered[Index] = true;
                     if (bLoaded) MarkLoaded(Chunk);
                 }
@@ -1497,6 +2100,8 @@ bool FVoxelPyramidStore::PatchRegion(FIntPoint Coordinate, TConstArrayView<FIntP
     // exists. An initial bake alone must not invalidate that coverage.
     const FColumnRegionHeader Before = bStreaming ? Region.Header : Region.PreviousHeader;
     const bool bWasUnreadable = Region.bStale || Before.Status == EChunkStatus::Skipped;
+    uint8 PreviousColumns[RegionColumnCount]{};
+    if (bStreaming && Region.File) FMemory::Memcpy(PreviousColumns, Region.Disk.Columns, sizeof(PreviousColumns));
     if (bStreaming)
     {
         if (!PrepareForStream(Region, Forced)) return false;
@@ -1511,6 +2116,7 @@ bool FVoxelPyramidStore::PatchRegion(FIntPoint Coordinate, TConstArrayView<FIntP
     {
         const int32 Index = Bit.GetIndex();
         bCoverageChanged |= Before.HasColumn(Index) != Region.Header.HasColumn(Index);
+        if (bStreaming) bCoverageChanged |= ((PreviousColumns[Index] ^ Region.Disk.Columns[Index]) & EmptyProtochunk) != 0;
         Changed.Add(Coordinate * RegionEdge + FIntPoint(Index % RegionEdge, Index / RegionEdge));
     }
     return true;
@@ -1555,16 +2161,18 @@ EPyramidBrickLookup FVoxelPyramidStore::QueryStreamBrick(const FTileKey& Key, ui
     }
     else
     {
-        const bool bCurrentCache = Region.File && !Region.bStale && !Region.bRebuildStreamingCache
+        const bool bCurrentCache = Region.File && !Region.NeedsUpgrade() && !Region.bStale && !Region.bRebuildStreamingCache
             && !Region.NeedsMaterialRevalidation()
             && (Region.bPrepared || Region.Header == Region.PreviousHeader);
-        bStaleBootstrap = bRetainBootstrapSnapshot && Region.File && !Region.bRebuildStreamingCache
+        bStaleBootstrap = bRetainBootstrapSnapshot && Region.File && !Region.NeedsUpgrade() && !Region.bRebuildStreamingCache
             && Region.Header.Status == EChunkStatus::Loaded
             && !bCurrentCache;
         if (Region.Header.Status != EChunkStatus::Missing && !bCurrentCache && !bStaleBootstrap)
             return EPyramidBrickLookup::NeedsBake;
     }
 
+    const FIntVector At(Key.Coordinate.X & (Edge - 1), Key.Coordinate.Y, Key.Coordinate.Z & (Edge - 1));
+    const int32 EntryIndex = Region.Index(Key.Lod, At);
     FDirectoryEntry Entry;
     if (Region.File && Region.Header.Status != EChunkStatus::Missing)
     {
@@ -1583,15 +2191,19 @@ EPyramidBrickLookup FVoxelPyramidStore::QueryStreamBrick(const FTileKey& Key, ui
                     BootstrapRevalidation.Add(Origin + FIntPoint(Index % RegionEdge, Index / RegionEdge));
             Region.bQueuedBootstrapRevalidation = true;
         }
-        const FIntVector At(Key.Coordinate.X & (Edge - 1), Key.Coordinate.Y, Key.Coordinate.Z & (Edge - 1));
-        Entry = Region.Entries[Region.Index(Key.Lod, At)];
-        Entry.Offset = 0; // A different brick can shift file offsets.
-        if (Entry.Kind == EBrickKind::OccludedSolid) Entry.Kind = EBrickKind::Uniform;
+        Entry = StreamEntry(Region.Entries[EntryIndex]);
     }
+    if (bStreaming) Region.ObserveBrick(EntryIndex, Region.Header.Status == EChunkStatus::Missing);
     Stamp = FXxHash64::HashBuffer(&Entry, sizeof(Entry)).Hash;
     bGeometry = Entry.HasGeometry != 0;
     bOpaque = Entry.AllOpaque != 0;
     return EPyramidBrickLookup::Ready;
+}
+
+void FVoxelPyramidStore::TakeStreamBrickChanges(TArray<FTileKey>& Out)
+{
+    for (const auto& Pair : Regions)
+        if (!Pair.Value->ChangedBricks.IsEmpty()) Pair.Value->TakeBrickChanges(Out);
 }
 
 EPyramidBrickLookup FVoxelPyramidStore::ReadPreparedStreamBrick(const FTileKey& Key, FPyramidBrick& Brick)
@@ -1607,7 +2219,7 @@ EPyramidBrickLookup FVoxelPyramidStore::ReadPreparedStreamBrick(const FTileKey& 
         Brick.bAllOpaque = false;
         return EPyramidBrickLookup::Ready;
     }
-    if (!Region.File || Region.bStale || Region.bRebuildStreamingCache
+    if (!Region.File || Region.NeedsUpgrade() || Region.bStale || Region.bRebuildStreamingCache
         || (!Region.bPrepared && Region.Header != Region.PreviousHeader)) return EPyramidBrickLookup::NeedsBake;
     const double ReadStart = FPlatformTime::Seconds();
     const bool bRead = ReadRegionBrick(Region, Key, Brick);
@@ -1650,7 +2262,8 @@ TArray<FIntPoint> FVoxelPyramidStore::PrepareStreamRegionBatch(TConstArrayView<F
             Region.bPrepared = false;
             if (Region.Header.Status == EChunkStatus::Missing) Region.bStale = false;
         }
-        if (Region.Header.Status == EChunkStatus::Missing || (Region.File && !Region.bStale && !Region.bRebuildStreamingCache
+        if (Region.Header.Status == EChunkStatus::Missing || (Region.File && !Region.NeedsUpgrade()
+            && !Region.bStale && !Region.bRebuildStreamingCache
             && !Region.NeedsMaterialRevalidation()
             && (Region.bPrepared || Region.Header == Region.PreviousHeader) && Region.LoadEntries()))
         {
@@ -1702,6 +2315,19 @@ TArray<FIntPoint> FVoxelPyramidStore::PrepareStreamRegionBatch(TConstArrayView<F
     return Ready;
 }
 
+bool FVoxelPyramidStore::HasKnownEmptyColumn(FIntPoint Chunk) const
+{
+    // A header-only cold scan cannot infer this from a missing brick, and must
+    // never use stale cache data to erase a column saved since the last bake.
+    const auto* Found = Regions.Find(FIntPoint(DivFloor(Chunk.X, RegionEdge), DivFloor(Chunk.Y, RegionEdge)));
+    if (!Found) return false;
+    const FRegion& Region = **Found;
+    const int32 Index = FColumnRegionHeader::Index(Chunk);
+    return Region.File && !Region.NeedsUpgrade() && !Region.bStale && !Region.bRebuildStreamingCache
+        && (Region.Disk.Columns[Index] & EmptyProtochunk) && Region.Header.Status == EChunkStatus::Loaded
+        && Region.Header.SameColumn(Region.PreviousHeader, Index);
+}
+
 void FVoxelPyramidStore::VisitStreamingColumns(const FIntRect& Bounds, TFunctionRef<void(FIntPoint, bool)> MarkColumn)
 {
     int32 Cached = 0, OnDisk = 0, Skipped = 0, Missing = 0;
@@ -1723,7 +2349,8 @@ void FVoxelPyramidStore::VisitStreamingColumns(const FIntRect& Bounds, TFunction
                     MarkColumn(Chunk, bPresent && !bUnreadable);
                     if (bUnreadable) ++Skipped;
                     else if (!bPresent) ++Missing;
-                    else if (Region.File && !Region.Changed[Index] && Region.Header.SameColumn(Region.PreviousHeader, Index)) ++Cached;
+                    else if (Region.File && !Region.NeedsUpgrade() && !Region.Changed[Index]
+                        && Region.Header.SameColumn(Region.PreviousHeader, Index)) ++Cached;
                     else ++OnDisk;
                 }
             }
@@ -1748,11 +2375,13 @@ bool FVoxelPyramidStore::GetLayoutStamp(const FIntRect& Bounds, uint64& Stamp)
             FRegion& Region = Probe(FIntPoint(X, Z));
             const EChunkStatus Status = Region.Header.Status;
             if (Status == EChunkStatus::Loaded && Region.File
-                && FMemory::Memcmp(Region.Header.Bytes, Region.Disk.AnvilHeader, RegionHeaderBytes) != 0)
+                && (Region.NeedsUpgrade() || Region.NeedsMaterialRevalidation()
+                    || FMemory::Memcmp(Region.Header.Bytes, Region.Disk.AnvilHeader, RegionHeaderBytes) != 0))
             {
                 if (!Prepare(Region, {})) return false;
             }
-            if (Status != EChunkStatus::Missing && (Status != EChunkStatus::Loaded || !Region.File || Region.bStale
+            if (Status != EChunkStatus::Missing && (Status != EChunkStatus::Loaded || !Region.File || Region.NeedsUpgrade()
+                || Region.bStale || Region.NeedsMaterialRevalidation()
                 || FMemory::Memcmp(Region.Header.Bytes, Region.Disk.AnvilHeader, RegionHeaderBytes) != 0))
                 return false;
             Hash.Update(&Status, sizeof(Status));

@@ -1,0 +1,451 @@
+#ifndef MC_REGIONAL_CLOUD_USH
+#define MC_REGIONAL_CLOUD_USH
+
+// The 64^3 wrapping Cloud Study lattice stores values, not pre-shaped noise.
+float McRegionalNoise(Texture3D values, SamplerState valueSampler, float3 p)
+{
+    float3 f = frac(p);
+    float3 uv = (floor(p) + f * f * (3.0 - 2.0 * f) + 0.5) / 64.0;
+    return Texture3DSampleLevel(values, valueSampler, uv, 0.0).r;
+}
+
+float McRegionalLayer(float z, float bottom, float top, float feather)
+{
+    return smoothstep(bottom, bottom + feather, z) * (1.0 - smoothstep(top - feather, top, z));
+}
+
+// Maximum reach with jitter and downwind displacement is <8 km per axis.
+// Only four lattice nodes can contribute. Return rising core, delayed
+// outflow and local equilibrium height respectively.
+float3 McRegionalTower(float2 p, float cycle, float z)
+{
+    float2 baseCell = floor(p * 0.125);
+    float3 result = float3(0.0, 0.0, 0.0);
+    [unroll]
+    for (int index = 0; index < 4; ++index)
+    {
+        float2 node = baseCell + float2(index & 1, index >> 1);
+        float2 id = frac(node / 32.0) * 32.0;
+        float3 key = frac(id.xyx * float3(0.1031, 0.1030, 0.0973) + 0.17);
+        key += dot(key, key.yzx + 33.33);
+        float3 r = frac((key.xxy + key.yzz) * key.zyx);
+        // Neighbouring cells can have very similar phases. Differentiate the
+        // thermal cycle from both the initial phase and the node jitter.
+        float age = frac(cycle + r.z + .42 * (r.x - r.y));
+        float up = smoothstep(.04, .38, age) * (1.0 - smoothstep(.66, .96, age));
+        float mature = smoothstep(.38, .60, age) * (1.0 - smoothstep(.65, .89, age));
+        float spread = mature * smoothstep(.46, .86, r.x);
+        float2 v = p - node * 8.0 - 3.8 * (r.xy - .5);
+        float ceiling = 4.60 + 2.90 * r.x + .29 * r.y - 1.55 * (1.0 - up);
+
+        // The inflow feeds a broad base. Above it the core narrows, jogs
+        // downwind and swells again beneath the level of neutral buoyancy.
+        float h = saturate((z - 1.60) / (ceiling - 1.60));
+        float lift = h * h * (3.0 - 2.0 * h);
+        float2 axis = float2(.27 + .86 * r.z, 1.74 * r.y - .87);
+        float width = 1.28 - .53 * lift + .24 * smoothstep(.65, .92, h);
+        float2 d = (v - axis * lift) / ((1.29 + 1.40 * r.yx) * width);
+        float centre = saturate(1.0 - dot(d, d));
+        // Stagger the two flanking turrets vertically and horizontally.
+        // Their shoulders overlap the main core instead of slicing it.
+        float2 flank = float2(1.58 + .77 * r.z, 2.44 * r.x - 1.22);
+        float2 left = (v + flank - .52 * axis * lift) / float2(1.76, 1.47);
+        float2 right = (v - float2(.62 * flank.x, 1.23 + .83 * r.y) - .73 * axis * lift)
+                     / float2(1.48, 1.66);
+        float bud = saturate(1.0 - dot(left, left)) * (1.0 - smoothstep(.21 + .36 * r.y, .66 + .27 * r.y, h));
+        float skirt = saturate(1.0 - dot(right, right)) * (1.0 - smoothstep(.10 + .15 * r.x, .41 + .29 * r.z, h));
+        float core = max(centre, max(.94 * bud, .83 * skirt)) * up;
+
+        // Only deep mature cells develop a shelf. Grow it preferentially
+        // downwind, keeping maximum support below the 8 km neighbourhood.
+        float2 outflow = (v - float2(1.69, 1.22 * r.y - .61) * spread) /
+            float2(3.18 + 1.16 * r.z, 1.41 + 1.23 * r.x);
+        float cap = saturate(1.0 - dot(outflow, outflow)) * spread;
+        ceiling -= .86 * (1.0 - max(core, .76 * cap));
+        result.xy = max(result.xy, float2(core, cap));
+        result.z = max(result.z, ceiling * smoothstep(0.0, 0.27, max(core, cap)));
+    }
+    return result;
+}
+
+// One optical-depth integration, one set of world coordinates. UE performs
+// scene-depth clipping. Its material callback only sees the sample, so use
+// the unoccluded ray segment as a conservative upper bound on the step.
+// Geometry: shell height km, far plane km, minimum steps, base profile km.
+// Sampling: eye above base km, distance to cap km, view cap, near weighting.
+// Ray: camera to sample unit vector and projected pixel footprint in km.
+float McRegionalFootprint(inout float3 position, inout float height, float distanceKm,
+    float scale, float4 sampling, float4 geometry, float4 ray)
+{
+    // No view-dependent density in a shadow map or reflection capture.
+    if (distanceKm <= 0.0) return 0.0;
+    float cone = ray.w * scale;
+    [branch] if (sampling.w <= 0.0 || distanceKm * scale >= 3.84) return cone;
+
+    float h = sampling.x;
+    float edge = ray.z >= 0.0 ? h : geometry.x - h;
+    float slope = max(abs(ray.z), 0.000001);
+    float entry = max(0.0, -edge) / slope;
+    float exitKm = min(geometry.y, (geometry.x - edge) / slope);
+    float span = max(0.0, exitKm - entry);
+    float count = max(geometry.z, floor(sampling.z * saturate(span / max(0.0001, sampling.y))));
+    float stepKm = span / max(count, 1.0);
+    float fade = sampling.w * (1.0 - smoothstep(1.04, 3.84, distanceKm * scale));
+
+    // For near-horizontal rays inside the deck the first sample can move
+    // by tens of metres every frame. Pull the near density evaluation toward
+    // the centre of its stratum. Keep UE's jitter for short steps and at depth.
+    float fraction = frac((distanceKm - entry) / max(stepKm, 0.000001));
+    float weight = saturate(fade) * smoothstep(0.024, 0.11, stepKm * scale)
+                 * (1.0 - smoothstep(0.23, 1.04, distanceKm * scale));
+    // Fade out at the wrap to avoid a discontinuous step when the camera moves.
+    float centred = (0.5 - fraction) * smoothstep(0.0, 0.074, min(fraction, 1.0 - fraction));
+    float offset = centred * stepKm * (0.96 * weight);
+    position.xy += ray.xy * (offset * 100000.0);
+    height += offset * ray.z / geometry.x;
+    // Use the projected half-width, so even long grazing intervals
+    // retain the low-frequency lobes that support thin condensate.
+    return max(cone, 0.48 * stepKm * scale * fade);
+}
+
+// Each base cell spans 1/f km in the authored profile, at either world scale.
+float McRegionalBand(float widthKm, float frequency)
+{
+    return 1.0 - smoothstep(0.30, 1.55, widthKm * frequency);
+}
+
+// The storm atlas covers 560 km in east/north coordinates and already
+// contains the advected water and ice. No texture read for ordinary weather.
+float4 McStormColumn(Texture2D atlas, SamplerState atlasSampler, float3 position, float4 cyclone, float scale)
+{
+    [branch] if (cyclone.z <= 0.0) return 0.0;
+    float2 d = -(position.yx * 0.00001 - cyclone.yx) * scale;
+    float2 uv = 0.5 + d / 560.0;
+    [branch] if (any(abs(uv - 0.5) >= 0.5)) return 0.0;
+    return Texture2DSampleLevel(atlas, atlasSampler, uv, 0.0);
+}
+
+// Resolve the moist column into a continuous sloping wall and high ice canopy.
+// The far field reads the column cache without fine 3D erosion.
+float2 McStormExtinction(Texture3D lattice, SamplerState latticeSampler, float2 en,
+    float4 cyclone, float4 column, float z, float distanceKm, float time)
+{
+    float r = length(en);
+    float2 dir = en / max(1.0, r);
+    float2 tangent = float2(-dir.y, dir.x) * sign(cyclone.w);
+    float tilt = smoothstep(2.0, 16.0, z);
+    float rm = max(1.0, abs(cyclone.w));
+    [branch] if (r > 3.5 * rm && column.r < .024 && column.g <= .015)
+        return float2(0., .84);
+    float strength = cyclone.z;
+    float mature = smoothstep(.42, .82, strength);
+    float phase = frac(time / 1200.0) * 6.2831853;
+    float bend = 4.7 * sin(phase) / (1.0 + .65 * abs(r / rm - 1.0));
+    float2 drift = en + tangent * (z * .26 - bend) + dir * (2.3 * cos(phase) * tilt);
+    // Backtrace the texture in a continuously sheared frame. Elongate
+    // anvils along the outflow, without a longitude seam or rigid spin.
+    float sa, ca;
+    sincos(-sign(cyclone.w) * (2.15 + .11 * tilt) * log(8.6 * rm / (rm + r)), sa, ca);
+    float2 noiseUV = ca * drift + sa * float2(-drift.y, drift.x);
+    // Storm-relative erosion is filtered in physical kilometres. The first
+    // band stays visible from high survey cameras, the finer ones fade out.
+    float low = McRegionalNoise(lattice, latticeSampler, float3(noiseUV * .081, .106 * z + 14.63)) - .5;
+    float mid = McRegionalNoise(lattice, latticeSampler, float3(noiseUV * .284, .29 * z - .34 * sin(phase))) - .5;
+    float n = .51 * low + .62 * mid;
+    // Zero denotes a map, reflection or secondary light ray. Limit them
+    // to the same two coarse octaves independently of the eye position.
+    [branch] if (distanceKm > 0.0 && distanceKm < 220.0)
+    {
+        float fine = McRegionalNoise(lattice, latticeSampler, float3(noiseUV * .76, z * .89)) - .5;
+        n += .48 * fine * (1.0 - smoothstep(72., 220., distanceKm));
+        if (distanceKm < 54.)
+            n += .31 * (McRegionalNoise(lattice, latticeSampler, float3(noiseUV * 3.65, z * 3.7)) - .5)
+                * (1.0 - smoothstep(9.0, 54.0, distanceKm));
+    }
+    // Separate the rain maximum, the sloping condensation boundary and the
+    // eye. A weak system retains its central overcast, without a clear hole.
+    float eddy = (3. * dir.x - 4. * dir.x*dir.x*dir.x) * 1.35;
+    float perturbed = r + 4.3*low + 2.6*mid + eddy - 1.75*dir.y;
+    float wallRadius = rm + 7.8 * tilt;
+    float wallX = (perturbed - wallRadius) / (7.1 + 5.3 * tilt);
+    float wall = exp(-.5 * wallX * wallX);
+    float opening = 1.0 - mature * (1.0 - smoothstep(.49 * rm + 4.3 * tilt, .79 * rm + 6.5 * tilt, perturbed));
+    float cell = saturate(.66 * column.a + .34 * max(column.a, wall * strength));
+    float top = clamp(2.56 + 14.56 * cell + n * 4.32, 2.2, 17.68);
+    float water = max(column.r, wall * (.26 + column.b * .39)) * opening;
+    float erosion = .156 + .125 * smoothstep(5., 15., z);
+    float active = smoothstep(.025, .27, water);
+    float stem = saturate((water - erosion + .73 * n * active) * 1.56)
+        * McRegionalLayer(z, 1.61, top, .76) * active;
+    // The ice shield is higher and smoother than the convective turrets.
+    // Its thin margins must transmit the darker rain bands underneath.
+    float canopy = column.g * opening;
+    float shield = canopy * smoothstep(.015, .11, canopy);
+    float iceTop = clamp(7.6 + 6.75 * sqrt(canopy) + 1.54 * n + 1.8 * low, 7.5, 16.8);
+    float ice = shield * saturate(.64 + .65 * n + .34 * mid)
+        * McRegionalLayer(z, iceTop - 3.65, iceTop, 1.13);
+    float residual = (1.0 - opening) * saturate(-.11 + 1.5 * n + column.r)
+        * (.10 + .90 * smoothstep(.22, .62, r / rm)) * McRegionalLayer(z, 1.65, 2.53, .21);
+    float sigma = max(max(.0063 * stem, .00108 * ice), .00043 * residual);
+    float exposure = smoothstep(-.20, .77, .28 * tilt + .46 * n - .45 * stem);
+    return float2(sigma, lerp(.23, .78, exposure));
+}
+
+// Weather: isolation id, fair coverage, mid-level amount, visible layers.
+// Shape: overcast, precipitation, thunder, visual tier. Flow: integrated XY
+// displacement in km, simulation seconds, seed. Position is absolute Unreal cm.
+// Detail: profile km per world km, LOD rate (zero = full detail), clock cos/sin.
+// Return the same two quantities as M_CloudStudy: extinction and sky visibility.
+float2 McRegionalCloud(Texture3D Lattice, SamplerState LatticeSampler, float3 Position,
+    float Height, float distanceKm, float4 RegionalWeather, float4 RegionalShape, float4 RegionalFlow,
+    float4 RegionalDetail, float4 RegionalSampling, float4 RegionalGeometry, float4 Ray,
+    float4 Cyclone, float4 StormColumn, float4 RegionalLight)
+{
+    const float2 emptyCloud = float2(0.0, 0.84);
+    int mode = int(RegionalWeather.x + 0.5);
+    bool automatic = mode == 0;
+    float scale = RegionalDetail.x;
+    float widthKm = McRegionalFootprint(Position, Height, distanceKm, scale, RegionalSampling, RegionalGeometry, Ray);
+    float z = RegionalGeometry.w + Height * (RegionalGeometry.x * scale);
+    float blend = 0.0;
+    float2 cycloneMedia = emptyCloud;
+    [branch] if (Cyclone.z > 0.0 && automatic)
+    {
+        float2 en = -(Position.yx * .00001 - Cyclone.yx) * scale;
+        float radius = length(en);
+        // Keep the full 3D wall. Break up the boundary between the far
+        // bands and ambient thunder cells, which would otherwise fill in
+        // the entire perimeter at one sharply defined radius.
+        float edge = smoothstep(115., 275., radius);
+        [branch] if (radius > 115. && radius < 275.)
+        {
+            // BridgeCyclone::Influence uses the same front, in east/north km.
+            float4 phase = en.x * float4(.033, .077, .142, .225) + en.y * float4(.061, -.046, .127, -.28);
+            float front = dot(sin(phase + float4(0., 2.3, .72, 4.01)), float4(.76, .53, .36, .22));
+            edge = smoothstep(.28, 1., edge + edge * (1. - edge) * front);
+        }
+        blend = smoothstep(0.0, 0.8, Cyclone.z) * (1.0 - edge);
+        if (blend > 0.0)
+        {
+            cycloneMedia = McStormExtinction(Lattice, LatticeSampler, en, Cyclone, StormColumn, z,
+                                              distanceKm * scale, RegionalFlow.z);
+            cycloneMedia.x *= scale;
+        }
+        if (blend >= 1.0) return cycloneMedia;
+    }
+    float2 background = lerp(emptyCloud, cycloneMedia, blend);
+    float overcast = automatic ? saturate(RegionalShape.x) : 0.0;
+    float rain = automatic ? saturate(RegionalShape.y) : (mode == 5 ? 1.0 : 0.0);
+    float thunder = automatic ? saturate(RegionalShape.z) : (mode == 6 ? 1.0 : 0.0);
+    float wet = max(overcast, rain);
+    float storm = max(thunder, 0.62 * smoothstep(0.36, 0.98, rain));
+    bool cumulus = (automatic || mode == 1 || mode == 2) && z > 1.65 && z < 3.90;
+    bool rolls = (automatic || mode == 3) && z < 2.50;
+    bool middle = ((automatic && RegionalWeather.w >= 2.0 && RegionalWeather.z > 0.0)
+                   || mode == 4) && z > 3.20 && z < 3.95;
+    bool nimbus = (automatic || mode == 5) && z < 3.80 && wet > 0.0;
+    // Deep events raise the shell to 17.8 km. Outside the cyclone the
+    // ordinary background has no contributions above its 7.82 km peak.
+    bool tower = (automatic || mode == 6) && storm > 0.0 && z < 7.82;
+    [branch] if (Height <= 0.0 || Height >= 1.0 || !(cumulus || rolls || middle || nimbus || tower))
+        return background;
+
+    // Reduce world position before adding small displacements. XY lattice
+    // frequencies are multiples of 1/4 per km and the cell grid is 32 x 8 km.
+    // Wrapping either the world or the CPU wind at 256 km keeps the same field.
+    float2 worldKm = frac(Position.xy * (scale / 25600000.0)) * 256.0;
+    float2 seedKm = frac(RegionalFlow.w * float2(0.618034, 0.414214)) * 256.0;
+    float2 p = frac((worldKm + seedKm - RegionalFlow.xy) / 256.0) * 256.0;
+    float cycle = frac(RegionalFlow.z / 1200.0);
+    float2 eddy = RegionalDetail.zw;
+    p -= float2(0.112, 0.032) * (z - 1.60) * (1.0 + 0.72 * storm);
+    float moisture = McRegionalNoise(Lattice, LatticeSampler, float3(p * 0.25 + eddy * 0.24, 19.85));
+    float2 q = p + float2(0.79, -0.51) * (moisture - 0.5);
+    // Preserve the continuous storm column even without an independent middle layer.
+    float3 cell = float3(0.0, 0.0, 0.0);
+    [branch] if (tower)
+    {
+        float2 puff = float2(
+            McRegionalNoise(Lattice, LatticeSampler, float3(q * 0.75, 0.67 * z + 22.41 - 0.54 * eddy.x)),
+            McRegionalNoise(Lattice, LatticeSampler, float3(q, 1.09 * z + 8.11 - 0.68 * eddy.y))) - 0.5;
+        cell = McRegionalTower(q + puff * 1.08, cycle, z);
+        // billow and lobe are bounded by +/-0.5. Above the middle deck
+        // there is no other possible contributor.
+        float maxPeak = clamp(cell.z - (1.0 - storm) * 1.45 + 0.271, 2.15, 7.82);
+        if (z >= 3.95 && (max(cell.x, cell.y) <= 0.0 || z >= maxPeak))
+            return background;
+    }
+    float C = 0.0, S = 0.0, U = 0.0;
+    [branch] if (cumulus || rolls || middle || nimbus)
+    {
+        float belt = McRegionalNoise(Lattice, LatticeSampler,
+            float3(0.25 * q.x, 0.5 * q.y - 0.25 * q.x, 7.18 + 0.35 * eddy.y));
+        C = 0.58 * moisture + 0.42 * belt;
+        S = saturate(0.77 * belt + 0.23 * moisture + 0.18 * wet);
+        if (cumulus || (automatic && middle))
+            U = McRegionalNoise(Lattice, LatticeSampler,
+                float3(q * 0.5 + eddy * 0.41, 38.59 + 0.46 * eddy.x));
+    }
+    float lift = smoothstep(0.35, 0.90, U + 0.20 * (C - 0.5));
+    float largeTop = 2.31 + 1.48 * lift;
+    // Reject the gap above a local turret before paying for its surface.
+    [branch] if (!tower && !middle && !nimbus && z >= 2.60 &&
+        (mode == 1 || z >= largeTop + 0.291))
+        return background;
+    float cover = automatic ? saturate(RegionalWeather.y) : 0.5;
+    float coverageBias = (cover - 0.5) * 0.91;
+    float3 coordinates = float3(q, z);
+    float billow = McRegionalNoise(Lattice, LatticeSampler,
+        coordinates * float3(1.25, 1.25, 1.34) + float3(18.9, 23.79, 4.53 - 0.67 * eddy.y)) - 0.5;
+    // Distance along the view ray also works with the camera inside the
+    // volume. Collapse zero-mean bands smoothly before skipping the read.
+    float lodKm = distanceKm * RegionalDetail.y;
+
+    float lobeWeight = (1.0 - smoothstep(1.8, 3.6, lodKm)) * McRegionalBand(widthKm, 3.5);
+    float lobe = 0.0;
+    [branch] if (lobeWeight > 0.0)
+    {
+        lobe = McRegionalNoise(Lattice, LatticeSampler,
+            coordinates * 3.5 + float3(12.5 + eddy.y, 34.2, 52.71 - 1.18 * eddy.x)) - 0.5;
+        lobe *= lobeWeight;
+    }
+    // Disturb the signed boundary before clamping, so a thin bright shell
+    // does not hide every edge detail behind an already opaque first step.
+    float rough = 0.49 * billow + 0.32 * lobe;
+    float filigree = 0.0;
+    float filigreeWeight = (1.0 - smoothstep(0.78, 1.55, lodKm)) * McRegionalBand(widthKm, 8.75);
+    [branch] if (filigreeWeight > 0.0)
+    {
+        filigree = McRegionalNoise(Lattice, LatticeSampler,
+            coordinates * 8.75 + float3(29.72, 0.34 * eddy.x, 9.4 - eddy.y)) - 0.5;
+        filigree *= filigreeWeight;
+    }
+    rough += 0.19 * filigree;
+    float density = 0.0;
+    float lowGain = smoothstep(0.0, 0.14, cover);
+
+    if (cumulus)
+    {
+        float small = 0.0;
+        float large = 0.0;
+        if (mode != 2 && z < 2.60)
+        {
+            // Flat condensation level and individual, rounded turrets.
+            float base = 1.70 + 0.062 * moisture;
+            float dome = 2.28 + 0.32 * U;
+            float body = C - 0.54 + 0.31 * (U - 0.5) + coverageBias + rough;
+            body -= 0.29 * smoothstep(1.85, dome, z) + 0.14 * S;
+            small = saturate(body * 2.1) * McRegionalLayer(z, base, dome, 0.10);
+        }
+        if (mode != 1)
+        {
+            float top = clamp(largeTop + 0.41 * billow + 0.17 * lobe, 2.17, 3.90);
+            float body = 0.66 * C + 0.55 * U - 0.74 + coverageBias;
+            body += rough - 0.34 * smoothstep(2.02, top, z);
+            large = saturate(body * 2.35) * McRegionalLayer(z, 1.65 + 0.065 * moisture, top, 0.15);
+        }
+        density = max(small, large) * lowGain;
+    }
+    if (rolls)
+    {
+        float lane = McRegionalNoise(Lattice, LatticeSampler,
+            float3(0.50 * q.x, 1.25 * q.y - 0.5 * q.x + 0.83 * moisture, 12.57));
+        float sheet = 0.71 * S + 0.42 * lane + 0.66 * rough + coverageBias;
+        sheet -= (automatic ? 0.72 : 0.55) + 0.25 * smoothstep(1.87, 2.50, z);
+        float base = 1.60 + 0.10 * (1.0 - S);
+        density = max(density, saturate(2.2 * sheet) * lowGain * McRegionalLayer(z, base, 2.50, 0.12));
+    }
+    if (middle)
+    {
+        // Separate patches. Only their humidity is shared with lower clouds.
+        float2 m = float2(q.x + 0.5 * q.y, q.y - 0.5 * q.x) + eddy * 1.18;
+        float ribbon = McRegionalNoise(Lattice, LatticeSampler,
+            float3(m.x * 0.50, m.y + moisture, 24.81));
+        // m.y includes -0.5*q.x. A half-integer frequency keeps both
+        // axes periodic on the 64-texel lattice over a 256 km weather tile.
+        float patch = McRegionalNoise(Lattice, LatticeSampler,
+            float3(m * float2(2.0, 3.0) + float2(lobe, billow) * 0.68, 4.2 * z + 9.51));
+        float dz = (z - 3.52 - 0.16 * (ribbon - 0.5)) / 0.38;
+        float amount = automatic ? clamp(RegionalWeather.z, 0.0, 2.0) : 1.0;
+        float body = 0.27 * S + 0.56 * ribbon + 0.57 * patch - 0.75 - 0.37 * dz * dz;
+        body += 0.15 * (amount - 1.0) + 0.18 * lobe + 0.21 * filigree;
+        if (automatic)
+            body -= 0.13 + 0.23 * smoothstep(0.60, 0.85, U) + 0.36 * cell.x;
+        density = max(density, saturate(body * 1.6) * 0.53 * saturate(amount)
+            * McRegionalLayer(z, 3.20, 3.95, 0.10));
+    }
+    if (nimbus)
+    {
+        float wetBand = 0.52 * S + 0.48 * C;
+        float bottom = 1.60 + 0.18 * (1.0 - wetBand);
+        // Rain sustains the deck in moist regions. Relatively dry margins
+        // still have holes through which the background light can enter.
+        float deck = wetBand + 0.36 * rough + 0.11 * rain - 0.58;
+        deck -= 0.42 * smoothstep(1.95, 3.80, z) + 0.15 * (1.0 - wet);
+        density = max(density, wet * saturate(1.94 * deck) * McRegionalLayer(z, bottom, 3.80, 0.16));
+    }
+    if (tower)
+    {
+        float core = cell.x;
+        float A = cell.y;
+        float peak = clamp(cell.z - (1.0 - storm) * 1.45 + 0.38 * billow + 0.16 * lobe, 2.15, 7.82);
+        float f = saturate((z - 1.60) / (peak - 1.60));
+        float stem = core - .17 - .25 * smoothstep(.11, 1., f) + 1.16 * rough;
+        float capZ = (z - peak + .34 - .14 * billow) / (.56 + .29 * core);
+        float cap = A - .20 - .53 * capZ * capZ + .82 * rough;
+        // Anvil ice is optically thinner than the buoyant water column.
+        float anvil = saturate(1.88 * cap) * smoothstep(.75, .87, f)
+                     * smoothstep(0., .33, A) * lerp(.05, 1.0, core);
+        float plume = max(saturate(1.8 * stem) * smoothstep(0.0, 0.23, core), anvil);
+        float base = max(1.60, 1.72 + 0.17 * billow + 0.11 * lobe - 0.075 * core);
+        density = max(density, storm * plume * McRegionalLayer(z, base, peak, 0.25));
+    }
+
+    // Erode the occupied boundary only. Empty samples stay empty, including
+    // the zero-coverage, layer-mask and thin-ice-only cases. Distance and
+    // quality affect the bandwidth, never the seed or column profile.
+    [branch] if (density <= 0.0)
+        return background;
+    float tier = RegionalShape.w;
+    float detailWeight = (1.0 - smoothstep(0.42, 0.90, lodKm)) * McRegionalBand(widthKm, 14.25);
+    [branch] if (tier >= 1.0 && detailWeight > 0.0 && density < 0.86)
+    {
+        float detail = McRegionalNoise(Lattice, LatticeSampler,
+            coordinates * 14.25 + float3(0.0, eddy.y, 11.0 - 2.4 * eddy.x)) - 0.5;
+        float fineWeight = (1.0 - smoothstep(0.24, 0.50, lodKm)) * McRegionalBand(widthKm, 32.0);
+        [branch] if (tier >= 2.0 && fineWeight > 0.0)
+            detail += 0.54 * fineWeight
+                * (McRegionalNoise(Lattice, LatticeSampler, coordinates * 32.0 + 21.75) - 0.5);
+        float microWeight = (1.0 - smoothstep(0.12, 0.25, lodKm)) * McRegionalBand(widthKm, 61.0);
+        [branch] if (tier >= 3.0 && microWeight > 0.0)
+            detail += 0.26 * microWeight
+                * (McRegionalNoise(Lattice, LatticeSampler, coordinates * 61.0 + 8.12) - 0.5);
+        float band = smoothstep(0.0, 0.14, density) * (1.0 - smoothstep(0.58, 0.86, density));
+        density = saturate(density + 0.32 * band * detailWeight * detail);
+    }
+    float localHeight = saturate((z - 1.60) / lerp(1.8, 6.30, storm));
+    float skyVisibility = lerp(0.84, 0.43, saturate(2.0 * density) * (1.0 - localHeight));
+    // The native Beer map supplies direct transmittance. Estimate how much
+    // of the bright sky hemisphere a lobe sees from a short derivative of
+    // the signed boundary. Never modulate extinction or repeat the sun shadow.
+    [branch] if (RegionalLight.w > 0.0 && distanceKm > 0.0 && lobeWeight > 0.0)
+    {
+        float3 d = normalize(RegionalLight.xyz + float3(0.,0.,.38));
+        float3 high = coordinates + .126 * d;
+        float up = (McRegionalNoise(Lattice, LatticeSampler,
+            high * 3.5 + float3(12.5 + eddy.y, 34.2, 52.71 - 1.18 * eddy.x)) - .5) * lobeWeight;
+        float slope = 1.65 * (up - lobe);
+        [branch] if (filigreeWeight > 0.0)
+        {
+            float fine = McRegionalNoise(Lattice, LatticeSampler, (coordinates + .073*d) * 8.75
+                + float3(29.72, .34 * eddy.x, 9.4 - eddy.y)) - .5;
+            slope += 1.06 * (filigreeWeight * fine - filigree);
+        }
+        float occlusion = smoothstep(-.18, .85, .22 + slope + .68 * density - .22 * localHeight);
+        skyVisibility = lerp(skyVisibility, lerp(.98, .19, occlusion), RegionalLight.w * lobeWeight);
+    }
+    // Preserve integrated optical depth after compressing the flight volume.
+    return lerp(float2(0.07 * scale * density, skyVisibility), cycloneMedia, blend);
+}
+
+#endif

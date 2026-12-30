@@ -1,0 +1,26 @@
+#ifndef MC_LEASE_STANDALONE
+#include "/Engine/Public/Platform.ush"
+#endif
+
+// All supported domains are multiples of eight. Inspect both pages, including
+// isolated ponds, at most four times per simulated second during the tail.
+Texture2D<float2> LeaseState;
+Texture2D<float4> LeaseSurface;
+RWStructuredBuffer<uint> OutLeaseActivity;
+groupshared uint TileActivity;
+
+[numthreads(8, 8, 1)]
+void FluidLeaseActivityCS(uint3 Id : SV_DispatchThreadID, uint Lane : SV_GroupIndex)
+{
+    if (Lane == 0) TileActivity = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float2 State = LeaseState.Load(int3(Id.xy, 0));
+    float Foam = LeaseSurface.Load(int3(Id.xy, 0)).z;
+    uint Flags = (abs(State.x) > .0005 ? 1u : 0u) |
+                 (abs(State.y) > .003 ? 2u : 0u) |
+                 (abs(Foam) > .001 ? 4u : 0u);
+    if (any((asuint(float3(State, Foam)) & 0x7f800000u) == 0x7f800000u)) Flags |= 8u;
+    if (Flags != 0) InterlockedOr(TileActivity, Flags);
+    GroupMemoryBarrierWithGroupSync();
+    if (Lane == 0 && TileActivity != 0) InterlockedOr(OutLeaseActivity[0], TileActivity);
+}

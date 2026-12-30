@@ -43,7 +43,10 @@ namespace BridgeVoxel
     public:
         bool Contains(const FIntVector& Section) const { return Sections.Contains(Section); }
         int32 Num() const { return Sections.Num(); }
-        TOptional<uint8> SampleLight(const FVector& Eye) const;
+        // Lit partial shapes carry valid lighting, but do not prove a clear column.
+        TOptional<uint8> SampleLight(const FVector& Eye, bool bIncludeShapes = true) const;
+        // Minecraft coordinates. Right and Up span the view at unit forward distance.
+        bool SeesDaylight(const FVector& Eye, const FVector& Forward, const FVector& Right, const FVector& Up) const;
         void Commit(const FIntVector& Section, TArray<uint8>&& Volume);
         void Remove(const FIntVector& Section);
         void Invalidate();

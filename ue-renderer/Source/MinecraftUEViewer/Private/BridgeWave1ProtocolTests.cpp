@@ -1,4 +1,5 @@
-#include "BridgeViewer.h"
+#include "BridgeAuxOutbound.h"
+#include "BridgeWire.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
@@ -96,7 +97,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWave1AuxChannelTest, "MinecraftUEViewer.
 bool FBridgeWave1AuxChannelTest::RunTest(const FString&)
 {
     using namespace BridgeWire;
-    ABridgeViewer::FAuxOutbound Outbound;
+    FBridgeAuxOutbound Outbound;
     const auto Query = EncodeClipmapMaterialQuery({5, 12, {TEXT("minecraft:stone")}, {}});
     FPerfCaptureResult Capture;
     Capture.RequestId = 13;
@@ -113,15 +114,15 @@ bool FBridgeWave1AuxChannelTest::RunTest(const FString&)
     };
     const auto WouldBlock = [](TConstArrayView<uint8>) { return 0; };
     TestTrue(TEXT("Would-block before the first byte"), Outbound.Flush(WouldBlock));
-    TestEqual(TEXT("Untouched frame does not own the socket"), Outbound.Offset, 0);
+    TestEqual(TEXT("Untouched frame does not own the socket"), Outbound.GetOffset(), 0);
     TestTrue(TEXT("Partial header send"), Outbound.Flush([&Write](auto Data) { return Write(Data, 3); }));
-    TestEqual(TEXT("Partial header owns the socket"), Outbound.Offset, 3);
+    TestEqual(TEXT("Partial header owns the socket"), Outbound.GetOffset(), 3);
     TestTrue(TEXT("Would-block on that partial header"), Outbound.Flush(WouldBlock));
-    TestEqual(TEXT("Retry retains the cursor"), Outbound.Offset, 3);
+    TestEqual(TEXT("Retry retains the cursor"), Outbound.GetOffset(), 3);
     TestEqual(TEXT("Only first three bytes reached the stream"), Stream.Num(), 3);
     const auto SendRest = [&Write](auto Data) { return Write(Data, MAX_int32); };
     TestTrue(TEXT("Finish only the first frame before yielding to legacy input"), Outbound.Flush(SendRest));
-    TestEqual(TEXT("Release socket between two complete frames"), Outbound.Offset, 0);
+    TestEqual(TEXT("Release socket between two complete frames"), Outbound.GetOffset(), 0);
     TestTrue(TEXT("First frame matches FIFO"), Stream == Query);
 
     // A legacy frame can be inserted here, at the packet boundary.
@@ -135,14 +136,14 @@ bool FBridgeWave1AuxChannelTest::RunTest(const FString&)
     auto Invalid = Result;
     Invalid[3] = 0;
     TestFalse(TEXT("Reject mismatched length prefix"), Outbound.Enqueue(MoveTemp(Invalid)));
-    for (int32 I = 0; I < ABridgeViewer::FAuxOutbound::MaxQueuedFrames; ++I)
+    for (int32 I = 0; I < FBridgeAuxOutbound::MaxQueuedFrames; ++I)
     {
         TestTrue(TEXT("Queue accepts frames up to its cap"), Outbound.Enqueue(TArray<uint8>(Query)));
     }
     TestFalse(TEXT("Full queue reports backpressure"), Outbound.Enqueue(TArray<uint8>(Result)));
     TestFalse(TEXT("Fatal send error propagates"), Outbound.Flush([](TConstArrayView<uint8>) { return INDEX_NONE; }));
     Outbound.Reset();
-    TestTrue(TEXT("Disconnect discards queued data and the write cursor"), Outbound.Queue.IsEmpty() && Outbound.Offset == 0);
+    TestTrue(TEXT("Disconnect discards queued data and the write cursor"), !Outbound.HasQueuedFrames() && Outbound.GetOffset() == 0);
 
     const TArray<uint8> Close{0, 0, 0, 1, uint8(EMessage::Close)};
     Stream.Reset();
@@ -163,8 +164,8 @@ bool FBridgeWave1AuxChannelTest::RunTest(const FString&)
 
     Stream.Reset();
     Outbound.Enqueue(TArray<uint8>(Result));
-    Outbound.Queue.Insert(TArray<uint8>(Close), 0);
-    Outbound.Flush([&Write](auto Data) { return Write(Data, 1); });
+    Stream.Add(Close[0]); // already written by the window-close callback
+    TestTrue(TEXT("Adopt the already sent Close byte"), Outbound.AdoptPartialClose(1));
     TestTrue(TEXT("Previously started Close finishes exactly once"),
         Outbound.DrainAndClose(true, SendRest, [] { return false; }, HasTime, Wait) && Stream == Close);
 

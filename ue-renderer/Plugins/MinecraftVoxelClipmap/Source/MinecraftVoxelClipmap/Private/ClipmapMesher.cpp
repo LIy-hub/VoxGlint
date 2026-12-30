@@ -36,6 +36,9 @@ int32 UAxis(int32 Axis) { return (Axis + 1) % 3; }
 int32 VAxis(int32 Axis) { return (Axis + 2) % 3; }
 int32 FaceSign(int32 Face) { return (Face & 1) ? -1 : 1; }
 
+// Octants use X + 2*Z + 4*Y. The masks are in EFace order.
+constexpr uint8 CanopySide[] = {0xaa, 0x55, 0xf0, 0x0f, 0xcc, 0x33};
+
 FIntVector FacePosition(int32 Axis, int32 Plane, int32 U, int32 V)
 {
     if (Axis == 0) { return FIntVector(Plane, U, V); }
@@ -166,8 +169,51 @@ int32 LightSlope(const FMaskVoxel& Start, const FMaskVoxel& Next)
     return FMath::Abs(Delta) == 1 ? Delta : 0;
 }
 
+uint8 SliceCornerAo(const FQuad& Quad, int32 MinU, int32 MinV, int32 MaxU, int32 MaxV);
+
+// Keep the same coarse greedy partition before cutting holes. Making a
+// hole in the input mask instead can change the rest of the entire slice.
+// N holes split a rectangle into at most N+1 uncut row bands and 2N
+// runs in cut rows. All pieces stay on the full grid.
+void ExcludeCanopyCells(TArray<FQuad>& Out, const FQuad& Quad, const uint32* CutRows)
+{
+    static_assert(TileEdge == 32);
+    const int32 X0 = Quad.MinU / 2, X1 = Quad.MaxU / 2;
+    const int32 Y0 = Quad.MinV / 2, Y1 = Quad.MaxV / 2;
+    const uint32 Columns = (~0u << X0) & (~0u >> (TileEdge - X1));
+    const auto Add = [&](int32 Left, int32 Top, int32 Right, int32 Bottom)
+    {
+        if (Left == Right || Top == Bottom) return;
+        FQuad& Piece = Out.Add_GetRef(Quad);
+        Piece.MinU = uint8(2 * Left);
+        Piece.MinV = uint8(2 * Top);
+        Piece.MaxU = uint8(2 * Right);
+        Piece.MaxV = uint8(2 * Bottom);
+        Piece.Ao = SliceCornerAo(Quad, Piece.MinU, Piece.MinV, Piece.MaxU, Piece.MaxV);
+    };
+    int32 Start = Y0;
+    for (int32 Y = Y0; Y < Y1; ++Y)
+    {
+        uint32 Holes = CutRows[Y] & Columns;
+        if (!Holes) continue;
+        Add(X0, Start, X1, Y);
+        int32 X = X0;
+        do
+        {
+            const int32 At = FMath::CountTrailingZeros(Holes);
+            Add(X, Y, At, Y + 1);
+            X = At + 1;
+            Holes &= Holes - 1;
+        } while (Holes);
+        Add(X, Y, X1, Y + 1);
+        Start = Y + 1;
+    }
+    if (Start == Y0) Out.Add(Quad);
+    else Add(X0, Start, X1, Y1);
+}
+
 void Greedy(TArray<FMaskVoxel>& Mask, int32 Edge, int32 HalfStep, int32 HalfPlane, int32 Face,
-    bool bAllowLightGradient, TArray<FQuad>& Out)
+    bool bAllowLightGradient, TArray<FQuad>& Out, const uint32* CutRows)
 {
     for (int32 V = 0; V < Edge; ++V)
     {
@@ -229,10 +275,12 @@ void Greedy(TArray<FMaskVoxel>& Mask, int32 Edge, int32 HalfStep, int32 HalfPlan
                 + FMath::Max(0, DeltaV) * (Height - 1);
             const uint8 Light = (DeltaU || DeltaV) && QuantizeClipmapBlockLight(Peak)
                 ? PackClipmapFaceLight(Peak, DeltaU, DeltaV) : Key.BlockLight;
-            Out.Add({Key.Material, uint8(HalfPlane), uint8(U * HalfStep), uint8(V * HalfStep),
+            const FQuad Quad{Key.Material, uint8(HalfPlane), uint8(U * HalfStep), uint8(V * HalfStep),
                 uint8((U + Width) * HalfStep), uint8((V + Height) * HalfStep), uint8(Face), Key.Sky, Key.Ao, false,
                 Key.bVegetation, Key.PackedMaterialId, Key.PackedTint, Light, Key.WaterTopDrop, Key.WaterBottomRise,
-                Key.bWaterReceiver});
+                Key.bWaterReceiver};
+            if (CutRows) ExcludeCanopyCells(Out, Quad, CutRows);
+            else Out.Add(Quad);
             for (int32 Row = 0; Row < Height; ++Row)
             {
                 for (int32 Column = 0; Column < Width; ++Column)
@@ -242,6 +290,360 @@ void Greedy(TArray<FMaskVoxel>& Mask, int32 Edge, int32 HalfStep, int32 HalfPlan
             }
         }
     }
+}
+
+// A face covers four octants. Number them in the same U,V order on
+// either side of a shared plane. The occupied half along a ray owns
+// the inset face only if the half in front of it was removed.
+uint8 CanopyQuarters(uint8 Octants, int32 Face)
+{
+    const int32 Axis = Face / 2;
+    const uint8 U = CanopySide[2 * UAxis(Axis)], V = CanopySide[2 * VAxis(Axis)];
+    const uint8 M = Octants & CanopySide[Face];
+    return uint8(int32((M & ~U & ~V) != 0) | (int32((M & U & ~V) != 0) << 1)
+        | (int32((M & ~U & V) != 0) << 2) | (int32((M & U & V) != 0) << 3));
+}
+
+// Emit a rectangle, or the two maximal strips of an L or diagonal.
+// No separate half-cell mesh, interior faces or extra vertex fields.
+int32 EmitCanopyPatch(TArray<FQuad>& Quads, const FQuad& Base, uint8 Bits, int32 Plane)
+{
+    if (!Bits) return 0;
+    const auto Add = [&](int32 Left, int32 Top, int32 Right, int32 Bottom)
+    {
+        FQuad& Q = Quads.Add_GetRef(Base);
+        Q.Plane = uint8(Plane);
+        Q.MinU = Base.MinU + Left;
+        Q.MinV = Base.MinV + Top;
+        Q.MaxU = Base.MinU + Right;
+        Q.MaxV = Base.MinV + Bottom;
+        if (Base.Ao != 255) Q.Ao = SliceCornerAo(Base, Q.MinU, Q.MinV, Q.MaxU, Q.MaxV);
+    };
+    const uint8 Low = Bits & 3, High = Bits >> 2;
+    if (Low == High || !Low || !High)
+    {
+        Add(!(Bits & 5), !Low, 1 + int32((Bits & 10) != 0), 1 + int32(High != 0));
+        return 1;
+    }
+    Add(!(Low & 1), 0, 1 + (Low >> 1), 1);
+    Add(!(High & 1), 1, 1 + (High >> 1), 2);
+    return 2;
+}
+
+int32 EmitCanopyFace(TArray<FQuad>& Quads, const FQuad& Base, uint8 Trim, bool bOpen)
+{
+    const uint8 Removed = CanopyQuarters(Trim, Base.Face);
+    const uint8 Inset = Removed & ~CanopyQuarters(Trim, Base.Face ^ 1);
+    const int32 Count = bOpen ? EmitCanopyPatch(Quads, Base, 15 ^ Removed, Base.Plane) : 0;
+    return Count + EmitCanopyPatch(Quads, Base, Inset, Base.Plane - FaceSign(Base.Face));
+}
+
+// Group only equal, vertically continuous pieces of measured L1 wood.
+// Each column remains inside its page. A strip may keep one complete
+// side attached to a branch or another strip across the coarse grid.
+struct FTrunkRuns
+{
+    static constexpr int32 Budget = 32, Stride = TileEdge * TileEdge;
+    struct FRun
+    {
+        uint16 Start;
+        uint8 Length, Rank;
+    };
+    FRun Best[Budget / 2];
+    int32 Count = 0;
+
+    static bool MatchesLeaves(uint16 LogId, uint16 LeafId)
+    {
+        const auto Log = MinecraftAnvil::GetCanonicalBlockVisualKey(CanonicalVisualIndexFromMaterialId(LogId));
+        const auto Leaf = MinecraftAnvil::GetCanonicalBlockVisualKey(CanonicalVisualIndexFromMaterialId(LeafId));
+        return Log.EndsWith("_log") && Leaf.EndsWith("_leaves") && Leaf.Left(Leaf.Len() - 7) == Log.Left(Log.Len() - 4);
+    }
+
+    void Consider(const FWorkingTile& Tile, const FMeshScratch& Scratch, const FCellMaterial& Cell, FIntVector P)
+    {
+        const uint8 Wood = Cell.LogOctants();
+        const uint8 Cross = Wood & 15;
+        if ((Cell.Shape & FCellMaterial::Mixed) || Cross != Wood >> 4 ||
+            !(Cross == 1 || Cross == 2 || Cross == 4 || Cross == 8 || Cross == 3 || Cross == 5 || Cross == 10 || Cross == 12))
+            return;
+        const auto& Shading = Scratch.Shading;
+        const auto& Grid = Tile.Occupancy;
+        const uint16 Id = Cell.PackedMaterialId;
+        const auto Safe = [&](int32 I)
+        {
+            if (!(Grid[I] & SolidCell) || Shading[I].PackedMaterialId != Id || Shading[I].Shape != Cell.Shape)
+                return false;
+            if (((Grid[I + 1] & 7) && Wood != 0xaa) || ((Grid[I - 1] & 7) && Wood != 0x55)
+                || ((Grid[I + TileEdge] & 7) && Wood != 0xcc) || ((Grid[I - TileEdge] & 7) && Wood != 0x33))
+                return false;
+            for (int32 Y = -1; Y <= 1; ++Y)
+            for (int32 Z = -1; Z <= 1; ++Z)
+            for (int32 X = -1; X <= 1; ++X)
+            {
+                const int32 J = I + Stride * Y + TileEdge * Z + X;
+                if ((Grid[J] & WaterCell) || ((Grid[J] & SolidCell) && !Shading[J].LeafOctants()
+                    && (!Shading[J].LogOctants() || Shading[J].PackedMaterialId != Id))) return false;
+                if (Tile.Lighting && ((!Tile.Lighting->Faces.IsEmpty() && Tile.Lighting->Faces[J])
+                    || (!Tile.Lighting->Nibbles.IsEmpty()
+                        && ((Tile.Lighting->Nibbles[J / 2] >> ((J & 1) * 4)) & 15)))) return false;
+            }
+            return true;
+        };
+        // Visit the beginning of each maximal safe run once. At a
+        // junction the opposing subcells must really touch. A leaf
+        // without an explicit child pattern cannot prove that contact.
+        const int32 First = Cell.Index;
+        if ((P.Y > 1 && Safe(First - Stride)) || !Safe(First)) return;
+        int32 Length = 1;
+        while (P.Y + Length < TileEdge - 1 && Safe(First + Length * Stride)) ++Length;
+        if (Length < 2) return;
+        const auto Joins = [&](int32 I, bool bBelow)
+        {
+            if (!(Grid[I] & SolidCell)) return false;
+            const FCellMaterial& End = Shading[I];
+            const uint8 Leaf = End.LeafOctants();
+            if (End.PackedMaterialId != Id && (!Leaf || Leaf == 255 || !MatchesLeaves(Id, End.PackedMaterialId)))
+                return false;
+            const uint8 Occupied = Leaf ? Leaf : End.LogOctants();
+            return (Occupied & Wood & (bBelow ? 0xf0 : 0x0f)) != 0;
+        };
+        if (!Joins(First - Stride, true) || !Joins(First + Length * Stride, false)) return;
+
+        // A bare log ID also occurs in buildings. Require a nearby crown
+        // of the same species in addition to the local material guard.
+        int32 Leaves = 0;
+        const int32 Top = P.Y + Length - 1;
+        for (int32 Y = Top; Y < FMath::Min(TileEdge, Top + 6) && Leaves < 2; ++Y)
+        for (int32 Z = FMath::Max(0, P.Z - 2); Z <= FMath::Min(TileEdge - 1, P.Z + 2) && Leaves < 2; ++Z)
+        for (int32 X = FMath::Max(0, P.X - 2); X <= FMath::Min(TileEdge - 1, P.X + 2); ++X)
+        {
+            const int32 I = Y * Stride + Z * TileEdge + X;
+            if ((Grid[I] & SolidCell) && Shading[I].LeafOctants()
+                && MatchesLeaves(Id, Shading[I].PackedMaterialId) && ++Leaves == 2) break;
+        }
+        if (Leaves < 2) return;
+
+        // Stable local order breaks ties. Reserve whole runs, longest
+        // first, with a preference for wide trunks at equal height.
+        const uint8 Rank = uint8(Length * 2 + int32((Cross & (Cross - 1)) != 0));
+        int32 At = Count;
+        while (At && Best[At - 1].Rank < Rank) --At;
+        if (At >= Budget / 2) return;
+        Count = FMath::Min(Count + 1, Budget / 2);
+        for (int32 I = Count - 1; I > At; --I) Best[I] = Best[I - 1];
+        Best[At] = {Cell.Index, uint8(Length), Rank};
+    }
+};
+
+// The smallest box containing all sampled leaves and logs restores
+// thin crowns, their true height and full gaps between separate trees.
+// For shapes spanning all axes, use an empty edge instead. Both forms
+// are connected supersets of the source and are closed on every side.
+int32 PrepareCanopyEdges(FWorkingTile& Tile, FMeshScratch& Scratch)
+{
+    struct FEdgePick
+    {
+        uint16 Index;
+        uint8 Trim, Rank;
+        int32 Column() const { return Index % (TileEdge * TileEdge); }
+    };
+    // Guarantee each eligible 2x2 group one edge. Reuse empty groups'
+    // slots for a second, distinct column. A page still has at most
+    // 225 cuts. A box changes up to six exterior faces (one patch each)
+    // and an edge changes four (eight patches). Each touched coarse
+    // face can add three splits. A hidden face instead needs at most
+    // two caps and one inset. Both shapes thus add <=24 quads each,
+    // including indirect greedy fragmentation and sub-brick packing.
+    constexpr int32 Group = 2, Groups = (TileEdge - 2) / Group;
+    constexpr int32 Limit = Groups * Groups;
+    static_assert(Groups * Group == TileEdge - 2 && Limit <= 255);
+    FEdgePick Picks[Limit + FTrunkRuns::Budget]{}, Runners[Limit]{};
+    FTrunkRuns Trunks;
+    constexpr int32 Stride[] = {1, TileEdge * TileEdge, TileEdge};
+    const auto LocalAt = [](int32 I)
+    {
+        return FIntVector(I % TileEdge, I / (TileEdge * TileEdge), (I / TileEdge) % TileEdge);
+    };
+    for (const FCellMaterial& Cell : Tile.Cells)
+    {
+        if (!Cell.Shape || Cell.Shape == 0xff) continue;
+        const FIntVector P = LocalAt(Cell.Index);
+        if (!P.GetMin() || P.GetMax() == TileEdge - 1) continue;
+        if (Cell.LogOctants())
+        {
+            if (Tile.Key.Lod == 1 && !Tile.bAllOpaque && !Tile.UniformBlockLight) Trunks.Consider(Tile, Scratch, Cell, P);
+            continue;
+        }
+        uint32 Air = 0;
+        uint8 Required = Cell.LeafOctants();
+        for (int32 Face = 0; Face < 6; ++Face)
+        {
+            const int32 Other = Cell.Index + FaceSign(Face) * Stride[Face / 2];
+            const uint8 Occupied = Tile.Occupancy[Other] & 7;
+            if (!Occupied) Air |= 1u << Face;
+            else if (!(Occupied & SolidCell) || !Scratch.Shading[Other].LeafOctants())
+                Required |= CanopySide[Face]; // Preserve the complete contact with water, trunks and other solids.
+        }
+        if (!Air || Required == 0xff) continue;
+        FEdgePick Best{};
+        uint8 Trim = 0;
+        uint32 EmptySides = 0;
+        for (int32 Face = 0; Face < 6; ++Face)
+            if (!(Required & CanopySide[Face]))
+            {
+                Trim |= CanopySide[Face];
+                EmptySides |= 1u << Face;
+            }
+        constexpr uint32 Up = 1u << int32(EFace::PositiveY);
+        const int32 Axes = int32(FMath::CountBits(EmptySides));
+        // On distant levels a whole cluster may occupy one child.
+        // Only shrink that far if a sampled leaf actually joins it.
+        if (Axes == 3)
+        {
+            bool bAttached = false;
+            for (int32 Face = 0; Face < 6; ++Face)
+            {
+                if ((EmptySides | Air) & (1u << Face)) continue;
+                const int32 Other = Cell.Index + FaceSign(Face) * Stride[Face / 2];
+                if (CanopyQuarters(Required, Face) & CanopyQuarters(Scratch.Shading[Other].LeafOctants(), Face ^ 1))
+                {
+                    bAttached = true;
+                    break;
+                }
+            }
+            // Do not turn an unsupported sample into a floating speck
+            // or choose an arbitrary edge that loses the last contact.
+            if (!bAttached) continue;
+        }
+        if (Trim)
+        {
+            // Do not hollow out a sealed cavity below an otherwise open top.
+            if (Axes == 1 && Air == (1u << (FMath::CountTrailingZeros(EmptySides) ^ 1))) continue;
+            const int32 Gain = 2 * int32((EmptySides & Up & Air) != 0) + int32(Axes >= 2);
+            Best = {Cell.Index, Trim, uint8(P.Y + 32 * (4 + Gain))};
+        }
+        else for (int32 Axis = 0; Axis < 3; ++Axis)
+        {
+            const uint32 Ends = 3u << (2 * Axis);
+            for (int32 Side = 0; Side < 4; ++Side)
+            {
+                const int32 A = 2 * UAxis(Axis) + (Side & 1);
+                const int32 B = 2 * VAxis(Axis) + (Side >> 1);
+                const uint32 Sides = (1u << A) | (1u << B);
+                const uint8 Edge = CanopySide[A] & CanopySide[B];
+                if (!(Air & Sides) || (Required & Edge)) continue;
+                // Prefer top silhouettes with exposed ends. Fixed local
+                // traversal breaks ties independently of camera or timing.
+                const uint8 Rank = uint8(P.Y + 32 * (FMath::CountBits(Air & Ends)
+                    + int32((Air & Sides) == Sides) + 2 * int32((Sides & Air & Up) != 0)));
+                if (Rank > Best.Rank) Best = {Cell.Index, Edge, Rank};
+            }
+        }
+        if (!Best.Trim) continue;
+        const int32 Slot = (P.Z - 1) / Group * Groups + (P.X - 1) / Group;
+        FEdgePick& Pick = Picks[Slot];
+        FEdgePick& Runner = Runners[Slot];
+        if (Best.Rank > Pick.Rank)
+        {
+            if (Best.Column() != Pick.Column()) Runner = Pick;
+            Pick = Best;
+        }
+        else if (Best.Column() != Pick.Column() && Best.Rank > Runner.Rank) Runner = Best;
+    }
+
+    // Compact in group order. Rank spare candidates with a bounded
+    // histogram, then distribute ties evenly rather than filling one
+    // end of the page first. No sort, random state or camera input.
+    uint8 ByRank[256]{};
+    int32 Count = 0;
+    for (int32 I = 0; I < Limit; ++I)
+    {
+        if (!Picks[I].Trim) continue;
+        Picks[Count++] = Picks[I];
+        if (Runners[I].Trim) ++ByRank[Runners[I].Rank];
+    }
+    if (!Count && !Trunks.Count) return 0;
+    if (Count && Count < Limit)
+    {
+        int32 Remaining = Limit - Count;
+        int32 Cutoff = 255;
+        while (Cutoff > 0 && Remaining > ByRank[Cutoff]) Remaining -= ByRank[Cutoff--];
+        int32 Error = ByRank[Cutoff] / 2;
+        for (const auto& Runner : Runners)
+        {
+            if (!Runner.Trim || Runner.Rank < Cutoff) continue;
+            if (Runner.Rank == Cutoff)
+            {
+                Error += Remaining;
+                if (Error < ByRank[Cutoff]) continue;
+                Error -= ByRank[Cutoff];
+            }
+            checkSlow(Count < Limit);
+            Picks[Count++] = Runner;
+        }
+    }
+    // Four lateral patches per cell plus at most three greedy splits
+    // per patch and two cap strips per end. At most 576 added quads.
+    int32 Left = FTrunkRuns::Budget;
+    for (int32 I = 0; I < Trunks.Count; ++I)
+    {
+        const auto& Run = Trunks.Best[I];
+        if (Run.Length > Left) continue;
+        Left -= Run.Length;
+        for (int32 J = 0; J < Run.Length; ++J)
+        {
+            const uint16 At = uint16(Run.Start + J * FTrunkRuns::Stride);
+            Picks[Count++] = {At, uint8(~Scratch.Shading[At].LogOctants()), 0};
+        }
+    }
+    for (int32 I = 0; I < Count; ++I) Scratch.Shading[Picks[I].Index].TrimOctants = Picks[I].Trim;
+
+    // For an occupied neighbor the ordinary mesher sees no exterior.
+    // Emit the recessed surface *and* the revealed part of the opposite
+    // crown, using that crown's own material and the same fine occupancy.
+    int32 HiddenPatches = 0;
+    for (int32 I = 0; I < Count; ++I)
+    {
+        const FEdgePick& Pick = Picks[I];
+        const FIntVector P = LocalAt(Pick.Index);
+        const FCellMaterial& Cell = Scratch.Shading[Pick.Index];
+        for (int32 Face = 0; Face < 6; ++Face)
+        {
+            if (!(Pick.Trim & CanopySide[Face])) continue;
+            const int32 Axis = Face / 2;
+            const int32 Other = Pick.Index + FaceSign(Face) * Stride[Axis];
+            if (!(Tile.Occupancy[Other] & SolidCell)) continue;
+            const FCellMaterial& Peer = Scratch.Shading[Other];
+            checkSlow(Peer.LeafOctants() || (Cell.LogOctants() && Peer.LogOctants()));
+            const uint8 U = uint8(2 * P[UAxis(Axis)]), V = uint8(2 * P[VAxis(Axis)]);
+            const uint8 Plane = uint8(2 * (P[Axis] + 1 - (Face & 1)));
+            // The opaque trunk has zero neighbor sky. Newly exposed
+            // end caps instead see the air beside the removed half.
+            uint8 Sky = Tile.GetSky(P);
+            if (Cell.LogOctants())
+            {
+                for (int32 Side : {0, 1, 4, 5})
+                    if (!(Cell.LogOctants() & CanopySide[Side]))
+                        Sky = FMath::Max(Sky, Tile.GetSky(LocalAt(Pick.Index + FaceSign(Side) * Stride[Side / 2])));
+            }
+            // Both surfaces see the newly opened space in this cell.
+            // Only the owner of each face may contribute retained light.
+            // A shaped cell currently has no light of its own (the two
+            // encodings share a word), unlike the adjacent full crown.
+            const uint8 Medium = Tile.GetBlockLight(P);
+            const uint8 InnerLight = FMath::Max(Medium, Tile.GetRetainedBlockLight(P, Face));
+            const FQuad Inner{Cell.Word, Plane, U, V, uint8(U + 2), uint8(V + 2), uint8(Face), Sky, 255, false,
+                Cell.bVegetation, Cell.PackedMaterialId, Cell.PackedTint, QuantizeClipmapBlockLight(InnerLight)};
+            HiddenPatches += EmitCanopyFace(Tile.Quads, Inner, Pick.Trim, false);
+            const uint8 Exposed = CanopyQuarters(Pick.Trim, Face) & ~CanopyQuarters(Peer.TrimOctants, Face ^ 1);
+            if (!Exposed) continue;
+            const uint8 Light = FMath::Max(Medium, Tile.GetRetainedBlockLight(LocalAt(Other), Face ^ 1));
+            const FQuad Cap{Peer.Word, Plane, U, V, uint8(U + 2), uint8(V + 2), uint8(Face ^ 1), Sky, 255, false,
+                Peer.bVegetation, Peer.PackedMaterialId, Peer.PackedTint, QuantizeClipmapBlockLight(Light)};
+            HiddenPatches += EmitCanopyPatch(Tile.Quads, Cap, Exposed, Plane);
+        }
+    }
+    return HiddenPatches;
 }
 
 template <typename FSample, typename FSky, typename FBlockLight>
@@ -256,6 +658,8 @@ int32 SurfaceSlice(const FLayout& Layout, FWorkingTile& Tile, FMeshScratch& Scra
     const int32 Step = Tile.Key.GetVoxelSize();
     const int32 SampleStep = Step / Subdiv;
     Scratch.Mask.SetNumUninitialized(Edge * Edge, EAllowShrinking::No);
+    uint32 CutRows[TileEdge]{};
+    bool bHasCuts = false;
     int32 VisibleFaces = 0;
     for (int32 V = 0; V < Edge; ++V)
     {
@@ -292,10 +696,27 @@ int32 SurfaceSlice(const FLayout& Layout, FWorkingTile& Tile, FMeshScratch& Scra
                     (Neighbor & WaterCell) != 0, Shading.bVegetation, Shading.PackedMaterialId, Shading.PackedTint,
                     QuantizeClipmapBlockLight(ReceiverLight), FMath::Min<uint8>(ReceiverLight, 15), WaterTopDrop, WaterBottomRise,
                     (Cell & SolidCell) && IsWaterReceiver(Layout, Tile, Outside, Face, Neighbor)};
+                // SameSurface already splits the shore at bAgainstWater. Keep
+                // that ownership through merging, without promoting a coarse
+                // bed to a fine caustics receiver. Exclude ceilings over water.
+                if (Step > 1 && Layout.bUseSaveWaterSurfaces && (Cell & SolidCell)
+                    && Mask.bAgainstWater && Face != int32(EFace::NegativeY))
+                    Mask.BlockLight |= ClipmapCoarseWaterContact;
+                if (Shading.TrimOctants & CanopySide[Face])
+                {
+                    checkSlow(Subdiv == 1 && !Neighbor && Step > 1);
+                    const FQuad Base{Mask.Material, uint8(HalfPlane), uint8(2 * U), uint8(2 * V),
+                        uint8(2 * U + 2), uint8(2 * V + 2), uint8(Face), Mask.Sky, Mask.Ao, false,
+                        Mask.bVegetation, Mask.PackedMaterialId, Mask.PackedTint, Mask.BlockLight};
+                    VisibleFaces += EmitCanopyFace(Tile.Quads, Base, Shading.TrimOctants, true) - 1;
+                    CutRows[V] |= 1u << U;
+                    bHasCuts = true;
+                }
             }
         }
     }
-    Greedy(Scratch.Mask, Edge, 2 / Subdiv, HalfPlane, Face, bPackBlockLight && Step == 1, Tile.Quads);
+    Greedy(Scratch.Mask, Edge, 2 / Subdiv, HalfPlane, Face, bPackBlockLight && Step == 1, Tile.Quads,
+        bHasCuts ? CutRows : nullptr);
     return VisibleFaces;
 }
 
@@ -387,7 +808,8 @@ void AddSkirts(const FLayout& Layout, FWorkingTile& Tile, const FMeshScratch& Sc
 int32 MakeQuads(const FLayout& Layout, FWorkingTile& Tile, FMeshScratch& Scratch, bool bPackBlockLight)
 {
     if (!Tile.UniformOccupancy) Scratch.Load(Tile);
-    int32 VisibleFaces = 0;
+    int32 VisibleFaces = bPackBlockLight && Tile.bUsesAdjacentSky && Tile.Key.Lod > 0 && !Tile.UniformOccupancy
+        ? PrepareCanopyEdges(Tile, Scratch) : 0;
     for (int32 Face = 0; Face < 6; ++Face)
     {
         const int32 Axis = Face / 2;
@@ -502,8 +924,11 @@ uint32 AddVertex(const FWorkingTile& Tile, FMeshBuffers& Mesh, TMap<uint64, uint
         | (uint32(Q.Face) << 18) | (uint32(Ao) << 21) | (uint32(Q.Sky) << 23)
         | (uint32(P.X & 1) << 27) | (uint32(P.Y & 1) << 28) | (uint32(P.Z & 1) << 29)
         | (Q.bSkirt ? VertexSkirt : 0) | (WaterCode ? VertexSaveWater : 0);
+    // A water surface cannot itself be a solid receiver. Use that otherwise
+    // impossible pair of flags on legacy solids; saved water has its own tag.
+    const uint32 Contact = IsClipmapCoarseWaterContact(Q.BlockLight) ? MaterialWater | VertexWaterReceiver : 0u;
     const uint32 Material = WaterCode ? (Q.Material & 0x00FFFFFFu) | (WaterCode << 24)
-        : (Q.Material & ~MaterialOpaque) | (Q.bWaterReceiver ? VertexWaterReceiver : 0u);
+        : (Q.Material & ~MaterialOpaque) | (Q.bWaterReceiver ? VertexWaterReceiver : 0u) | Contact;
     // Include the channel even when a water vertex uses the high byte for its offset.
     const uint64 Key = (uint64(Material) << 32) | Position;
     uint32& Index = VertexIndices.FindOrAdd(Key, MAX_uint32);
@@ -728,10 +1153,10 @@ void BuildPackedTile(const FWorkingTile& Tile, FMeshScratch& Scratch, FTileMesh&
     {
         const int32 Axis = Quad.Face / 2;
         const int32 Channel = (Quad.Material & MaterialWater) != 0;
-        const bool bHalfGrid = ((Quad.MinU | Quad.MinV | Quad.MaxU | Quad.MaxV) & 1) != 0;
+        const bool bHalfGrid = ((Quad.Plane | Quad.MinU | Quad.MinV | Quad.MaxU | Quad.MaxV) & 1) != 0;
         check(!bHalfGrid || Step >= 2);
         check(!Quad.bWaterReceiver || (!Channel && !bHalfGrid && Step == 1));
-        check(Quad.BlockLight < 16 || Step == 1); // LOD0 gradients always fit one brick.
+        check(Quad.BlockLight < 16 || Step == 1 || (!Channel && IsClipmapCoarseWaterContact(Quad.BlockLight)));
         const int32 Units = bHalfGrid ? 1 : 2;
         const int32 Plane = Quad.Plane / Units;
         const int32 Owner = Plane - (FaceSign(Quad.Face) > 0);

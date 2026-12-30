@@ -13,8 +13,10 @@ void McWaterOpticalPreset(float3 Tint, out float3 Absorption, out float3 Scatter
     Absorption = lerp(float3(0.37, 0.125, 0.068), float3(0.43, 0.147, 0.080), Cold);
     Absorption = lerp(Absorption, float3(0.22, 0.048, 0.026), Warm);
     Absorption = lerp(Absorption, float3(0.55, 0.380, 0.750), Swamp);
-    Scattering = lerp(float3(0.0029, 0.0093, 0.013), float3(0.0017, 0.0042, 0.0076), Cold);
-    Scattering = lerp(Scattering, float3(0.0030, 0.017, 0.0142), Warm);
+    // Include the short-path suspended fraction in both SLW and P2. The
+    // colour of the extinction must agree across the waterline.
+    Scattering = lerp(float3(0.0052, 0.0185, 0.020), float3(0.0038, 0.0125, 0.0158), Cold);
+    Scattering = lerp(Scattering, float3(0.0048, 0.025, 0.019), Warm);
     Scattering = lerp(Scattering, float3(0.014, 0.023, 0.0054), Swamp);
     PhaseG = lerp(0.48, 0.68, Warm) - 0.16 * Swamp;
 }

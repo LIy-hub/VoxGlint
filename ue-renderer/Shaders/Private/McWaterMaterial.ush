@@ -35,7 +35,7 @@ float McWaterRainExposure(FMaterialPixelParameters P, Texture2D PrecipGrid, floa
 
 float4 McWaterFftSurface(FMaterialPixelParameters P, float3 RelativePosition, Texture2DArray Derivatives,
     Texture2DArray Moments, float Ready, float Wind, float Exposed, float3 Waves, float3 Motion, float ExitFace,
-    float2 RippleSlope)
+    float2 RippleSlope, float Smoothing)
 {
     float Roughness = lerp(0.018, 0.025, Wind);
     float3 Flat = float3(0.0, 0.0, 1.0);
@@ -54,9 +54,9 @@ float4 McWaterFftSurface(FMaterialPixelParameters P, float3 RelativePosition, Te
     float2 DpDx = ddx(RelativePosition.xy) * 0.01;
     float2 DpDy = ddy(RelativePosition.xy) * 0.01;
     float Footprint = max(length(DpDx), length(DpDy));
-    // Fade capillary normals before they alias. Their mip variance is fully active
-    // by 2.4 texels (1.4 cm), so the lost normal energy moves continuously into roughness.
-    const float CapillaryVisibility = 1.0 - smoothstep(0.016, 0.055, Footprint);
+    // Smoothing transfers fine normal detail to roughness at a smaller pixel footprint.
+    const float2 Fade = Smoothing > 0.5 ? float2(0.016, 0.055) : float2(0.10, 0.26);
+    const float CapillaryVisibility = 1.0 - smoothstep(Fade.x, Fade.y, Footprint);
     float2 Slope = RippleSlope;
     float Variance = 0.0;
     [unroll]
@@ -120,10 +120,10 @@ float4 McWaterFftSurface(FMaterialPixelParameters P, float3 RelativePosition, Te
 float4 McWaterSurface(FMaterialPixelParameters P, float3 RelativePosition, Texture2DArray Derivatives,
     Texture2DArray Moments, float Ready, float Wind, float Exposed, Texture2D PackNormals,
     SamplerState PackSampler, float2 AtlasUV, float3 AtlasInfo, float4 Rect, float Mode,
-    float PackWeight, float3 Waves, float3 Motion, float ExitFace, float2 RippleSlope)
+    float PackWeight, float3 Waves, float3 Motion, float ExitFace, float2 RippleSlope, float Smoothing)
 {
     float4 Surface = McWaterFftSurface(P, RelativePosition, Derivatives, Moments, Ready, Wind, Exposed,
-        Waves, Motion, ExitFace, RippleSlope);
+        Waves, Motion, ExitFace, RippleSlope, Smoothing);
     float2 PackDx = ddx(AtlasUV);
     float2 PackDy = ddy(AtlasUV);
     [branch] if (PackWeight > 0.001 && Ready >= 0.5 && (max(max(Waves.x, Waves.y), Waves.z) + Exposed) >= 0.001)
@@ -209,7 +209,7 @@ float McWaterTransmissionShadow(float3 SurfacePosition, float SurfaceDepth, floa
 }
 
 float McWaterRefraction(FMaterialPixelParameters P, float VerticalDepth, float SceneDepth, float SurfaceDepth,
-    float P1, float2 Mode, float Drop)
+    float P1, float2 Mode, float Drop, float Smoothing)
 {
 #if MATERIAL_SHADINGMODEL_SINGLELAYERWATER && !HIT_PROXY_SHADER && !SCENE_TEXTURES_DISABLED && !SHADING_PATH_MOBILE && REFRACTION_USE_PIXEL_NORMAL_OFFSET
     if (P1 > 0.5 && Mode.x > 1.5)
@@ -217,6 +217,17 @@ float McWaterRefraction(FMaterialPixelParameters P, float VerticalDepth, float S
 
     const bool Stream = P1 > 0.5 && (Mode.x > 0.5 || Drop > 0.5);
     const float Depth = Stream ? SceneDepth - SurfaceDepth : VerticalDepth;
+    if (Smoothing < 0.5)
+    {
+        // Scale displacement with the available water path. Shallow sheets
+        // and distant ripples should never drag the shoreline across the view.
+        const float Near = 1. - smoothstep(600., 2450., SurfaceDepth);
+        const float Bed = smoothstep(20., 175., Depth);
+        const float Wave = .034 + .085 * Near * Bed * smoothstep(.09, .42, P.CameraVector.z);
+        const float Strength = P1 < 0.5 ? .024 : Stream ? (Mode.x > .5 && Mode.y > 1.5 ? .056 : .023) : Wave;
+        return 1.0 + Strength * saturate(Depth / 25.0);
+    }
+
     const float Strength = Stream ? 0.010 : 0.014;
     const float ResolutionScale = 1280.0 / max(640.0, SingleLayerWater.DistortionParams.z);
 

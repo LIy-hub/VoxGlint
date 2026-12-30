@@ -22,7 +22,15 @@ struct FCellMaterial
     uint16 PackedMaterialId = 0xFFFF;
     uint16 PackedTint = 0;
     uint8 BlockLight = 0;
+    uint8 TrimOctants = 0; // Set on the worker's shading copy only.
+    // Packed pyramid only. Bits 0..7 use X + 2*Z + 4*Y. A mixed log
+    // proves contact, but cannot be narrowed to its wood alone.
+    static constexpr uint16 Log = 0x200, Mixed = 0x100;
+    uint16 Shape = 0;
+    uint8 LeafOctants() const { return Shape & Log ? 0 : uint8(Shape); }
+    uint8 LogOctants() const { return Shape & Log ? uint8(Shape) : 0; }
 };
+static_assert(sizeof(FCellMaterial) == 16);
 
 struct FQuad
 {
@@ -45,6 +53,30 @@ struct FWorkingTileLight
     TArray<uint32> Faces;
 };
 
+// A 2:1 neighbor can sample two fine cells in from a tile boundary.
+// Only stream neighbors use this encoding. Primaries keep dense occupancy,
+// retained face lighting and shading for the mesher.
+struct FClipmapNeighborShell
+{
+    static constexpr int32 Depth = 2;
+    static constexpr int32 Inner = TileEdge - 2 * Depth;
+    static constexpr int32 Count = TileCells - Inner * Inner * Inner;
+
+    static int32 Index(FIntVector P)
+    {
+        // Pack the two Y caps, then two Z strips and finally the X strips.
+        const auto Edge = [](int32 V) { return V >= TileEdge - Depth ? V - Inner : V; };
+        if (P.Y < Depth || P.Y >= TileEdge - Depth)
+            return (Edge(P.Y) * TileEdge + P.Z) * TileEdge + P.X;
+        constexpr int32 Caps = 2 * Depth * TileEdge * TileEdge;
+        if (P.Z < Depth || P.Z >= TileEdge - Depth)
+            return Caps + ((P.Y - Depth) * 2 * Depth + Edge(P.Z)) * TileEdge + P.X;
+        check(P.X < Depth || P.X >= TileEdge - Depth);
+        constexpr int32 Sides = 2 * Depth * Inner * TileEdge;
+        return Caps + Sides + ((P.Y - Depth) * Inner + P.Z - Depth) * 2 * Depth + Edge(P.X);
+    }
+};
+
 struct FWorkingTile
 {
     FTileKey Key;
@@ -53,6 +85,7 @@ struct FWorkingTile
     TArray<FCellMaterial> Cells;
     TArray<uint8> Occupancy; // Occupancy flags in bits 0..2, saved neighbor skylight in bits 3..6.
     TArray<uint8> WaterTopDrops; // Allocated only when a water top falls below its coarse grid plane.
+    TArray<uint16> NeighborShell; // occupancy:3, sky:4, block:4, water drop:5
     TArray<FQuad> Quads;
     TUniquePtr<FWorkingTileLight> Lighting;
     FCellMaterial UniformMaterial{};
@@ -65,17 +98,20 @@ struct FWorkingTile
 
     uint8 GetOccupancy(const FIntVector& Local) const
     {
-        return Occupancy.IsEmpty() ? UniformOccupancy : Occupancy[CellIndex(Local)] & 7;
+        if (!Occupancy.IsEmpty()) return Occupancy[CellIndex(Local)] & 7;
+        return NeighborShell.IsEmpty() ? UniformOccupancy : NeighborShell[FClipmapNeighborShell::Index(Local)] & 7;
     }
 
     uint8 GetSky(const FIntVector& Local) const
     {
-        return Occupancy.IsEmpty() ? UniformSky : Occupancy[CellIndex(Local)] >> 3;
+        if (!Occupancy.IsEmpty()) return Occupancy[CellIndex(Local)] >> 3;
+        return NeighborShell.IsEmpty() ? UniformSky : (NeighborShell[FClipmapNeighborShell::Index(Local)] >> 3) & 15;
     }
 
     uint8 GetWaterTopDrop(const FIntVector& Local) const
     {
-        return WaterTopDrops.IsEmpty() ? UniformWaterTopDrop : WaterTopDrops[CellIndex(Local)];
+        if (!WaterTopDrops.IsEmpty()) return WaterTopDrops[CellIndex(Local)];
+        return NeighborShell.IsEmpty() ? UniformWaterTopDrop : NeighborShell[FClipmapNeighborShell::Index(Local)] >> 11;
     }
     void SetWaterTopDrop(int32 Index, uint8 Drop)
     {
@@ -87,6 +123,7 @@ struct FWorkingTile
     void SetBlockLight(int32 Index, uint32 Packed);
     uint8 GetBlockLight(const FIntVector& Local) const
     {
+        if (!NeighborShell.IsEmpty()) return (NeighborShell[FClipmapNeighborShell::Index(Local)] >> 7) & 15;
         if (!Lighting || Lighting->Nibbles.IsEmpty()) return UniformBlockLight & 15;
         const int32 At = CellIndex(Local);
         return (Lighting->Nibbles[At / 2] >> ((At & 1) * 4)) & 15;
@@ -98,7 +135,8 @@ struct FWorkingTile
     }
     int64 GetOccupancyBytes() const
     {
-        return Occupancy.GetAllocatedSize() + WaterTopDrops.GetAllocatedSize() + (Lighting ? sizeof(FWorkingTileLight)
+        return Occupancy.GetAllocatedSize() + NeighborShell.GetAllocatedSize()
+            + WaterTopDrops.GetAllocatedSize() + (Lighting ? sizeof(FWorkingTileLight)
             + Lighting->Nibbles.GetAllocatedSize() + Lighting->Faces.GetAllocatedSize() : 0);
     }
 };
@@ -200,6 +238,9 @@ struct FMeshScratch
 
 int32 GetClipmapBandRadii(const FBuildSettings& Settings, bool bLiveJoin, bool bOverworld,
     TArray<int32, TInlineAllocator<MaxLevelCount>>& OutRadii);
+// Centers and radii are in chunks. The output rectangles use half-open block coordinates.
+void GetClipmapBandBounds(TConstArrayView<int32> Radii, TConstArrayView<FIntPoint> Centers,
+    FIntPoint CameraChunk, int32 MinRing0Chunks, TArrayView<FIntRect> OutBounds);
 int32 MakeSaveEdgeDistance(TArray<uint8>& Distance, int32 Width, int64& ScratchPeak);
 
 void DecodePyramidBrick(const FPyramidBrick& Brick, FWorkingTile& Tile, const FIntRect& Crop, bool bShade,

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ClipmapBuild.h"
+#include "ClipmapHeightMorph.h"
+#include "ClipmapSunOcclusion.h"
 #include "HAL/PlatformTime.h"
 #include "Templates/PimplPtr.h"
 
@@ -60,6 +62,8 @@ private:
 
 struct FClipmapStreamPlan
 {
+    // Publication identity. Neither field participates in tile content stamps.
+    uint64 Revision = 0, PositionGeneration = 0;
     FIntRect Requested{0, 0, 0, 0};
     FIntRect Bands[LevelCount]{};
     int32 OuterLod = 0, FirstLod = 0, MinY = MinBlockY, Height = MaxBlockY - MinBlockY;
@@ -73,6 +77,28 @@ struct FClipmapStreamPlan
     void GetDependencies(const FTileKey& Key, TArray<FTileKey, TInlineAllocator<64>>& Out) const;
 };
 
+using FClipmapStreamPlanRef = TSharedPtr<const FClipmapStreamPlan, ESPMode::ThreadSafe>;
+
+// Immutable once sent. The layout specifies scale and crop, the bits specify
+// which geometry actually reached this bucket during progressive loading.
+class FClipmapStreamPublication
+{
+public:
+    using FPtr = TSharedPtr<const FClipmapStreamPublication, ESPMode::ThreadSafe>;
+    FClipmapStreamPublication(FClipmapStreamPlanRef InPlan, FIntPoint InRegion);
+    void Add(const FTileKey& Key);
+    bool Contains(const FTileKey& Key) const;
+    int8 DirectChange(const FTileKey& Key) const;
+    const FClipmapStreamPlanRef Plan;
+    const FIntPoint Region;
+
+private:
+    int32 Index(const FTileKey& Key) const;
+    int32 Offsets[LevelCount]{};
+    int32 ParentOffset = 0;
+    TBitArray<> Bits;
+};
+
 struct FClipmapStreamView
 {
     FVector Position = FVector::ZeroVector; // Minecraft block coordinates.
@@ -83,6 +109,20 @@ struct FClipmapStreamView
     int32 MinY = MinBlockY;
     double TanHorizontalHalfFov = 1.0;
     double TanVerticalHalfFov = 9.0 / 16.0;
+};
+
+struct FClipmapBandSelection
+{
+    FIntPoint Centers[LevelCount]{};
+    FIntRect Bands[LevelCount]{};
+    FIntPoint JoinAnchor = FIntPoint::ZeroValue;
+    int32 BasePages = 0, SelectedPages = 0;
+    uint32 Refined = 0;
+    // A missing viewport (startup or headless) leaves the selected preset intact.
+    static double FocalPixels(FIntPoint Viewport, double TanHorizontalHalfFov, double TanVerticalHalfFov);
+    static int32 GridDimension(TConstArrayView<int32> Radii, int32 Lod);
+    bool Update(TConstArrayView<int32> Radii, const FBuildSettings& Settings, int32 Height,
+        FIntPoint CameraChunk, double Hysteresis, bool bReset, double Focal, int64 UsedBytes);
 };
 
 bool IsClipmapPageInView(const FTileKey& Key, const FClipmapStreamView& View);
@@ -111,13 +151,16 @@ struct FClipmapStreamReady
     FClipmapPageKey Key;
     FClipmapPageTicket Ticket;
     FTileMesh Mesh;
+    FClipmapHeightMask::FPtr HeightMask;
+    FClipmapSunTile::FPtr SunTile;
     uint64 ContentStamp = 0;
     bool bSameContent = false;
 
     int64 GetAllocatedSize() const
     {
-        return Mesh.Packed ? Mesh.Packed->GetAllocatedSize()
-            + sizeof(FPackedTileMesh) : 0;
+        return (Mesh.Packed ? Mesh.Packed->GetAllocatedSize() + sizeof(FPackedTileMesh) : 0)
+            + (HeightMask ? HeightMask->Words.GetAllocatedSize() + sizeof(FClipmapHeightMask) : 0)
+            + (SunTile ? SunTile->GetAllocatedSize() : 0);
     }
 };
 
@@ -134,6 +177,7 @@ struct FClipmapStreamStatistics
 
 struct FClipmapStreamGroupPlan
 {
+    FClipmapStreamPlanRef Plan;
     TArray<FClipmapPageKey> Coarse, Final;
 };
 
@@ -158,22 +202,57 @@ public:
     static int64 GetExternalStagingUsedBytes();
     static bool ReserveExternalStaging(int64 Bytes);
     static void ReleaseExternalStaging(int64 Bytes);
-    bool SetCenter(FIntPoint CameraChunk, double Hysteresis, bool bTeleport);
-    void Tick(const FClipmapStreamView& View, double Now, double Deadline, int64 UploadStagingBytes = 0);
+    bool SetCenter(FIntPoint CameraChunk, double Hysteresis, bool bTeleport, double Focal = 0, int64 UsedBytes = 0);
+    void Tick(const FClipmapStreamView& View, double Now, double Deadline, int64 UploadStagingBytes,
+        TFunctionRef<uint64(const FClipmapPageKey&)> RetainedContent);
     void QueueSavedColumns(TConstArrayView<FIntPoint> Columns);
     void Cancel();
 
     const FClipmapStreamPlan& GetFinalPlan() const;
+    const FClipmapBandSelection& GetSelection() const;
     FIntPoint GetDrawCenter() const;
     uint64 GetPlanRevision() const;
     FIntPoint GetGroup(const FTileKey& Key) const;
     bool IsResident(const FClipmapPageKey& Key) const;
     bool IsFinalGroupReady(FIntPoint Group) const;
+    bool CanPublishReplacement(FIntPoint Group) const;
+    TOptional<FIntPoint> ReadyRefinement() const;
+    void NoteGroupPublished(FIntPoint Group, const FClipmapStreamPublication::FPtr& Sent);
+    bool HasCurrentPosition() const;
+    bool IsPlanned(const FTileKey& Key) const;
     bool IsCoveragePending() const;
     bool IsPlanning() const;
     bool AreCoarsePagesReady() const;
     TOptional<FClipmapStreamGroupPlans> ConsumeGroupPlans();
-    TArray<FClipmapStreamReady>& GetReady();
+    // Game-thread-only, bounded synchronous prefix drain. The display side
+    // receives a read-only candidate and takes ownership only after admission.
+    // Take requires an empty destination; no mutable queue element escapes.
+    // No scheduler Tick/Cancel/ destruction while the drain is active.
+    class FReadyDrain
+    {
+    public:
+        FReadyDrain(const FReadyDrain&) = delete;
+        FReadyDrain& operator=(const FReadyDrain&) = delete;
+        FReadyDrain(FReadyDrain&&) = delete;
+        FReadyDrain& operator=(FReadyDrain&&) = delete;
+        ~FReadyDrain();
+
+        bool HasNext() const;
+        const FClipmapStreamReady& Peek() const;
+        bool DiscardStale();
+        void Take(FClipmapStreamReady& Out);
+        void Finish();
+
+    private:
+        friend class FClipmapStreamScheduler;
+        explicit FReadyDrain(FClipmapStreamScheduler& InOwner);
+        FClipmapStreamScheduler& Owner;
+        int32 Cursor = 0;
+        int32 End = 0;
+        bool bFinished = false;
+    };
+    FReadyDrain DrainReady();
+    int32 NumReady() const;
     TOptional<FClipmapStreamCoverage> ConsumeCoverage();
     const FSourceStats& GetSourceStats() const;
     const FSourceStats& GetLastPatchStats() const;
@@ -186,6 +265,10 @@ public:
     void MarkEvicted(const FClipmapPageKey& Key);
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+    friend class FClipmapColdHandoffTest;
+    friend class FClipmapReadyDrainTest;
+#endif
     struct FState;
     TPimplPtr<FState> State;
 };

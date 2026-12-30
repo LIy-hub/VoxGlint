@@ -32,6 +32,10 @@ import java.util.Map;
 final class SectionLightingContract extends SectionLightingChecks {
     public static void main(String[] args) throws Exception {
         BlockPos origin = checkWorld();
+        // Item stacks require the data-driven defaults installed normally during world loading.
+        BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(McFixtures.worldLookup())
+                .forEach(pending -> pending.apply());
+        HeldItemEmissionContract.verify();
         testModelColors(origin);
         testMaterialLights(args.length == 0 ? null : java.nio.file.Path.of(args[0]));
         if (args.length > 0) {
@@ -74,37 +78,53 @@ final class SectionLightingContract extends SectionLightingChecks {
             var world = new Fixture();
             var connected = new ConnectedGlass(models);
 
-            check(connected.connect(world, origin, glass, front) == front, "isolated glass keeps its full outline");
+            check(connected.connect(world, origin, glass, front, true) == front, "isolated glass keeps its full outline");
             world.states.put(origin.east(), glass);
             world.states.put(origin.above(), glass);
-            BakedQuad joined = connected.connect(world, origin, glass, front);
+            BakedQuad joined = connected.connect(world, origin, glass, front, true);
             check(UVPair.unpackU(joined.packedUV2()) == face.getU(11f / 16)
                     && UVPair.unpackV(joined.packedUV2()) == face.getV(5f / 16), "shared corner trims both texture edges");
             check(joined.packedUV0() == front.packedUV0(), "unconnected edges retain their authored UVs");
-            BakedQuad otherSide = connected.connect(world, origin.east(), glass, front);
+            BakedQuad otherSide = connected.connect(world, origin.east(), glass, front, true);
             check(otherSide == front, "a neighbor absent from the snapshot does not join");
             world.states.put(origin, glass);
-            otherSide = connected.connect(world, origin.east(), glass, front);
+            otherSide = connected.connect(world, origin.east(), glass, front, true);
             check(UVPair.unpackU(otherSide.packedUV0()) == face.getU(5f / 16), "both sides trim across an X section boundary");
             var red = BuiltInRegistries.BLOCK.getValue(Identifier.withDefaultNamespace("red_stained_glass")).defaultBlockState();
             check(ConnectedGlass.appliesTo(red), "registered stained glass is eligible for connections");
             world.states.put(origin.east(), red);
             world.states.remove(origin.above());
-            check(connected.connect(world, origin, glass, front) == front, "different glass types keep their boundary");
+            check(connected.connect(world, origin, glass, front, true) == front, "different glass types keep their boundary");
 
+            try (var dye = glassSprite("block/red_stained_glass")) {
+                var up = unitCubeFace(Direction.UP, glassMaterial(face));
+                var down = unitCubeFace(Direction.DOWN, glassMaterial(dye));
+                var pair = new ConnectedGlass(new BlockStateModelSet(Map.of(
+                        glass, glassModel(face, up), red, glassModel(dye, down)), glassModel(face)));
+                world.states.put(origin, glass);
+                world.states.put(origin.above(), red);
+                for (boolean trim : new boolean[]{false, true}) {
+                    check(pair.connect(world, origin, glass, up, trim) == null, "no inner highlight under another dye");
+                    check(pair.connect(world, origin.above(), red, down, trim) == null, "no reverse coplanar face either");
+                }
+                world.states.put(origin.above(), pane);
+                check(pair.connect(world, origin, glass, up, true) == up, "keep a partially exposed glass surface");
+                world.states.remove(origin.above());
+                check(pair.connect(world, origin, glass, up, false) == up, "removing the other block restores its face");
+            }
             world.states.put(origin, eastPane);
             world.states.put(origin.east(), elbow);
             world.states.put(origin.above(), eastPane);
-            joined = connected.connect(world, origin, eastPane, eastArm);
+            joined = connected.connect(world, origin, eastPane, eastArm, true);
             check(UVPair.unpackU(joined.packedUV2()) == face.getU(11f / 16)
                     && UVPair.unpackV(joined.packedUV2()) == face.getV(5f / 16), "joined pane arm trims horizontal and vertical frames");
-            check(connected.connect(world, origin.east(), elbow, northArm) == northArm,
+            check(connected.connect(world, origin.east(), elbow, northArm, true) == northArm,
                     "the perpendicular arm of an L-shaped join keeps its outline");
-            check(connected.connect(world, origin, eastPane, top) == null, "matching stacked pane arm cap is hidden");
-            check(connected.connect(world, origin.above(), eastPane, bottom) == null, "matching underside is hidden too");
+            check(connected.connect(world, origin, eastPane, top, true) == null, "matching stacked pane arm cap is hidden");
+            check(connected.connect(world, origin.above(), eastPane, bottom, true) == null, "matching underside is hidden too");
             world.states.put(origin.above(), pane);
-            check(connected.connect(world, origin, eastPane, top) == top, "exposed cap on an unmatched arm remains");
-            check(connected.connect(world, origin, eastPane, postTop) == null, "matching post cap is hidden despite a different arm state");
+            check(connected.connect(world, origin, eastPane, top, true) == top, "exposed cap on an unmatched arm remains");
+            check(connected.connect(world, origin, eastPane, postTop, true) == null, "matching post cap is hidden despite a different arm state");
 
             var emitted = new ArrayList<BakedQuad>();
             var capture = SectionCapture.begin(Map.of());

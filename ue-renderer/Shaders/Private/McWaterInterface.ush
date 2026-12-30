@@ -39,38 +39,19 @@ float4 McWaterExitOptics(FMaterialPixelParameters P, float ExitFace, float Flat)
     return float4(Refracted, Fresnel);
 }
 
-#if MC_WATER_INTERFACE_SUPPORTED && defined(PreIntegratedGF)
-float McWaterScreenReflectionDistance(FMaterialPixelParameters P, float Flat);
-#endif
-
-float3 McWaterExitReflection(FMaterialPixelParameters P, float Roughness, float Fresnel, float3 Tint, float P2, float Flat,
-    float2 OpticalScale)
+float3 McWaterReflectionF0(FMaterialPixelParameters P, float Roughness, float3 Weight)
 {
 #if MC_WATER_INTERFACE_SUPPORTED && defined(PreIntegratedGF)
     // SLW still traces and composites the reflection. Invert the grey EnvBRDF weight
     // used by its composite to supply the water-to-air Fresnel term in the material F0.
     float NoV = saturate(dot(normalize(P.WorldNormal), P.CameraVector));
     float2 AB = Texture2DSampleLevel(PreIntegratedGF, PreIntegratedGFSampler, float2(NoV, Roughness), 0).rg;
-    float3 Weight = Fresnel;
-    [branch] if (P2 > 0.5)
-    {
-        float3 A, S;
-        float Phase;
-        McWaterOpticalPreset(Tint, A, S, Phase);
-        McWaterApplyOpticalScale(OpticalScale, A, S);
-        Weight *= McWaterTransmittance(A + S, McWaterScreenReflectionDistance(P, Flat));
-    }
     float ShadowingLimit = 0.02 * AB.x + AB.y;
     return saturate(lerp(Weight / max(AB.x + 50.0 * AB.y, 1e-4),
         (Weight - AB.y) / max(AB.x, 1e-4), step(ShadowingLimit, Weight)));
 #else
     return 0.0;
 #endif
-}
-
-float3 McWaterExitReflection(FMaterialPixelParameters P, float Roughness, float Fresnel, float3 Tint, float P2, float Flat)
-{
-    return McWaterExitReflection(P, Roughness, Fresnel, Tint, P2, Flat, 1.0.xx);
 }
 
 #if MC_WATER_INTERFACE_SUPPORTED && defined(PreIntegratedGF)
@@ -200,7 +181,7 @@ float McWaterScreenReflectionDistance(FMaterialPixelParameters P, float Flat)
         }
         T = 2.0 * T + 20.0;
     }
-    return 1.35;
+    return -1.0;
 }
 
 bool McWaterFindAirHit(float3 Origin, float3 AirNormal, float3 Ray, float4 Start, float4 Direction,
@@ -256,6 +237,18 @@ bool McWaterFindAirHit(float3 Origin, float3 AirNormal, float3 Ray, float4 Start
     return false;
 }
 
+float McWaterTraceLimit(float4 Start, float4 Direction, float4 Bounds, float MaxDistanceCm)
+{
+    // Clip the last step to the depth viewport so geometry before the screen edge can still be hit.
+    const float4 Screen = ResolvedView.ScreenPositionScaleBias;
+    const float2 StartUV = Start.xy * Screen.xy + Start.w * Screen.wz;
+    const float2 DirectionUV = Direction.xy * Screen.xy + Direction.w * Screen.wz;
+    const float4 Edge = float4(StartUV - Bounds.xy * Start.w, Bounds.zw * Start.w - StartUV);
+    const float4 EdgeDelta = float4(DirectionUV - Bounds.xy * Direction.w, Bounds.zw * Direction.w - DirectionUV);
+    const float4 Exit = select(EdgeDelta < 0.0, Edge / max(-EdgeDelta, 1e-8), MaxDistanceCm);
+    return 0.999 * min(MaxDistanceCm, min(min(Exit.x, Exit.y), min(Exit.z, Exit.w)));
+}
+
 float McWaterSkyVisibility(FMaterialPixelParameters P, float3 Ray)
 {
     const float3 Origin = GetTranslatedWorldPosition(P);
@@ -264,16 +257,7 @@ float McWaterSkyVisibility(FMaterialPixelParameters P, float3 Ray)
     const float2 DepthSize = SingleLayerWater.SceneWithoutSingleLayerWaterTextureSize;
     const float4 Bounds = GetSingleLayerWaterRefractionUVMinMax(DepthSize,
         SingleLayerWater.SceneWithoutSingleLayerWaterInvTextureSize);
-
-    // Clip the last step to the depth viewport so geometry before the screen edge can still be hit.
-    const float4 Screen = ResolvedView.ScreenPositionScaleBias;
-    const float2 StartUV = Start.xy * Screen.xy + Start.w * Screen.wz;
-    const float2 DirectionUV = Direction.xy * Screen.xy + Direction.w * Screen.wz;
-    const float4 Edge = float4(StartUV - Bounds.xy * Start.w, Bounds.zw * Start.w - StartUV);
-    const float4 EdgeDelta = float4(DirectionUV - Bounds.xy * Direction.w, Bounds.zw * Direction.w - DirectionUV);
-    const float MaxDistanceCm = 20000.0;
-    const float4 Exit = select(EdgeDelta < 0.0, Edge / max(-EdgeDelta, 1e-8), MaxDistanceCm);
-    const float Limit = 0.999 * min(MaxDistanceCm, min(min(Exit.x, Exit.y), min(Exit.z, Exit.w)));
+    const float Limit = McWaterTraceLimit(Start, Direction, Bounds, 20000.0);
 
     float2 UV;
     if (Limit <= 0.0 || !McWaterFindAirHit(Origin, normalize(P.TangentToWorld[2]), Ray,
@@ -285,8 +269,9 @@ float McWaterSkyVisibility(FMaterialPixelParameters P, float3 Ray)
     return 1.0 - smoothstep(0.0, 12.0, min(PixelsToEdge.x, PixelsToEdge.y));
 }
 
-float3 McWaterTraceAir(FMaterialPixelParameters P, float3 Ray, float4 Site)
+float3 McWaterTraceAir(FMaterialPixelParameters P, float3 Ray, float4 Site, out float SkyWeight)
 {
+    SkyWeight = 0.;
     float3 Origin = GetTranslatedWorldPosition(P);
     float3 AirNormal = -normalize(P.TangentToWorld[2]);
     if (dot(Ray, AirNormal) <= 0.0)
@@ -306,9 +291,18 @@ float3 McWaterTraceAir(FMaterialPixelParameters P, float3 Ray, float4 Site)
             return McWaterExitColor(UV);
     }
 
-    // Denser near the surface while retaining the previous trace's far reach.
-    if (McWaterFindAirHit(Origin, AirNormal, Ray, Start, Direction, Bounds, 1e6, 16, 6, float2(1.54, 6.0), UV))
-        return McWaterExitColor(UV);
+    // Clip the last interval even when its far endpoint would leave the viewport.
+    const float Limit = McWaterTraceLimit(Start, Direction, Bounds, 1e6);
+    if (Limit > 0.0 && McWaterFindAirHit(Origin, AirNormal, Ray, Start, Direction, Bounds, Limit,
+        16, 6, float2(1.54, 6.0), UV))
+    {
+        // The refracted silhouette can run out of depth long before it
+        // reaches the viewport border in the final image. Fade only these
+        // edge samples into the off-screen horizon, never a roofed surface.
+        float2 Margin = min(UV - Bounds.xy, Bounds.zw - UV);
+        if (Site.w > .0) SkyWeight = 1. - smoothstep(.001, .046, min(Margin.x, Margin.y));
+        return (1. - SkyWeight) * McWaterExitColor(UV);
+    }
 
     if (McWaterExitProjection(Direction, Bounds, UV) && ConvertFromDeviceZ(McWaterExitDepth(UV)) > 1000000.0)
         return McWaterExitColor(UV);
@@ -324,10 +318,108 @@ float3 McWaterTraceAir(FMaterialPixelParameters P, float3 Ray, float4 Site)
         // A roofed surface cannot use an unoccluded atmosphere lookup.
         return 0.012 * float3(0.44, 0.68, 0.79);
     }
-    return McWaterExitSky(Ray);
+    SkyWeight = 1.;
+    return 0.;
 }
 
 #endif
+
+// Interface -> scene is a second, independent volume segment. The P2 composite
+// handles eye -> interface once, after the SLW reflection has been composited.
+#if defined(MC_WATER_P1)
+// Diffuse light redistributed through the upper layer of a sunlit water
+// body. Keep the directional shadow and bed caustics of SLW. The same volume
+// coefficients (per cm) drive extinction here, including storm turbidity.
+float3 McWaterSurfaceScatter(FMaterialPixelParameters P, float SceneDepth, float PixelDepth, float3 Absorb,
+    float3 Scatter, float4 Site, float Coverage, float Foam, float3 Radiance)
+{
+#if MC_WATER_INTERFACE_SUPPORTED && defined(PreIntegratedGF)
+    [branch] if (Coverage <= 0. || Site.w <= 0. || !any(Radiance > 0.)) return 0.;
+    const float3 N = normalize(P.WorldNormal);
+    const float Facing = saturate(dot(N, P.CameraVector));
+    const float ViewCos = max(.01, dot(-P.CameraVector, ResolvedView.ViewForward));
+    const float Gap = max(0., SceneDepth - PixelDepth) / ViewCos;
+    // Bound the path by the local bed at the transmitted angle. At a
+    // silhouette this prevents a sample of the distant sky filling a puddle.
+    float WetCos;
+    const float InWater = 1. - McWaterFresnel(Facing, 1. / McWaterIor, WetCos);
+    const float Path = min(Gap, 100. * clamp(Site.z, 0., 9.) / max(.6, WetCos));
+    const float3 Extinction = max(Absorb + Scatter, 1.e-7);
+    const float3 Diffuse = (1. - exp(-Path * Extinction)) * Scatter / Extinction;
+    return Diffuse * Radiance * (.84 * Coverage * saturate(Site.w) * InWater * (1. - saturate(Foam)));
+#else
+    return 0.;
+#endif
+}
+
+float3 McWaterReturn(FMaterialPixelParameters P, float Roughness, float Fresnel, float3 Tint, float Flat,
+    float2 OpticalScale, float ProfileMask, float EncodedScatter, Texture2D Grid, float3 GridOrigin,
+    float GridValid, float4 ReturnLight, out float3 Source)
+{
+    Source = 0.0;
+#if MC_WATER_INTERFACE_SUPPORTED && defined(PreIntegratedGF)
+    float3 A, S;
+    [branch] if (ProfileMask > 0.5)
+    {
+        uint Pack = (uint)round(EncodedScatter * 65535.0);
+        float3 Scatter = float3(Pack & 7, (Pack >> 3) & 7, (Pack >> 6) & 7) / 7.0;
+        A = -log(max(Tint, 1.0 / 255.0));
+        S = Scatter * Scatter * 0.2;
+    }
+    else
+    {
+        float Phase;
+        McWaterOpticalPreset(Tint, A, S, Phase);
+    }
+    McWaterApplyOpticalScale(OpticalScale, A, S);
+    float3 N = normalize(lerp(P.WorldNormal, P.TangentToWorld[2], Flat));
+    float3 Ray = reflect(-P.CameraVector, N);
+    float3 Start = McWaterRelativeMC(P, GridOrigin);
+    float3 TraceRay = float3(-Ray.y, Ray.x, Ray.z);
+    float Path = McWaterP1WetPath(Start, TraceRay, 25.0, Grid, GridValid, -1.0, true);
+    // The grid describes the topmost layer. A lower cave, a distant section,
+    // or a software reflection needs the visible depth buffer as well.
+    float ScreenPath = -1.0;
+    [branch] if (Path < 0.0 || ReturnLight.w > 0.5)
+        ScreenPath = McWaterScreenReflectionDistance(P, Flat);
+    if (Path < 0.0) Path = ScreenPath > 0.0 ? ScreenPath : 1.35;
+    float3 T = McWaterTransmittance(A + S, Path);
+    Source = (1.0 - T) * S / max(A + S, 1e-5);
+    // Screen traces alone cannot see the bed behind the camera. Approximate
+    // its unresolved diffuse return with the local, weather-occluded irradiance.
+    if (ReturnLight.w > 0.5 && ScreenPath < 0.0)
+        Source += T * 0.11 * (0.38 + 0.62 * saturate(-Ray.z));
+    Source *= ReturnLight.rgb * Fresnel;
+    return McWaterReflectionF0(P, Roughness, Fresnel * T);
+#else
+    return 0.0;
+#endif
+}
+#endif
+
+// Older material packages have no water grid input on their reflection node.
+float3 McWaterExitReflection(FMaterialPixelParameters P, float Roughness, float Fresnel, float3 Tint, float P2, float Flat,
+    float2 OpticalScale)
+{
+    float3 Weight = Fresnel;
+#if MC_WATER_INTERFACE_SUPPORTED && defined(PreIntegratedGF)
+    [branch] if (P2 > 0.5)
+    {
+        float3 A, S;
+        float Phase;
+        McWaterOpticalPreset(Tint, A, S, Phase);
+        McWaterApplyOpticalScale(OpticalScale, A, S);
+        float Path = McWaterScreenReflectionDistance(P, Flat);
+        Weight *= McWaterTransmittance(A + S, Path > 0.0 ? Path : 1.35);
+    }
+#endif
+    return McWaterReflectionF0(P, Roughness, Weight);
+}
+
+float3 McWaterExitReflection(FMaterialPixelParameters P, float Roughness, float Fresnel, float3 Tint, float P2, float Flat)
+{
+    return McWaterExitReflection(P, Roughness, Fresnel, Tint, P2, Flat, 1.0.xx);
+}
 
 float4 McWaterExitOptics(FMaterialPixelParameters P, float ExitFace)
 {
@@ -339,14 +431,73 @@ float3 McWaterExitReflection(FMaterialPixelParameters P, float Roughness, float 
     return McWaterExitReflection(P, Roughness, Fresnel, float3(0.05, 0.183, 0.955), 0.0, 0.0);
 }
 
-float3 McWaterExitTransmission(FMaterialPixelParameters P, float ExitFace, float4 Optics, float4 Site)
+float3 McWaterTransmissionSample(FMaterialPixelParameters P, float ExitFace, float4 Optics, float4 Site,
+    out float3 Sky)
 {
+    Sky = 0.;
 #if MC_WATER_INTERFACE_SUPPORTED && defined(PreIntegratedGF)
     [branch] if (ExitFace > 0.5 && Optics.w < 1.0)
-        return (1.0 - Optics.w) * McWaterTraceAir(P, Optics.xyz, Site);
+    {
+        float SkyWeight;
+        float3 Surface = McWaterTraceAir(P, Optics.xyz, Site, SkyWeight);
+        [branch] if (SkyWeight > 0.)
+            Sky = (1. - Optics.w) * SkyWeight * McWaterExitSky(Optics.xyz);
+        return (1. - Optics.w) * Surface;
+    }
 #endif
     return 0.0;
 }
+
+float3 McWaterExitTransmission(FMaterialPixelParameters P, float ExitFace, float4 Optics, float4 Site)
+{
+    float3 Sky;
+    float3 Surface = McWaterTransmissionSample(P, ExitFace, Optics, Site, Sky);
+    return Surface + Sky;
+}
+
+#if defined(MC_WATER_P1)
+// Only for an unobserved sky ray. A first-rain height is a conservative
+// horizon. Allow light through a canopy, soften the horizon with distance
+// and preserve all reliable depth hits and total internal reflections.
+float McWaterAirHorizon(float3 Start, float3 Ray, Texture2D Grid, float Width)
+{
+    float Occlusion = 0.;
+    float Along = .75;
+    [loop] for (uint Step = 0; Step < 17; ++Step)
+    {
+        float3 P = Start + Along * Ray;
+        if (any(P.xy < 0.) || any(P.xy >= Width)) break;
+        // A nearest-column test projects the entire edge of a canopy as
+        // a hard solid face. Filter its skyline and divide out unknown taps
+        // before comparing heights (including below world zero).
+        float4 Column = Grid.SampleLevel(GlobalBilinearClampedSampler, P.xy / Width, 0.);
+        float Rise = Column.r * .01 / max(Column.b, .001) - Start.z;
+        float Cone = .25 + .068 * Along;
+        float Cover = smoothstep(-Cone, Cone, Rise - Along * Ray.z);
+        // Water can itself be the first rain hit. Do not shadow the
+        // interface with its own top cell, rounded up to an integral height.
+        float Confidence = smoothstep(.27, .93, Rise) * (1. - smoothstep(32., 58., Along));
+        Occlusion = max(Occlusion, Column.b * Cover * Confidence);
+        if (Occlusion > .998) break;
+        Along = Along * 1.14 + .86;
+    }
+    return Occlusion * (1. - smoothstep(.32, .8, Ray.z));
+}
+
+float3 McWaterExitTransmission(FMaterialPixelParameters P, float ExitFace, float4 Optics, float4 Site,
+    Texture2D Grid, float3 Origin, float Valid)
+{
+    float3 Sky;
+    float3 Surface = McWaterTransmissionSample(P, ExitFace, Optics, Site, Sky);
+    [branch] if (any(Sky > 0.) && Valid > .5 && Optics.z < .8)
+    {
+        float3 Start = McWaterRelativeCoordinates(WSToDF(GetWorldPosition(P)), float3(Origin.xy, 0.));
+        float Shade = McWaterAirHorizon(Start, float3(-Optics.y, Optics.x, Optics.z), Grid, Origin.z);
+        Sky *= 1. - .971 * Shade;
+    }
+    return Surface + Sky;
+}
+#endif
 
 #undef MC_WATER_INTERFACE_SUPPORTED
 

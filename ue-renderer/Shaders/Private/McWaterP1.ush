@@ -45,6 +45,9 @@ float3 McWaterRelativeMC(FMaterialPixelParameters P, float3 Origin)
     return McWaterRelativeCoordinates(WSToDF(GetWorldPosition_NoMaterialOffsets(P)), Origin);
 }
 
+#include "/MinecraftUEViewer/Private/McFluidFalls.ush"
+#include "/MinecraftUEViewer/Private/McFluidImpactFoam.ush"
+
 float McWaterSiteMatch(uint Cell, float Z)
 {
     if ((Cell & (3u << 26)) != (3u << 26)) return 0.0;
@@ -99,21 +102,24 @@ float4 McWaterSite(FMaterialPixelParameters P, Texture2D Grid, Texture2D Field, 
     return Support > 0.0001 ? Sum * (Decode / Support) : Invalid;
 }
 
-float3 McWaterP1Waves(float4 Site, float Coverage, float P1, float2 Mode, float Ice)
+float3 McWaterP1Waves(float4 Site, float Coverage, float P1, float2 Mode, float Ice, float Smoothing)
 {
     if (P1 < 0.5) return 1.0;
     if (Mode.x > 0.5) return 0.0;
     const bool Falling = Mode.y > 1.5;
+    const bool Smoothed = Smoothing > 0.5;
     // Match the fully exposed wave weights outside the column grid.
-    const float3 OpenWater = Falling ? float3(0.0, 0.12, 0.16) : float3(1.0, 1.0, 0.78);
+    const float3 OpenWater = Falling ? float3(0.0, 0.12, 0.16) : float3(1.0, 1.0, Smoothed ? 0.78 : 1.0);
     [branch] if (Coverage <= 0.0) return OpenWater;
     const float Open = saturate(Site.w);
     const float Width = smoothstep(0.4, 6.0, Site.x);
     const float Fetch = smoothstep(1.0, 19.0, Site.y);
     const float Depth = smoothstep(1.0, 4.0, Site.z);
     const float Long = saturate(Width * Fetch * Open * Depth);
-    const float Middle = lerp(0.18, 1.0, saturate((0.46 * Width + 0.54 * Fetch) * Open)) * lerp(0.68, 1.0, Depth);
-    const float Fine = lerp(0.10, 0.78, Open * (0.25 * Width + 0.75 * Fetch));
+    const float Middle = lerp(Smoothed ? 0.18 : 0.26, 1.0, saturate((0.46 * Width + 0.54 * Fetch) * Open)) * lerp(0.68, 1.0, Depth);
+    const float Fine = Smoothed
+        ? lerp(0.10, 0.78, Open * (0.25 * Width + 0.75 * Fetch))
+        : lerp(0.51, 1.0, max(Open * saturate(Fetch * 1.6), Width * 0.55));
     const float3 Local = Falling ? float3(0.0, 0.12, Fine * 0.8) : float3(Long, Middle, Fine);
     return lerp(OpenWater, Local * lerp(1.0, 0.35, Ice), Coverage);
 }
@@ -135,10 +141,72 @@ float2 McWaterFlowUV(FDFVector3 World, float2 Velocity, float Time, float PhaseO
         float2(0.19, 0.14) * (Period * 100.0) * PhaseOffset);
 }
 
-float3 McWaterP1Motion(FMaterialPixelParameters P, float2 Flow, float2 Strength, float2 Drop,
-    float2 Mode, float Clock, float P1)
+#include "/MinecraftUEViewer/Private/McFluidVelocity.ush"
+
+bool McWaterFlowAt(Texture2D Field, float3 Local, out float2 V, out float2 Gradient, out float Blend)
 {
-    if (P1 < 0.5 || Mode.x > 1.5 || Mode.y < 0.5) return 0.0;
+    V=Gradient=0;
+    Blend=0;
+    int2 Cell=int2(floor(Local.xy))-88;
+    if (any(Cell<0) || any(Cell>=96)) return false;
+    float4 Data=Field.Load(int3(Cell,0));
+    float4 Lower=Field.Load(int3(Cell+int2(0,96),0));
+    Data.x=McFlowHeight(Data.x);
+    Lower.x=McFlowHeight(Lower.x);
+    if (Lower.x>0 && (Data.x==0 || abs(Lower.x-Local.z*64)<abs(Data.x-Local.z*64))) Data=Lower;
+    if (Data.x<=0 || abs(Data.x-Local.z*64)>=34) return false;
+    float2 T=frac(Local.xy);
+    V=McFlowSample(T,McFlowUnpack(Data.y),McFlowUnpack(Data.z));
+    float2 Margin=min(Cell+T,96-Cell-T);
+    Blend=smoothstep(0,4,min(Margin.x,Margin.y));
+    float4 G=McFlowUnpack(Data.w);
+    Gradient=float2(lerp(G.z,G.w,T.y),-lerp(G.x,G.y,T.x));
+    return true;
+}
+
+// Break up long bands of parallel specular highlights in a uniform current.
+// Warp in advected coordinates. All wave counts are integers across a UV tile.
+float2 McWaterCurrentSlope(float2 UV)
+{
+    const float Tau = 6.2831853;
+    float2 Phase = Tau * float2(dot(UV, float2(2, 3)), dot(UV, float2(-4, 1)));
+    float2 S, C;
+    sincos(Phase, S, C);
+    float2 Fold = UV + 0.022 * S + 0.012 * C.yx;
+    float2 Ripples = McWaterFlowPattern(Fold, true);
+    float2 Cross = cos(Tau * float2(dot(Fold, float2(7, -9)), dot(Fold, float2(8, 3))));
+    return Ripples * (0.54 + 0.17 * C.x) + Cross * 0.31 + S.yx * 0.15;
+}
+
+// Continuous edge interpolation, evaluated at the pixel instead of storing
+// an oversampled grid. Each side sees the same velocity at a shared face.
+float3 McWaterP1Motion(FMaterialPixelParameters P, float2 Flow, float2 Strength, float2 Drop,
+    float2 Mode, float Clock, float P1, Texture2D Field, float3 GridOrigin, float FlowMode, float Falls)
+{
+    if (P1 < 0.5 || Mode.x > 1.5) return 0.0;
+    [branch] if (Falls > .5 && Mode.x > .5 && (Mode.y > 1.5 || Drop.x > .5))
+        return McFluidFallsMotion(P, Mode.y > 1.5 ? Strength : float2(-1., Drop.x), Clock);
+    float2 Correction = 0;
+    float2 Advect = Flow * lerp(0.12, 0.85, Strength.x);
+    float Detail = 0.038 + 0.095 * Strength.x;
+    bool Mapped = false;
+    [branch] if (FlowMode > 0.5 && Mode.x < 0.5 && Mode.y < 1.5)
+    {
+        float2 V, Downhill;
+        float Blend;
+        Mapped=McWaterFlowAt(Field,McWaterRelativeMC(P,GridOrigin),V,Downhill,Blend);
+        if (Mapped)
+        {
+            Advect=lerp(Advect,float2(V.y,-V.x),Blend);
+            Detail=lerp(Mode.y<0.5 ? 0 : Detail,0.14*saturate(length(V)*2.3),Blend);
+            if (FlowMode>1.5)
+            {
+                float3 N=normalize(P.TangentToWorld[2]);
+                Correction=(Downhill-N.xy*sign(N.z)/max(0.5,abs(N.z)))*(Blend*0.8);
+            }
+        }
+    }
+    if (!Mapped && Mode.y<.5 && !(Falls>.5 && Drop.x>.5)) return 0.0;
     FDFVector3 World = WSToDF(GetWorldPosition_NoMaterialOffsets(P));
     float3 Position = GetTranslatedWorldPosition_NoMaterialOffsets(P);
     float Footprint = max(length(ddx(Position)), length(ddy(Position))) * 0.01;
@@ -147,11 +215,24 @@ float3 McWaterP1Motion(FMaterialPixelParameters P, float2 Flow, float2 Strength,
     {
         float2 PhaseUV = McWaterUV(World, 8.0, 0);
         float Phase = Clock * 0.64 + sin(PhaseUV.x * 6.2831853) * cos(PhaseUV.y * 12.566371) * 0.135;
-        float2 Velocity = Flow * lerp(0.12, 0.85, Strength.x);
+        float2 Velocity = Advect;
         float Weight = abs(frac(Phase) * 2.0 - 1.0);
-        float2 A = McWaterFlowPattern(McWaterFlowUV(World, Velocity, Phase, 0.0), true);
-        float2 B = McWaterFlowPattern(McWaterFlowUV(World, Velocity, Phase, 0.5), true);
-        return float3(lerp(B, A, 1.0 - Weight) * (0.038 + 0.095 * Strength.x) * Fade, 0);
+        float2 UA = McWaterFlowUV(World, Velocity, Phase, 0.0);
+        float2 UB = McWaterFlowUV(World, Velocity, Phase, 0.5);
+        float2 A, B;
+        [branch] if (Mapped && Detail > 0.0)
+        {
+            A = McWaterCurrentSlope(UA);
+            B = McWaterCurrentSlope(UB);
+        }
+        else
+        {
+            A = McWaterFlowPattern(UA, true);
+            B = McWaterFlowPattern(UB, true);
+        }
+        float3 Motion=float3(lerp(B,A,1.0-Weight)*Detail*Fade+Correction,0);
+        [branch] if (Falls>.5 && Drop.x>.5) Motion+=McFluidFallsLip(P,Flow,Strength.x,Drop.x,Clock);
+        return Motion;
     }
     if (Mode.x > 0.5)
     {
@@ -180,7 +261,8 @@ float McWaterP1Contact(FMaterialPixelParameters P, float4 Edges)
 
 // A ray may cross both arms of a concave jet, or leave the curtain and enter its pool.
 // Add the wet parts of each interval. Stopping at the first exit draws a seam at the inner corner.
-float McWaterP1WetPath(float3 Start, float3 Ray, float ScenePath, Texture2D Grid, float GridReady, float Fallback)
+float McWaterP1WetPath(float3 Start, float3 Ray, float ScenePath, Texture2D Grid, float GridReady,
+    float Fallback, bool FirstInterval)
 {
     if (GridReady < 0.5) return Fallback;
     int2 Cell = int2(floor(Start.xy + Ray.xy * 0.004));
@@ -217,11 +299,14 @@ float McWaterP1WetPath(float3 Start, float3 Ray, float ScenePath, Texture2D Grid
             }
             else if (Start.z < Bottom || Start.z > Top)
                 EndWet = Entry;
+            // A reflected ray ends at its first bank or bed. Counting water
+            // behind that obstacle would tint its reflection a second time.
+            if (FirstInterval && BeginWet > Entry + 0.002) return Wet;
             Wet += max(0.0, EndWet - BeginWet);
             EndsInWater = EndWet >= End && BeginWet < End;
         }
         else if (I == 0) return Fallback;
-        if (End >= ScenePath) return Wet;
+        if (End >= ScenePath || (FirstInterval && !EndsInWater)) return Wet;
         bool2 Crossed = Next <= Boundary + 1e-5;
         Cell += select(Crossed, Step, int2(0, 0));
         Next += select(Crossed, Stride, 0.0);
@@ -329,14 +414,16 @@ float McWaterP1Density(FMaterialPixelParameters P, Texture2D Grid, Texture2D Fie
     const float Far = FallbackCm < 0.0 ? 1.0 :
         saturate(FallbackCm / max(0.01, ViewGap + Down * max(0.0, ViewPath - FallbackCm)));
     [branch] if (Near <= 0.0) return Far;
-    const float Path = McWaterP1WetPath(Start, TraceRay, ViewPath / 100.0, Grid, GridReady, Fallback) * 100.0;
+    const float Path = McWaterP1WetPath(Start, TraceRay, ViewPath / 100.0, Grid, GridReady, Fallback, false) * 100.0;
     const float Density = Path < 0.0 ? 1.0 :
         saturate(Path / max(0.01, ViewGap + Down * max(0.0, ViewPath - Path)));
     return lerp(Far, Density, Near);
 }
 
-float McWaterP1Air(FMaterialPixelParameters P, float2 Strength, float2 Drop, float2 Mode)
+float McWaterP1Air(FMaterialPixelParameters P, float2 Strength, float2 Drop, float2 Mode, float Clock, float Falls)
 {
+    [branch] if (Falls > .5 && Mode.x > .5 && Mode.x < 1.5 && (Mode.y > 1.5 || Drop.x > .5))
+        return McFluidFallsAir(P, Mode.y > 1.5 ? Strength : float2(-1., Drop.x), Clock);
     if (Mode.x > 1.5) return 0.0;
     if (Mode.x < 0.5) return saturate(Drop.y + (Mode.y < 1.5 ? Strength.y : 0.0));
     if (Mode.y < 1.5) return 0.0;
@@ -348,11 +435,31 @@ float McWaterP1Air(FMaterialPixelParameters P, float2 Strength, float2 Drop, flo
     return saturate(Aeration + Broken);
 }
 
-float McWaterP1Foam(FMaterialPixelParameters P, Texture2D Lace, Texture2D Micro, float2 Flow,
-    float2 Strength, float2 Drop, float2 Mode, float4 Edges, float3 Waves, float2 Crest, float Clock)
+// Integer lattice rotations preserve the large-world UV fold. Warp in the
+// moving frame so the pores travel with the flow and filter across the seam.
+float McWaterLacePhase(Texture2D Lace, float2 UV, float2 Dx, float2 Dy, float2 Axis)
 {
-    if (Mode.x > 1.5 || (Mode.x > 0.5 && Mode.y < 1.5)) return 0.0;
-    float Air = McWaterP1Air(P, Strength, Drop, Mode);
+    float2 CrossAxis = float2(-Axis.y, Axis.x);
+    float2 U = float2(dot(UV, Axis), dot(UV, CrossAxis));
+    float2 Theta = (U.yx + float2(0.12, 0.37)) * 6.2831853;
+    float2 Warp, Slope;
+    sincos(Theta, Warp, Slope);
+    float2 Gx = float2(dot(Dx, Axis), dot(Dx, CrossAxis));
+    float2 Gy = float2(dot(Dy, Axis), dot(Dy, CrossAxis));
+    Slope *= 0.065 * 6.2831853;
+    return Lace.SampleGrad(GlobalTrilinearWrappedSampler, U + Warp * 0.065,
+        Gx + Slope * Gx.yx, Gy + Slope * Gy.yx).r;
+}
+
+float McWaterP1Foam(FMaterialPixelParameters P, Texture2D Lace, Texture2D Micro, float2 Flow,
+    float2 Strength, float2 Drop, float2 Mode, float4 Edges, float3 Waves, float2 Crest, float Clock,
+    float3 Transport, float FoamAge, float Falls)
+{
+    if (Mode.x > 1.5) return 0.;
+    [branch] if (Falls > .5 && Mode.x > .5 && (Mode.y > 1.5 || Drop.x > .5))
+        return McFluidFallsFoam(P, Mode.y > 1.5 ? Strength : float2(-1., Drop.x), Clock, Lace, Micro);
+    if (Mode.x > .5 && Mode.y < 1.5) return 0.;
+    float Air=McWaterP1Air(P,Strength,Drop,Mode,Clock,Falls);
     float Shore = Mode.x < 0.5 ? McWaterP1Contact(P, Edges) * (0.08 + 0.85 * Waves.y) : 0.0;
     // Bubbles in the volume scatter light; surface foam collects where the jet breaks up at impact.
     if (Mode.x > 0.5)
@@ -385,10 +492,41 @@ float McWaterP1Foam(FMaterialPixelParameters P, Texture2D Lace, Texture2D Micro,
         float2 NoiseUV = McWaterUV(World, 0.86, 0);
         float Pores = Micro.SampleGrad(GlobalTrilinearWrappedSampler, NoiseUV, Dx / 0.86, Dy / 0.86).r;
         float Phase = Clock * 0.64 + (Pores - 0.5) * 0.16;
-        float2 Velocity = Flow * lerp(0.15, 1.0, min(1.0, Strength.x));
-        float A = Lace.SampleGrad(GlobalTrilinearWrappedSampler, McWaterFlowUV(World, Velocity, Phase, 0.0), Dx / 2.70, Dy / 2.70).r;
-        float B = Lace.SampleGrad(GlobalTrilinearWrappedSampler, McWaterFlowUV(World, Velocity, Phase, 0.5), Dx / 2.70, Dy / 2.70).r;
-        Pattern = 0.65 * lerp(B, A, 1.0 - abs(frac(Phase) * 2.0 - 1.0)) + 0.35 * Pores;
+        float2 Velocity = lerp(Flow * lerp(0.15, 1.0, min(1.0, Strength.x)),
+                               float2(Transport.y,-Transport.x),Transport.z);
+        const float Period = 4.80;
+        float2 Base = McWaterUV(World, Period, 0);
+        float2 Drift = Velocity / Period;
+        float A = McWaterLacePhase(Lace, Base - Drift * (frac(Phase) - 0.5),
+            Dx / Period, Dy / Period, float2(4, 2));
+        float B = McWaterLacePhase(Lace, Base - Drift * (frac(Phase + 0.5) - 0.5) + 0.31,
+            Dx / Period, Dy / Period, float2(2, 5));
+        Pattern = 0.54 * lerp(B, A, 1.0 - abs(frac(Phase) * 2.0 - 1.0)) + 0.46 * Pores;
+        // Strong entrainment fills the spaces between fine bubbles. Carry
+        // both scales with the resolved current. At rest the foam still
+        // expands and breaks as large eddies shear past one another.
+        float Churn = saturate(Crest.x);
+        if (Churn > .005)
+        {
+            float Age = FoamAge < 0. ? .55 : smoothstep(.08, 1.68, FoamAge);
+            float2 At = McWaterUV(World, 8., 0);
+            float2 T = frac(Clock * .66 + float2(0., .5));
+            float2 V = Velocity / (8. * .66);
+            float2 Curl = sin(6.28318531 * At.yx * float2(4., 6.) + Clock * float2(2.3, -1.7));
+            float2 Shift = At + .011 * Curl;
+            float2 U0 = (Shift - V * T.x), U1 = (Shift - V * T.y + float2(.41,.67));
+            float Weight = 1. - abs(2. * T.x - 1.);
+            float Eddy = lerp(McImpactPatch(23. * U1, 23.), McImpactPatch(23. * U0, 23.), Weight);
+            float Vortex = lerp(McImpactPatch(91. * U1, 91.), McImpactPatch(91. * U0, 91.), Weight);
+            float Detail = 1. - smoothstep(.018, .12, Footprint);
+            float Chunks = .74 * Eddy + .48 * Vortex * Detail;
+            float Grain = (.095 * (Pattern - .36) + .12 * Vortex) * Detail;
+            float Accumulation = smoothstep(.05, .79, Churn + .25 * Chunks + Grain);
+            float White = lerp(.20 + .13 * Chunks, .90 + .07 * Chunks, Accumulation);
+            float Patch = saturate(pow(Churn, .67) * (White + Grain) * (1. - .43 * Age));
+            float Border = max(Air, Shore);
+            return max(Patch, Border * .68 * smoothstep(.28, .86, .74 * Pattern + .23 * Chunks + .24));
+        }
     }
     return Source * smoothstep(0.55 - 0.23 * Source, 0.75 - 0.24 * Source, Pattern)
         * lerp(1.0, 0.32, smoothstep(0.10, 0.65, Footprint));
@@ -421,7 +559,7 @@ float3 McWaterP1Debug(FMaterialPixelParameters P, float Debug, float2 Flow, floa
         float Height = McWaterRelativeMC(P, 0).z;
         return float3(frac(Height * 0.17), Site.x >= 0.0 ? 0.8 : 0.06, 0.26 + 0.6 * frac(Height));
     }
-    if (Debug < 5.5) return float3(Drop.y, McWaterP1Air(P, Strength, Drop, Mode), 0.04);
+    if (Debug < 5.5) return float3(Drop.y, McWaterP1Air(P, Strength, Drop, Mode, 0, 0), 0.04);
     if (Debug < 6.5) return float3(0.015, 0.025, 0.035);
     return float3(Rain, Rain * 0.45, 0.08);
 }

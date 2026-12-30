@@ -1,8 +1,10 @@
 #pragma once
 
+#include "Async/Future.h"
 #include "ClipmapExternalLodData.h"
 #include "ClipmapExternalLodCoverageRuntime.h"
 #include "ClipmapRingComponent.h"
+#include "ClipmapSunOcclusion.h"
 #include "ClipmapVoxyAtlas.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "UObject/StrongObjectPtr.h"
@@ -29,10 +31,16 @@ public:
     FExternalLodStatus GetStatus() const;
     const FExternalLodConfig& GetCommittedConfig() const { return Committed; }
     TArray<UMaterialInstanceDynamic*, TInlineAllocator<4>> GetVoxyMaterials() const;
+    uint64 GetSunRevision() const { return Status.AppliedRevision; }
+    void GatherSunTiles(FClipmapSunOcclusion::FTiles& Out) const;
+    FClipmapVoxyWaterField::FPtr UpdateVoxyWaterEdge(FIntPoint LayoutCenter);
+    void InvalidateVoxyWaterEdge() { bWaterEdgeDirty = true; }
 
 private:
     struct FResidentPage
     {
+        FClipmapSunTile::FPtr SunTile;
+        FClipmapVoxySurfaceTile::FPtr VoxySurface;
         TArray<FClipmapArenaAllocation, TInlineAllocator<1>> Allocations;
         FClipmapRingGeometry Geometry;
         FIntPoint Slot = FIntPoint::ZeroValue;
@@ -84,13 +92,57 @@ private:
     TWeakObjectPtr<UClipmapRingComponent> BootstrapRing;
     TSharedPtr<FStreamSlotReceipt, ESPMode::ThreadSafe> BootstrapReceipt;
     TMap<FExternalLodKey, FResidentPage> Residents;
+    TFuture<FClipmapVoxyWaterField::FPtr> WaterEdgeWorker;
+    FIntPoint WaterEdgeCenter = FIntPoint::ZeroValue;
+    double NextWaterEdgeAt = 0.0;
+    uint64 WaterLayout = 0, PendingWaterLayout = 0;
+    bool bWaterEdgeDirty = true;
     TArray<FResidentPage> Preparing;
     TSharedPtr<FExternalLodRenderBatch, ESPMode::ThreadSafe> DeferredBootstrap;
     TSharedPtr<FExternalLodRenderBatch, ESPMode::ThreadSafe> Batch;
-    int32 NextPage = 0, NextPiece = 0, NextSlotId = 0, BootstrapSlots = 0, ArenaFailedFrames = 0;
-    uint32 PendingFences = 0;
-    uint64 ArenaReleaseSequence = 0;
-    bool bReportArenaReleases = false;
+    // GT batch progress; GPU completion remains owned by FClipmapArena.
+    class FUploadProgress
+    {
+    public:
+        int32 Page() const { return NextPage; }
+        int32 Piece() const { return NextPiece; }
+        void AdvancePage() { ++NextPage; NextPiece = 0; }
+        void AdvancePiece() { ++NextPiece; }
+        bool RecordAllocationFailure() { return ++ArenaFailedFrames >= 8; }
+        void RecordAllocationSuccess() { ArenaFailedFrames = 0; }
+        void RefreshFences(FClipmapArena& Arena)
+        {
+            for (int32 Slot = 0; Slot < ClipmapStagingSlots; ++Slot)
+                if ((PendingFences & (1u << Slot)) && Arena.IsStagingSlotComplete(Slot)) PendingFences &= ~(1u << Slot);
+        }
+        int32 FindSlot(FClipmapArena& Arena) const { return Arena.FindAvailableStagingSlot(PendingFences); }
+        void RecordQueued(int32 Slot) { PendingFences |= 1u << Slot; }
+        bool IsComplete(int32 PageCount) const { return NextPage == PageCount && !PendingFences; }
+        uint32 FenceCount() const { return FMath::CountBits(PendingFences); }
+        void ResetAfterCommit() { NextPage = NextPiece = 0; ArenaFailedFrames = 0; }
+        void ResetAfterCancel() { PendingFences = 0; ResetAfterCommit(); }
+    private:
+        int32 NextPage = 0, NextPiece = 0, ArenaFailedFrames = 0;
+        uint32 PendingFences = 0;
+    };
+
+    // Release sequence belongs to the committed layout, not the pending batch.
+    class FArenaReleaseReceipt
+    {
+    public:
+        void Enable() { bReport = true; }
+        bool IsEnabled() const { return bReport; }
+        uint64 Advance() { return ++Sequence; }
+        uint64 Current() const { return Sequence; }
+        void Reset() { bReport = false; Sequence = 0; }
+    private:
+        uint64 Sequence = 0;
+        bool bReport = false;
+    };
+
+    FUploadProgress UploadProgress;
+    FArenaReleaseReceipt ArenaRelease;
+    int32 NextSlotId = 0, BootstrapSlots = 0;
     bool bRetestBootstrapMask = false, bOwnerWasHidden = false;
 };
 }

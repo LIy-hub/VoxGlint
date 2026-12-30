@@ -1,0 +1,280 @@
+#pragma once
+#include "McFluidImpactFoam.ush"
+
+// Shape numbers match McImpact::Shape. Only detached droplets carry a ballistic
+// launch state. Other vertices store previous minus current position in cm.
+float3 McImpactOffset(float2 Vxy, float2 VzTime, float2 History, float3 Corner, float Previous)
+{
+    if (abs(History.y - 1.0) > 0.25) return float3(Vxy, VzTime.x) * Previous;
+    float T = lerp(VzTime.y, History.x, Previous);
+    float3 V0 = float3(Vxy, VzTime.x);
+    float3 V = V0 - float3(0, 0, 9.81 * T);
+    float3 Rest = (Corner * 255.0 - 128.0) * 0.0625;
+    float3 Along = V * dot(V, Rest) / max(dot(V, V), 0.001);
+    float Stretch = saturate(dot(V, V) * 0.026);
+    float3 Local = Rest + Stretch * (0.65 * Along - 0.16 * (Rest - Along));
+    return 100.0 * T * (V0 - float3(0, 0, 4.905 * T)) + Local;
+}
+
+float3 McImpactFacet(float3 P)
+{
+#if PIXELSHADER
+    float3 N = cross(ddy(P), ddx(P));
+    float D = dot(N, N);
+    // Edge-on geometry may lose a screen derivative.
+    return D > 1e-13 ? N * rsqrt(max(D, 1e-13)) : normalize(P);
+#else
+    return float3(0,0,1);
+#endif
+}
+
+float McImpactFootprint(float2 UV)
+{
+#if PIXELSHADER
+    return max(length(ddx(UV)), length(ddy(UV)));
+#else
+    return 0.0;
+#endif
+}
+
+// Filter the eight-cell outline before the bubble shrinks to a few pixels.
+float2 McImpactBubbleUV(float2 UV, float Footprint)
+{
+    float2 Tiled = (floor(UV * 8.0) + .5) * .25 - 1.0;
+    return lerp(Tiled, UV * 2.0 - 1.0, smoothstep(.038, .16, Footprint));
+}
+
+float3 McImpactNormal(float2 UV, float Kind, float3 ToEye)
+{
+    float3 N = McImpactFacet(ToEye);
+    N *= dot(N, ToEye) < 0.0 ? -1.0 : 1.0;
+    if (Kind < .5)
+    {
+        // UV.x is an unwrapped turn around the whole sheet. Blend the measured
+        // normal with its smooth meridian, retaining the actual asymmetric lift.
+        float A = UV.x * 6.28318531;
+        float3 Outward = float3(sin(A), -cos(A), 0.);
+        float V = saturate(UV.y);
+        float2 Tension = sin(float2(13., 19.) * A + float2(5., -6.) * V);
+        // Roll the normal back over the lip. A single monotonic slope
+        // makes a broad crest read as a hard plane from the side.
+        float Roll = smoothstep(.874, .996, V);
+        float Angle = .20 + .81 * V * V + .067 * Tension.y - 1.98 * Roll;
+        float3 Direction = normalize(Outward + float3(-Outward.y, Outward.x, 0.) * (.12 * Tension.x));
+        float3 Film = Direction * cos(Angle) - float3(0., 0., sin(Angle));
+        Film *= dot(N, Film) < 0. ? -1. : 1.;
+        N = normalize(lerp(N, Film, .89));
+        return dot(N, ToEye) < 0. ? -N : N;
+    }
+    if (Kind > 5.5)
+    {
+        float A = UV.x * 6.28318531;
+        float Tip = smoothstep(.8, 1., UV.y);
+        float Foot = 1. - smoothstep(0., .41, UV.y);
+        float Slope = .19 + Foot * .64 + 1.57 * Tip;
+        return normalize(float3(sin(A), -cos(A), Slope));
+    }
+    if (Kind > 4.5)
+    {
+        // Round the subpixel bubble normals over the air-filled roller.
+        N *= N.z < 0. ? -1. : 1.;
+        return normalize(N + float3(0,0,1.5));
+    }
+    if (abs(Kind - 3.0) > .25) return N;
+    // Billboard axes match FImpactPacket::Billboard in UE Z-up space.
+    // Curve the film so its glint follows the actual light direction.
+    float3 Right = abs(N.z) < .9999 ? normalize(float3(N.y, -N.x, 0.0)) : float3(0,-1,0);
+    float3 Up = cross(Right, N);
+    float2 Q = McImpactBubbleUV(UV, McImpactFootprint(UV));
+    float Z = sqrt(max(.06, 1.0 - dot(Q, Q)));
+    return normalize(Right * Q.x + Up * Q.y + N * Z);
+}
+
+float3 McImpactNormal(float2 UV, float Kind, float3 ToEye, float3 Corner, float2 Vxy, float2 VzTime)
+{
+    if (abs(Kind - 1.) > .25) return McImpactNormal(UV, Kind, ToEye);
+    float3 Rest = Corner * 255.0 - 128.0;
+    float3 V = float3(Vxy, VzTime.x - 9.81 * VzTime.y);
+    float Stretch = saturate(dot(V, V) * .026);
+    float3 Along = V * dot(V, Rest) / max(dot(V, V), .001);
+    // Inverse transpose of McImpactOffset's anisotropic scale, up to a scalar.
+    float3 N = normalize(Rest - (.81 * Stretch / (1. + .65 * Stretch)) * Along);
+    return dot(N, ToEye) < 0. ? -N : N;
+}
+
+// The two skins of an aerated lamella share diffuse illumination. Bias the
+// unresolved bubble normals into the upper hemisphere on either side, keeping
+// the actual oriented normal for Fresnel coverage. Still shadowed by the scene.
+float3 McImpactLitNormal(float3 N, float Kind)
+{
+    if (Kind >= .5) return N;
+    float Up = sqrt(.082 + .79 * N.z * N.z);
+    return normalize(float3(N.xy, Up));
+}
+
+float McImpactRoughness(float2 UV, float Kind)
+{
+    if (Kind > 5.5) return .148;
+    if (Kind > 4.5) return .47;
+    if (Kind > 3.5) return .95;
+    if (Kind < .5) return .128 + .105 * smoothstep(.43, .83, UV.y) - .116 * smoothstep(.88, .99, UV.y);
+    if (Kind < 1.5) return .086;
+    return Kind < 2.5 ? .36 : lerp(.18, .4, smoothstep(.06, .33, McImpactFootprint(UV)));
+}
+
+// Default Lit handles direct, shadowed and indirect lighting. No emissive term.
+float4 McImpactFilmColor(float2 UV, float2 History, float Opacity, float3 ToEye, float3 Normal)
+{
+    float Kind = History.y;
+    float3 Tint = float3(.31,.56,.69);
+    float Cover = .66;
+#if PIXELSHADER
+    float2 P = UV * 2.0 - 1.0;
+    float Footprint = McImpactFootprint(UV);
+    if (Kind < 1.5)
+    {
+        float Facing = saturate(abs(dot(Normal, normalize(ToEye))));
+        float Grazing = 1.0 - Facing;
+        float Fresnel = .0204 + .9796 * Grazing * pow(Grazing, 4.0);
+        if (Kind < .5)
+        {
+            // The crest is continuous early in the event. Drain and thin the
+            // stretched film before holes join the rim; never stamp a cutout
+            // into every triangle. Only integer harmonics cross the polar seam.
+            float Age = saturate(abs(History.x));
+            float A = UV.x * 6.28318531;
+            float V = UV.y;
+            float Curl = sin(3.0 * A - 2.2 * Age) + .48 * sin(5.0 * A + 1.3 * Age);
+            float Fold = sin(7.0 * A + .72 * Curl + 2.8 * V);
+            float Cell = cos(11.0 * A - 1.9 * V + Curl) * sin(9.0 * V - 3.8 * Age + Fold);
+            float Fine = sin(26. * A + 5. * V + 1.44 * Curl) * cos(14. * V - 6. * Age + Fold);
+            float Pores = .45 * Cell + .34 * Fold + .21 * Curl;
+            float Grain = 1.0 - smoothstep(.047, .21, Footprint);
+            float Fibre = Fine * (1. - smoothstep(.015, .09, Footprint));
+            bool Plunge = History.x < 0.;
+            float Drain = smoothstep(.21, .84, Age);
+            float Width = clamp(.89 * Footprint, .035, .24);
+            // Drain from a *connected* edge. A mask that varies freely in
+            // both coordinates leaves detached, paper-thin shards above a
+            // receding rim. Advect folds along the lip, then thin at its root.
+            float Lobe = sin(5. * A + .76 * Curl + 2.7 * Age);
+            float Flute = cos(12. * A + .85 * Lobe - 3.6 * Age);
+            float Cap = smoothstep(-.22, 1.22, .51 + .24 * Curl + .24 * Lobe + .104 * Flute * Grain);
+            float DrainTime = smoothstep(.29 + .13 * Cap, .81 + .09 * Cap, Age);
+            float Reach = .997 - .016 * (1. - Cap) - DrainTime * (1.20 - .51 * Cap);
+            float Edge = Reach - V;
+            float Intact = smoothstep(-Width * .66, Width, Edge);
+            // Narrow capillary highlights and an aerated underside. Let the
+            // rolls migrate along the rim as the sheet drains and thins.
+            float Beads = smoothstep(-.52, .78, .52 * Flute + .48 * Pores + .28 * Fibre);
+            float Lip = (1. - smoothstep(.0, .044 + Width, abs(Edge - .037))) * (.39 + .61 * Beads);
+            float Rim = (1. - smoothstep(.015, .13 + Width, abs(Edge)))
+                * saturate(.29 + .19 * Cap + .26 * Pores + .32 * Fibre);
+            float RootEdge = .18 + .077 * Fold + .047 * Fibre + .32 * Drain;
+            float Roots = (1. - smoothstep(.04, .43, V)) * saturate(.56 + .36 * Curl + .54 * Fibre);
+            float Air = saturate(.32 * Rim + .44 * Lip + .46 * Roots + .18 * Pores + .103 * Fibre);
+            float Film = .067 + .179 * Fresnel + .018 * Curl + .021 * Fold;
+            float Wet = smoothstep(-.26, .34, .57 + .31 * Pores + .22 * Fibre - .52 * Drain);
+            Cover = Intact * Wet * saturate(Film + .65 * Air) * lerp(1., .61, Drain);
+            Cover *= smoothstep(.0, RootEdge, V);
+            Tint = lerp(float3(.082,.27,.35), float3(.73,.93,.98),
+                        saturate(.156 + .27 * Fresnel + .89 * Air + .133 * Lip + .082 * Pores));
+            if (Plunge)
+            {
+                // Whitewater spans the receiver. The exposed lip breaks into
+                // fan-shaped patches rather than drawing a closed white ring.
+                float Shred = smoothstep(-.53, .77, Pores + .43 * Fold - .38 * V + .18);
+                Cover = Shred * Intact * (.67 - .35 * V) * (1. - .6 * Age)
+                    * smoothstep(.0, .17, V);
+                Tint = lerp(float3(.35,.60,.67), float3(.86,.94,.97), Shred);
+            }
+        }
+        else
+        {
+            // The central ray passes almost straight through a clear drop.
+            float Glint = smoothstep(.44, .94, Normal.z) * (.56 + .44 * Grazing);
+            Cover = .041 + .46 * Fresnel + .14 * Grazing + .23 * Glint;
+            Tint = lerp(float3(.13,.34,.43), float3(.82,.95,1.), saturate(.21 + .61 * Fresnel + .63 * Glint));
+        }
+    }
+    else if (Kind < 2.5)
+    {
+        float2 Q = float2(History.x < .5 ? P.x : -P.x, P.y);
+        float Width = clamp(Footprint, .025, .31);
+        float2 Corner = smoothstep(.333 - Width, .333 + Width, float2(-Q.x,Q.y));
+        float Lit = lerp(Corner.x * Corner.y, .111, smoothstep(.12,.44,Footprint));
+        Tint = lerp(float3(.38,.60,.71), float3(.80,.89,.94), Lit);
+        float Radius = length(max(abs(Q) - .25, 0.));
+        Cover = .73 * (1. - smoothstep(.48 - Width, .71 + Width, Radius))
+            * (1.0 - smoothstep(.55, 1.1, Footprint));
+    }
+    else if (Kind < 3.5)
+    {
+        float2 Q = McImpactBubbleUV(UV, Footprint);
+        float R = length(Q);
+        float Width = min(.27, Footprint * .85);
+        float Rim = smoothstep(.45,.71,R) * (1.0 - smoothstep(.82,1.02,R));
+        float Opening = smoothstep(.45 - Width,.62 + Width, (History.x < .5 ? Q.x : -Q.x) - .62 * Q.y);
+        Cover = .055 * (1.0 - smoothstep(.3,.74,R)) + Rim * (.85 - .69 * Opening);
+        // Replace the subpixel hole with filtered ring coverage before fading.
+        Cover = lerp(Cover, .47 * saturate(1.0 - R * R), smoothstep(.16, .5, Footprint));
+        Cover *= 1.0 - smoothstep(.5, 1.0, Footprint);
+        Tint = lerp(float3(.18,.39,.48), float3(.76,.84,.89), saturate(.7 * Rim + .19 * Q.y));
+    }
+    else if (Kind > 5.5)
+    {
+        // The rebounding column stays cohesive as it rises and drains.
+        float Eye = saturate(abs(dot(Normal, normalize(ToEye))));
+        float Edge = pow(1. - Eye, 3.);
+        float Streak = sin(31.41592654 * UV.x + 3.7 * UV.y - 5.4 * History.x);
+        float Foot = 1. - smoothstep(.03, .54, UV.y);
+        float Head = smoothstep(.77, .97, UV.y);
+        Cover = (.16 + .29 * Edge + .20 * Foot + .1 * Head + .041 * Streak)
+            * smoothstep(.015, .19, UV.y);
+        Tint = lerp(float3(.11,.31,.40), float3(.67,.86,.92),
+            saturate(.22 + .44 * Edge + .32 * Foot + .12 * Streak));
+    }
+    else if (Kind > 4.5)
+    {
+        // Stagger two advected patches so the roller sheds foam into the
+        // pool without a row of repeated perforations or a visible wrap.
+        float2 T = frac(History.x / 6.28318531 + float2(0., .5));
+        float2 X = float2(UV.x * 96., UV.y * 1.65);
+        float A = McImpactPatch(X - float2(.41, 2.18) * T.x, 96.);
+        float B = McImpactPatch(X - float2(.41, 2.18) * T.y + float2(17., 31.), 96.);
+        float Curl = lerp(B, A, 1. - abs(2. * T.x - 1.));
+        float2 Flow = float2(.38 * Curl, -.62 * Curl + sin(History.x));
+        float Filaments = McImpactPatch(float2(UV.x * 347., UV.y * 4.9) + Flow, 347.);
+        float Bubbles = McImpactPatch(float2(UV.x * 983., UV.y * 12.) + Flow * 2.8 + Filaments, 983.);
+        float PixelM = McImpactFootprint(UV * float2(32., .45));
+        float Air = saturate(.53 + .58 * Curl
+            + .32 * Filaments * (1. - smoothstep(.042,.16,PixelM))
+            + .32 * Bubbles * (1. - smoothstep(.013,.042,PixelM)));
+        float Edge = UV.y - .24 * (Air - .5);
+        Cover = (.17 + .53 * Air) * (1. - smoothstep(.32, 1., Edge))
+            * smoothstep(-.22, .16, UV.y + .12 * Filaments);
+        Tint = lerp(float3(.23,.39,.47), float3(.64,.78,.83), Air);
+    }
+    else
+    {
+        // Stable phase per wisp. Drift, expansion and pause follow the CPU
+        // simulation without shimmer from an independent shader clock.
+        float Phase = History.x * 6.283185;
+        float2 Strand = sin(float2(5.0,-6.0) * P.yx + float2(Phase,Phase * 2.0));
+        float2 Q = P + .21 * Strand;
+        float R2 = dot(P,P);
+        float Density = .68 + .27 * sin(dot(Q,float2(7.,5.)) + Phase);
+        Density = lerp(Density, .68, smoothstep(.075, .27, Footprint));
+        Cover = Density * exp(-2.15 * dot(Q,Q)) * (1.0 - smoothstep(.43,1.,R2));
+        Tint = float3(.64,.73,.76);
+    }
+    Cover *= smoothstep(14.0, 51.0, length(ToEye));
+#endif
+    return float4(Tint, Opacity * Cover);
+}
+
+// Backward compatibility for the original material graph.
+float4 McImpactColor(float2 UV, float2 History, float Opacity, float3 ToEye)
+{
+    return McImpactFilmColor(UV, History, Opacity, ToEye, McImpactNormal(UV, History.y, ToEye));
+}

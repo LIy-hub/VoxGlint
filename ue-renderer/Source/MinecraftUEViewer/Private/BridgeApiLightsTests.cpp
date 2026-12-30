@@ -68,7 +68,7 @@ bool FBridgeApiLightsBudgetTest::RunTest(const FString&)
     }
     for (bool bMegaLights : {false, true})
     {
-        const auto Selection = FBridgeApiLights::Select(Lights, FVector::ZeroVector, bMegaLights);
+        const auto Selection = FBridgeApiLights::Select(Lights, FVector::ZeroVector, bMegaLights, true);
         int32 Count = bMegaLights ? 64 : 16;
         if (!TestEqual(TEXT("Active budget"), Selection.Num(), Count)) return false;
         int32 ShadowCount = 0;
@@ -79,9 +79,27 @@ bool FBridgeApiLightsBudgetTest::RunTest(const FString&)
         }
         TestEqual(TEXT("Shadow budget respects flags"), ShadowCount, bMegaLights ? 63 : 4);
     }
-    const auto Moved = FBridgeApiLights::Select(Lights, FVector(80, 0, 0), false);
+    const auto Moved = FBridgeApiLights::Select(Lights, FVector(80, 0, 0), false, false);
     TestEqual(TEXT("Camera position changes selection"), Moved[0].Id, 80u);
     TestEqual(TEXT("Ties break by ID"), Moved[1].Id, 79u);
+    for (uint32 Id : {0x80000001u, 0xc0000000u})
+    {
+        auto& Auto = Lights.AddDefaulted_GetRef();
+        Auto.LightId = Id;
+        Auto.PositionMC = FVector::ZeroVector;
+        Auto.Flags = 1;
+    }
+    for (bool bMega : {false, true})
+    {
+        const auto Full = FBridgeApiLights::Select(Lights, FVector::ZeroVector, bMega, true);
+        const auto Reduced = FBridgeApiLights::Select(Lights, FVector::ZeroVector, bMega, false);
+        TestTrue(TEXT("Ultra includes entity and particle tracks"), Full.Num() >= 2 &&
+            Full[0].Id == 0x80000001u && Full[1].Id == 0xc0000000u);
+        if (!TestEqual(TEXT("Lower tiers preserve explicit light budget"), Reduced.Num(), bMega ? 64 : 16)) return false;
+        for (int32 I = 0; I < Reduced.Num(); ++I)
+            TestEqual(TEXT("No automatic IDs after downgrade"), Reduced[I].Id, uint32(I + 1));
+        TestTrue(TEXT("Automatic lamps no longer use a shadow slot"), Reduced[4].bShadows);
+    }
     return true;
 }
 

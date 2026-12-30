@@ -1,5 +1,6 @@
 """Generate the surface materials for the dynamic mesh stream."""
 
+import os
 from pathlib import Path
 import sys
 
@@ -60,6 +61,35 @@ DYNAMIC_TEXT_SAMPLE = """
     return lerp(center, float4(stableRgb, stableAlpha), blend);
 #endif
 """
+
+
+def camera_transmission(node):
+    # These surfaces are drawn after the opaque scene has been filtered. Stop
+    # the eye ray at the fragment, so a foreground mob is never tinted by a
+    # window behind it. First-person items and HUD use a separate path.
+    position = node("WorldPosition", -855, 1450,
+                    world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS)
+    transmission = node("Custom", -555, 1450, description="Window transmission to a translucent entity",
+                        code="""
+#if PIXELSHADER
+    float3 Eye = View.TranslatedWorldCameraOrigin;
+    float3 Ray = Position - Eye;
+    float Distance = length(Ray);
+    return Distance > 1.e-4 ? McGlassTrace(Eye, Ray/Distance, Distance) : float3(1,1,1);
+#else
+    return float3(1,1,1);
+#endif
+""", output_type=unreal.CustomMaterialOutputType.CMOT_FLOAT3, inputs=custom_inputs("Position"),
+                        include_file_paths=["/MinecraftUEViewer/Private/McGlassTrace.ush"])
+    link(position, transmission, "Position")
+    return transmission
+
+
+def attenuate(node, source, transmission, x, y):
+    value = node("Multiply", x, y)
+    link(source, value, "A")
+    link(transmission, value, "B")
+    return value
 
 
 def build(name, translucent, first_person=False, text_surface=False, submerged_item=False):
@@ -206,6 +236,10 @@ def build(name, translucent, first_person=False, text_surface=False, submerged_i
         link(emission, combined, "A")
         link(exposed, combined, "B")
         emission = combined
+    if translucent and not first_person:
+        transmission = camera_transmission(node)
+        emission = attenuate(node, emission, transmission, 310, 480)
+        color = attenuate(node, color, transmission, 290, -270)
     output(emission, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     output(color, unreal.MaterialProperty.MP_BASE_COLOR)
     if text_surface:
@@ -300,6 +334,8 @@ def build_unlit(name, blend_mode):
     light_pin, alpha_pin = library.get_material_expression_input_names(exposed)
     link(color, exposed, light_pin)
     link(node("Constant", -260, -150, r=1.0), exposed, alpha_pin)
+    if blend_mode in (unreal.BlendMode.BLEND_TRANSLUCENT, unreal.BlendMode.BLEND_ADDITIVE):
+        exposed = attenuate(node, exposed, camera_transmission(node), 190, -310)
     output(exposed, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
 
     if blend_mode == unreal.BlendMode.BLEND_MASKED:
@@ -313,7 +349,11 @@ def build_unlit(name, blend_mode):
     unreal.log(f"MCUE_DYNAMIC_MATERIAL_SAVED {name}")
 
 
-if "-BridgeSubmergedItemMaterialOnly" not in unreal.SystemLibrary.get_command_line():
+if os.environ.get("MCUE_TRANSLUCENT_ONLY") == "1":
+    build("M_McDynamicTranslucent", translucent=True)
+    build_unlit("M_McDynamicAdditive", unreal.BlendMode.BLEND_ADDITIVE)
+    build_unlit("M_McDynamicUnlitTranslucent", unreal.BlendMode.BLEND_TRANSLUCENT)
+elif "-BridgeSubmergedItemMaterialOnly" not in unreal.SystemLibrary.get_command_line():
     build("M_McDynamicMasked", translucent=False)
     build("M_McDynamicTranslucent", translucent=True)
     build("M_McDynamicHandMasked", translucent=False, first_person=True)
@@ -323,4 +363,5 @@ if "-BridgeSubmergedItemMaterialOnly" not in unreal.SystemLibrary.get_command_li
     build_unlit("M_McDynamicAdditive", unreal.BlendMode.BLEND_ADDITIVE)
     build_unlit("M_McDynamicUnlitMasked", unreal.BlendMode.BLEND_MASKED)
     build_unlit("M_McDynamicUnlitTranslucent", unreal.BlendMode.BLEND_TRANSLUCENT)
-build("M_McDynamicSubmergedItem", translucent=False, submerged_item=True)
+if os.environ.get("MCUE_TRANSLUCENT_ONLY") != "1":
+    build("M_McDynamicSubmergedItem", translucent=False, submerged_item=True)

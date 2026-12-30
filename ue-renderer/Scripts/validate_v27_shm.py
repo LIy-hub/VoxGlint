@@ -87,7 +87,9 @@ def sample_ue_time(line):
 def verify_priority(port, log, *, require_active_lights=True):
     start = log.end()
     with BridgeReplay(port) as bridge:
-        bridge.publish_camera(camera_frame(1, (7.5, 7.38, -16.5)))
+        # Both local lights must be inside even the 16-block raster near tier.
+        # At the old 26-block distance the LOD correctly uses cluster lighting.
+        bridge.publish_camera(camera_frame(1, (7.5, 7.38, -3.5), eye=(7.5, 9.0, -3.5)))
         environment = frame(24, struct.pack(">IBBBB6fI3ff", 1, 0, 0, 0, 0, 0.58, 0, 0, 0, 0, 0, 0x88A9FF,
                                             0.3, 0.45, 0.66, 120))
         bridge.sendall(frame(11, struct.pack(">Iii", 1, -64, 384)) + ATLAS + environment)

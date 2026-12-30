@@ -1,0 +1,125 @@
+#pragma once
+
+// Optional raster-only structural depth traversal. Caller must gate on a matched
+// opaque/static height sprite and pass original atlas UV and unpadded content rectangle.
+// McSpriteRect is padded, so its output is NOT the POM content rectangle.
+// Depth R: 0 at nominal surface, 1 recessed by one vanilla texel at unit strength.
+// Inputs EyeTS: normalized surface-to-camera direction in sprite +U,+V,+normal.
+// Atlas UV returned unchanged if disabled, incompatible, edge-on, or far away.
+// No pixel depth offset, no silhouette displacement and no ray-path invocation.
+
+float2 McPomClampMip(float2 UV, float2 Size, float4 Rect, float Level)
+{
+    const float Scale = exp2(-Level);
+    const float2 MipSize = max(1.0, floor(Size * Scale));
+    const float4 Edges = floor(Rect * Scale);
+    return clamp(UV * MipSize, Edges.xy + 0.5, Edges.zw - 0.5) / MipSize;
+}
+
+float McPomDepth(Texture2D DepthAtlas, SamplerState DepthSampler,
+    float2 UV, float2 Size, float4 Rect, float Lod)
+{
+    const float Level = floor(Lod);
+    const float W = frac(Lod);
+    const float A = Texture2DSampleLevel(DepthAtlas, DepthSampler,
+        McPomClampMip(UV, Size, Rect, Level), Level).r;
+    [branch] if (W <= 0.00001) return saturate(A);
+    const float B = Texture2DSampleLevel(DepthAtlas, DepthSampler,
+        McPomClampMip(UV, Size, Rect, Level + 1.0), Level + 1.0).r;
+    return saturate(lerp(A, B, W));
+}
+
+float2 McTerrainPomUV(Texture2D DepthAtlas, SamplerState DepthSampler,
+    float2 UV, float2 Size, float4 Rect, float3 EyeTS, float2 Dx, float2 Dy,
+    float Eligible, float Strength, float MaxSteps)
+{
+    // Early out before any height texture lookup. Missing old peer/atlas, invalid
+    // sprite metadata and disabled quality must retain the original UV exactly.
+    [branch] if (Eligible < 0.5 || Strength <= 0.0 || MaxSteps < 2.0 ||
+        any(Size <= 0.0) || any(Rect.xy < 0.0) || any(Rect.zw > Size))
+        return UV;
+    const float2 Extent = Rect.zw - Rect.xy;
+    [branch] if (any(Extent < 4.0) || EyeTS.z <= 0.10)
+        return UV;
+    const float2 Local = (UV * Size - Rect.xy) / Extent;
+    [branch] if (any(Local <= 0.0) || any(Local >= 1.0)) return UV;
+
+    // Derivatives are from original UV, outside the divergent march. Softly
+    // disable at distance once a projected pixel spans about a vanilla texel.
+    const float2 X = Dx * Size, Y = Dy * Size;
+    const float Span = sqrt(max(dot(X, X), dot(Y, Y)));
+    const float VanillaSpan = Span * 16.0 / min(Extent.x, Extent.y);
+    const float DistanceWeight = 1.0 - smoothstep(0.75, 1.75, VanillaSpan);
+    const float AngleWeight = smoothstep(0.10, 0.30, EyeTS.z);
+    const float2 Border = min(Local, 1.0 - Local);
+    const float EdgeWeight = smoothstep(0.0, 2.0 / 16.0, min(Border.x, Border.y));
+    const float Weight = DistanceWeight * AngleWeight * EdgeWeight;
+    [branch] if (Weight <= 0.00001) return UV;
+
+    // Retreat along the ray away from the observer. Work in normalized sprite
+    // coordinates, not the global atlas dimensions. Cap total offset at two
+    // vanilla texels regardless of grazing angle and use a bounded safe angle.
+    float2 Ray = -EyeTS.xy / max(EyeTS.z, 0.25) * (min(Strength, 2.0) / 16.0);
+    const float RayLength = length(Ray);
+    Ray *= min(1.0, (2.0 / 16.0) / max(RayLength, 0.00001));
+    Ray *= Weight;
+    [branch] if (dot(Ray, Ray) <= 1.e-10) return UV;
+
+    // Shorten the ray before tracing if an endpoint would hit a tile edge.
+    // As a result all potential taps stay inside the sprite and the return UV
+    // smoothly approaches the original when it reaches an outer margin.
+    const float2 Limits = float2(Ray.x < 0.0 ? Local.x : 1.0 - Local.x,
+                                 Ray.y < 0.0 ? Local.y : 1.0 - Local.y);
+    const float Safe = min(1.0, min(Limits.x / max(abs(Ray.x), 0.00001),
+                                   Limits.y / max(abs(Ray.y), 0.00001)));
+    Ray *= saturate(Safe);
+    const float2 AtlasRay = Ray * Extent / Size;
+    const uint Budget = uint(clamp(floor(MaxSteps + 0.5), 2.0, 24.0));
+    const uint Steps = uint(clamp(ceil(lerp(4.0, float(Budget),
+                                      1.0 - saturate(EyeTS.z))), 2.0, float(Budget)));
+
+    uint W, H, Mips;
+    DepthAtlas.GetDimensions(0, W, H, Mips);
+    [branch] if (Mips < 1u || any(float2(W, H) != Size)) return UV;
+    const float Last = min(float(Mips - 1u), floor(log2(min(Extent.x, Extent.y))));
+    const float Lod = clamp(log2(max(Span, 1.0)), 0.0, Last);
+    float PrevDepth = 0.0;
+    float PrevResidual = -McPomDepth(DepthAtlas, DepthSampler, UV, Size, Rect, Lod);
+    [branch] if (PrevResidual >= -0.00001) return UV;
+
+    // First crossing from the nominal plane into the sampled recession;
+    // use the last bracket, never continue to a later hidden intersection.
+    [loop] for (uint I = 1u; I <= Steps; ++I)
+    {
+        const float T = float(I) / float(Steps);
+        const float Residual = T - McPomDepth(DepthAtlas, DepthSampler,
+            UV + AtlasRay * T, Size, Rect, Lod);
+        [branch] if (Residual >= 0.0)
+        {
+            const float F = saturate(-PrevResidual / max(Residual - PrevResidual, 0.00001));
+            const float Hit = lerp(PrevDepth, T, F);
+            return UV + AtlasRay * Hit;
+        }
+        PrevDepth = T;
+        PrevResidual = Residual;
+    }
+    // Last step should intersect because depth is clamped to [0,1].
+    return UV;
+}
+
+// Sparse lookup contains only verified eligible sprites, with unpadded edges in
+// base-level texels. It is separate from the existing padded atlas bounds map.
+// No implicit filtering or sampling of adjacent eligibility cells.
+float4 McPomContentRect(Texture2D Lookup, float2 UV, float2 AtlasSize)
+{
+    [branch] if (any(UV < 0.0) || any(UV >= 1.0) || any(AtlasSize <= 0.0)) return 0.0;
+    uint W, H;
+    Lookup.GetDimensions(W, H);
+    [branch] if (W < 1u || H < 1u || W > 2048u || H > 2048u) return 0.0;
+    const uint2 Cell = min(uint2(UV * float2(W, H)), uint2(W - 1u, H - 1u));
+    const float4 Rect = round(Lookup.Load(int3(Cell, 0)) * 65535.0);
+    const float2 Pixel = UV * AtlasSize;
+    [branch] if (any(Rect.zw - Rect.xy < 4.0) || any(Rect.zw > AtlasSize) ||
+                 any(Pixel <= Rect.xy) || any(Pixel >= Rect.zw)) return 0.0;
+    return Rect;
+}

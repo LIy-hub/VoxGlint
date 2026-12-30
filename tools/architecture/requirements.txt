@@ -1,0 +1,3 @@
+# Validated tool versions in the P0 offline environment.
+numpy==2.3.5
+Pillow==13.0.0

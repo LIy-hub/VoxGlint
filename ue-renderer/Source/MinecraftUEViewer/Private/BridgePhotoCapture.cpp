@@ -1,6 +1,10 @@
 #include "BridgePhotoCapture.h"
 
-#include "BridgeViewer.h"
+#include "HAL/PlatformTime.h"
+#include "Misc/DateTime.h"
+#include "Misc/Guid.h"
+#include "UObject/UObjectGlobals.h"
+#include "SceneView.h"
 #include "Async/Async.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/SceneCaptureComponent2D.h"
@@ -165,13 +169,15 @@ FBridgePhotoCapture::~FBridgePhotoCapture()
     ReleaseScene();
 }
 
-bool FBridgePhotoCapture::Start(ABridgeViewer& Viewer, ULocalPlayer& Player, FViewport& Viewport)
+bool FBridgePhotoCapture::Start(UObject& ComponentOuter, ULocalPlayer& Player, FViewport& Viewport,
+    TFunctionRef<UWorld*()> GetWorld, TFunctionRef<bool()> IsSceneReady,
+    TFunctionRef<void(FPostProcessSettings&)> StripWeather)
 {
     if (IsRendering() || Readbacks || Save.IsValid())
     {
         return false;
     }
-    UWorld* World = Viewer.GetWorld();
+    UWorld* World = GetWorld();
     const IConsoleVariable* PathTracing = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PathTracing"));
     if (!World || !World->Scene || !IsRayTracingEnabled() || !GRHISupportsRayTracingShaders ||
         !FDataDrivenShaderPlatformInfo::GetSupportsPathTracing(World->Scene->GetShaderPlatform()) ||
@@ -182,7 +188,7 @@ bool FBridgePhotoCapture::Start(ABridgeViewer& Viewer, ULocalPlayer& Player, FVi
     }
     FSceneViewProjectionData Projection;
     const APlayerCameraManager* Camera = Player.PlayerController ? Player.PlayerController->PlayerCameraManager : nullptr;
-    if (!Viewer.IsPhotoReady() || !Camera ||
+    if (!IsSceneReady() || !Camera ||
         !Player.GetProjectionData(&Viewport, Projection) || Projection.GetConstrainedViewRect().IsEmpty())
     {
         SetStatus(TEXT("Photo needs a loaded Minecraft scene."), true);
@@ -209,7 +215,7 @@ bool FBridgePhotoCapture::Start(ABridgeViewer& Viewer, ULocalPlayer& Player, FVi
     ColorTarget.Reset(NewObject<UTextureRenderTarget2D>());
     ColorTarget->TargetGamma = 2.2f;
     ColorTarget->InitCustomFormat(Size.X, Size.Y, PF_B8G8R8A8, true);
-    Capture.Reset(NewObject<USceneCaptureComponent2D>(&Viewer));
+    Capture.Reset(NewObject<USceneCaptureComponent2D>(&ComponentOuter));
     Capture->TextureTarget = ColorTarget.Get();
     Capture->CaptureSource = SCS_FinalColorLDR;
     Capture->bCaptureEveryFrame = false;
@@ -222,7 +228,7 @@ bool FBridgePhotoCapture::Start(ABridgeViewer& Viewer, ULocalPlayer& Player, FVi
     const FMinimalViewInfo& CameraView = Camera->GetCameraCacheView();
     Capture->FOVAngle = CameraView.FOV;
     Capture->PostProcessSettings = CameraView.PostProcessSettings;
-    Viewer.StripPhotoWeather(Capture->PostProcessSettings);
+    StripWeather(Capture->PostProcessSettings);
     Capture->PostProcessBlendWeight = CameraView.PostProcessBlendWeight;
     Capture->SetWorldLocationAndRotation(Projection.ViewOrigin, CameraView.Rotation);
     Capture->ShowFlags.SetPathTracing(true);

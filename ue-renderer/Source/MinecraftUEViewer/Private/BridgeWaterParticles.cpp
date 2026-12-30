@@ -1,5 +1,8 @@
 #include "BridgeWaterParticles.h"
+#include "BridgeImpactSequence.h"
 
+#include "BridgeFluidImpacts.h"
+#include "BridgeFluidTopology.h"
 #include "BridgeViewer.h"
 #include "BridgeWire.h"
 #include "Components/LocalFogVolumeComponent.h"
@@ -50,7 +53,7 @@ namespace
 }
 
 FBridgeWaterParticles::FBridgeWaterParticles(UWorld* InWorld)
-    : World(InWorld)
+    : World(InWorld), FluidImpacts(MakeUnique<FBridgeFluidImpacts>())
 {
     Plankton.Reset(LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/Bridge/NS_McUnderwaterPlankton.NS_McUnderwaterPlankton"),
         nullptr, LOAD_NoWarn));
@@ -91,32 +94,77 @@ void FBridgeWaterParticles::Reset()
         if (UNiagaraComponent* FX = P.Component.Get()) FX->DestroyComponent();
     }
     Live.Reset();
+    Incoming.Reset();
     Columns.Reset();
     SpawnIn = 0.0f;
     bInitialized = false;
 }
 
+bool FBridgeWaterParticles::ReplacesParticle(const FVector& WorldPosition, bool bBubble) const
+{
+    return bImpactFrame && FluidImpacts && FluidImpacts->ReplacesParticle(WorldPosition, bBubble);
+}
+
+bool FBridgeWaterParticles::UseFluidImpacts() const
+{
+    return World.IsValid() && CVarWaterSurfaceParticles.GetValueOnGameThread() != 0 && FluidImpacts->Enabled();
+}
+
+TConstArrayView<FBridgeWaterArrival> FBridgeWaterParticles::Arrivals() const
+{
+    if (!bImpactFrame || ArrivalFrame != GFrameCounter || Incoming.IsEmpty() ||
+        !FBridgeFluidImpacts::CanTimeWaterBurst()) return {};
+    return Incoming;
+}
+
+void FBridgeWaterParticles::TickImpacts(const BridgeFluid::FFrame& Frame,
+    TConstArrayView<BridgeFluid::FContact> Contacts, TConstArrayView<FBridgeWaterArrival> Approaches,
+    TFunctionRef<void(const BridgeFluid::FContact&)> Secondary)
+{
+    bImpactFrame = Frame.Topology && Frame.Topology->bLinked && UseFluidImpacts();
+    if (!bImpactFrame)
+    {
+        FluidImpacts->Reset();
+        return;
+    }
+    if (!Splashes.IsEmpty() || !WaterfallComponents.IsEmpty()) TickSurfaceEffects(0.f, true, {});
+    Incoming.Reset();
+    Incoming.Append(Approaches.GetData(), Approaches.Num());
+    ArrivalFrame = GFrameCounter;
+    FluidImpacts->Tick(*World.Get(), Frame, Contacts, Secondary);
+}
+
 bool FBridgeWaterParticles::CanSpawnRainCrown() const
 {
+    if (bImpactFrame && UseFluidImpacts()) return true;
     return CVarWaterSurfaceParticles.GetValueOnGameThread() != 0 && World.IsValid() &&
         RainCrown.IsValid() && Splashes.Num() < MaxSurfaceSplashes;
 }
 
 void FBridgeWaterParticles::SpawnSurfaceSplash(const FVector& Position, bool bRain, float Scale)
 {
-    if (CVarWaterSurfaceParticles.GetValueOnGameThread() == 0) return;
+    if (CVarWaterSurfaceParticles.GetValueOnGameThread() == 0 || (bImpactFrame && UseFluidImpacts())) return;
     UNiagaraSystem* System = bRain ? RainCrown.Get() : EntrySplash.Get();
     if (!System || !World.IsValid() || Splashes.Num() >= MaxSurfaceSplashes) return;
     if (UNiagaraComponent* FX = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World.Get(), System, Position,
         FRotator::ZeroRotator, FVector(Scale), true, true, ENCPoolMethod::None, true))
     {
         Splashes.Add({FX, {}, bRain ? 0.36f : 0.92f});
+#if !UE_BUILD_SHIPPING
+        if (!bRain) McImpactSequence::LegacySpawn();
+#endif
     }
 }
 
 void FBridgeWaterParticles::TickSurfaceEffects(float DeltaSeconds, bool bEnabled, TConstArrayView<FBridgeWaterfallFX> Impacts)
 {
-    bEnabled = bEnabled && World.IsValid() && CVarWaterSurfaceParticles.GetValueOnGameThread() != 0;
+    const bool bReplace = bEnabled && bImpactFrame && UseFluidImpacts();
+    if (!bReplace)
+    {
+        bImpactFrame = false;
+        FluidImpacts->Reset();
+    }
+    bEnabled = bEnabled && !bReplace && World.IsValid() && CVarWaterSurfaceParticles.GetValueOnGameThread() != 0;
     for (int32 I = Splashes.Num() - 1; I >= 0; --I)
     {
         FParticle& P = Splashes[I];
@@ -255,7 +303,7 @@ bool ABridgeViewer::ApplyChunkWaterBubbles(BridgeWire::FReader Reader, int32 Siz
     {
         return false;
     }
-    if (Scene != SceneSerial || !WaterParticles)
+    if (Scene != SceneState.Serial() || !WaterParticles)
     {
         return true;
     }
@@ -276,6 +324,7 @@ bool ABridgeViewer::ApplyChunkWaterBubbles(BridgeWire::FReader Reader, int32 Siz
         Runs.Add({FIntVector(Chunk.X * 16 + (Local & 15), MinY + Start, Z * 16 + (Local >> 4)), Length, Direction != 0});
     }
     WaterParticles->ReplaceChunk(FIntPoint(Chunk.X, Z), MoveTemp(Runs));
+    ++FluidInputs;
     UE_CLOG(bTrace, LogTemp, Display, TEXT("WaterBubbles scene=%u chunk=%d,%d runs=%d."), Scene, Chunk.X, Z, Count);
     return true;
 }

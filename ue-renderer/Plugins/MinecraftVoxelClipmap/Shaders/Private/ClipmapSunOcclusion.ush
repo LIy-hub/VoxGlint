@@ -1,0 +1,40 @@
+#pragma once
+
+// Two world-aligned 512-square fields share a single R16F texture. Texels
+// store the highest solid top in blocks, never water or sky. The clear value
+// (-65504) only reduces visibility of a blocker at a missing-data boundary.
+float ClipmapTraceSunCascade(Texture2D Heights, float3 Receiver, float3 Ray, float Step, float Layer)
+{
+    const float2 Start = Receiver.xy / Step + 256.0;
+    const float2 AtlasScale = float2(1.0 / 1024.0, 1.0 / 512.0);
+    float Occlusion = 0.0;
+    // Dense near samples catch canopies. The long tail tests ridge lines.
+    // Limit the reach of each individual tap so a sample cannot wrap or
+    // obtain the other cascade when the sun is nearly horizontal.
+    static const float Offsets[12] = {1.0, 2.0, 3.0, 4.0, 5.5, 7.5, 10.5, 15.0, 22.0, 33.0, 51.0, 80.0};
+    [unroll] for (int Tap = 0; Tap < 12; ++Tap)
+    {
+        const float T = Offsets[Tap];
+        const float2 Cell = Start + Ray.xy * T;
+        const float2 UV = (clamp(Cell, 0.5, 511.5) + float2(Layer * 512.0, 0.0)) * AtlasScale;
+        const float Height = Heights.SampleLevel(GlobalBilinearClampedSampler, UV, 0.0).r;
+        const float Rise = Height - Receiver.z - Ray.z * T * Step;
+        const float Bias = 0.25 + 0.12 * Step;
+        const float Penumbra = Step * (0.45 + T * 0.028);
+        const float Inside = saturate(255.5 - max(abs(Cell.x - 256.0), abs(Cell.y - 256.0)));
+        Occlusion = max(Occlusion, Inside * saturate((Rise - Bias) / Penumbra));
+    }
+    return Occlusion;
+}
+
+float ClipmapSunVisibility(Texture2D Heights, float3 Receiver, float3 TowardSun, float FarStep)
+{
+    const float Horizontal = length(TowardSun.xy);
+    [branch] if (FarStep <= 0.0 || TowardSun.z <= 0.0 || Horizontal < 0.001) return 1.0;
+    const float3 Ray = TowardSun / Horizontal;
+    const float Blend = smoothstep(340.0, 452.0, max(abs(Receiver.x), abs(Receiver.y)));
+    float NearOcclusion = 0.0, FarOcclusion = 0.0;
+    [branch] if (Blend < 1.0) NearOcclusion = ClipmapTraceSunCascade(Heights, Receiver, Ray, 2.0, 0.0);
+    [branch] if (Blend > 0.0) FarOcclusion = ClipmapTraceSunCascade(Heights, Receiver, Ray, FarStep, 1.0);
+    return 1.0 - lerp(NearOcclusion, FarOcclusion, Blend) * smoothstep(0.0, 0.055, TowardSun.z);
+}

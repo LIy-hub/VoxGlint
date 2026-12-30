@@ -1,8 +1,16 @@
 #include "BridgeQuality.h"
+#include "BridgeSessionPerf.h"
+#include "BridgeCloudBudget.h"
+#include "BridgeGlassSun.h"
+#include "BridgeImpactSequence.h"
+#include "BridgeScalabilityState.h"
+#include "BridgeQualityFileState.h"
+#include "BridgeQualityPresetPolicy.h"
 #include "BridgeRasterCommon.h"
 #include "Misc/App.h"
 
 #include "BridgeFrameGeneration.h"
+#include "BridgeHdr.h"
 #include "BridgeFrameSync.h"
 #include "RenderCommandFence.h"
 #include "RHICommandList.h"
@@ -22,6 +30,7 @@
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/CommandLine.h"
+#include "Misc/CoreDelegates.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
@@ -29,9 +38,11 @@
 #include "PostProcess/PostProcessMaterialInputs.h"
 #include "ProfilingDebugging/CsvProfiler.h"
 #include "ProfilingDebugging/TraceAuxiliary.h"
+#include "RenderGraphBuilder.h"
 #include "RenderTimer.h"
 #include "RenderUtils.h"
 #include "SceneManagement.h"
+#include "SceneUtils.h"
 #include "RHI.h"
 #include "RHIStats.h"
 #include "Scalability.h"
@@ -58,36 +69,32 @@ namespace
         TEXT("GPU budget for software Balanced/High in fast travel. Zero disables adaptation."));
     TAutoConsoleVariable<int32> CVarTravelClouds(TEXT("mcue.Lumen.TravelClouds"), 1,
         TEXT("Reduce default cloud samples while software Balanced/High is over budget in fast travel."));
-    enum EPreset : int32
-    {
-        PresetPerformance = 0,
-        PresetBalanced = 1,
-        PresetHigh = 2,
-        PresetUltra = 3,
-        PresetCinematic = 4,
-        PresetRasterHigh = 5,
-        PresetCount = 6
-    };
-    constexpr const TCHAR* PresetNames[] = {
-        TEXT("Performance"), TEXT("Balanced"), TEXT("High"), TEXT("Ultra"), TEXT("Cinematic"), TEXT("RasterHigh")
-    };
-    static_assert(UE_ARRAY_COUNT(PresetNames) == PresetCount);
-
-    constexpr int32 VisualTierForPreset(int32 PresetIndex)
-    {
-        // Map standalone RasterHigh (5) onto High (2) visual/effect tier so weather, sky, cloud, and water
-        // subsystems stay within 0..4 and never incur Cinematic (4) costs.
-        if (PresetIndex == PresetRasterHigh)
-        {
-            return PresetHigh;
-        }
-        return PresetIndex < PresetPerformance ? PresetPerformance
-            : (PresetIndex > PresetCinematic ? PresetCinematic : PresetIndex);
-    }
-    constexpr int32 Automatic = INDEX_NONE;
-    constexpr int32 Invalid = -2;
-    constexpr uint64 MiB = 1024ull * 1024ull;
-    constexpr uint64 GiB = 1024ull * MiB;
+    TAutoConsoleVariable<float> CVarCloudNearFilter(TEXT("mcue.Clouds.NearFilter"), 1.f,
+        TEXT("Regional cloud noise footprint in ray steps. Zero disables near filtering for comparison."));
+    TAutoConsoleVariable<int32> CVarCloudAdaptive(TEXT("mcue.Clouds.Adaptive"), 1,
+        TEXT("0 fixed, 1 adapt realtime defaults, 2 preview adaptive sampling over enabled manual clouds for this process only."));
+    TAutoConsoleVariable<float> CVarCloudTarget(TEXT("mcue.Clouds.TargetMs"), 0.f,
+        TEXT("Whole-frame GPU target in ms. Zero follows the requested dynamic resolution FPS target or 60 FPS."));
+    TAutoConsoleVariable<int32> CVarCloudAsync(TEXT("mcue.Clouds.AsyncCompute"), 1,
+        TEXT("Request the UE volumetric render target async pass on eligible RHIs. Does not force async on unsupported hardware."));
+    TAutoConsoleVariable<int32> CVarCloudMapBudget(TEXT("mcue.Clouds.MapBudget"), 1,
+        TEXT("Use a fixed pair of directional and sky occlusion map sizes per automatic preset. 0 uses the manual sizes."));
+    using BridgeQualityPreset::PresetPerformance;
+    using BridgeQualityPreset::PresetBalanced;
+    using BridgeQualityPreset::PresetHigh;
+    using BridgeQualityPreset::PresetUltra;
+    using BridgeQualityPreset::PresetCinematic;
+    using BridgeQualityPreset::PresetRasterHigh;
+    using BridgeQualityPreset::PresetCount;
+    using BridgeQualityPreset::PresetNames;
+    using BridgeQualityPreset::VisualTierForPreset;
+    using BridgeQualityPreset::Automatic;
+    using BridgeQualityPreset::Invalid;
+    using BridgeQualityPreset::MiB;
+    using BridgeQualityPreset::FResolvedPreset;
+    using BridgeQualityPreset::ResolvePreset;
+    using BridgeQualityPreset::ResolveVoxelGi;
+    using BridgeQualityPreset::Parse;
     enum EQualityField
     {
         ShadowQuality, GlobalIlluminationQuality, ReflectionQuality, PostProcessQuality, AntiAliasingQuality,
@@ -100,11 +107,11 @@ namespace
         CloudCoverageCvar, CloudMidLayerCvar, CloudCirrusCvar, ContactShadowLengthCvar,
         WaterP1Cvar, WaterP2Cvar, WaterVolumeCvar, WaterCausticsCvar, WaterPlanktonCvar, WaterBubblesCvar,
         WaterFilmCvar, WaterDistortionCvar, WaterP3Cvar, WaterWavesCvar, WaterLabPbrNormalsCvar,
-        WaterSurfaceParticlesCvar, WaterFoamCvar,
+        WaterSurfaceParticlesCvar, WaterFoamCvar, WaterSmoothingCvar,
         PhotoLongEdgeCvar, PhotoSamplesCvar, PhotoSaveExrCvar, PhotoDenoiserCvar, GlassLightingCvar,
         CloudTargetModeCvar, CloudViewSamplesCvar, CloudShadowSamplesCvar, CloudSampleDistanceCvar,
         CloudZeroDensityStepCvar, CloudMinSamplesCvar, CloudUpsamplingCvar, CloudDistantSkyCvar,
-        CloudFogEdgesCvar, FogGridSlicesCvar,
+        CloudFogEdgesCvar, CloudPreferAsyncCvar, CloudMapSizeCvar, CloudSkyAOSizeCvar, FogGridSlicesCvar,
         VirtualShadows, WaterVsmFiltering, CsmCascades, VsmDirectionalBias, VsmDirectionalMovingBias,
         SpgHardwareTracing, RadianceHardwareTracing, SceneDirectHardwareTracing, RadiosityHardwareTracing,
         TranslucencyVolumeHardwareTracing, ReflectionHardwareTracing, ReflectionHitLightingFallback,
@@ -118,7 +125,7 @@ namespace
         MegaLightVolumeGridPixelSize, MegaLightVolumeGridSizeZ,
         LumenTranslucencyVolumeGridPixelSize, SpgShortRangeAoHzb,
         MegaLightFrontLayerTranslucency, VsmClipmapLastLevel, VsmMinCameraViewportWidth, VsmMaxPhysicalPages,
-        VsmSmrtSamplesDirectional, VolumetricFogLightFunctionScale,
+        VsmSmrtSamplesDirectional, VolumetricFogLightFunctionScale, LocalCloudsCvar,
         CloudScale, CloudLayersField, CloudShadowsField, SunShadowSmoothField,
         FogDensityField, RainWetnessField, PuddleDepressionsField, PrecipDensityField, BlockLightIntensityField,
         ColoredLightStrengthField,
@@ -126,13 +133,14 @@ namespace
         DirectionalShadows, ContactShadowsField, DynamicResField, DynamicResTargetFpsField,
         ExposureModeField, ExposureBiasField, LocalExposureField, CaveBrightnessField,
         BloomIntensityField, SaturationField, ContrastField, ColorTempField, VignetteIntensityField, MotionBlurField,
-        WaterAbsorption, WaterScattering, WaterParticlesField, WaterLensFxField,
+        WaterAbsorption, WaterScattering, WaterParticlesField, WaterLensFxField, NaturalWaterField,
         DebugOverlayField, ShowUeFpsField, PhotoTriggerField, UpscalerField, UpscalerQualityField,
-        FrameGenBackendField, FrameGenMultiplierField, CloudRenderModeField,
+        FrameGenBackendField, FrameGenMultiplierField,
         HighVisualGiField, HighVisualShadowsField, HighVisualLocalShadowRangeField,
         HighVisualReflectionDownsampleField, HighVisualCsmDistanceField,
         RenderResolutionField, WindowResizeRequestField, SoftwareLumenField, VoxelGiField,
-        WeatherLensFxField, FoliageWindField, DynamicSnowField, CloudLightRaysField, FieldCount
+        WeatherLensFxField, FoliageWindField, DynamicSnowField, CloudLightRaysField, CloudRenderModeField,
+        HdrOutputField, HdrPeakField, HdrPaperField, HdrUiField, HdrCalibrationField, FieldCount
     };
     constexpr int32 GroupFieldCount = RenderScale;
     constexpr const TCHAR* Fields[] = {
@@ -155,14 +163,16 @@ namespace
         TEXT("mc.Water.P1"), TEXT("mc.Water.P2"), TEXT("mc.Water.P2.Volume"), TEXT("mc.Water.P2.Caustics"),
         TEXT("mc.Water.P2.Plankton"), TEXT("mc.Water.P2.Bubbles"), TEXT("mc.Water.P2.Film"),
         TEXT("mc.Water.P2.Distortion"), TEXT("mc.Water.P3"), TEXT("mc.Water.P3.WPO"),
-        TEXT("mcue.Water.LabPbrNormalWeight"), TEXT("mc.Water.P3.SurfaceParticles"), TEXT("mc.Water.Foam"),
+        TEXT("mcue.Water.LabPbrNormalWeight"), TEXT("mc.Water.P3.SurfaceParticles"), TEXT("mc.Water.Foam"), TEXT("mc.Water.Smoothing"),
         TEXT("mcue.Photo.LongEdge"), TEXT("mcue.Photo.Samples"), TEXT("mcue.Photo.SaveExr"),
         TEXT("mcue.Photo.Denoiser"), TEXT("mcue.Glass.Lighting"),
         TEXT("r.VolumetricRenderTarget.Mode"), TEXT("r.VolumetricCloud.ViewRaySampleMaxCount"),
         TEXT("r.VolumetricCloud.Shadow.ViewRaySampleMaxCount"), TEXT("r.VolumetricCloud.DistanceToSampleMaxCount"),
         TEXT("r.VolumetricCloud.StepSizeOnZeroConservativeDensity"), TEXT("r.VolumetricCloud.SampleMinCount"),
         TEXT("r.VolumetricRenderTarget.UpsamplingMode"), TEXT("r.VolumetricCloud.EnableDistantSkyLightSampling"),
-        TEXT("r.VolumetricCloud.ApplyFogOnAllPixel"), TEXT("r.VolumetricFog.GridSizeZ"),
+        TEXT("r.VolumetricCloud.ApplyFogOnAllPixel"), TEXT("r.VolumetricRenderTarget.PreferAsyncCompute"),
+        TEXT("r.VolumetricCloud.ShadowMap.MaxResolution"), TEXT("r.VolumetricCloud.SkyAO.MaxResolution"),
+        TEXT("r.VolumetricFog.GridSizeZ"),
         TEXT("r.Shadow.Virtual.Enable"), TEXT("r.Water.SingleLayer.VSMFiltering"), TEXT("r.Shadow.CSM.MaxCascades"),
         TEXT("r.Shadow.Virtual.ResolutionLodBiasDirectional"), TEXT("r.Shadow.Virtual.ResolutionLodBiasDirectionalMoving"),
         TEXT("r.Lumen.ScreenProbeGather.HardwareRayTracing"), TEXT("r.Lumen.RadianceCache.HardwareRayTracing"),
@@ -198,7 +208,8 @@ namespace
         TEXT("r.Shadow.Virtual.Clipmap.MinCameraViewportWidth"),
         TEXT("r.Shadow.Virtual.MaxPhysicalPages"),
         TEXT("r.Shadow.Virtual.SMRT.SamplesPerRayDirectional"),
-        TEXT("r.VolumetricFog.LightFunction.DirectionalLightSupersampleScale")
+        TEXT("r.VolumetricFog.LightFunction.DirectionalLightSupersampleScale"),
+        TEXT("mcue.Clouds.Local")
     };
 
     struct FPresetProfile
@@ -230,7 +241,6 @@ namespace
         int32 TranslucencyReflections;
         int32 WaterReflectionDownsample;
         int32 WaterReflectionCheckerboard;
-        int32 WaterReflectionDenoising;
         int32 WaterRefractionDownsample;
         int32 ShadowBackend;         // 0=CSM, 1=Tuned VSM, 2=Native VSM
         int32 CsmCascades;
@@ -246,8 +256,9 @@ namespace
         int32 MegaLightSamples;
         int32 MegaLightBudget;
         int32 FallbackLightBudget;
-        int32 GlassLighting;
-        int32 CloudRenderMode;       // 0=quarter trace, 1=half trace with depth intersection, 2=full trace
+        int32 GlassLighting;         // 0=Off, 1=Physical (legacy on), 2=Lightweight, 3=Enhanced
+        int32 CloudViewCap;
+        int32 CloudShadowCap;
         int32 CloudScale;            // 0..100 (0 disables volumetric cloud)
         int32 CloudLayers;
         int32 CloudShadows;
@@ -272,10 +283,10 @@ namespace
             1, 1, 1, 1, 2, 58, 100,
             0, 0, 1, 32, 2, 4, 32, 16, 0,
             0, 0, 0, 2, 1, 20, 10, 1, 0,
-            2, 1, 1, 2,
+            2, 1, 2,
             1, 3, 1024, 64, 4, 24, 0, 0, 0,
-            0, 2, 2, 0, 24, 0,
-            0, 0, 1, 0, 0, 16,
+            0, 2, 2, 0, 24, 2,
+            96, 8, 0, 1, 0, 0, 16,
             1, 0, 0, 0, 0, 0, 0,
             0, 16, 32, 44
         },
@@ -284,10 +295,10 @@ namespace
             2, 2, 2, 2, 2, 62, 100,
             1, 1, 0, 48, 2, 4, 32, 16, 1,
             1, 0, 0, 2, 1, 20, 10, 1, 0,
-            2, 1, 1, 1,
+            2, 1, 1,
             0, 3, 1024, 80, 4, 16, 1, 0, 0,
-            1, 2, 2, 512, 48, 0,
-            0, 65, 1, 1, 1, 16,
+            1, 2, 2, 512, 48, 2,
+            96, 8, 65, 1, 1, 1, 16,
             1, 1, 0, 0, 1, 1, 1,
             8, 16, 32, 48
         },
@@ -296,22 +307,22 @@ namespace
             3, 3, 3, 3, 2, 67, 100,
             1, 1, 0, 32, 2, 8, 56, 16, 1,
             1, 1, 0, 2, 1, 30, 18, 1, 1,
-            2, 1, 1, 1,
+            2, 1, 1,
             0, 4, 1536, 96, 8, 24, 1, 1, 0,
-            1, 2, 2, 2048, 48, 0,
-            1, 100, 3, 1, 1, 8,
+            1, 2, 2, 2048, 48, 2,
+            256, 16, 100, 3, 1, 1, 8,
             1, 1, 1, 1, 1, 1, 1,
             0, 32, 96, 56
         },
-        // 3: Ultra — 85% scene scale, Mode 1 clouds at 100%, 8px/128 fog, full-res two-bounce reflections, Tuned VSM (stepped sun)
+        // 3: Ultra — 85% scene scale, Mode 3 clouds at 100%, 8px/128 fog, full-res two-bounce reflections, Tuned VSM (stepped sun)
         {
             3, 3, 3, 3, 3, 85, 100,
             1, 1, 0, 16, 1, 8, 150, 32, 1,
             1, 1, 1, 1, 2, 45, 30, 1, 1,
-            1, 0, 1, 1,
+            1, 0, 1,
             1, 4, 2048, 128, 8, 48, 1, 0, 0,
-            1, 1, 4, 2048, 80, 0,
-            1, 100, 3, 1, 1, 8,
+            1, 1, 4, 2048, 80, 1,
+            256, 16, 100, 3, 1, 1, 8,
             1, 1, 1, 1, 1, 1, 1,
             0, 36, 160, 60
         },
@@ -320,10 +331,10 @@ namespace
             4, 4, 4, 4, 4, 100, 150,
             1, 1, 2, 8, 1, 16, 350, 32, 0,
             1, 1, 1, 1, 4, 75, 40, 1, 1,
-            1, 0, 1, 1,
+            1, 0, 1,
             2, 4, 2048, 160, 16, 0, 1, 1, 0,
-            1, 0, 4, 2048, 128, 0,
-            2, 100, 3, 1, 1, 4,
+            1, 0, 4, 2048, 128, 1,
+            512, 32, 100, 3, 1, 1, 4,
             1, 1, 1, 1, 1, 1, 1,
             0, 48, 256, 64
         },
@@ -332,10 +343,10 @@ namespace
             3, 2, 3, 3, 2, 85, 100,
             0, 0, 1, 32, 2, 4, 32, 16, 0,
             0, 0, 0, 2, 1, 20, 10, 1, 0,
-            1, 0, 1, 1,
+            1, 0, 1,
             1, 4, 4096, 128, 16, 40, 1, 0, 0,
-            0, 2, 2, 0, 64, 0,
-            1, 100, 3, 1, 1, 8,
+            0, 2, 2, 0, 64, 2,
+            256, 16, 100, 3, 1, 1, 8,
             1, 1, 1, 1, 1, 1, 1,
             0, 32, 96, 56
         }
@@ -472,11 +483,12 @@ namespace
         {TEXT("fallbackLightBudget"), FallbackLightBudget, 0, 128},
         {TEXT("blockLightIntensity"), BlockLightIntensityField, 25, 250},
         {TEXT("coloredLightStrength"), ColoredLightStrengthField, 0, 250},
-        {TEXT("glassLighting"), GlassLightingCvar, 0, 1},
+        {TEXT("glassLighting"), GlassLightingCvar, 0, 3},
         {TEXT("cloudBackend"), CloudBackendCvar, 0, 1},
         {TEXT("cloudRenderMode"), CloudRenderModeField, 0, 2},
         {TEXT("cloudScale"), CloudScale, 0, 100},
         {TEXT("cloudCoverage"), CloudCoverageCvar, 0, 100},
+        {TEXT("localClouds"), LocalCloudsCvar, 0, 1},
         {TEXT("cloudLayers"), CloudLayersField, 1, 3},
         {TEXT("cloudShadows"), CloudShadowsField, 0, 1},
         {TEXT("fogGrid"), FogGrid, 0, 32},
@@ -510,12 +522,14 @@ namespace
         {TEXT("motionBlur"), MotionBlurField, 0, 100},
         {TEXT("waterP1"), WaterP1Cvar, 0, 1},
         {TEXT("waterP2"), WaterP2Cvar, 0, 1},
+        {TEXT("naturalWater"), NaturalWaterField, 0, 1},
         {TEXT("waterP3"), WaterP3Cvar, 0, 1},
         {TEXT("waterWaves"), WaterWavesCvar, 0, 1},
         {TEXT("waterVolume"), WaterVolumeCvar, 0, 1},
         {TEXT("waterCaustics"), WaterCausticsCvar, 0, 1},
         {TEXT("waterParticles"), WaterParticlesField, 0, 1},
         {TEXT("waterSurfaceParticles"), WaterSurfaceParticlesCvar, 0, 1},
+        {TEXT("waterSmoothing"), WaterSmoothingCvar, 0, 1},
         {TEXT("waterFoam"), WaterFoamCvar, 0, 1},
         {TEXT("waterLensFx"), WaterLensFxField, 0, 1},
         {TEXT("waterAbsorption"), WaterAbsorption, 25, 200},
@@ -533,6 +547,11 @@ namespace
         {TEXT("upscalerQuality"), UpscalerQualityField, 0, 4},
         {TEXT("frameGenBackend"), FrameGenBackendField, 1, 3},
         {TEXT("frameGenMultiplier"), FrameGenMultiplierField, 0, 8},
+        {TEXT("hdrOutput"), HdrOutputField, 0, 2},
+        {TEXT("hdrPeakNits"), HdrPeakField, 0, 10000},
+        {TEXT("hdrPaperWhiteNits"), HdrPaperField, 80, 500},
+        {TEXT("hdrUiNits"), HdrUiField, 80, 500},
+        {TEXT("hdrCalibrationRequest"), HdrCalibrationField, 0, 1000000},
         {TEXT("highVisualGi"), HighVisualGiField, 0, 2},
         {TEXT("highVisualShadows"), HighVisualShadowsField, 0, 2},
         {TEXT("highVisualProbeDownsample"), SpgDownsample, 8, 64},
@@ -567,41 +586,55 @@ namespace
         bool operator==(const FDetailValues&) const = default;
     };
 
-    int32 Parse(const FString& Raw)
+    // The first quality tick runs during ConfigureEnvironment, before OpenListener.
+    // Freeze this profile for the session: both mesh generation and the habitat
+    // handshake must see the same profile, even if the player changes presets.
+    bool WantsNaturalWater(int32 Preset, int32 Preference, bool bPlayer, bool bForceOn, bool bForceOff)
     {
-        const FString Value = Raw.TrimStartAndEnd();
-        if (Value.Equals(TEXT("Auto"), ESearchCase::IgnoreCase) ||
-            Value.Equals(TEXT("Startup"), ESearchCase::IgnoreCase))
-        {
-            return Automatic;
-        }
-        // Through 0.29.x numeric 4 selected 2K_HighVisual_40Plus.
-        if (Value == TEXT("4") || Value.Equals(TEXT("Baseline"), ESearchCase::IgnoreCase) ||
-            Value.Equals(TEXT("2K_HighVisual_40Plus"), ESearchCase::IgnoreCase))
-        {
-            return PresetHigh;
-        }
-        if (Value.Equals(TEXT("Raster-High"), ESearchCase::IgnoreCase) ||
-            Value.Equals(TEXT("Raster_High"), ESearchCase::IgnoreCase))
-        {
-            return PresetRasterHigh;
-        }
-        for (int32 Index = 0; Index < UE_ARRAY_COUNT(PresetNames); ++Index)
-        {
-            if (Value.Equals(PresetNames[Index], ESearchCase::IgnoreCase) || Value == FString::FromInt(Index))
-            {
-                return Index;
-            }
-        }
-        return Invalid;
+        if (bForceOff || bForceOn) return !bForceOff;
+        if (Preference != INDEX_NONE) return Preference == 1;
+        return bPlayer && VisualTierForPreset(Preset) >= PresetHigh;
     }
 
-    // Keep the file preference out of ApplyFields. Clearing it must restore the
-    // independent console/default value, even in builds without CVar history.
-    constexpr bool ResolveVoxelGi(int32 Preference, int32 ConsoleValue, EConsoleVariableFlags Flags)
+    bool RequestedNaturalWater(int32 Preset, int32 Preference)
     {
-        return (Preference == INDEX_NONE || (Flags & ECVF_SetByMask) > ECVF_SetByGameOverride
-            ? ConsoleValue : Preference) != 0;
+        static const bool bPlayer = PLATFORM_WINDOWS && FParse::Param(FCommandLine::Get(), TEXT("BridgeRuntimePresentation"));
+        static const bool bForceOn = FParse::Param(FCommandLine::Get(), TEXT("BridgeNaturalWater"));
+        static const bool bForceOff = FParse::Param(FCommandLine::Get(), TEXT("BridgeNoNaturalWater"));
+        return WantsNaturalWater(Preset, Preference, bPlayer, bForceOn, bForceOff);
+    }
+
+    constexpr struct { const TCHAR* Name; int32 Value; } NaturalWaterOptions[] = {
+        {TEXT("mc.WaterFlowMap"), 2}, {TEXT("mc.Water.Curves"), 1},
+        {TEXT("mc.Water.Foam"), 1}, {TEXT("mc.Water.FoamTransport"), 3},
+        {TEXT("mc.Fluid.Falls"), 1}, {TEXT("mc.Fluid.Impacts"), 1},
+        {TEXT("mc.Fluid.Impacts.Mist"), 2}, {TEXT("mc.Water.Habitat"), 1},
+        {TEXT("mc.Water.Habitat.Mist"), 1}
+    };
+    bool ConfigureNaturalWater()
+    {
+        // Validate the full set before modifying anything. Individual higher
+        // priority overrides (including the user's foam option) still win.
+        IConsoleVariable* Variables[UE_ARRAY_COUNT(NaturalWaterOptions)];
+        for (int32 Index = 0; Index < UE_ARRAY_COUNT(NaturalWaterOptions); ++Index)
+        {
+            const TCHAR* Name = NaturalWaterOptions[Index].Name;
+            Variables[Index] = IConsoleManager::Get().FindConsoleVariable(Name);
+            if (!Variables[Index])
+            {
+                UE_LOG(LogMinecraftBridgeQuality, Error, TEXT("Cannot apply natural water: missing %s"), Name);
+                return false;
+            }
+        }
+        FString Applied;
+        for (int32 Index = 0; Index < UE_ARRAY_COUNT(NaturalWaterOptions); ++Index)
+        {
+            const auto& Option = NaturalWaterOptions[Index];
+            Variables[Index]->Set(Option.Value, ECVF_SetByProjectSetting);
+            Applied += FString::Printf(TEXT(" %s=%d"), Option.Name, Variables[Index]->GetInt());
+        }
+        UE_LOG(LogMinecraftBridgeQuality, Display, TEXT("Natural water profile:%s"), *Applied);
+        return true;
     }
 
     bool VoxelGiRequested(const FDetailValues& Details)
@@ -617,39 +650,9 @@ namespace
 
     int32 ChooseAutomaticPreset(uint64 DedicatedVideoMemory, uint64 LocalBudget, const FDetailValues& Details)
     {
-        const auto AtMost = [](uint64 Bytes, uint64 Limit) { return Bytes > 0 && Bytes <= Limit; };
-        if (AtMost(DedicatedVideoMemory, 4 * GiB) ||
-            AtMost(LocalBudget, 3 * GiB))
-        {
-            return PresetPerformance;
-        }
-        if (!BridgeQuality::HardwareRayTracingAvailable())
-        {
-            return SoftwareTracingAvailable(Details) && FMath::Max(DedicatedVideoMemory, LocalBudget) >= 5 * GiB
-                ? PresetBalanced : PresetPerformance;
-        }
-        if ((DedicatedVideoMemory == 0 && LocalBudget == 0) || AtMost(DedicatedVideoMemory, 6 * GiB) ||
-            AtMost(LocalBudget, 5 * GiB))
-        {
-            return PresetBalanced;
-        }
-        return PresetHigh;
-    }
-
-    struct FResolvedPreset
-    {
-        int32 Id = Invalid;
-        int32 VisualTier = Invalid;
-
-        bool operator==(const FResolvedPreset&) const = default;
-    };
-
-    // Keep the selection for reporting and tracing defaults. Only an explicit Mac
-    // Performance request takes Cinematic visuals. Auto still has a low-memory tier.
-    constexpr FResolvedPreset ResolvePreset(int32 Requested, int32 AutomaticPreset, bool bMac)
-    {
-        const int32 Id = Requested == Automatic ? AutomaticPreset : Requested;
-        return {Id, bMac && Requested == PresetPerformance ? PresetCinematic : Id};
+        return BridgeQualityPreset::ChooseAutomaticPreset(DedicatedVideoMemory, LocalBudget,
+            [] { return BridgeQuality::HardwareRayTracingAvailable(); },
+            [&Details] { return SoftwareTracingAvailable(Details); });
     }
 
     struct FSettingsFileStamp
@@ -696,16 +699,85 @@ namespace
         return false;
     }
 
+    class FQualityFiles
+    {
+    public:
+        void Initialize()
+        {
+            if (!FParse::Value(FCommandLine::Get(), TEXT("BridgeQualityFile="), Path))
+            {
+                Path = FPlatformMisc::GetEnvironmentVariable(TEXT("MCUE_QUALITY_FILE"));
+            }
+            if (!Path.IsEmpty())
+            {
+                Path = FPaths::ConvertRelativePathToFull(Path);
+                DetailsPath = FPaths::Combine(FPaths::GetPath(Path), TEXT("minecraftue-graphics.txt"));
+            }
+        }
+
+        bool HasPath() const { return !Path.IsEmpty(); }
+        bool Begin(double Now) { return Poll.Begin(Now); }
+        bool Observe(double Now, bool bReadSettings)
+        {
+            if (!HasPath()) return bReadSettings;
+            const FSettingsFileStamp QualityStamp = ReadSettingsFileStamp(Path);
+            const FSettingsFileStamp DetailsStamp = ReadSettingsFileStamp(DetailsPath);
+            return Poll.Observe(Now, bReadSettings, QualityStamp, DetailsStamp);
+        }
+
+        int32 ReadRequested(bool bReadSettings, int32 LaunchPreset, int32 CurrentPreset, bool& bRetryRead)
+        {
+            int32 Requested = bReadSettings ? LaunchPreset : CurrentPreset;
+            if (bReadSettings && HasPath())
+            {
+                const int64 Bytes = IFileManager::Get().FileSize(*Path);
+                FString Text;
+                bRetryRead = Bytes >= 0 && Bytes <= 128 && !FFileHelper::LoadFileToString(Text, *Path);
+                const bool bReadError = Bytes > 128 || bRetryRead;
+                Text.TrimStartAndEndInline();
+                if (bReadError || !Text.IsEmpty())
+                {
+                    Requested = bReadError ? Invalid : Parse(Text);
+                    if (Requested == Invalid)
+                    {
+                        if (bReadError) Text = TEXT("<unreadable>");
+                        UE_CLOG(Text != LastValue, LogMinecraftBridgeQuality, Warning,
+                            TEXT("Invalid value in BridgeQualityFile; keeping the current quality."));
+                        LastValue = MoveTemp(Text);
+                        Requested = CurrentPreset == Invalid ? LaunchPreset : CurrentPreset;
+                    }
+                }
+            }
+            return Requested;
+        }
+        FDetailValues ReadDetails(const FDetailValues& ActiveDetails, bool* bRetryRead = nullptr) const;
+        void CompleteRead(double Now, bool bRetryRead) { Poll.CompleteRead(Now, bRetryRead); }
+
+        bool HasReportDirectory() const
+        {
+            return HasPath() && IFileManager::Get().DirectoryExists(*FPaths::GetPath(Path));
+        }
+        bool WritePhotoDirectory() const
+        {
+            const FString PhotoDir = FPaths::ConvertRelativePathToFull(FPaths::ScreenShotDir() / TEXT("PathTracing"));
+            return FFileHelper::SaveStringToFile(PhotoDir + TEXT("\n"),
+                *FPaths::Combine(FPaths::GetPath(Path), TEXT("minecraftue-photo-dir.txt")),
+                FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+        }
+        bool WriteEffective(const FString& Content) const { return WriteEffectiveSettings(Path, Content); }
+
+    private:
+        FString Path;
+        FString DetailsPath;
+        FString LastValue;
+        BridgeQualityPolicy::TFilePollState<FSettingsFileStamp> Poll;
+    };
+
     struct FQualityState
     {
-        FString Path;
-        FString LastValue;
-        FString DetailsPath;
-        double NextRead = 0;
-        double NextContentRead = 0;
-        double NextStatusWrite = 0;
-        FSettingsFileStamp LastQualityStamp;
-        FSettingsFileStamp LastDetailsStamp;
+        FQualityFiles Files;
+        BridgeQualityPolicy::TEffectiveStatusState<BridgeQuality::FSceneStatus, FString> EffectiveStatus;
+        bool bNaturalWater = false;
         int32 LaunchPreset = Automatic;
         int32 RequestedPreset = Invalid;
         FResolvedPreset ActivePreset;
@@ -721,26 +793,32 @@ namespace
         int32 InitialWindowResizeRequest = 0;
         int32 WindowResizeRequest = 0;
         uint32 Revision = 0;
-        bool bOwnsTemporaryScalability = false;
-        bool bOverridesScalability = false;
-        bool bWrotePhotoDir = false;
-        bool bStatusDirty = false;
-        BridgeQuality::FSceneStatus SceneStatus;
-        FString TerrainAtlasReport;
+        BridgeQualityPolicy::TScalabilityState<GroupFieldCount> ScalabilityState;
+
         bool bCaveHitLighting = false;
+        bool bRegionalCloudVolume = false;
+        BridgeQuality::FCloudVolume Volume;
+        bool bCloudAsync = false;
+        bool bCloudMapBudget = false;
+        int32 AdaptiveCloudTier = 0;
+        int32 NearCloudBand = 0;
+        float CloudTargetMs = 0.f;
+        BridgeCloudBudget::FController CloudBudget;
+        double LastCloudSample = 0;
+        int32 CloudFramesToSkip = 0;
+        bool bHasWindows = false;
+        bool bHasEmitters = false;
+        bool bWaterUnderside = false;
         bool bVoxelGi = false;
         BridgeLightingPolicy::FTravelBudget Travel;
         FVector LastCamera = FVector::ZeroVector;
         double LastCameraTime = 0;
         double LastGpuSample = 0;
         uint32 LastScene = 0;
-        bool bAppliedRenderPercentageByCode = false;
-        bool bForceApplyRenderPercentage = false;
-        int32 PreviousGroups[GroupFieldCount]{};
+        BridgeQualityPolicy::FRenderPercentageState RenderPercentageState;
         FDetailValues ActiveDetails;
-        FDetailValues AppliedFields;
+        BridgeQualityPolicy::TAppliedFieldState<FDetailValues> FieldState;
         int32 FrameSyncMode = BridgeFrameSync::Full;
-        float AppliedRenderPercentage = INDEX_NONE;
         FIntPoint LastViewportSize = FIntPoint::ZeroValue;
         uint64 ReportedDimensions = 0;
         BridgeUpscaling::FSettings Upscaling;
@@ -748,22 +826,15 @@ namespace
         BridgeFrameGeneration::FStatus FrameGeneration;
     };
 
-    FDetailValues ReadDetails(const FQualityState& State, bool* bRetryRead = nullptr);
-
     FQualityState& Quality()
     {
         static FQualityState State = []
         {
             FQualityState Value;
-            if (!FParse::Value(FCommandLine::Get(), TEXT("BridgeQualityFile="), Value.Path))
+            Value.Files.Initialize();
+            if (Value.Files.HasPath())
             {
-                Value.Path = FPlatformMisc::GetEnvironmentVariable(TEXT("MCUE_QUALITY_FILE"));
-            }
-            if (!Value.Path.IsEmpty())
-            {
-                Value.Path = FPaths::ConvertRelativePathToFull(Value.Path);
-                Value.DetailsPath = FPaths::Combine(FPaths::GetPath(Value.Path), TEXT("minecraftue-graphics.txt"));
-                const FDetailValues Initial = ReadDetails(Value);
+                const FDetailValues Initial = Value.Files.ReadDetails(Value.ActiveDetails);
                 const int32 ConfiguredEdge = Initial.Values[RegionEdge];
                 if (ConfiguredEdge != INDEX_NONE) Value.TerrainRegionEdge = ConfiguredEdge;
                 if (Initial.Values[PhotoTriggerField] != INDEX_NONE)
@@ -798,16 +869,8 @@ namespace
         return Variable && Variable->GetBool();
     }
 
-    void BeginTemporaryScalability(FQualityState& State)
+    void BeginTemporaryScalability()
     {
-        for (int32 Index = 0; Index < GroupFieldCount; ++Index)
-        {
-            State.PreviousGroups[Index] = IConsoleManager::Get().FindConsoleVariable(Fields[Index])->GetInt();
-        }
-        if (Scalability::IsTemporaryQualityLevelActive())
-        {
-            return;
-        }
         // Leave unrelated groups eligible for normal engine writes while protecting the saved baseline.
         Scalability::FQualityLevels Unmanaged(false);
         Unmanaged.ResolutionQuality = -1;
@@ -823,34 +886,13 @@ namespace
         Unmanaged.ShadingQuality = -1;
         Unmanaged.LandscapeQuality = -1;
         Scalability::ToggleTemporaryQualityLevels(true, Unmanaged);
-        State.bOwnsTemporaryScalability = true;
     }
 
-    FDetailValues ReadDetails(const FQualityState& State, bool* bRetryRead)
+    FDetailValues ParseDetailsText(const FString& Text, FDetailValues Details, bool bLocalFab)
     {
-        FDetailValues Details;
-#if WITH_EDITOR
-        // An explicit local launch must work even with old saved backend overrides.
-        const bool bLocalFab = FParse::Param(FCommandLine::Get(), TEXT("BridgeLocalFab"));
-        if (bLocalFab)
-        {
-            Details.Values[CloudBackendCvar] = 1;
-            Details.Values[WeatherBackendCvar] = 1;
-        }
+#if !WITH_EDITOR
+        (void)bLocalFab;
 #endif
-        if (State.DetailsPath.IsEmpty()) return Details;
-        const int64 Bytes = IFileManager::Get().FileSize(*State.DetailsPath);
-        if (Bytes < 0) return Details;
-        if (Bytes > 8192)
-        {
-            return State.ActiveDetails;
-        }
-        FString Text;
-        if (!FFileHelper::LoadFileToString(Text, *State.DetailsPath))
-        {
-            if (bRetryRead) *bRetryRead = true;
-            return State.ActiveDetails;
-        }
         TArray<FString> Lines;
         Text.ParseIntoArrayLines(Lines);
         for (const FString& Line : Lines)
@@ -870,6 +912,7 @@ namespace
                     (Spec.Field == FogGrid && Number > 0 && Number < 4) ||
                     (Spec.Field == RenderResolutionField && Number > 0 && Number < 360) ||
                     (Spec.Field == FrameGenMultiplierField && Number == 1) ||
+                    (Spec.Field == HdrPeakField && Number > 0 && Number < 200) ||
                     (Spec.Field == SpgTraceResolution && Number != 4 && Number != 8 && Number != 16) ||
                     (Spec.Field == RadianceProbeResolution && Number != 16 && Number != 32))
                 {
@@ -885,13 +928,46 @@ namespace
         return Details;
     }
 
+    FDetailValues FQualityFiles::ReadDetails(const FDetailValues& ActiveDetails, bool* bRetryRead) const
+    {
+        FDetailValues Details;
+#if WITH_EDITOR
+        // An explicit local launch must work even with old saved backend overrides.
+        const bool bLocalFab = FParse::Param(FCommandLine::Get(), TEXT("BridgeLocalFab"));
+        if (bLocalFab)
+        {
+            Details.Values[CloudBackendCvar] = 1;
+            Details.Values[WeatherBackendCvar] = 1;
+        }
+#endif
+        if (DetailsPath.IsEmpty()) return Details;
+        const int64 Bytes = IFileManager::Get().FileSize(*DetailsPath);
+        if (Bytes < 0) return Details;
+        if (Bytes > 8192)
+        {
+            return ActiveDetails;
+        }
+        FString Text;
+        if (!FFileHelper::LoadFileToString(Text, *DetailsPath))
+        {
+            if (bRetryRead) *bRetryRead = true;
+            return ActiveDetails;
+        }
+#if WITH_EDITOR
+        return ParseDetailsText(Text, Details, bLocalFab);
+#else
+        return ParseDetailsText(Text, Details, false);
+#endif
+    }
+
     int32 DetailOrDefault(const FDetailValues& Details, EQualityField Field, int32 Default)
     {
         const int32 Value = Details.Values[Field];
         return Value == INDEX_NONE ? Default : Value;
     }
 
-    void ApplyPresetLightingFields(FDetailValues& Chosen, const FDetailValues& Details, const FPresetProfile& Preset)
+    void ApplyPresetLightingFields(FDetailValues& Chosen, const FDetailValues& Details, const FPresetProfile& Preset,
+        bool bHasWindows, bool bHasEmitters = false, bool bWaterUnderside = false)
     {
         const bool bHardwareTracing = Chosen.Values[HardwareTracing] == 1;
         const bool bSoftwareLumen = Chosen.Values[SoftwareLumenField] == 1;
@@ -915,9 +991,15 @@ namespace
         const bool bHardReflections = bHardwareTracing && Chosen.Values[HardwareReflections] == 1 &&
             DetailOrDefault(Details, ReflectionHardwareTracing, Preset.ReflectionHardwareTracing) != 0;
         Chosen.Values[ReflectionHardwareTracing] = bHardReflections;
-        // Keep an exact-material reflection fallback where a hit has no valid cached lighting.
+        // Procedural terrain can have an RT hit without a valid Lumen card.
+        // With front-layer reflections those hits otherwise turn windows black.
+        // Only retry misses. An explicit choice still controls this global UE pass.
+        const bool bFrontLayer = DetailOrDefault(Details, TranslucencyReflectionsField, Preset.TranslucencyReflections) != 0;
+        // Total internal reflection sees off-screen terrain through the SLW
+        // pass, independent of front-layer glass. No card means black there.
+        const bool bRetryHits = bWaterUnderside || bHasEmitters || (bFrontLayer && bHasWindows);
         Chosen.Values[ReflectionHitLightingFallback] = bHardReflections
-            ? DetailOrDefault(Details, ReflectionHitLightingFallback, Preset.ReflectionHitFallback) : 0;
+            ? DetailOrDefault(Details, ReflectionHitLightingFallback, bRetryHits ? 1 : Preset.ReflectionHitFallback) : 0;
         Chosen.Values[SpgDownsample] = DetailOrDefault(Details, SpgDownsample, Preset.SpgDownsample);
         Chosen.Values[SpgIntegrateDownsample] = DetailOrDefault(Details, SpgIntegrateDownsample, Preset.SpgIntegrateDownsample);
         Chosen.Values[SpgTraceResolution] = DetailOrDefault(Details, SpgTraceResolution, Preset.SpgTraceResolution);
@@ -940,8 +1022,10 @@ namespace
             Details, WaterReflectionDownsample, Preset.WaterReflectionDownsample);
         Chosen.Values[WaterReflectionCheckerboard] = DetailOrDefault(
             Details, WaterReflectionCheckerboard, Preset.WaterReflectionCheckerboard);
+        Chosen.Values[WaterSmoothingCvar] = DetailOrDefault(Details, WaterSmoothingCvar, 0);
+        // Follow the appearance preference unless the advanced reflection setting overrides it.
         Chosen.Values[WaterReflectionDenoising] = DetailOrDefault(
-            Details, WaterReflectionDenoising, Preset.WaterReflectionDenoising);
+            Details, WaterReflectionDenoising, Chosen.Values[WaterSmoothingCvar]);
         Chosen.Values[WaterRefractionDownsample] = Preset.WaterRefractionDownsample;
         Chosen.Values[ReflectionAsyncCompute] = DetailOrDefault(Details, ReflectionAsyncCompute, 0);
 
@@ -972,10 +1056,98 @@ namespace
             && Enabled(TEXT("r.MegaLights.EnableForProject"));
     }
 
+    int32 AdaptiveCloudTier(bool bRegional, FResolvedPreset Selection, const FDetailValues& Details)
+    {
+        // Explicit Mac Performance keeps Cinematic raster visuals. Start regional
+        // clouds at Balanced before the first GPU timing can arrive.
+        const bool bMetalCinema = PLATFORM_MAC && Selection.Id == PresetCinematic;
+        const int32 Tier = bMetalCinema || (Selection.Id == PresetPerformance && Selection.VisualTier == PresetCinematic)
+            ? PresetBalanced : VisualTierForPreset(Selection.VisualTier);
+        return BridgeCloudBudget::Automatic(Tier, bRegional, false,
+            Details.Values[CloudScale] != INDEX_NONE, CVarCloudAdaptive.GetValueOnGameThread()) ? Tier : 0;
+    }
+
+    bool CanRequestCloudAsync()
+    {
+        // UE 5.8 schedules this work after Lumen, before the opaque lighting
+        // passes. RDG owns the fences, resource transitions and fallback.
+        if (!GSupportsEfficientAsyncCompute || !GRHISupportsSeparateDepthStencilCopyAccess ||
+            CVarCloudAsync.GetValueOnGameThread() == 0) return false;
+        // Match ShouldUseComputeCloud in UE before advertising an eligible
+        // compute path. A renderer with MSAA cannot bind its scene target UAV.
+        if (!UE::PixelFormat::HasCapabilities(PF_FloatRGBA, EPixelFormatCapabilities::TypedUAVLoad) ||
+            !UE::PixelFormat::HasCapabilities(PF_G16R16F, EPixelFormatCapabilities::TypedUAVLoad) ||
+            GetDefaultMSAACount(GMaxRHIFeatureLevel) > 1) return false;
+        auto& Console = IConsoleManager::Get();
+        static const auto* Vrt = Console.FindConsoleVariable(TEXT("r.VolumetricRenderTarget"));
+        static const auto* Mode = Console.FindConsoleVariable(TEXT("r.VolumetricRenderTarget.Mode"));
+        static const auto* FogLate = Console.FindConsoleVariable(TEXT("r.VolumetricCloud.ApplyFogLate"));
+        static const auto* DisableCompute = Console.FindConsoleVariable(TEXT("r.VolumetricCloud.DisableCompute"));
+        static const auto* HighAP = Console.FindConsoleVariable(TEXT("r.VolumetricCloud.HighQualityAerialPerspective"));
+        static const auto* ShadowDebug = Console.FindConsoleVariable(TEXT("r.VolumetricCloud.ShadowMap.Debug"));
+        static const auto* AODebug = Console.FindConsoleVariable(TEXT("r.VolumetricCloud.SkyAO.Debug"));
+        static const auto* Async = Console.FindConsoleVariable(TEXT("r.RDG.AsyncCompute"));
+        static const auto* Immediate = Console.FindConsoleVariable(TEXT("r.RDG.ImmediateMode"));
+        static const auto* Merge = Console.FindConsoleVariable(TEXT("r.RDG.MergeRenderPasses"));
+        // RDG cannot move cross-queue fences into a merged tile render pass.
+        if (Merge && Merge->GetInt() && RHIHasTiledGPU(GMaxRHIShaderPlatform)) return false;
+        // The native async path skips high-quality aerial perspective and
+        // cloud debug views. Preserve those choices on the graphics queue.
+        return Vrt && Vrt->GetInt() > 0 && Mode && BridgeCloudBudget::SupportsLateFog(Mode->GetInt()) &&
+            FogLate && FogLate->GetInt() > 0 &&
+            DisableCompute && DisableCompute->GetInt() == 0 && HighAP && HighAP->GetInt() == 0 &&
+            (!Async || Async->GetInt() > 0) && (!Immediate || Immediate->GetInt() == 0) &&
+            (!ShadowDebug || ShadowDebug->GetInt() == 0) && (!AODebug || AODebug->GetInt() == 0);
+    }
+
+    int32 DefaultFrameSync(FResolvedPreset Selection)
+    {
+        // ResolveFrameSync still requires threaded rendering and an RHI or present fence.
+        return PLATFORM_MAC && Selection.Id == PresetCinematic ? BridgeFrameSync::OverlapRhi : BridgeFrameSync::Full;
+    }
+
+    bool SupportsGlassProjection()
+    {
+#if MC_GLASS_RGB
+        return FBridgeGlassSun::Enabled();
+#else
+        return false;
+#endif
+    }
+
+    constexpr int32 ResolveGlassMode(int32 Requested, bool bCanProject)
+    {
+        return Requested >= 2 && !bCanProject ? 1 : Requested;
+    }
+
     FDetailValues FieldsFor(const FQualityState& State, FResolvedPreset Selection, const FDetailValues& Details)
     {
         const int32 PresetIndex = Selection.VisualTier;
-        const FPresetProfile& Preset = PresetProfile(PresetIndex);
+        FPresetProfile Preset = PresetProfile(PresetIndex);
+        // Keep the three decks, cloud shadows, software Lumen and full water.
+        // Budget secondary lighting before resolving explicit user overrides.
+        const bool bMetalCinema = PLATFORM_MAC && Selection.Id == PresetCinematic;
+        if (bMetalCinema)
+        {
+            Preset.RenderScale = 85;
+            Preset.HistoryScale = 100;
+            Preset.AntiAliasingQuality = 2;
+            Preset.PostProcessQuality = 3;
+            Preset.ShadowQuality = 3;
+            Preset.ShadowBackend = 0;
+            Preset.CsmResolution = 1536;
+            Preset.GiQuality = 2;
+            Preset.ReflectionQuality = 2;
+            Preset.SpgDownsample = 32;
+            Preset.SpgIntegrateDownsample = 2;
+            Preset.SpgTraceResolution = 8;
+            Preset.RadianceBudget = 56;
+            Preset.RadianceProbeResolution = 16;
+            Preset.ReflectionDownsample = 2;
+            Preset.ReflectionBounces = 1;
+            Preset.ReflectionRoughness = 30;
+            Preset.FogGrid = 8;
+        }
         FDetailValues Chosen = Details;
         if (Selection.Id == PresetPerformance && PresetIndex == PresetCinematic)
         {
@@ -996,7 +1168,8 @@ namespace
         Chosen.Values[FallbackLightBudget] = DetailOrDefault(Details, FallbackLightBudget, Preset.FallbackLightBudget);
         Chosen.Values[ShadowRays] = DetailOrDefault(Details, ShadowRays, Preset.ShadowRays);
         Chosen.Values[TerrainRange] = DetailOrDefault(Details, TerrainRange, Preset.TerrainRange);
-        Chosen.Values[GlassLightingCvar] = DetailOrDefault(Details, GlassLightingCvar, Preset.GlassLighting);
+        Chosen.Values[GlassLightingCvar] = ResolveGlassMode(
+            DetailOrDefault(Details, GlassLightingCvar, Preset.GlassLighting), SupportsGlassProjection());
         Chosen.Values[EndBlackHoleStepsCvar] = Preset.EndBlackHoleSteps;
 
         const int32 RequestedMode = DetailOrDefault(Details, HardwareTracing, PresetProfile(Selection.Id).HardwareLighting);
@@ -1046,26 +1219,27 @@ namespace
 
         const int32 CloudScalePct = DetailOrDefault(Details, CloudScale, Preset.CloudScale);
         Chosen.Values[VolumetricCloud] = CloudScalePct > 0;
-        const int32 CloudMode = DetailOrDefault(Details, CloudRenderModeField, Preset.CloudRenderMode);
         const float CloudBudgetScale = CloudScalePct * 0.01f;
-        // The saved selector's third option uses full tracing (UE mode 3).
-        Chosen.Values[CloudTargetModeCvar] = CloudMode >= 2 ? 3 : CloudMode;
+        // One native full-resolution trace path, independent of the sample budget.
+        Chosen.Values[CloudTargetModeCvar] = 3;
         const int32 VisualTier = VisualTierForPreset(PresetIndex);
         const bool bCinematic = VisualTier >= PresetCinematic;
         const bool bHigh = VisualTier >= PresetHigh;
-        const int32 BaseViewSamples = CloudMode >= 2 ? (bCinematic ? 512 : (bHigh ? 384 : 256)) :
-            (CloudMode == 1 ? (bHigh ? 256 : 144) : 96);
-        const int32 BaseShadowSamples = CloudMode >= 2 ? (bCinematic ? 32 : 24) :
-            (CloudMode == 1 ? (bHigh ? 16 : 11) : 8);
-        const bool bTravelClouds = BridgeLightingPolicy::ReduceClouds(PresetIndex, bSoftwareLumen, State.Travel.CloudsLimited,
-            Details.Values[CloudScale] == INDEX_NONE && Details.Values[CloudRenderModeField] == INDEX_NONE) &&
+        const int32 CloudTier = AdaptiveCloudTier(State.bRegionalCloudVolume, Selection, Details);
+        const auto Maps = BridgeCloudBudget::Maps(CloudTier ? CloudTier : VisualTier, CloudTier && State.bCloudMapBudget);
+        Chosen.Values[CloudMapSizeCvar] = Maps.ShadowMax;
+        Chosen.Values[CloudSkyAOSizeCvar] = Maps.SkyAOMax;
+        const bool bTravelClouds = !CloudTier && BridgeLightingPolicy::ReduceClouds(PresetIndex, bSoftwareLumen, State.Travel.CloudsLimited,
+            Details.Values[CloudScale] == INDEX_NONE) &&
             CVarTravelClouds.GetValueOnGameThread() != 0;
         Chosen.Values[CloudViewSamplesCvar] = FMath::Max(2,
-            FMath::RoundToInt(BaseViewSamples * CloudBudgetScale * (bTravelClouds ? (State.Travel.Limited ? .5625f : .6875f) : 1.f)));
+            FMath::RoundToInt(Preset.CloudViewCap * CloudBudgetScale * (bTravelClouds ? (State.Travel.Limited ? .5625f : .6875f) : 1.f)));
         Chosen.Values[CloudShadowSamplesCvar] = FMath::Max(2,
-            FMath::RoundToInt(BaseShadowSamples * CloudBudgetScale * (bTravelClouds ? .75f : 1.f)));
-        Chosen.Values[CloudSampleDistanceCvar] = CloudMode >= 2 ? (bCinematic ? 15 : 20) :
-            (CloudMode == 1 ? (bHigh ? 30 : 50) : 70);
+            FMath::RoundToInt(Preset.CloudShadowCap * CloudBudgetScale * (bTravelClouds ? .75f : 1.f)));
+        // Keep fixed-budget sample spacing tied to the deck and preset.
+        Chosen.Values[CloudSampleDistanceCvar] = State.bRegionalCloudVolume && State.Volume.Physical
+            ? (bCinematic ? 42 : (bHigh ? 80 : 48))
+            : (bCinematic ? 15 : (bHigh ? 30 : (State.bRegionalCloudVolume ? 11 : 70)));
         if (bHigh)
         {
             Chosen.Values[CloudZeroDensityStepCvar] =
@@ -1075,8 +1249,22 @@ namespace
             Chosen.Values[CloudDistantSkyCvar] = 1;
             Chosen.Values[CloudFogEdgesCvar] = 1;
         }
+        if (CloudTier)
+        {
+            const auto Trace = BridgeCloudBudget::Trace(CloudTier, State.CloudBudget.Level, State.NearCloudBand,
+                State.Volume.Physical, State.Volume.Cyclone > 0);
+            Chosen.Values[CloudViewSamplesCvar] = Trace.View;
+            Chosen.Values[CloudShadowSamplesCvar] = Trace.Shadow;
+            Chosen.Values[CloudSampleDistanceCvar] = Trace.DistanceTenthsKm;
+            Chosen.Values[CloudMinSamplesCvar] = 4 + 2 * State.NearCloudBand;
+            Chosen.Values[CloudZeroDensityStepCvar] = 1;
+        }
+        // Mode 3 does not support the late-fog async route.
+        if (State.bRegionalCloudVolume)
+            Chosen.Values[CloudPreferAsyncCvar] = int32(State.bCloudAsync &&
+                BridgeCloudBudget::SupportsLateFog(Chosen.Values[CloudTargetModeCvar]));
         // Single owner for fog depth slices across all presets (Perf/Balanced=64, High/RasterHigh=96, Ultra/Cinematic=128).
-        Chosen.Values[FogGridSlicesCvar] = VisualTier >= PresetUltra ? 128 : (bHigh ? 96 : 64);
+        Chosen.Values[FogGridSlicesCvar] = bMetalCinema ? 96 : VisualTier >= PresetUltra ? 128 : (bHigh ? 96 : 64);
 
         const int32 Layers = DetailOrDefault(Details, CloudLayersField, Preset.CloudLayers);
         Chosen.Values[CloudMidLayerCvar] = Layers >= 2 ? 100 : 0;
@@ -1104,8 +1292,8 @@ namespace
             Chosen.Values[WaterDistortionCvar] = Details.Values[WaterLensFxField];
         }
 
-        ApplyPresetLightingFields(Chosen, Details, Preset);
-        Chosen.Values[OneFrameThreadLag] = DetailOrDefault(Details, OneFrameThreadLag, BridgeFrameSync::Full);
+        ApplyPresetLightingFields(Chosen, Details, Preset, State.bHasWindows, State.bHasEmitters, State.bWaterUnderside);
+        Chosen.Values[OneFrameThreadLag] = DetailOrDefault(Details, OneFrameThreadLag, DefaultFrameSync(Selection));
 #if PLATFORM_MAC
         const float Scale = State.Upscaling.RenderPercentage > 0 ? State.Upscaling.RenderPercentage : Chosen.Values[RenderScale];
         if (BridgeMetalFX::Requested() && Scale > 0 && Scale < 100 && Chosen.Values[DynamicResMode] == 0 &&
@@ -1171,6 +1359,12 @@ namespace
             else if (VisualTier >= PresetBalanced)
             {
                 Chosen.Values[VsmMaxPhysicalPages] = 6144;
+#if MC_GLASS_RGB
+                // Local VSM requests adapt before creating the first shadow. Avoid reserving
+                // extra pages for the old unbounded local resolution on this tier.
+                if (FBridgeGlassSun::LocalShadows())
+                    Chosen.Values[VsmMaxPhysicalPages] = 4096;
+#endif
                 Chosen.Values[VsmSmrtSamplesDirectional] = 4;
             }
             else
@@ -1200,8 +1394,8 @@ namespace
                 Chosen.Values[VsmClipmapLastLevel] = 20;
             }
         }
-        // Above-water volumetric fog only needs full directional light-function resolution when stained-glass shafts are enabled.
-        if (Chosen.Values[GlassLightingCvar] == 0)
+        // Only physical glass needs a full-resolution directional light function for shafts.
+        if (Chosen.Values[GlassLightingCvar] != 1)
         {
             Chosen.Values[VolumetricFogLightFunctionScale] = 5;
         }
@@ -1213,10 +1407,10 @@ namespace
         return Chosen;
     }
 
-    int32 ResolveFrameSync(const FDetailValues& Details)
+    int32 ResolveFrameSync(int32 Requested)
     {
         static const auto* SyncType = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GTSyncType"));
-        return BridgeFrameSync::Resolve(DetailOrDefault(Details, OneFrameThreadLag, BridgeFrameSync::Full),
+        return BridgeFrameSync::Resolve(Requested,
             FApp::IsGame() && GIsThreadedRendering && IsRunningRHIInSeparateThread(), SyncType ? SyncType->GetInt() : 0);
     }
 
@@ -1238,32 +1432,18 @@ namespace
     void ApplyFields(FQualityState& State, FDetailValues Chosen)
     {
         // Keep the boolean engine CVar separate from our three scheduling modes.
-        State.FrameSyncMode = ResolveFrameSync(Chosen);
+        State.FrameSyncMode = ResolveFrameSync(Chosen.Values[OneFrameThreadLag]);
         Chosen.Values[OneFrameThreadLag] = State.FrameSyncMode == BridgeFrameSync::Full ? 0 : 1;
-        bool bNewGroups = false;
-        for (int32 Index = 0; Index < GroupFieldCount; ++Index)
-        {
-            bNewGroups |= Chosen.Values[Index] != INDEX_NONE;
-        }
-        if (bNewGroups && !State.bOverridesScalability)
-        {
-            BeginTemporaryScalability(State);
-        }
-        if (bNewGroups || (State.bOverridesScalability && !State.bOwnsTemporaryScalability))
-        {
-            for (int32 Index = 0; Index < GroupFieldCount; ++Index)
+        State.ScalabilityState.Apply(Chosen.Values, INDEX_NONE,
+            [](int32 Index) { return IConsoleManager::Get().FindConsoleVariable(Fields[Index])->GetInt(); },
+            []() { return Scalability::IsTemporaryQualityLevelActive(); },
+            []() { BeginTemporaryScalability(); },
+            [](int32 Index, int32 Target)
             {
                 IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Fields[Index]);
-                const int32 Target = Chosen.Values[Index] == INDEX_NONE ? State.PreviousGroups[Index] : Chosen.Values[Index];
                 if (Variable->GetInt() != Target) Variable->SetWithCurrentPriority(Target);
-            }
-        }
-        if (!bNewGroups && State.bOwnsTemporaryScalability)
-        {
-            Scalability::ToggleTemporaryQualityLevels(false);
-            State.bOwnsTemporaryScalability = false;
-        }
-        State.bOverridesScalability = bNewGroups;
+            },
+            []() { Scalability::ToggleTemporaryQualityLevels(false); });
 
         static const FName Tag(TEXT("MinecraftBridgeQuality"));
         const bool bDynamicRes = Chosen.Values[DynamicResMode] == 1;
@@ -1273,48 +1453,18 @@ namespace
         const float RenderPercentage = (bDynamicRes || bFsrPreset) ? 0.0f
             : (State.Upscaling.RenderPercentage > 0.0f ? State.Upscaling.RenderPercentage : float(Chosen.Values[RenderScale]));
         const bool bUseCodePriority = bFsrCustom;
-        // FSR applies its quality mode at ECVF_SetByCode and restores on disable; custom FSR target heights overwrite SetByCode directly.
-        if (bFsrPreset)
-        {
-            if (State.AppliedRenderPercentage > 0.0f && !State.bAppliedRenderPercentageByCode)
+        State.RenderPercentageState.Apply(bFsrPreset, bFsrCustom, RenderPercentage, bUseCodePriority,
+            [](float A, float B) { return FMath::IsNearlyEqual(A, B, 0.001f); },
+            [&]() { return IConsoleManager::Get().FindConsoleVariable(Fields[RenderScale]); },
+            [&](IConsoleVariable* Variable) { Variable->Unset(ECVF_SetByGameOverride, Tag); },
+            [&](IConsoleVariable* Variable, float Percentage, bool bCode)
             {
-                if (IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Fields[RenderScale]))
-                {
-                    Variable->Unset(ECVF_SetByGameOverride, Tag);
-                }
-            }
-            State.AppliedRenderPercentage = INDEX_NONE;
-            State.bAppliedRenderPercentageByCode = false;
-        }
-        else if (!FMath::IsNearlyEqual(RenderPercentage, State.AppliedRenderPercentage, 0.001f) ||
-            bUseCodePriority != State.bAppliedRenderPercentageByCode ||
-            (bFsrCustom && State.bForceApplyRenderPercentage))
-        {
-            if (IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Fields[RenderScale]))
+                if (bCode) Variable->Set(Percentage, ECVF_SetByCode);
+                else Variable->Set(Percentage, ECVF_SetByGameOverride, Tag);
+            });
+        State.FieldState.Apply(Chosen, GroupFieldCount, int32(UE_ARRAY_COUNT(Fields)), RenderScale,
+            [&](int32 Index, FDetailValues& Chosen)
             {
-                if (bUseCodePriority)
-                {
-                    if (State.AppliedRenderPercentage > 0.0f && !State.bAppliedRenderPercentageByCode)
-                    {
-                        Variable->Unset(ECVF_SetByGameOverride, Tag);
-                    }
-                    Variable->Set(RenderPercentage, ECVF_SetByCode);
-                }
-                else if (RenderPercentage > 0.0f)
-                {
-                    Variable->Set(RenderPercentage, ECVF_SetByGameOverride, Tag);
-                }
-                else
-                {
-                    Variable->Unset(ECVF_SetByGameOverride, Tag);
-                }
-            }
-            State.AppliedRenderPercentage = RenderPercentage;
-            State.bAppliedRenderPercentageByCode = bUseCodePriority;
-        }
-        State.bForceApplyRenderPercentage = false;
-        for (int32 Index = GroupFieldCount; Index < UE_ARRAY_COUNT(Fields); ++Index)
-        {
             if (Index == VsmMinCameraViewportWidth && Chosen.Values[VirtualShadows] == 1 && Chosen.Values[DirectionalShadows] == 0)
             {
                 // Read both biases after applying or releasing the tuned overrides earlier in this loop.
@@ -1326,10 +1476,12 @@ namespace
                     Chosen.Values[Index] = DirectionalClipmapMinWidth(StaticBias->GetFloat(), MovingBias->GetFloat());
                 }
             }
-            if (Index == RenderScale || Chosen.Values[Index] == State.AppliedFields.Values[Index]) continue;
+            },
+            [&](int32 Index, int32 Next, int32 Previous)
+            {
             if (IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Fields[Index]))
             {
-                const int32 Target = Chosen.Values[Index];
+                const int32 Target = Next;
                 if (Target != INDEX_NONE)
                 {
                     if (Index == ReflectionRoughness || Index == FoliageReflectionRoughness || Index == TonemapperSharpen ||
@@ -1356,13 +1508,13 @@ namespace
                         Variable->Set(Target, ECVF_SetByGameOverride, Tag);
                     }
                 }
-                else if (State.AppliedFields.Values[Index] != INDEX_NONE)
+                else if (Previous != INDEX_NONE)
                 {
                     Variable->Unset(ECVF_SetByGameOverride, Tag);
                 }
             }
-        }
-        State.AppliedFields = Chosen;
+            });
+
     }
 
     class FBridgeQualityTrace final : public FSceneViewExtensionBase
@@ -1391,6 +1543,10 @@ namespace
             return Inputs.ReturnUntouchedSceneColorForPostProcessing(Graph);
         }
     };
+
+#if !UE_BUILD_SHIPPING
+#include "BridgeGlassTiming.inl"
+#endif
 
 #if !UE_BUILD_SHIPPING && CSV_PROFILER
     class FBridgePerformanceCapture
@@ -1577,6 +1733,181 @@ namespace
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeAutomaticPresetPolicyTest, "MinecraftUEViewer.Quality.AutomaticPresetPolicy",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeAutomaticPresetPolicyTest::RunTest(const FString&)
+{
+    using BridgeQualityPreset::GiB;
+    int32 HardwareQueries = 0;
+    int32 SoftwareQueries = 0;
+    bool bHardware = true;
+    bool bSoftware = false;
+    const auto H = [&] { ++HardwareQueries; return bHardware; };
+    const auto S = [&] { ++SoftwareQueries; return bSoftware; };
+    const auto Choose = [&](uint64 Dedicated, uint64 Budget)
+    {
+        return BridgeQualityPreset::ChooseAutomaticPreset(Dedicated, Budget, H, S);
+    };
+    TestEqual(TEXT("At 4 GiB dedicated, Performance"), Choose(4 * GiB, 9 * GiB), int32(PresetPerformance));
+    TestEqual(TEXT("At 3 GiB budget, Performance"), Choose(9 * GiB, 3 * GiB), int32(PresetPerformance));
+    TestEqual(TEXT("Low-memory avoids hardware capability query"), HardwareQueries, 0);
+    TestEqual(TEXT("Low-memory avoids software capability query"), SoftwareQueries, 0);
+    TestEqual(TEXT("Known memory at 6 GiB dedicated, Balanced"), Choose(6 * GiB, 9 * GiB), int32(PresetBalanced));
+    TestEqual(TEXT("Known budget at 5 GiB, Balanced"), Choose(9 * GiB, 5 * GiB), int32(PresetBalanced));
+    TestEqual(TEXT("Both memory unknown with hardware, Balanced"), Choose(0, 0), int32(PresetBalanced));
+    TestEqual(TEXT("Hardware and memory just above both limits, High"), Choose(6 * GiB + 1, 5 * GiB + 1), int32(PresetHigh));
+    TestEqual(TEXT("Hardware queries once for each non-low-memory selection"), HardwareQueries, 4);
+    TestEqual(TEXT("Hardware availability avoids software query"), SoftwareQueries, 0);
+    bHardware = false;
+    TestEqual(TEXT("No tracing, Performance"), Choose(9 * GiB, 9 * GiB), int32(PresetPerformance));
+    bSoftware = true;
+    TestEqual(TEXT("Software available at 5 GiB, Balanced"), Choose(5 * GiB, 0), int32(PresetBalanced));
+    TestEqual(TEXT("Software available one byte below 5 GiB, Performance"), Choose(5 * GiB - 1, 0), int32(PresetPerformance));
+    TestEqual(TEXT("No hardware queries twice per selection"), HardwareQueries, 7);
+    TestEqual(TEXT("Software capability evaluated only after absent hardware"), SoftwareQueries, 3);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeAutomaticLightsPresetTest, "MinecraftUEViewer.Quality.AutomaticLights",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeAutomaticLightsPresetTest::RunTest(const FString&)
+{
+    using BridgeQualityPreset::AllowsAutomaticLights;
+    for (int32 Id = 0; Id < PresetCount; ++Id)
+    {
+        const bool Expected = Id == PresetUltra || Id == PresetCinematic;
+        TestEqual(PresetNames[Id], AllowsAutomaticLights(ResolvePreset(Id, PresetHigh, false).Id), Expected);
+        TestEqual(TEXT("Use the resolved automatic choice"), AllowsAutomaticLights(ResolvePreset(Automatic, Id, false).Id), Expected);
+    }
+    TestFalse(TEXT("Mac Performance keeps its own light budget"),
+        AllowsAutomaticLights(ResolvePreset(PresetPerformance, PresetHigh, true).Id));
+    TestFalse(TEXT("Unresolved quality does not request lamps"), AllowsAutomaticLights(Invalid));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeGlassDefaultsTest, "MinecraftUEViewer.Quality.GlassLighting",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeGlassDefaultsTest::RunTest(const FString&)
+{
+    const FQualityState State{};
+    for (int32 Id = 0; Id < PresetCount; ++Id)
+    {
+        const auto Selection = ResolvePreset(Id, PresetHigh, false);
+        const int32 DefaultMode = VisualTierForPreset(Id) <= PresetHigh ? 2 : 1;
+        TestEqual(PresetNames[Id], PresetProfile(Id).GlassLighting, DefaultMode);
+        const int32 EffectiveDefault = ResolveGlassMode(DefaultMode, SupportsGlassProjection());
+        for (const auto& Follow : {Selection, ResolvePreset(Automatic, Id, false)})
+        {
+            TestEqual(TEXT("Glass follows the selected preset when no override is saved"),
+                FieldsFor(State, Follow, FDetailValues{}).Values[GlassLightingCvar], EffectiveDefault);
+        }
+        for (int32 Option : {int32(INDEX_NONE), 0, 1, 2, 3, 4})
+        {
+            const auto Details = ParseDetailsText(FString::Printf(TEXT("glassLighting=%d"), Option), FDetailValues{}, false);
+            const bool bExplicit = Option >= 0 && Option <= 3;
+            TestEqual(TEXT("Accept only valid glass modes"), Details.Values[GlassLightingCvar],
+                bExplicit ? Option : int32(INDEX_NONE));
+            const auto Chosen = FieldsFor(State, Selection, Details);
+            const int32 Request = bExplicit ? Option : DefaultMode;
+            TestEqual(TEXT("Glass projection preserves all modes"), ResolveGlassMode(Request, true), Request);
+            TestEqual(TEXT("Unsupported renderer preserves old off/on values"),
+                ResolveGlassMode(Request, false), Request == 0 ? 0 : 1);
+            TestEqual(TEXT("Glass respects preset, override and renderer support"),
+                Chosen.Values[GlassLightingCvar], ResolveGlassMode(Request, SupportsGlassProjection()));
+        }
+    }
+    const FPresetProfile& High = PresetProfile(PresetHigh);
+    FDetailValues Detail;
+    FDetailValues Chosen;
+    Chosen.Values[HardwareTracing] = Chosen.Values[HardwareReflections] = Chosen.Values[HardwareGi] = 1;
+    ApplyPresetLightingFields(Chosen, Detail, High, true);
+    TestEqual(TEXT("Front reflections retry uncached hits"), Chosen.Values[ReflectionHitLightingFallback], 1);
+    TestEqual(TEXT("Surface cache GI is unchanged"), Chosen.Values[HitLighting], 0);
+    ApplyPresetLightingFields(Chosen, Detail, High, false);
+    TestEqual(TEXT("Last window removed releases automatic fallback"), Chosen.Values[ReflectionHitLightingFallback], High.ReflectionHitFallback);
+    Detail.Values[ReflectionHitLightingFallback] = 1;
+    ApplyPresetLightingFields(Chosen, Detail, High, false);
+    TestEqual(TEXT("Explicit fallback is independent of window presence"), Chosen.Values[ReflectionHitLightingFallback], 1);
+    Detail.Values[ReflectionHitLightingFallback] = 0;
+    ApplyPresetLightingFields(Chosen, Detail, High, true);
+    TestEqual(TEXT("Explicit reflection fallback off wins"), Chosen.Values[ReflectionHitLightingFallback], 0);
+    ApplyPresetLightingFields(Chosen, Detail, High, false, true);
+    TestEqual(TEXT("Manual opt out also controls emitter hits"), Chosen.Values[ReflectionHitLightingFallback], 0);
+    Detail.Values[ReflectionHitLightingFallback] = INDEX_NONE;
+    ApplyPresetLightingFields(Chosen, Detail, High, false, true);
+    TestEqual(TEXT("Retry uncached emitter hits without glass"), Chosen.Values[ReflectionHitLightingFallback], 1);
+    Detail.Values[ReflectionHitLightingFallback] = INDEX_NONE;
+    Detail.Values[TranslucencyReflectionsField] = 0;
+    ApplyPresetLightingFields(Chosen, Detail, High, true);
+    TestEqual(TEXT("Keep the existing opaque-only preset"), Chosen.Values[ReflectionHitLightingFallback], High.ReflectionHitFallback);
+    ApplyPresetLightingFields(Chosen, Detail, High, false, false, true);
+    TestEqual(TEXT("Underwater hits do not require front-layer glass"), Chosen.Values[ReflectionHitLightingFallback], 1);
+    TestEqual(TEXT("Underwater leaves GI unchanged"), Chosen.Values[HitLighting], 0);
+    Detail.Values[ReflectionHitLightingFallback] = 0;
+    ApplyPresetLightingFields(Chosen, Detail, High, true, true, true);
+    TestEqual(TEXT("Explicit off also wins underwater"), Chosen.Values[ReflectionHitLightingFallback], 0);
+    Detail.Values[ReflectionHitLightingFallback] = 1;
+    Chosen.Values[HardwareTracing] = 0;
+    ApplyPresetLightingFields(Chosen, Detail, High, true);
+    TestEqual(TEXT("No RT fallback without hardware tracing"), Chosen.Values[ReflectionHitLightingFallback], 0);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeNaturalWaterTest, "MinecraftUEViewer.Quality.NaturalWater",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeNaturalWaterTest::RunTest(const FString&)
+{
+    for (int32 Id = 0; Id < PresetCount; ++Id)
+    {
+        const bool Expected = Id != PresetPerformance && Id != PresetBalanced;
+        TestEqual(PresetNames[Id], WantsNaturalWater(Id, INDEX_NONE, true, false, false), Expected);
+        TestEqual(TEXT("Automatic uses resolved preset"),
+            WantsNaturalWater(ResolvePreset(Automatic, Id, false).Id, INDEX_NONE, true, false, false), Expected);
+        TestFalse(TEXT("Bare replay stays opt-in"), WantsNaturalWater(Id, INDEX_NONE, false, false, false));
+        TestTrue(TEXT("Explicit preference"), WantsNaturalWater(Id, 1, true, false, false));
+        TestFalse(TEXT("Opt out"), WantsNaturalWater(Id, 0, true, false, false));
+        TestTrue(TEXT("Developer opt-in"), WantsNaturalWater(Id, 0, false, true, false));
+        TestFalse(TEXT("Developer opt-out"), WantsNaturalWater(Id, 1, true, false, true));
+    }
+    for (const auto& Option : NaturalWaterOptions)
+    {
+        TestNotNull(Option.Name, IConsoleManager::Get().FindConsoleVariable(Option.Name));
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeWaterSmoothingTest, "MinecraftUEViewer.Quality.WaterSmoothing",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FBridgeWaterSmoothingTest::RunTest(const FString&)
+{
+    const FQualityState State{};
+    constexpr int32 Options[] = {INDEX_NONE, 0, 1};
+    for (int32 Id = 0; Id < PresetCount; ++Id)
+    {
+        const auto Selection = ResolvePreset(Id, PresetHigh, false);
+        FDetailValues Details;
+        for (int32 Smoothing : Options)
+        {
+            Details.Values[WaterSmoothingCvar] = Smoothing;
+            for (int32 Denoising : Options)
+            {
+                Details.Values[WaterReflectionDenoising] = Denoising;
+                const auto Chosen = FieldsFor(State, Selection, Details);
+                const int32 Expected = Smoothing == 1 ? 1 : 0;
+                TestEqual(TEXT("Water smoothing defaults off across presets"), Chosen.Values[WaterSmoothingCvar], Expected);
+                TestEqual(TEXT("Reflection override takes precedence"), Chosen.Values[WaterReflectionDenoising],
+                    Denoising == INDEX_NONE ? Expected : Denoising);
+            }
+        }
+    }
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBridgeSoftwareGiPreferenceTest, "MinecraftUEViewer.Quality.SoftwareGiPreference",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
 
@@ -1607,8 +1938,8 @@ bool FBridgeMacPerformanceTest::RunTest(const FString&)
     Reference.Values[TonemapperSharpen] = 25;
     Reference.Values[LightingLodCvar] = 0;
     const auto Cine = ResolvePreset(PresetCinematic, PresetPerformance, true);
-    TestTrue(TEXT("Matches every Cinematic field with raster lighting and reference preferences"),
-        Defaults == FieldsFor(State, Cine, Reference));
+    TestTrue(TEXT("Performance keeps its reference preferences independently of Metal Cinema"),
+        Defaults == FieldsFor(State, Mac, Reference));
     TestTrue(TEXT("Raster stays off both tracing paths"),
         Defaults.Values[HardwareTracing] == 0 && Defaults.Values[SoftwareLumenField] == 0 &&
         Defaults.Values[HardwareGi] == 0 && Defaults.Values[HardwareReflections] == 0 && Defaults.Values[MegaLightsAllowed] == 0);
@@ -1624,6 +1955,25 @@ bool FBridgeMacPerformanceTest::RunTest(const FString&)
     TestTrue(TEXT("Explicit settings take precedence"),
         Edited.Values[RenderScale] == 80 && Edited.Values[TonemapperSharpen] == 0 && Edited.Values[LightingLodCvar] == 1);
 
+    FQualityState Regional;
+    Regional.bRegionalCloudVolume = true;
+    Regional.bCloudMapBudget = true;
+    Regional.Volume.Physical = true;
+    if (CVarCloudAdaptive.GetValueOnGameThread() == 1)
+    {
+        const auto Live = FieldsFor(Regional, Mac, {});
+        TestTrue(TEXT("Mac Performance limits first-frame regional clouds while preserving native resolution"),
+            Live.Values[CloudTargetModeCvar] == 3 && Live.Values[CloudViewSamplesCvar] == 62 &&
+            Live.Values[CloudShadowSamplesCvar] == 5 && Live.Values[CloudMapSizeCvar] == 320 &&
+            Live.Values[RenderScale] == 100 && Live.Values[WaterP3Cvar] == 1);
+        FDetailValues Manual;
+        Manual.Values[CloudScale] = 100;
+        TestTrue(TEXT("Manual tracing remains explicit and Mac Cinematic starts with bounded cloud cost"),
+            FieldsFor(Regional, Mac, Manual).Values[CloudTargetModeCvar] == 3 &&
+            FieldsFor(Regional, Cine, Manual).Values[CloudViewSamplesCvar] == 512 &&
+            FieldsFor(Regional, Cine, {}).Values[CloudViewSamplesCvar] == (PLATFORM_MAC ? 62 : 512));
+    }
+
     const auto LowMemory = ResolvePreset(Automatic, PresetPerformance, true);
     TestTrue(TEXT("Auto and other platforms keep lightweight Performance"),
         LowMemory == ResolvePreset(PresetPerformance, PresetHigh, false) &&
@@ -1638,12 +1988,23 @@ bool FBridgeMacPerformanceTest::RunTest(const FString&)
 
 int32 BridgeQuality::StartupFrameGenerationBackend()
 {
-    return ReadDetails(Quality()).Values[FrameGenBackendField];
+    const FQualityState& State = Quality();
+    return State.Files.ReadDetails(State.ActiveDetails).Values[FrameGenBackendField];
+}
+
+int32 BridgeQuality::ActiveFrameSync()
+{
+    return ActualFrameSync(Quality());
+}
+
+bool BridgeQuality::IsRhiOverlapConfigured()
+{
+    return Quality().FrameSyncMode == BridgeFrameSync::OverlapRhi;
 }
 
 void BridgeQuality::SyncEndFrame()
 {
-    if (!GIsThreadedRendering || ActualFrameSync(Quality()) != BridgeFrameSync::OverlapRhi)
+    if (!GIsThreadedRendering || ActiveFrameSync() != BridgeFrameSync::OverlapRhi)
     {
         return;
     }
@@ -1651,18 +2012,19 @@ void BridgeQuality::SyncEndFrame()
     // Retire this frame's scene commands on the RT. Only RHI submission can overlap the next tick.
     FRenderCommandFence Fence;
     Fence.BeginFence(FRenderCommandFence::ESyncDepth::RenderThread);
+    BridgeSessionPerf::Mark(TEXT("rt_wait"));
     Fence.Wait(true);
+    BridgeSessionPerf::Mark(nullptr);
 }
 
 void BridgeQuality::Tick()
 {
     FQualityState& State = Quality();
     const double Now = FPlatformTime::Seconds();
-    if (Now < State.NextRead)
+    if (!State.Files.Begin(Now))
     {
         return;
     }
-    State.NextRead = Now + 0.10;
     bool bReadSettings = State.ActivePreset.Id == Invalid;
     if (State.ActivePreset.Id == Invalid)
     {
@@ -1689,38 +2051,9 @@ void BridgeQuality::Tick()
         }
         State.DedicatedVideoMemory = GRHIGlobals.GpuInfo.DedicatedVideoMemory;
     }
-    if (!State.Path.IsEmpty())
-    {
-        const FSettingsFileStamp QualityStamp = ReadSettingsFileStamp(State.Path);
-        const FSettingsFileStamp DetailsStamp = ReadSettingsFileStamp(State.DetailsPath);
-        bReadSettings = bReadSettings || Now >= State.NextContentRead ||
-            QualityStamp != State.LastQualityStamp || DetailsStamp != State.LastDetailsStamp;
-        State.LastQualityStamp = QualityStamp;
-        State.LastDetailsStamp = DetailsStamp;
-    }
-
-    int32 Requested = bReadSettings ? State.LaunchPreset : State.RequestedPreset;
+    bReadSettings = State.Files.Observe(Now, bReadSettings);
     bool bRetryRead = false;
-    if (bReadSettings && !State.Path.IsEmpty())
-    {
-        const int64 Bytes = IFileManager::Get().FileSize(*State.Path);
-        FString Text;
-        bRetryRead = Bytes >= 0 && Bytes <= 128 && !FFileHelper::LoadFileToString(Text, *State.Path);
-        const bool bReadError = Bytes > 128 || bRetryRead;
-        Text.TrimStartAndEndInline();
-        if (bReadError || !Text.IsEmpty())
-        {
-            Requested = bReadError ? Invalid : Parse(Text);
-            if (Requested == Invalid)
-            {
-                if (bReadError) Text = TEXT("<unreadable>");
-                UE_CLOG(Text != State.LastValue, LogMinecraftBridgeQuality, Warning,
-                    TEXT("Invalid value in BridgeQualityFile; keeping the current quality."));
-                State.LastValue = MoveTemp(Text);
-                Requested = State.RequestedPreset == Invalid ? State.LaunchPreset : State.RequestedPreset;
-            }
-        }
-    }
+    int32 Requested = State.Files.ReadRequested(bReadSettings, State.LaunchPreset, State.RequestedPreset, bRetryRead);
 #if WITH_EDITOR
     if (FParse::Param(FCommandLine::Get(), TEXT("BridgeLocalFab")) &&
         FParse::Param(FCommandLine::Get(), TEXT("BridgeLockLaunchQuality")))
@@ -1728,17 +2061,34 @@ void BridgeQuality::Tick()
         Requested = State.LaunchPreset;
     }
 #endif
-    const FDetailValues Details = bReadSettings ? ReadDetails(State, &bRetryRead) : State.ActiveDetails;
+    const FDetailValues Details = bReadSettings ? State.Files.ReadDetails(State.ActiveDetails, &bRetryRead) : State.ActiveDetails;
     if (State.ActivePreset.Id == Invalid)
     {
         State.AutomaticPreset = ChooseAutomaticPreset(State.DedicatedVideoMemory, State.LocalVramBudget, Details);
     }
     const FResolvedPreset Selected = ResolvePreset(Requested, State.AutomaticPreset, PLATFORM_MAC != 0);
+    const bool bWantsWater = RequestedNaturalWater(Selected.Id, Details.Values[NaturalWaterField]);
+    if (State.ActivePreset.Id == Invalid && bWantsWater)
+    {
+        State.bNaturalWater = ConfigureNaturalWater();
+    }
     if (bReadSettings)
     {
-        State.NextContentRead = bRetryRead ? Now : Now + 1.0;
+        State.Files.CompleteRead(Now, bRetryRead);
     }
 
+    if (BridgeHdr::Update({
+            DetailOrDefault(Details, HdrOutputField, 0), DetailOrDefault(Details, HdrPeakField, 0),
+            DetailOrDefault(Details, HdrPaperField, 203), DetailOrDefault(Details, HdrUiField, 203),
+            DetailOrDefault(Details, HdrCalibrationField, 0)}, Now))
+    {
+        State.EffectiveStatus.MarkImmediate();
+    }
+    // Moving a calibration slider must not reapply unrelated lighting, GI or upscaler settings.
+    for (int32 I = HdrOutputField; I <= HdrCalibrationField; ++I)
+    {
+        State.ActiveDetails.Values[I] = Details.Values[I];
+    }
     const int32 FrameGenerationMultiplier = DetailOrDefault(Details, FrameGenMultiplierField, 0);
     const BridgeFrameGeneration::FStatus FrameGeneration = BridgeFrameGeneration::Update(
         Details.Values[FrameGenBackendField], FrameGenerationMultiplier);
@@ -1754,7 +2104,8 @@ void BridgeQuality::Tick()
     const bool bDynamicResRequested = Details.Values[UpscalerField] == INDEX_NONE && Details.Values[DynamicResField] == 1;
     const int32 EffectiveTargetHeight = bDynamicResRequested ? 0 : TargetHeight;
     const bool bSettingsChanged = Requested != State.RequestedPreset || Selected != State.ActivePreset ||
-        Details != State.ActiveDetails || ResolveFrameSync(Details) != State.FrameSyncMode;
+        Details != State.ActiveDetails ||
+        ResolveFrameSync(DetailOrDefault(Details, OneFrameThreadLag, DefaultFrameSync(Selected))) != State.FrameSyncMode;
     const bool bViewportScaleChanged = !bSettingsChanged && EffectiveTargetHeight > 0 &&
         ViewportSize.Y > 0 && ViewportSize != State.LastViewportSize;
     const bool bDimensionsChanged = ObservedDims != State.ReportedDimensions;
@@ -1762,7 +2113,7 @@ void BridgeQuality::Tick()
         Observed != EMethod::Pending && Observed != State.Upscaling.Active;
     if (!bSettingsChanged && !bViewportScaleChanged && !bRuntimeFallback && !bFrameGenerationChanged &&
         Observed == State.ReportedUpscaler && !bDimensionsChanged && FrameGenerationTrace.IsEmpty() &&
-        !(State.bStatusDirty && Now >= State.NextStatusWrite))
+        !State.EffectiveStatus.Due(Now))
     {
         return;
     }
@@ -1817,7 +2168,11 @@ void BridgeQuality::Tick()
         const bool bForceFsrQualityRefresh = bWasCustomFsr &&
             State.Upscaling.Active == EMethod::FSR && !State.Upscaling.bCustomScale;
         BridgeUpscaling::Apply(State.Upscaling, bForceFsrQualityRefresh);
-        State.bForceApplyRenderPercentage = State.Upscaling.Active == EMethod::FSR && State.Upscaling.bCustomScale;
+        State.RenderPercentageState.RequestForce(State.Upscaling.Active == EMethod::FSR && State.Upscaling.bCustomScale);
+        UE_CLOG(bSettingsChanged && Details.Values[GlassLightingCvar] >= 2 && !SupportsGlassProjection(),
+            LogMinecraftBridgeQuality, Warning,
+            TEXT("Requested glassLighting=%d requires the RGB deferred projection hook. Using glassLighting=1 on this renderer."),
+            Details.Values[GlassLightingCvar]);
         ApplyFields(State, FieldsFor(State, Selected, Details));
         State.ActiveDetails = Details;
         State.RequestedPreset = Requested;
@@ -1835,11 +2190,36 @@ void BridgeQuality::Tick()
             Effective += FString::Printf(TEXT(" %s=%s"), Field, *Variable->GetString());
         }
     }
-    Effective += FString::Printf(TEXT(" mcue.VoxelGI=%d"), VoxelGiRequested(State.ActiveDetails));
+    Effective += FString::Printf(TEXT(" NaturalWater=%d NaturalWaterRestart=%d"),
+        int32(State.bNaturalWater), int32(bWantsWater != State.bNaturalWater));
+    for (const auto& Option : NaturalWaterOptions)
+    {
+        if (const auto* Var = IConsoleManager::Get().FindConsoleVariable(Option.Name))
+        {
+            // Foam already has an independent setting in Fields.
+            if (FCString::Strcmp(Option.Name, Fields[WaterFoamCvar]) != 0)
+            {
+                Effective += FString::Printf(TEXT(" %s=%d"), Option.Name, Var->GetInt());
+            }
+        }
+    }
+    Effective += FString::Printf(TEXT(" mcue.VoxelGI=%d GlassProjectionAvailable=%d"),
+        VoxelGiRequested(State.ActiveDetails), SupportsGlassProjection());
+    Effective += FString::Printf(TEXT(" CloudAdaptive=%d CloudBudgetLevel=%d CloudNearBand=%d CloudTargetMs=%.2f")
+        TEXT(" CloudAsyncRHI=%d CloudAsyncRequested=%d"),
+        int32(State.AdaptiveCloudTier != 0), BridgeQuality::ActiveCloudBudgetLevel(),
+        State.NearCloudBand, State.CloudTargetMs, int32(GSupportsEfficientAsyncCompute), int32(State.bCloudAsync));
+    const auto& Volume = State.Volume;
+    Effective += FString::Printf(TEXT(" CloudScaleMode=%d CloudBaseKm=%.4f CloudHeightKm=%.4f CloudTraceKm=%.3f")
+        TEXT(" CloudLocalVolumes=%d CloudCyclone=%d CloudCachedLight=%d"), int32(Volume.Physical), Volume.BottomKm,
+        Volume.HeightKm, Volume.TraceKm, Volume.LocalVolumes, Volume.Cyclone, int32(Volume.CachedLight));
     Effective += FString::Printf(TEXT(" SoftwareMegaAvailable=%d TravelLighting=%d TravelClouds=%d VoxelGi=%d VoxelReflections=%d VoxelRoughness=%.2f VoxelGiTier=%d"),
         SupportsSoftwareMega(), State.Travel.Limited, State.Travel.CloudsLimited, VoxelGiEnabled(), VoxelReflectionRoughness() > 0,
         VoxelReflectionRoughness(), VoxelGiTier());
-    for (const TCHAR* Field : {TEXT("mcue.Clipmap.Enabled"), TEXT("mcue.Clipmap.AutoLoad"), TEXT("mcue.Clipmap.Radius"),
+    for (const TCHAR* Field : {TEXT("mcue.Clouds.ScaleMode"), TEXT("mcue.Clouds.Adaptive"), TEXT("mcue.Clouds.NearFilter"), TEXT("mcue.Clouds.AsyncCompute"), TEXT("r.VolumetricCloud.ApplyFogLate"),
+        TEXT("r.VolumetricCloud.DisableCompute"), TEXT("r.VolumetricCloud.HighQualityAerialPerspective"),
+        TEXT("r.RDG.AsyncCompute"), TEXT("r.RDG.ImmediateMode"), TEXT("r.RDG.MergeRenderPasses"),
+        TEXT("mcue.Clipmap.Enabled"), TEXT("mcue.Clipmap.AutoLoad"), TEXT("mcue.Clipmap.Radius"),
         TEXT("mcue.Clipmap.LoadBudget"), TEXT("mcue.Clipmap.Quality"), TEXT("mcue.Clipmap.CustomDensityPercent"),
         TEXT("mcue.Clipmap.CustomMaxVoxelSize"),
         TEXT("r.MegaLights.EnableForProject"), TEXT("r.MegaLights.ScreenTraces.Quality"),
@@ -1871,16 +2251,10 @@ void BridgeQuality::Tick()
         TEXT("FrameGeneration %s modes=%d multiplier=%d restart=%d"),
         BridgeFrameGeneration::Name(FrameGeneration.Backend), FrameGeneration.SupportedModes,
         FrameGeneration.Multiplier, FrameGeneration.bRestartRequired);
-    State.bStatusDirty = false;
-    if (!State.Path.IsEmpty() && IFileManager::Get().DirectoryExists(*FPaths::GetPath(State.Path)))
+    State.EffectiveStatus.BeginReport();
+    if (State.Files.HasReportDirectory())
     {
-        if (!State.bWrotePhotoDir)
-        {
-            const FString PhotoDir = FPaths::ConvertRelativePathToFull(FPaths::ScreenShotDir() / TEXT("PathTracing"));
-            State.bWrotePhotoDir = FFileHelper::SaveStringToFile(PhotoDir + TEXT("\n"),
-                *FPaths::Combine(FPaths::GetPath(State.Path), TEXT("minecraftue-photo-dir.txt")),
-                FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
-        }
+        State.EffectiveStatus.EnsurePhotoDirectory([&State] { return State.Files.WritePhotoDirectory(); });
         const IConsoleVariable* ShadowBias = IConsoleManager::Get().FindConsoleVariable(
             TEXT("r.Shadow.Virtual.ResolutionLodBiasDirectional"));
         const FVector2f WaterScale = WaterOpticalScale();
@@ -1926,34 +2300,30 @@ void BridgeQuality::Tick()
             BridgeFrameGeneration::Name(FrameGeneration.Backend), FrameGeneration.SupportedModes,
             FrameGeneration.Multiplier, FrameGeneration.bRestartRequired,
             RenderInW, RenderInH, RenderOutW, RenderOutH);
-        const auto& Scene = State.SceneStatus;
+        const auto& Scene = State.EffectiveStatus.GetScene();
         const FString SceneReport = FString::Printf(
             TEXT("SceneDimension=%d EndFlashBursts=%u ClipmapSettingsReceived=%d ClipmapVisibleTiles=%d ")
             TEXT("ClipmapParsedChunks=%d ClipmapCachedChunks=%d ClipmapResidentBytes=%lld\n"),
             Scene.Dimension, Scene.EndFlashBursts, Scene.bClipmapSettingsReceived, Scene.ClipmapVisibleTiles,
             Scene.ClipmapParsedChunks, Scene.ClipmapCachedChunks, Scene.ClipmapResidentBytes);
-        State.bStatusDirty = !WriteEffectiveSettings(State.Path, Status + SceneReport + State.TerrainAtlasReport + FrameGenerationTrace);
-        State.NextStatusWrite = Now + 1.0;
+        BridgeSessionPerf::Settings(Status + SceneReport);
+        State.EffectiveStatus.CompleteWrite(Now, State.Files.WriteEffective(
+            Status + BridgeHdr::Status() + SceneReport + State.EffectiveStatus.GetAtlas() + FrameGenerationTrace));
     }
 }
 
 void BridgeQuality::SetTerrainAtlasStatus(const TCHAR* Filter, int32 Anisotropy, int32 Mips, int32 BoundSprites)
 {
     FQualityState& State = Quality();
-    State.TerrainAtlasReport = FString::Printf(
+    State.EffectiveStatus.SetAtlas(FString::Printf(
         TEXT("TerrainFilter=%s TerrainAF=%d TerrainMips=%d TerrainBoundSprites=%d\n"),
-        Filter, Anisotropy, Mips, BoundSprites);
-    State.bStatusDirty = true;
+        Filter, Anisotropy, Mips, BoundSprites));
 }
 
 void BridgeQuality::SetSceneStatus(const FSceneStatus& Status)
 {
     FQualityState& State = Quality();
-    if (State.SceneStatus != Status)
-    {
-        State.SceneStatus = Status;
-        State.bStatusDirty = true;
-    }
+    State.EffectiveStatus.SetScene(Status);
 }
 
 uint32 BridgeQuality::Revision()
@@ -1965,6 +2335,11 @@ int32 BridgeQuality::ActivePresetIndex()
 {
     const FQualityState& State = Quality();
     return State.ActivePreset.VisualTier >= 0 ? State.ActivePreset.VisualTier : State.AutomaticPreset;
+}
+
+bool BridgeQuality::AutomaticLightsEnabled()
+{
+    return BridgeQualityPreset::AllowsAutomaticLights(Quality().ActivePreset.Id);
 }
 
 int32 BridgeQuality::PresetTier()
@@ -1986,6 +2361,43 @@ float BridgeQuality::CloudSamples()
         return Custom * 0.01f;
     }
     return PresetProfile(State.ActivePreset.VisualTier).CloudScale * 0.01f;
+}
+
+BridgeQuality::FCloudRendering BridgeQuality::CloudRendering(int32 LightMode, bool bPhysical)
+{
+    const auto& State = Quality();
+    const int32 Tier = PresetTier();
+    const bool bAdaptive = AdaptiveCloudTier(true, State.ActivePreset, State.ActiveDetails) != 0;
+    constexpr int32 FullTracePolicy = 2; // Budget helper index for native VRT 3.
+    return {
+        BridgeCloudBudget::CachedLighting(LightMode, bAdaptive, PLATFORM_MAC != 0, bPhysical,
+            Tier, FullTracePolicy),
+        BridgeCloudBudget::ShortNearTrace(bAdaptive, bPhysical, Tier, FullTracePolicy)
+    };
+}
+
+int32 BridgeQuality::ActiveCloudBudgetLevel()
+{
+    const auto& State = Quality();
+    return State.AdaptiveCloudTier ? State.CloudBudget.Level : -1;
+}
+
+int32 BridgeQuality::ActiveNearCloudBand()
+{
+    return Quality().NearCloudBand;
+}
+
+BridgeQuality::FCloudSampling BridgeQuality::CloudSampling()
+{
+    // Read the live settings, including console overrides, without issuing any
+    // render commands. The material writer also applies the component limit.
+    static const auto* View = IConsoleManager::Get().FindConsoleVariable(Fields[CloudViewSamplesCvar]);
+    static const auto* Distance = IConsoleManager::Get().FindConsoleVariable(Fields[CloudSampleDistanceCvar]);
+    static const auto* MinCount = IConsoleManager::Get().FindConsoleVariable(Fields[CloudMinSamplesCvar]);
+    return {View ? FMath::Max(2.f, View->GetFloat()) : 256.f,
+        Distance ? FMath::Max(0.f, Distance->GetFloat()) : 3.f,
+        FMath::Clamp(CVarCloudNearFilter.GetValueOnGameThread(), 0.f, 3.f),
+        MinCount ? FMath::Max(1.f, MinCount->GetFloat()) : 2.f};
 }
 
 int32 BridgeQuality::CloudLayers()
@@ -2028,19 +2440,18 @@ bool BridgeQuality::SoftwareLumen()
 
 bool BridgeQuality::SoftwareTracing()
 {
-    return Quality().AppliedFields.Values[SoftwareLumenField] == 1;
+    return Quality().FieldState.Get(SoftwareLumenField) == 1;
 }
 
 void BridgeQuality::SetVoxelDataReady(bool bReady)
 {
     FQualityState& State = Quality();
-    const bool bOn = bReady && FBridgeVoxelLighting::Supported() && SoftwareTracing() && State.AppliedFields.Values[HardwareGi] == 1 &&
+    const bool bOn = bReady && FBridgeVoxelLighting::Supported() && SoftwareTracing() && State.FieldState.Get(HardwareGi) == 1 &&
         VoxelGiRequested(State.ActiveDetails);
     if (bOn == State.bVoxelGi) return;
     State.bVoxelGi = bOn;
     ++State.Revision;
-    State.bStatusDirty = true;
-    State.NextStatusWrite = 0;
+    State.EffectiveStatus.MarkImmediate();
     // The plugin replaces opaque reflections only. Keep UE's separate water SSR pass.
     if (IConsoleVariable* Water = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Water.SingleLayer.Reflection")))
     {
@@ -2062,15 +2473,15 @@ int32 BridgeQuality::VoxelGiTier()
 
 float BridgeQuality::VoxelReflectionRoughness()
 {
-    const auto& Values = Quality().AppliedFields.Values;
-    if (!VoxelGiEnabled() || Values[HardwareReflections] != 1) return 0.f;
+    const auto& FieldsApplied = Quality().FieldState;
+    if (!VoxelGiEnabled() || FieldsApplied.Get(HardwareReflections) != 1) return 0.f;
     const auto& Details = Quality().ActiveDetails;
     if (Details.Values[ReflectionRoughness] == INDEX_NONE && Details.Values[ReflectionQuality] != INDEX_NONE)
     {
         const float Roughness = PresetProfile(Details.Values[ReflectionQuality]).ReflectionRoughness * .01f;
         return TravelLimited() ? FMath::Min(.18f, Roughness) : Roughness;
     }
-    return FMath::Clamp(Values[ReflectionRoughness] * 0.01f, 0.f, 1.f);
+    return FMath::Clamp(FieldsApplied.Get(ReflectionRoughness) * 0.01f, 0.f, 1.f);
 }
 
 bool BridgeQuality::TravelLimited()
@@ -2081,7 +2492,7 @@ bool BridgeQuality::TravelLimited()
 bool BridgeQuality::LumenGiEnabled()
 {
     static const IConsoleVariable* Allow = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Lumen.DiffuseIndirect.Allow"));
-    return (HardwareLighting() || SoftwareLumen()) && Quality().AppliedFields.Values[HardwareGi] == 1 &&
+    return (HardwareLighting() || SoftwareLumen()) && Quality().FieldState.Get(HardwareGi) == 1 &&
         Allow && Allow->GetBool();
 }
 
@@ -2094,6 +2505,15 @@ bool BridgeQuality::HardwareGiEnabled()
 bool BridgeQuality::CaveHitLightingActive()
 {
     return Quality().bCaveHitLighting && HardwareGiEnabled();
+}
+
+void BridgeQuality::NotifyCloudReadback()
+{
+    // The next few GPU timestamps can refer to a PNG or a staging copy.
+    // Drain them asynchronously, leaving the current trace caps untouched.
+    auto& State = Quality();
+    State.CloudBudget.ClearWindow();
+    State.CloudFramesToSkip = 5;
 }
 
 void BridgeQuality::UpdateTravelLighting(const FVector& Position, uint32 Scene)
@@ -2110,14 +2530,35 @@ void BridgeQuality::UpdateTravelLighting(const FVector& Position, uint32 Scene)
     const bool Active = Budget > 0 && SoftwareTracing() && (VoxelGiEnabled() || LumenGiEnabled() || LumenReflectionsEnabled()) &&
         (Tier == PresetBalanced || Tier == PresetHigh) && Scene == State.LastScene && Dt > 0 && Dt < 0.5;
     if (!Active) State.Travel = {};
-    const bool AllowClouds = Active && CVarTravelClouds.GetValueOnGameThread() != 0 &&
-        State.AppliedFields.Values[VolumetricCloud] > 0 && State.ActiveDetails.Values[CloudScale] == INDEX_NONE &&
-        State.ActiveDetails.Values[CloudRenderModeField] == INDEX_NONE;
+    const bool AllowClouds = Active && !State.AdaptiveCloudTier && CVarTravelClouds.GetValueOnGameThread() != 0 &&
+        State.FieldState.Get(VolumetricCloud) > 0 && State.ActiveDetails.Values[CloudScale] == INDEX_NONE;
     uint64 Cycles = 0;
     bool Received = false;
-    while (History.PopFrameCycles(Cycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
+    // Consume the same completed frames as the travel policy. No additional
+    // timestamp queries or fences, and no double-counting a stale GPU value.
+    bool bCloudChanged = false;
+    bool bObserve = State.AdaptiveCloudTier && Scene == State.LastScene && Dt > 0 && Dt < 0.5;
+    if (!bObserve || Now - State.LastCloudSample > 1.0) State.CloudBudget.ClearWindow();
+    if (Scene != State.LastScene || Dt >= .5) State.CloudFramesToSkip = 5;
+    for (;;)
     {
+        const auto Result = History.PopFrameCycles(Cycles);
+        if (Result == FRHIGPUFrameTimeHistory::EResult::Empty) break;
+        if (Result == FRHIGPUFrameTimeHistory::EResult::Disjoint)
+        {
+            State.CloudBudget.ClearWindow();
+            bObserve = false;
+        }
         const double Ms = FPlatformTime::ToMilliseconds64(Cycles);
+        if (State.CloudFramesToSkip > 0)
+            --State.CloudFramesToSkip;
+        else if (bObserve && Ms > 0 && Ms < 250)
+        {
+            State.LastCloudSample = Now;
+            bCloudChanged = State.CloudBudget.Sample(Ms, State.CloudTargetMs);
+            // Any remaining frames in this batch were drawn on the old budget.
+            if (bCloudChanged) bObserve = false;
+        }
         if (Active && Ms > 0 && Ms < 250)
         {
             State.Travel.Sample(Speed, Ms, Budget, AllowClouds);
@@ -2129,11 +2570,80 @@ void BridgeQuality::UpdateTravelLighting(const FVector& Position, uint32 Scene)
     State.LastCamera = Position;
     State.LastCameraTime = Now;
     State.LastScene = Scene;
-    if ((WasLimited != State.Travel.Limited || WereCloudsLimited != State.Travel.CloudsLimited) && Tier >= 0)
+    if ((bCloudChanged || WasLimited != State.Travel.Limited || WereCloudsLimited != State.Travel.CloudsLimited) && Tier >= 0)
     {
         ApplyFields(State, FieldsFor(State, State.ActivePreset, State.ActiveDetails));
-        State.bStatusDirty = true;
+        State.EffectiveStatus.MarkDirty();
     }
+}
+
+const BridgeQuality::FCloudVolume& BridgeQuality::RegionalCloudVolume()
+{
+    return Quality().Volume;
+}
+
+void BridgeQuality::SetRegionalCloudVolume(bool bEnabled, float OutsideMetres, FCloudVolume Volume)
+{
+    FQualityState& State = Quality();
+    const int32 Tier = AdaptiveCloudTier(bEnabled, State.ActivePreset, State.ActiveDetails);
+    const int32 Near = Tier ? BridgeCloudBudget::Proximity(State.NearCloudBand, OutsideMetres, Volume.Physical) : 0;
+    const int32 TargetFps = DetailOrDefault(State.ActiveDetails, DynamicResTargetFpsField, 60);
+    const float Target = CVarCloudTarget.GetValueOnGameThread();
+    const float TargetMs = Tier ? (Target > 0 ? FMath::Clamp(Target, 4.f, 100.f) : 1000.f / TargetFps) : 0.f;
+    const bool bAsync = bEnabled && CanRequestCloudAsync();
+    const bool bMapBudget = Tier && CVarCloudMapBudget.GetValueOnGameThread() != 0;
+    const bool bRouteChanged = State.bRegionalCloudVolume != bEnabled || Tier != State.AdaptiveCloudTier ||
+        State.bCloudAsync != bAsync || State.bCloudMapBudget != bMapBudget || State.Volume.Physical != Volume.Physical ||
+        (State.Volume.Cyclone > 0) != (Volume.Cyclone > 0);
+    if (bRouteChanged || State.Volume.LocalVolumes != Volume.LocalVolumes || State.Volume.Cyclone != Volume.Cyclone ||
+        State.Volume.TraceKm != Volume.TraceKm || State.Volume.HeightKm != Volume.HeightKm ||
+        State.Volume.CachedLight != Volume.CachedLight)
+        State.EffectiveStatus.MarkDirty();
+    State.Volume = Volume;
+    if (!bRouteChanged && State.NearCloudBand == Near && State.CloudTargetMs == TargetMs) return;
+    if (Tier != State.AdaptiveCloudTier) State.CloudBudget = {};
+    else if (bRouteChanged || State.CloudTargetMs != TargetMs) State.CloudBudget.ClearWindow();
+    if (bRouteChanged) State.CloudFramesToSkip = 5;
+    State.bRegionalCloudVolume = bEnabled;
+    State.bCloudAsync = bAsync;
+    State.bCloudMapBudget = bMapBudget;
+    State.AdaptiveCloudTier = Tier;
+    State.CloudTargetMs = TargetMs;
+    State.NearCloudBand = Near;
+    if (State.ActivePreset.VisualTier < 0) return;
+    ApplyFields(State, FieldsFor(State, State.ActivePreset, State.ActiveDetails));
+    if (bRouteChanged) State.EffectiveStatus.MarkImmediate();
+    else State.EffectiveStatus.MarkDirty();
+}
+
+bool BridgeQuality::AutomaticWindowHitLighting()
+{
+    const FQualityState& State = Quality();
+    // A preset or a manual override that already asks for hit lighting must
+    // keep it on opaque surfaces and water, independently of nearby windows.
+    if (State.ActivePreset.VisualTier < 0 || State.ActiveDetails.Values[ReflectionHitLightingFallback] != INDEX_NONE ||
+        State.bHasEmitters || State.bWaterUnderside || PresetProfile(State.ActivePreset.VisualTier).ReflectionHitFallback != 0 ||
+        !HardwareReflectionsEnabled() || !TranslucencyReflectionsEnabled())
+        return false;
+    static const IConsoleVariable* Retry = IConsoleManager::Get().FindConsoleVariable(
+        TEXT("r.Lumen.Reflections.HardwareRayTracing.HitLighting"));
+    return Retry && (Retry->GetFlags() & ECVF_SetByMask) <= ECVF_SetByGameOverride;
+}
+
+void BridgeQuality::SetReflectionHitLighting(bool bHasWindows, bool bHasEmitters, bool bWaterUnderside)
+{
+    FQualityState& State = Quality();
+    if (State.bHasWindows == bHasWindows && State.bHasEmitters == bHasEmitters &&
+        State.bWaterUnderside == bWaterUnderside) return;
+    State.bHasEmitters = bHasEmitters;
+    State.bHasWindows = bHasWindows;
+    State.bWaterUnderside = bWaterUnderside;
+    if (State.ActivePreset.VisualTier < 0 || State.ActiveDetails.Values[ReflectionHitLightingFallback] != INDEX_NONE) return;
+    // Procedural emitters need uncached material hits on opaque surfaces and water too.
+    const FDetailValues Chosen = FieldsFor(State, State.ActivePreset, State.ActiveDetails);
+    if (State.FieldState.Get(ReflectionHitLightingFallback) == Chosen.Values[ReflectionHitLightingFallback]) return;
+    ApplyFields(State, Chosen);
+    State.EffectiveStatus.MarkImmediate();
 }
 
 void BridgeQuality::SetCaveHitLighting(bool bEnabled)
@@ -2142,14 +2652,13 @@ void BridgeQuality::SetCaveHitLighting(bool bEnabled)
     if (State.bCaveHitLighting == bEnabled) return;
     State.bCaveHitLighting = bEnabled;
     ApplyFields(State, FieldsFor(State, State.ActivePreset, State.ActiveDetails));
-    State.bStatusDirty = true;
-    State.NextStatusWrite = 0;
+    State.EffectiveStatus.MarkImmediate();
 }
 
 bool BridgeQuality::LumenReflectionsEnabled()
 {
     static const IConsoleVariable* Allow = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Lumen.Reflections.Allow"));
-    return (HardwareLighting() || SoftwareLumen()) && Quality().AppliedFields.Values[HardwareReflections] == 1 &&
+    return (HardwareLighting() || SoftwareLumen()) && Quality().FieldState.Get(HardwareReflections) == 1 &&
         Allow && Allow->GetBool();
 }
 
@@ -2161,7 +2670,7 @@ bool BridgeQuality::HardwareReflectionsEnabled()
 int32 BridgeQuality::HighVisualCsmCascades()
 {
     if (Enabled(Fields[VirtualShadows])) return 0;
-    const int32 Selected = Quality().AppliedFields.Values[CsmCascades];
+    const int32 Selected = Quality().FieldState.Get(CsmCascades);
     return Selected == INDEX_NONE ? 0 : Selected;
 }
 
@@ -2217,7 +2726,7 @@ bool BridgeQuality::TranslucencyReflectionsEnabled()
 
 int32 BridgeQuality::DirectionalRayShadows()
 {
-    return Quality().AppliedFields.Values[DirectionalShadows] == 1;
+    return Quality().FieldState.Get(DirectionalShadows) == 1;
 }
 
 bool BridgeQuality::SunShadowSmooth(int32 Tier)
@@ -2454,9 +2963,14 @@ bool BridgeQuality::IsPureRasterMode()
 
 bool BridgeQuality::MegaLights()
 {
-    return ShouldCompileMegaLightsShaders(GMaxRHIShaderPlatform) && Enabled(TEXT("r.MegaLights.EnableForProject"))
-        && Enabled(TEXT("r.MegaLights.Allowed")) && ((HardwareLighting() && Enabled(Fields[MegaHardware]))
-            || (SoftwareTracing() && Enabled(Fields[MegaSoftware]) && !Enabled(Fields[MegaHardware])));
+    static const IConsoleVariable* Project = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MegaLights.EnableForProject"));
+    static const IConsoleVariable* Allowed = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MegaLights.Allowed"));
+    static const IConsoleVariable* Hardware = IConsoleManager::Get().FindConsoleVariable(Fields[MegaHardware]);
+    static const IConsoleVariable* Software = IConsoleManager::Get().FindConsoleVariable(Fields[MegaSoftware]);
+    if (!Project || !Project->GetBool() || !Allowed || !Allowed->GetBool() || !ShouldCompileMegaLightsShaders(GMaxRHIShaderPlatform))
+        return false;
+    const bool bHardware = Hardware && Hardware->GetBool();
+    return (HardwareLighting() && bHardware) || (SoftwareTracing() && Software && Software->GetBool() && !bHardware);
 }
 
 bool BridgeRaster::IsEnabled()
@@ -2609,6 +3123,10 @@ void BridgeQuality::TraceFrame(bool bSceneReady, uint32 Scene, const FTransform&
     static const auto ViewTrace = FSceneViewExtensions::NewExtension<FBridgeQualityTrace>();
     const uint64 Observed = BridgeUpscaling::ObservedDimensions();
     const uint64 Dims = Observed != 0 ? Observed : ViewTrace->Dimensions.Load();
+#if !UE_BUILD_SHIPPING
+    McImpactSequence::Dimensions(Dims);
+    FBridgeGlassTiming::Tick(*ViewTrace, bSceneReady, Scene, ActiveLights);
+#endif
 #if !UE_BUILD_SHIPPING && CSV_PROFILER
     static const FString ProfileRoot = []
     {

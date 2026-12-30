@@ -1,0 +1,3754 @@
+{
+  "inventory_dynamic_entity_count": 269,
+  "candidate_admitted": 110,
+  "limits": "Offline source/face references only. No actual moving/entity render, state swaps, emission or alpha-mip runtime verified. Existing 505 library unchanged.",
+  "decisions": {
+    "block/acacia_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/acacia_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "acacia_hanging_sign",
+        "acacia_wall_hanging_sign"
+      ]
+    },
+    "block/acacia_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/acacia_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "acacia_shelf"
+      ]
+    },
+    "block/acacia_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/acacia_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "acacia_sign",
+        "acacia_wall_sign"
+      ]
+    },
+    "block/bamboo_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/bamboo_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "bamboo_hanging_sign",
+        "bamboo_wall_hanging_sign"
+      ]
+    },
+    "block/bamboo_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/bamboo_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "bamboo_shelf"
+      ]
+    },
+    "block/bamboo_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/bamboo_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "bamboo_sign",
+        "bamboo_wall_sign"
+      ]
+    },
+    "block/bed_head_north": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/bed_head_north.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "black_bed",
+        "blue_bed",
+        "brown_bed",
+        "cyan_bed",
+        "gray_bed",
+        "green_bed",
+        "light_blue_bed",
+        "light_gray_bed",
+        "lime_bed",
+        "magenta_bed",
+        "orange_bed",
+        "pink_bed",
+        "purple_bed",
+        "red_bed",
+        "white_bed",
+        "yellow_bed"
+      ]
+    },
+    "block/bell_bottom": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/bell_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/bell_side": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/bell_side.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/bell_top": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/bell_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/birch_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/birch_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "birch_hanging_sign",
+        "birch_wall_hanging_sign"
+      ]
+    },
+    "block/birch_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/birch_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "birch_shelf"
+      ]
+    },
+    "block/birch_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/birch_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "birch_sign",
+        "birch_wall_sign"
+      ]
+    },
+    "block/black_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/black_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "black_bed"
+      ]
+    },
+    "block/black_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/black_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "black_bed"
+      ]
+    },
+    "block/black_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/black_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "black_bed"
+      ]
+    },
+    "block/black_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/black_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "black_bed"
+      ]
+    },
+    "block/black_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/black_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "black_bed"
+      ]
+    },
+    "block/black_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/black_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/blue_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/blue_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "blue_bed"
+      ]
+    },
+    "block/blue_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/blue_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "blue_bed"
+      ]
+    },
+    "block/blue_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/blue_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "blue_bed"
+      ]
+    },
+    "block/blue_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/blue_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "blue_bed"
+      ]
+    },
+    "block/blue_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/blue_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "blue_bed"
+      ]
+    },
+    "block/blue_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/blue_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/brown_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/brown_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "brown_bed"
+      ]
+    },
+    "block/brown_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/brown_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "brown_bed"
+      ]
+    },
+    "block/brown_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/brown_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "brown_bed"
+      ]
+    },
+    "block/brown_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/brown_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "brown_bed"
+      ]
+    },
+    "block/brown_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/brown_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "brown_bed"
+      ]
+    },
+    "block/brown_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/brown_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/calibrated_sculk_sensor_amethyst": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/calibrated_sculk_sensor_amethyst.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "calibrated_sculk_sensor"
+      ]
+    },
+    "block/calibrated_sculk_sensor_input_side": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/calibrated_sculk_sensor_input_side.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "calibrated_sculk_sensor"
+      ]
+    },
+    "block/calibrated_sculk_sensor_top": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/calibrated_sculk_sensor_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "calibrated_sculk_sensor"
+      ]
+    },
+    "block/cherry_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/cherry_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "cherry_hanging_sign",
+        "cherry_wall_hanging_sign"
+      ]
+    },
+    "block/cherry_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/cherry_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "cherry_shelf"
+      ]
+    },
+    "block/cherry_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/cherry_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "cherry_sign",
+        "cherry_wall_sign"
+      ]
+    },
+    "block/comparator": {
+      "decision": "delegate_emissive",
+      "reason": "Off and powered material pairs assigned to emission family; no duplicate entry.",
+      "source": "assets/minecraft/textures/block/comparator.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "comparator"
+      ]
+    },
+    "block/conduit": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/conduit.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/crafter_east_crafting": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/crafter_east_crafting.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crafter"
+      ]
+    },
+    "block/crafter_east_triggered": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/crafter_east_triggered.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crafter"
+      ]
+    },
+    "block/crafter_north_crafting": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/crafter_north_crafting.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crafter"
+      ]
+    },
+    "block/crafter_south_triggered": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/crafter_south_triggered.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crafter"
+      ]
+    },
+    "block/crafter_top_crafting": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/crafter_top_crafting.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crafter"
+      ]
+    },
+    "block/crafter_top_triggered": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/crafter_top_triggered.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crafter"
+      ]
+    },
+    "block/crafter_west_crafting": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/crafter_west_crafting.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crafter"
+      ]
+    },
+    "block/crafter_west_triggered": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/crafter_west_triggered.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crafter"
+      ]
+    },
+    "block/creaking_heart": {
+      "decision": "defer_creaking_heart",
+      "reason": "Awake/dormant states and light behavior require runtime emission qualification.",
+      "source": "assets/minecraft/textures/block/creaking_heart.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "creaking_heart"
+      ]
+    },
+    "block/creaking_heart_awake": {
+      "decision": "defer_creaking_heart",
+      "reason": "Awake/dormant states and light behavior require runtime emission qualification.",
+      "source": "assets/minecraft/textures/block/creaking_heart_awake.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "creaking_heart"
+      ]
+    },
+    "block/creaking_heart_dormant": {
+      "decision": "defer_creaking_heart",
+      "reason": "Awake/dormant states and light behavior require runtime emission qualification.",
+      "source": "assets/minecraft/textures/block/creaking_heart_dormant.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "creaking_heart"
+      ]
+    },
+    "block/creaking_heart_top": {
+      "decision": "defer_creaking_heart",
+      "reason": "Awake/dormant states and light behavior require runtime emission qualification.",
+      "source": "assets/minecraft/textures/block/creaking_heart_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "creaking_heart"
+      ]
+    },
+    "block/creaking_heart_top_awake": {
+      "decision": "defer_creaking_heart",
+      "reason": "Awake/dormant states and light behavior require runtime emission qualification.",
+      "source": "assets/minecraft/textures/block/creaking_heart_top_awake.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "creaking_heart"
+      ]
+    },
+    "block/creaking_heart_top_dormant": {
+      "decision": "defer_creaking_heart",
+      "reason": "Awake/dormant states and light behavior require runtime emission qualification.",
+      "source": "assets/minecraft/textures/block/creaking_heart_top_dormant.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "creaking_heart"
+      ]
+    },
+    "block/crimson_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/crimson_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "crimson_hanging_sign",
+        "crimson_wall_hanging_sign"
+      ]
+    },
+    "block/crimson_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/crimson_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "crimson_shelf"
+      ]
+    },
+    "block/crimson_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/crimson_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "crimson_sign",
+        "crimson_wall_sign"
+      ]
+    },
+    "block/cyan_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/cyan_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "cyan_bed"
+      ]
+    },
+    "block/cyan_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/cyan_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "cyan_bed"
+      ]
+    },
+    "block/cyan_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/cyan_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "cyan_bed"
+      ]
+    },
+    "block/cyan_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/cyan_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "cyan_bed"
+      ]
+    },
+    "block/cyan_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/cyan_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "cyan_bed"
+      ]
+    },
+    "block/cyan_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/cyan_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/dark_oak_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/dark_oak_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "dark_oak_hanging_sign",
+        "dark_oak_wall_hanging_sign"
+      ]
+    },
+    "block/dark_oak_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/dark_oak_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dark_oak_shelf"
+      ]
+    },
+    "block/dark_oak_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/dark_oak_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "dark_oak_sign",
+        "dark_oak_wall_sign"
+      ]
+    },
+    "block/dried_ghast_hydration_0_bottom": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_0_east": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_0_north": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_north.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_0_south": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_0_tentacles": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_tentacles.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_0_top": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_0_west": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_1_bottom": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_1_east": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_1_north": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_north.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_1_south": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_1_tentacles": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_tentacles.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_1_top": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_1_west": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_2_bottom": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_2_east": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_2_north": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_north.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_2_south": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_2_tentacles": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_tentacles.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_2_top": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_2_west": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_3_bottom": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_3_east": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_3_north": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_north.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_3_south": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_3_tentacles": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_tentacles.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_3_top": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/dried_ghast_hydration_3_west": {
+      "decision": "defer_dried_ghast_group",
+      "reason": "All hydration stages share a 32x32 tentacle face, nonstandard atlas/mip contract not covered.",
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "dried_ghast"
+      ]
+    },
+    "block/enchanting_table_side": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/enchanting_table_side.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "enchanting_table"
+      ]
+    },
+    "block/enchanting_table_top": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/enchanting_table_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "enchanting_table"
+      ]
+    },
+    "block/end_portal_frame_eye": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/end_portal_frame_eye.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "end_portal_frame"
+      ]
+    },
+    "block/end_portal_frame_side": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/end_portal_frame_side.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "end_portal_frame"
+      ]
+    },
+    "block/end_portal_frame_top": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/end_portal_frame_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "end_portal_frame"
+      ]
+    },
+    "block/glow_item_frame": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/glow_item_frame.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "glow_item_frame"
+      ]
+    },
+    "block/gray_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/gray_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "gray_bed"
+      ]
+    },
+    "block/gray_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/gray_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "gray_bed"
+      ]
+    },
+    "block/gray_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/gray_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "gray_bed"
+      ]
+    },
+    "block/gray_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/gray_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "gray_bed"
+      ]
+    },
+    "block/gray_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/gray_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "gray_bed"
+      ]
+    },
+    "block/gray_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/gray_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/green_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/green_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "green_bed"
+      ]
+    },
+    "block/green_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/green_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "green_bed"
+      ]
+    },
+    "block/green_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/green_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "green_bed"
+      ]
+    },
+    "block/green_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/green_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "green_bed"
+      ]
+    },
+    "block/green_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/green_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "green_bed"
+      ]
+    },
+    "block/green_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/green_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/item_frame": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/item_frame.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "item_frame"
+      ]
+    },
+    "block/jungle_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/jungle_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "jungle_hanging_sign",
+        "jungle_wall_hanging_sign"
+      ]
+    },
+    "block/jungle_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/jungle_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "jungle_shelf"
+      ]
+    },
+    "block/jungle_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/jungle_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "jungle_sign",
+        "jungle_wall_sign"
+      ]
+    },
+    "block/light_blue_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_blue_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_blue_bed"
+      ]
+    },
+    "block/light_blue_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_blue_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_blue_bed"
+      ]
+    },
+    "block/light_blue_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_blue_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_blue_bed"
+      ]
+    },
+    "block/light_blue_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_blue_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_blue_bed"
+      ]
+    },
+    "block/light_blue_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_blue_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_blue_bed"
+      ]
+    },
+    "block/light_blue_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/light_blue_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/light_gray_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_gray_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_gray_bed"
+      ]
+    },
+    "block/light_gray_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_gray_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_gray_bed"
+      ]
+    },
+    "block/light_gray_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_gray_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_gray_bed"
+      ]
+    },
+    "block/light_gray_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_gray_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_gray_bed"
+      ]
+    },
+    "block/light_gray_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/light_gray_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "light_gray_bed"
+      ]
+    },
+    "block/light_gray_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/light_gray_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/lime_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/lime_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "lime_bed"
+      ]
+    },
+    "block/lime_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/lime_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "lime_bed"
+      ]
+    },
+    "block/lime_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/lime_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "lime_bed"
+      ]
+    },
+    "block/lime_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/lime_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "lime_bed"
+      ]
+    },
+    "block/lime_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/lime_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "lime_bed"
+      ]
+    },
+    "block/lime_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/lime_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/magenta_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/magenta_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "magenta_bed"
+      ]
+    },
+    "block/magenta_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/magenta_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "magenta_bed"
+      ]
+    },
+    "block/magenta_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/magenta_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "magenta_bed"
+      ]
+    },
+    "block/magenta_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/magenta_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "magenta_bed"
+      ]
+    },
+    "block/magenta_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/magenta_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "magenta_bed"
+      ]
+    },
+    "block/magenta_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/magenta_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/mangrove_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/mangrove_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "mangrove_hanging_sign",
+        "mangrove_wall_hanging_sign"
+      ]
+    },
+    "block/mangrove_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/mangrove_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "mangrove_shelf"
+      ]
+    },
+    "block/mangrove_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/mangrove_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "mangrove_sign",
+        "mangrove_wall_sign"
+      ]
+    },
+    "block/oak_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/oak_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "oak_hanging_sign",
+        "oak_wall_hanging_sign"
+      ]
+    },
+    "block/oak_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/oak_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "oak_shelf"
+      ]
+    },
+    "block/oak_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/oak_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "oak_sign",
+        "oak_wall_sign"
+      ]
+    },
+    "block/orange_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/orange_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "orange_bed"
+      ]
+    },
+    "block/orange_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/orange_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "orange_bed"
+      ]
+    },
+    "block/orange_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/orange_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "orange_bed"
+      ]
+    },
+    "block/orange_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/orange_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "orange_bed"
+      ]
+    },
+    "block/orange_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/orange_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "orange_bed"
+      ]
+    },
+    "block/orange_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/orange_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/pale_oak_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/pale_oak_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "pale_oak_hanging_sign",
+        "pale_oak_wall_hanging_sign"
+      ]
+    },
+    "block/pale_oak_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/pale_oak_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "pale_oak_shelf"
+      ]
+    },
+    "block/pale_oak_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/pale_oak_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "pale_oak_sign",
+        "pale_oak_wall_sign"
+      ]
+    },
+    "block/pink_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/pink_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "pink_bed"
+      ]
+    },
+    "block/pink_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/pink_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "pink_bed"
+      ]
+    },
+    "block/pink_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/pink_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "pink_bed"
+      ]
+    },
+    "block/pink_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/pink_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "pink_bed"
+      ]
+    },
+    "block/pink_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/pink_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "pink_bed"
+      ]
+    },
+    "block/pink_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/pink_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/piston_top": {
+      "decision": "defer_moving_entity_or_special",
+      "reason": "Static/moving/fuse state may use distinct geometry and material paths; no runtime proof.",
+      "source": "assets/minecraft/textures/block/piston_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "piston",
+        "piston_head"
+      ]
+    },
+    "block/piston_top_sticky": {
+      "decision": "defer_moving_entity_or_special",
+      "reason": "Static/moving/fuse state may use distinct geometry and material paths; no runtime proof.",
+      "source": "assets/minecraft/textures/block/piston_top_sticky.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "piston_head",
+        "sticky_piston"
+      ]
+    },
+    "block/poplar_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/poplar_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "poplar_hanging_sign",
+        "poplar_wall_hanging_sign"
+      ]
+    },
+    "block/poplar_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/poplar_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "poplar_shelf"
+      ]
+    },
+    "block/poplar_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/poplar_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "poplar_sign",
+        "poplar_wall_sign"
+      ]
+    },
+    "block/potent_sulfur": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/potent_sulfur.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "potent_sulfur"
+      ]
+    },
+    "block/purple_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/purple_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "purple_bed"
+      ]
+    },
+    "block/purple_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/purple_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "purple_bed"
+      ]
+    },
+    "block/purple_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/purple_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "purple_bed"
+      ]
+    },
+    "block/purple_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/purple_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "purple_bed"
+      ]
+    },
+    "block/purple_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/purple_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "purple_bed"
+      ]
+    },
+    "block/purple_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/purple_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/red_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/red_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "red_bed"
+      ]
+    },
+    "block/red_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/red_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "red_bed"
+      ]
+    },
+    "block/red_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/red_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "red_bed"
+      ]
+    },
+    "block/red_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/red_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "red_bed"
+      ]
+    },
+    "block/red_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/red_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "red_bed"
+      ]
+    },
+    "block/red_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/red_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/repeater": {
+      "decision": "delegate_emissive",
+      "reason": "Off and powered material pairs assigned to emission family; no duplicate entry.",
+      "source": "assets/minecraft/textures/block/repeater.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "repeater"
+      ]
+    },
+    "block/sculk_catalyst_bottom": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_catalyst_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "sculk_catalyst"
+      ]
+    },
+    "block/sculk_catalyst_side": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_catalyst_side.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "sculk_catalyst"
+      ]
+    },
+    "block/sculk_catalyst_top": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_catalyst_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "sculk_catalyst"
+      ]
+    },
+    "block/sculk_sensor_bottom": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_sensor_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "calibrated_sculk_sensor",
+        "sculk_sensor"
+      ]
+    },
+    "block/sculk_sensor_side": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_sensor_side.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "calibrated_sculk_sensor",
+        "sculk_sensor"
+      ]
+    },
+    "block/sculk_sensor_top": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_sensor_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "sculk_sensor"
+      ]
+    },
+    "block/sculk_shrieker_bottom": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_shrieker_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "sculk_shrieker"
+      ]
+    },
+    "block/sculk_shrieker_side": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_shrieker_side.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sculk_shrieker"
+      ]
+    },
+    "block/sculk_shrieker_top": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/sculk_shrieker_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sculk_shrieker"
+      ]
+    },
+    "block/shelf_mushroom_particle": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/shelf_mushroom_particle.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/shelf_mushroom_stage0": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/shelf_mushroom_stage0.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "shelf_mushroom"
+      ]
+    },
+    "block/shelf_mushroom_stage1": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/shelf_mushroom_stage1.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "shelf_mushroom"
+      ]
+    },
+    "block/shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/sniffer_egg_not_cracked_bottom": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_not_cracked_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_not_cracked_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_not_cracked_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_not_cracked_north": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_not_cracked_north.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_not_cracked_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_not_cracked_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_not_cracked_top": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_not_cracked_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_not_cracked_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_not_cracked_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_slightly_cracked_bottom": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_slightly_cracked_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_slightly_cracked_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_slightly_cracked_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_slightly_cracked_north": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_slightly_cracked_north.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_slightly_cracked_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_slightly_cracked_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_slightly_cracked_top": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_slightly_cracked_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_slightly_cracked_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_slightly_cracked_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_very_cracked_bottom": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_very_cracked_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_very_cracked_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_very_cracked_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_very_cracked_north": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_very_cracked_north.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_very_cracked_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_very_cracked_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_very_cracked_top": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_very_cracked_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/sniffer_egg_very_cracked_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/sniffer_egg_very_cracked_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "sniffer_egg"
+      ]
+    },
+    "block/spawner": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/spawner.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "spawner"
+      ]
+    },
+    "block/spruce_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/spruce_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "spruce_hanging_sign",
+        "spruce_wall_hanging_sign"
+      ]
+    },
+    "block/spruce_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/spruce_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "spruce_shelf"
+      ]
+    },
+    "block/spruce_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/spruce_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "spruce_sign",
+        "spruce_wall_sign"
+      ]
+    },
+    "block/straw_bed": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/straw_bed.png",
+      "size": [
+        64,
+        64
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "straw_bed"
+      ]
+    },
+    "block/straw_bed_particle": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/straw_bed_particle.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/tnt_bottom": {
+      "decision": "defer_moving_entity_or_special",
+      "reason": "Static/moving/fuse state may use distinct geometry and material paths; no runtime proof.",
+      "source": "assets/minecraft/textures/block/tnt_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "tnt"
+      ]
+    },
+    "block/tnt_side": {
+      "decision": "defer_moving_entity_or_special",
+      "reason": "Static/moving/fuse state may use distinct geometry and material paths; no runtime proof.",
+      "source": "assets/minecraft/textures/block/tnt_side.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "tnt"
+      ]
+    },
+    "block/tnt_top": {
+      "decision": "defer_moving_entity_or_special",
+      "reason": "Static/moving/fuse state may use distinct geometry and material paths; no runtime proof.",
+      "source": "assets/minecraft/textures/block/tnt_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "tnt"
+      ]
+    },
+    "block/trial_spawner_bottom": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_side_active": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_side_active.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_side_active_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_side_active_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_side_inactive": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_side_inactive.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_side_inactive_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_side_inactive_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_top_active": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_top_active.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_top_active_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_top_active_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_top_ejecting_reward": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_top_ejecting_reward.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_top_ejecting_reward_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_top_ejecting_reward_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_top_inactive": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_top_inactive.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/trial_spawner_top_inactive_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/trial_spawner_top_inactive_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "trial_spawner"
+      ]
+    },
+    "block/turtle_egg": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/turtle_egg.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "turtle_egg"
+      ]
+    },
+    "block/turtle_egg_slightly_cracked": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/turtle_egg_slightly_cracked.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "turtle_egg"
+      ]
+    },
+    "block/turtle_egg_very_cracked": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/turtle_egg_very_cracked.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "turtle_egg"
+      ]
+    },
+    "block/vault_bottom": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_bottom.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_bottom_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_bottom_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_front_ejecting": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_front_ejecting.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_front_ejecting_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_front_ejecting_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_front_off": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_front_off.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_front_off_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_front_off_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_side_off": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_side_off.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_side_off_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_side_off_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_top": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_top.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_top_ejecting": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_top_ejecting.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_top_ejecting_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_top_ejecting_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/vault_top_ominous": {
+      "decision": "defer_mixed_state_material",
+      "reason": "Mixed dynamic, emission, animation or cutout parts; full state group and engine handling not qualified.",
+      "source": "assets/minecraft/textures/block/vault_top_ominous.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "vault"
+      ]
+    },
+    "block/warped_hanging_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/warped_hanging_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "warped_hanging_sign",
+        "warped_wall_hanging_sign"
+      ]
+    },
+    "block/warped_shelf": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/warped_shelf.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": [
+        "warped_shelf"
+      ]
+    },
+    "block/warped_sign": {
+      "decision": "defer_custom_or_mixed",
+      "reason": "Entity/special or noncanonical size family needs true model binding qualification and complete state group.",
+      "source": "assets/minecraft/textures/block/warped_sign.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "warped_sign",
+        "warped_wall_sign"
+      ]
+    },
+    "block/white_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/white_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "white_bed"
+      ]
+    },
+    "block/white_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/white_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "white_bed"
+      ]
+    },
+    "block/white_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/white_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "white_bed"
+      ]
+    },
+    "block/white_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/white_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "white_bed"
+      ]
+    },
+    "block/white_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/white_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "white_bed"
+      ]
+    },
+    "block/white_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/white_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "block/yellow_bed_foot_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/yellow_bed_foot_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "yellow_bed"
+      ]
+    },
+    "block/yellow_bed_foot_south": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/yellow_bed_foot_south.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "yellow_bed"
+      ]
+    },
+    "block/yellow_bed_foot_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/yellow_bed_foot_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "yellow_bed"
+      ]
+    },
+    "block/yellow_bed_head_east": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/yellow_bed_head_east.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "yellow_bed"
+      ]
+    },
+    "block/yellow_bed_head_west": {
+      "decision": "admit_static_state_candidate",
+      "reason": "Resolved terrain face, static binary/opaque 16x16; offline recipe and alpha contract only.",
+      "source": "assets/minecraft/textures/block/yellow_bed_head_west.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": [
+        "yellow_bed"
+      ]
+    },
+    "block/yellow_shulker_box": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/block/yellow_shulker_box.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    },
+    "entity/bell/bell_body": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/bell/bell_body.png",
+      "size": [
+        32,
+        32
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "entity/conduit/base": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/conduit/base.png",
+      "size": [
+        32,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "entity/conduit/break_particle": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/conduit/break_particle.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "entity/conduit/cage": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/conduit/cage.png",
+      "size": [
+        32,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "entity/conduit/closed_eye": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/conduit/closed_eye.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "entity/conduit/open_eye": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/conduit/open_eye.png",
+      "size": [
+        16,
+        16
+      ],
+      "alpha": "cutout",
+      "animated": false,
+      "face_blocks": []
+    },
+    "entity/conduit/wind": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/conduit/wind.png",
+      "size": [
+        64,
+        704
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": []
+    },
+    "entity/conduit/wind_vertical": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/conduit/wind_vertical.png",
+      "size": [
+        64,
+        704
+      ],
+      "alpha": "cutout",
+      "animated": true,
+      "face_blocks": []
+    },
+    "entity/enchantment/enchanting_table_book": {
+      "decision": "defer_entity_or_particle",
+      "reason": "No resolved static block/model face or entity sprite path; bridge runtime routes require capture evidence.",
+      "source": "assets/minecraft/textures/entity/enchantment/enchanting_table_book.png",
+      "size": [
+        64,
+        32
+      ],
+      "alpha": "opaque",
+      "animated": false,
+      "face_blocks": []
+    }
+  }
+}

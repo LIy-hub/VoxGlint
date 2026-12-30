@@ -47,10 +47,11 @@ record EnvironmentState(int dimension, int medium, int moonPhase, int flags,
     private static final int CAMERA_SKY_LIGHT_BAND_SHIFT = 6;
 
     static EnvironmentState sample(Minecraft client, ClientLevel level, Camera camera, CameraRenderState state,
-                                   float partialTick) {
+                                   float partialTick, FluidRuns.Profile eyeProfile) {
         var sky = McSky.sample(level, camera, state, partialTick);
         int dimension = sky.dimension();
-        int medium = switch (state.fogType) {
+        int profileMedium = eyeProfile == null ? 0 : eyeProfile.family();
+        int medium = profileMedium != 0 ? profileMedium - 1 : switch (state.fogType) {
             case WATER -> 1;
             case LAVA -> 2;
             case POWDER_SNOW -> 3;
@@ -106,9 +107,12 @@ record EnvironmentState(int dimension, int medium, int moonPhase, int flags,
             HeldLight off = HeldLight.sample(player.getOffhandItem(), player.getMainArm().getOpposite());
             held = main.level() >= off.level() ? main : off;
         }
+        int fog = eyeProfile != null && eyeProfile.custom() ? eyeProfile.fog() : -1;
         return new EnvironmentState(dimension, medium, sky.phase(), flags,
                 sky.angle(), globalRain, thunder, localRain, localSnow, skyFlash,
-                sky.color(), sky.fogR(), sky.fogG(), sky.fogB(), gameTimeSec, unit(nightVision), unit(blindness), unit(darkness), unit(bossFog), held,
+                sky.color(), fog < 0 ? sky.fogR() : (fog >> 16) / 255f,
+                fog < 0 ? sky.fogG() : (fog >> 8 & 255) / 255f,
+                fog < 0 ? sky.fogB() : (fog & 255) / 255f, gameTimeSec, unit(nightVision), unit(blindness), unit(darkness), unit(bossFog), held,
                 netherBiome, netherFlags, unit(fireResistance));
     }
 
@@ -197,8 +201,13 @@ record EnvironmentState(int dimension, int medium, int moonPhase, int flags,
     }
 
     ByteBuffer encode(int scene, boolean extendedNether) {
+        return encode(scene, extendedNether, null);
+    }
+
+    ByteBuffer encode(int scene, boolean extendedNether, FluidRuns.Profile profile) {
+        boolean extra = extendedNether && profile != null && profile.custom();
         int payloadBytes = extendedNether ? BridgeWire.ENVIRONMENT_STATE_NETHER_BYTES : BridgeWire.ENVIRONMENT_STATE_BYTES;
-        ByteBuffer frame = BridgeWire.frame(BridgeWire.ENVIRONMENT_STATE, payloadBytes)
+        ByteBuffer frame = BridgeWire.frame(BridgeWire.ENVIRONMENT_STATE, payloadBytes + (extra ? 8 : 0))
                 .putInt(scene)
                 .put((byte) dimension).put((byte) medium).put((byte) moonPhase).put((byte) flags)
                 .putFloat(sunAngle).putFloat(globalRain).putFloat(thunder)
@@ -211,6 +220,7 @@ record EnvironmentState(int dimension, int medium, int moonPhase, int flags,
         if (extendedNether) {
             frame.put((byte) netherBiome).put((byte) netherFlags).putShort((short) 0).putFloat(fireResistance);
         }
+        if (extra) frame.putInt(0x01000000 | profile.tint()).putShort((short)profile.options()).putShort((short)0);
         return frame.flip();
     }
 }

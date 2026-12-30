@@ -46,6 +46,8 @@ bool FVoxelSectionTest::RunTest(const FString&)
     TestEqual(TEXT("Light and offset are disjoint"), Expanded[0], Shape | ShapeLight | (0xb4u << ShapeLightShift));
     FWindow Window;
     Window.Commit(FIntVector::ZeroValue, MoveTemp(Lit));
+    TestFalse(TEXT("Lit slab cannot certify impact clearance"), Window.SampleLight(FVector(.5,.8,.5), false).IsSet());
+    TestTrue(TEXT("Air remains available for impact clearance"), Window.SampleLight(FVector(1.5,.8,.5), false).IsSet());
     TestEqual(TEXT("Sample light while standing on a lower slab"), Window.SampleLight(FVector(.5,.8,.5)).Get(0), uint8(0xb4));
 
     for (int32 N = 0; N < Volume.Num(); ++N)
@@ -60,6 +62,40 @@ bool FVoxelSectionTest::RunTest(const FString&)
     }
     Volume.Add(0);
     TestFalse(TEXT("Rejects trailing data"), Validate(Volume));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCaveDaylightTest, "MinecraftUEViewer.VoxelGI.CaveDaylight", VoxelTestFlags)
+
+bool FCaveDaylightTest::RunTest(const FString&)
+{
+    using namespace BridgeVoxel;
+    const auto Uniform = [](uint8 High, uint8 Low) -> TArray<uint8>
+    {
+        return {0x56, 0x58, 0x47, 0x31, 0, 1, 0, 0, 16, 0, High, 0, 0, Low};
+    };
+    FWindow Window;
+    const FVector Eye(-24.5, 8.5, 8.5);
+    const auto Visible = [&]()
+    {
+        return Window.SeesDaylight(Eye, FVector(1,0,0), FVector(0,0,1), FVector(0,0.6,0));
+    };
+    Window.Commit({-2,0,0}, Uniform(0, 0xf0));
+    Window.Commit({0,0,0}, Uniform(0, 15));
+    TestFalse(TEXT("Missing section blocks sight"), Visible());
+    Window.Commit({-1,0,0}, Uniform(0x40, 0));
+    TestFalse(TEXT("Rock between eye and daylight"), Visible());
+    Window.Commit({-1,0,0}, Uniform(0, 0));
+    TestTrue(TEXT("Daylight across negative section boundary"), Visible());
+    TestFalse(TEXT("Facing away from the exit"), Window.SeesDaylight(Eye,
+        FVector(-1,0,0), FVector(0,0,-1), FVector(0,0.6,0)));
+    Window.Commit({0,0,0}, Uniform(0, 0xfe));
+    TestFalse(TEXT("Block light and indirect sky alone do not open the sky"), Visible());
+    Window.Commit({-1,0,1}, Uniform(0, 15));
+    Window.Commit({-2,0,1}, Uniform(0, 15));
+    TestTrue(TEXT("Off-axis opening"), Visible());
+    Window.Reset();
+    TestFalse(TEXT("Reset cannot retain an opening"), Visible());
     return true;
 }
 

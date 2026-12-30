@@ -134,21 +134,42 @@ final class RendererInstaller {
         return hash != null && hash.matches("[0-9a-f]{64}");
     }
 
-    static boolean hasShippingLayout(Path directory) {
-        return REQUIRED_FILES.stream().allMatch(file -> Files.isRegularFile(directory.resolve(file)));
-    }
-
     static Path installedDirectory(Path gameDirectory, Release release) {
         return gameDirectory.toAbsolutePath().normalize().resolve(INSTALL_DIRECTORY).resolve(release.version());
     }
 
-    static Path installedExecutable(Path gameDirectory, Release release) {
+    static Path selectedExecutable(Path gameDirectory, Release release, String configured) {
         if (release == null) {
             return null;
         }
-        Path directory = installedDirectory(gameDirectory, release);
+        Path instance = gameDirectory.toAbsolutePath().normalize();
+        if (configured == null) {
+            Path managed = installedExecutable(instance, release);
+            return managed != null ? managed : packagedExecutable(instance.resolve(MANUAL_DIRECTORY), release);
+        }
+
+        Path directory = instance.resolve(configured).normalize();
+        // An explicit development path can point to a raw UAT staging directory.
+        // A present but invalid manifest must never be treated as an unsealed build.
+        if (release.manifestSha256() == null && Files.notExists(directory.resolve(MANIFEST_NAME), LinkOption.NOFOLLOW_LINKS)) {
+            Path executable = directory.resolve(EXECUTABLE);
+            if (!Files.isRegularFile(executable)) {
+                return null;
+            }
+            LOGGER.log(System.Logger.Level.WARNING,
+                    "Explicit development renderer has no manifest. Version and protocol cannot be verified at {0}", directory);
+            return executable;
+        }
+        return packagedExecutable(directory, release);
+    }
+
+    static Path installedExecutable(Path gameDirectory, Release release) {
+        return release == null ? null : packagedExecutable(installedDirectory(gameDirectory, release), release);
+    }
+
+    private static Path packagedExecutable(Path directory, Release release) {
         Path manifestPath = directory.resolve(MANIFEST_NAME);
-        if (!hasShippingLayout(directory) || !Files.isRegularFile(manifestPath, LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isRegularFile(manifestPath, LinkOption.NOFOLLOW_LINKS)) {
             return null;
         }
         try (InputStream stream = Files.newInputStream(manifestPath)) {

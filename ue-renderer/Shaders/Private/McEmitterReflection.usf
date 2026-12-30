@@ -1,0 +1,152 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+Texture2D<float4> LitScene;
+Texture2D<float> OpaqueDepth;
+int2 ColorMin;
+int2 ColorSize;
+int PlaneCount;
+float4 Planes[48];
+
+// Use the composited HDR image only after temporal history extraction. It includes
+// the live translucent material, unlike opaque scene color used by screen traces.
+float ProjectCoverage(float3 P, float Radius, out float2 UV)
+{
+    float4 H = mul(float4(P + View.TranslatedWorldCameraOrigin, 1), View.TranslatedWorldToClip);
+    UV = H.xy / max(H.w, .001) * float2(.5,-.5) + .5;
+    if (H.w <= 0 || any(UV <= 0) || any(UV >= 1)) return 0;
+    float2 Pixel = View.ViewRectMinAndSize.xy + UV * View.ViewRectMinAndSize.zw;
+    float DepthLimit = H.z/H.w * 1.003;
+    float Visible = OpaqueDepth.Load(int3(int2(Pixel),0)) <= DepthLimit ? 1. : 0.;
+    // One moving cutout can otherwise erase the entire reflected footprint.
+    // Keep the center test dominant for subpixel footprints.
+    float R = min(8., Radius / H.w);
+    float Neighbors = 0;
+    [unroll] for (int i=0; i<4; ++i)
+    {
+        float2 Offset = float2((i & 1) ? 1 : -1, (i & 2) ? 1 : -1) * R;
+        float2 Tap = clamp(Pixel + Offset, View.ViewRectMinAndSize.xy,
+            View.ViewRectMinAndSize.xy + View.ViewRectMinAndSize.zw - 1);
+        Neighbors += OpaqueDepth.Load(int3(int2(Tap),0)) <= DepthLimit ? .25 : 0.;
+    }
+    return lerp(Visible, .2*Visible + .8*Neighbors, saturate(R));
+}
+
+// The HDR color has been resolved by TSR/TAA. Depth and material attributes
+// still live on the jittered raster grid, possibly at a different resolution.
+float2 RasterJitterUV()
+{
+    return View.TemporalAAJitter.xy * float2(.5, -.5);
+}
+
+// Reconstruct at the continuous output ray. Device Z is affine across a
+// planar surface. Keep the nearest sample at silhouettes and material edges.
+void ReconstructReceiver(float2 Raster, int2 At, int2 ViewMin, int2 ViewMax,
+    inout float Z, inout FGBufferData G)
+{
+    float2 Offset = Raster - (At + .5);
+    int2 Step = int2(Offset.x < 0 ? -1 : 1, Offset.y < 0 ? -1 : 1);
+    int2 Ax = At + int2(Step.x, 0), Ay = At + int2(0, Step.y);
+    if (any(At + Step < ViewMin) || any(At + Step > ViewMax)) return;
+
+    float ZX = OpaqueDepth.Load(int3(Ax, 0));
+    float ZY = OpaqueDepth.Load(int3(Ay, 0));
+    float ZXY = OpaqueDepth.Load(int3(At + Step, 0));
+    if (max(abs(ZX-Z), abs(ZY-Z)) >= .02*Z || abs((ZXY-ZY)-(ZX-Z)) >= .001*Z) return;
+
+    FGBufferData GX = GetGBufferDataUint(Ax);
+    FGBufferData GY = GetGBufferDataUint(Ay);
+    FGBufferData GXY = GetGBufferDataUint(At + Step);
+    if (GX.ShadingModelID != G.ShadingModelID || GY.ShadingModelID != G.ShadingModelID ||
+        GXY.ShadingModelID != G.ShadingModelID) return;
+
+    float2 A = abs(Offset);
+    float4 B = float4(1-A.x, A.x, 1-A.x, A.x) * float4(1-A.y, 1-A.y, A.y, A.y);
+    float3 O = SvPositionToTranslatedWorld(float4(At+.5, Z, 1));
+    float3 X = SvPositionToTranslatedWorld(float4(Ax+.5, ZX, 1));
+    float3 Y = SvPositionToTranslatedWorld(float4(Ay+.5, ZY, 1));
+    float3 Geo = normalize(cross(X-O, Y-O));
+    Geo *= dot(G.WorldNormal, Geo) < 0 ? -1 : 1;
+
+    Z = dot(B, float4(Z, ZX, ZY, ZXY));
+    G.Roughness = dot(B, float4(G.Roughness, GX.Roughness, GY.Roughness, GXY.Roughness));
+    G.SpecularColor = B.x*G.SpecularColor + B.y*GX.SpecularColor + B.z*GY.SpecularColor + B.w*GXY.SpecularColor;
+    float3 N = B.x*G.WorldNormal + B.y*GX.WorldNormal + B.z*GY.WorldNormal + B.w*GXY.WorldNormal;
+    N = dot(N,N) > 1e-6 ? normalize(N) : G.WorldNormal;
+
+    // A single perturbed direction aliases on rough, normal-mapped receivers.
+    // Preserve the normal map on polished surfaces and steep relief.
+    float Weight = smoothstep(.78, .92, dot(N,Geo)) * smoothstep(.08, .16, G.Roughness);
+    G.WorldNormal = normalize(lerp(N, Geo, .96*Weight));
+}
+
+float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, in FStereoPSInput StereoInput,
+    float4 SvPosition : SV_POSITION) : SV_Target0
+{
+    uint W,H;
+    LitScene.GetDimensions(W,H);
+    float2 Pixel = UVAndScreenPos.xy * float2(W,H);
+    float4 Scene = LitScene.Load(int3(clamp(int2(Pixel), ColorMin, ColorMin+ColorSize-1),0));
+    float2 UV = saturate((Pixel-ColorMin)/ColorSize);
+    int2 Dim = int2(View.ViewRectMinAndSize.zw);
+    int2 ViewMin = int2(View.ViewRectMinAndSize.xy);
+    int2 ViewMax = ViewMin + Dim - 1;
+    float2 Raster = clamp(ViewMin + (UV + RasterJitterUV()) * Dim, ViewMin + .5, ViewMax + .5);
+    int2 At = int2(Raster);
+    float Z = OpaqueDepth.Load(int3(At,0));
+    if (Z <= 0) return Scene;
+    FGBufferData G = GetGBufferDataUint(At);
+    if (G.Roughness >= .42 || G.ShadingModelID == SHADINGMODELID_UNLIT ||
+        G.ShadingModelID == SHADINGMODELID_SINGLELAYERWATER) return Scene;
+
+    ReconstructReceiver(Raster, At, ViewMin, ViewMax, Z, G);
+    float3 N = G.WorldNormal;
+    float3 P = SvPositionToTranslatedWorld(float4(Raster,Z,1)) - View.TranslatedWorldCameraOrigin;
+    float3 Incident = normalize(P);
+    float3 Ray = reflect(Incident, N);
+    float T = 1600;
+    [loop] for (int i=0; i<PlaneCount; ++i)
+    {
+        float3 Delta = Planes[3*i].xyz - P;
+        float4 U = Planes[3*i+1], V = Planes[3*i+2];
+        float3 PlaneNormal = cross(U.xyz, V.xyz);
+        float Den = dot(Ray,PlaneNormal);
+        if (abs(Den)<.001) continue;
+        float D = dot(Delta,PlaneNormal)/Den;
+        if (D <= 1 || D >= T) continue;
+        float3 Offset = Ray*D - Delta;
+        if (abs(dot(Offset,U.xyz)) <= U.w && abs(dot(Offset,V.xyz)) <= V.w) T = D;
+    }
+    if (T >= 1600) return Scene;
+    float2 Hit;
+    float Cone = G.Roughness * G.Roughness * T * .18;
+    float Footprint = Cone * Dim.y;
+    float Visibility = ProjectCoverage(P+Ray*T, Footprint, Hit);
+    if (Visibility <= 0) return Scene;
+    // Use the least visible cross section. Multiplying the samples would
+    // attenuate the same partial obstruction repeatedly.
+    [unroll] for (int s=1; s<=5; ++s)
+    {
+        float2 Check;
+        float StepT = s/6.;
+        Visibility = min(Visibility, ProjectCoverage(P + Ray*(T*StepT), Footprint*StepT, Check));
+    }
+    if (Visibility <= 0) return Scene;
+    Hit -= RasterJitterUV();
+    float2 Pos = ColorMin + Hit*ColorSize;
+    float Radius = min(12., Cone*ColorSize.y/max(length(P+Ray*T),1.));
+    float3 Source = 0;
+    [unroll] for (int j=0;j<9;++j)
+    {
+        float2 SampleAt = clamp(Pos+float2(j%3-1,j/3-1)*Radius, ColorMin+.5, ColorMin+ColorSize-.5);
+        Source += LitScene.SampleLevel(GlobalBilinearClampedSampler, SampleAt / float2(W,H), 0).rgb/9.;
+    }
+    float3 F = G.SpecularColor + (1-G.SpecularColor)*Pow5(1-saturate(dot(-Incident,N)));
+    float Fade = 1-smoothstep(.24,.42,G.Roughness);
+    // Screen radiance already includes the transmission and opacity of the front
+    // layer. Restore contrast on dielectrics without pushing metals past unity.
+    float2 Edge = min(Hit, 1-Hit);
+    Fade *= Visibility * smoothstep(0, .035, min(Edge.x,Edge.y)) * (1-smoothstep(1200,1600,T));
+    Scene.rgb += Source * saturate(F * (3.0 + smoothstep(.12,.24,G.Roughness))) * Fade;
+    return Scene;
+}

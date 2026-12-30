@@ -1,0 +1,48 @@
+VoxGlint 0.33.0  |  Windows x64  |  Minecraft Java 版 · Fabric
+
+解压最外层一次。每个游戏实例只装一个主 JAR，五个版本共用同一份渲染器。
+请保留内层 VoxGlint-Renderer-v0.33.0-Windows-x64.zip，稍后在游戏里导入。
+显卡和驱动需要支持 DirectX 12 和 Shader Model 6。无需另装 Unreal Engine。
+
+一、选对游戏版本
+
+Minecraft   Java   最低 Fabric Loader   Fabric 对应子目录中的主 JAR
+26.4.1      25     0.20.1               voxglint-mc26.4.1-0.33.0.jar
+26.3        25     0.19.5               voxglint-mc26.3-0.33.0.jar
+26.2        25     0.19.5               voxglint-0.33.0.jar
+1.21.1      21     0.16.14              voxglint-mc1.21.1-0.33.0.jar
+1.20.1      17     0.16.14              voxglint-mc1.20.1-0.33.0.jar
+
+只有 26.2 的 JAR 文件名省略游戏版本。VoxGlint 本身无需 Fabric API。
+
+二、首次安装或从旧版升级
+
+1. 退出游戏，打开目标实例的游戏目录。如果启用了版本隔离，请打开该版本自己的目录。
+2. 移出旧 VoxGlint JAR，把 Fabric 里对应游戏版本的主 JAR 放入 mods 文件夹。
+   从 0.32.0 升级时要一起更新渲染器。无需删除存档、原有配置或旧版手动目录。
+3. 若曾手动指定渲染器，使用内置安装器前先移除旧启动参数
+   -Dminecraftue.renderer.directory 和 -Dminecraftue.renderer.autostart=false。
+4. 启动游戏，打开标题页的「VoxGlint 渲染器…」，点「导入离线 ZIP」。
+   请选择 VoxGlint-Renderer-v0.33.0-Windows-x64.zip，外层整合包无法直接导入。
+   已经装过同名开发版时，可从「VoxGlint 渲染设置 → 概览与显示 → 管理 Windows 渲染器」
+   打开安装页。若提示已有不匹配的 0.33.0 目录，退出游戏后先备份并移走该目录。
+5. 安装完成后重启游戏。进入世界时让 Minecraft 保持前台，等待窗口接管。
+   渲染器由游戏自动启动，无需自行打开 EXE。
+
+三、画面设置
+
+在「视频设置 → VoxGlint 渲染设置 → 水体 → 自然水体」可以跟随画质或单独开关。
+高、纯光栅高、极高和电影级默认开启，性能和均衡默认使用基础水体。
+自动档按实际选中的画质生效。出现「待重启」时，关闭并重新开启 VoxGlint 即可。
+需要入水飞溅时，请同时打开「水面交互涟漪 (P3)」和「瀑布雾气与水花」。
+
+四、可选的手动安装
+
+将内层 ZIP 解压到实例游戏目录，让 minecraftue-renderer 与 mods 同级。
+保留清单、Engine、MinecraftUEViewer 等全部内容。受管安装优先于同级手动目录。
+若多个实例共用一份，给每个实例指定所在目录，例如
+-Dminecraftue.renderer.directory="D:\VoxGlint\minecraftue-renderer"
+升级时一起更换主 JAR 和共享目录。请勿混用不同包中的文件。
+
+内层渲染器包含许可和第三方运行库声明。包内 SHA256SUMS.txt 用于核对解压后的文件。
+项目地址 https://github.com/LIy-hub/VoxGlint

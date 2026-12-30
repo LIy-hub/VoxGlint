@@ -226,6 +226,7 @@ public final class TerrainAtlasCache {
         if (relief.strengthPercent() > 0) {
             ints(key, scratch, relief.thresholdTenthsPercent(), relief.maxTiltDegrees());
         }
+        VanillaPbr.updateKey(key);
         try (var defaults = TerrainMaterials.class.getResourceAsStream(TerrainMaterials.DEFAULTS)) {
             key.update(defaults.readAllBytes());
         }
@@ -241,6 +242,7 @@ public final class TerrainAtlasCache {
             ints(key, scratch, name.length, sprite.x(), sprite.y(), sprite.width(), sprite.height(),
                     sprite.padding(), sprite.frameX(), sprite.frameY());
             key.update(name);
+            SpecialPbr.hashAdmission(key, sprite, resources);
             // A static sprite and an animation can have identical first-frame pixels and different relief.
             key.update((byte) (sprite.frames().length > 1 ? 1 : 0));
             for (int mip = 0; mip < hashMips; ++mip) {
@@ -384,8 +386,16 @@ public final class TerrainAtlasCache {
             // Recover the layout from this resource generation on cache hits too. Keep no NativeImage references.
             var bounds = sprites.stream().filter(s -> s.width() > 0 && s.height() > 0)
                     .map(TerrainAtlas.Sprite::bounds).toList();
-            return new Entry(size, key, checksum, path, channel, shared, bounds,
+            var entry = new Entry(size, key, checksum, path, channel, shared, bounds,
                     emissionColors(channel, size, sprites, resources));
+            if (shared && HeightTransfer.enabled()) {
+                try {
+                    entry.height = VanillaHeight.prepare(size, sprites, resources);
+                } catch (RuntimeException failure) {
+                    LOGGER.warn("Ignoring optional terrain height plane", failure);
+                }
+            }
+            return entry;
         } catch (IOException | RuntimeException failure) {
             channel.close();
             throw failure;
@@ -484,6 +494,7 @@ public final class TerrainAtlasCache {
         final FileChannel channel;
         final boolean shared;
         final List<TerrainAtlas.SpriteBounds> spriteBounds;
+        TerrainHeightPlane height; // immutable plane only; no NativeImages
         final Map<Identifier, TerrainEmission.Color> emissionColors;
         private int references = 1;
 

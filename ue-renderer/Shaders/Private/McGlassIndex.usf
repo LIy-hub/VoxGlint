@@ -1,0 +1,108 @@
+#include "/Engine/Private/Common.ush"
+#include "/MinecraftUEViewer/Private/McGlassCutoff.ush"
+
+Texture2D Tree;
+RWTexture2D<float4> IndexMap;
+float4 GlassDirection;
+float4 GlassTint;
+float4 AnchorHigh;
+float4 AnchorLow;
+float2 Corner;
+uint GlassNodeCount;
+
+groupshared uint Count;
+groupshared uint Candidates[256];
+groupshared float4 Bounds[256];
+groupshared float4 Full[256];
+groupshared float3 Ext[256];
+
+float4 ReadGlassNode(uint Index)
+{
+    return Tree.Load(int3(Index & 511u, Index >> 9u, 0));
+}
+
+// Top 512 rows: per-cell records. Next 512: one list per 8x8 tile.
+// Row 1024: metadata. The original BVH stays in a separate texture.
+[numthreads(8,8,1)]
+void BuildCS(uint3 T : SV_DispatchThreadID, uint Lane : SV_GroupIndex)
+{
+    if (all(T.xy == 0))
+    {
+        IndexMap[uint2(0,1024)] = GlassDirection;
+        IndexMap[uint2(1,1024)] = GlassTint;
+        IndexMap[uint2(2,1024)] = AnchorHigh;
+        IndexMap[uint2(3,1024)] = AnchorLow;
+        IndexMap[uint2(4,1024)] = float4(Corner, float(GlassNodeCount), 73521.f);
+    }
+    if (!GlassDirection.w) return;
+    if (Lane == 0) Count = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float2 Slope = GlassDirection.xy / GlassDirection.z;
+    float2 Tile = float2(T.xy & ~7u);
+    for (uint i = Lane; i < GlassNodeCount; i += 64)
+    {
+        float4 B = ReadGlassNode(i*3+1);
+        if (B.w < .5f) continue;
+        float3 A = ReadGlassNode(i*3).xyz;
+        float2 S0 = min(A.z*Slope, B.z*Slope);
+        float2 S1 = max(A.z*Slope, B.z*Slope);
+        // Widen candidates and shrink the full-chord region at projection boundaries.
+        float2 Margin = .004f + .00004f*(abs(Corner) + abs(A.xy) + abs(S1) + abs(S0));
+        float2 Lo = (A.xy - S1 - Corner)*16 - Margin;
+        float2 Hi = (B.xy - S0 - Corner)*16 + Margin;
+        if (all(Hi >= Tile) && all(Lo <= Tile+8))
+        {
+            uint Slot;
+            InterlockedAdd(Count, 1, Slot);
+            if (Slot < 256)
+            {
+                Candidates[Slot] = i+1;
+                Bounds[Slot] = float4(Lo, Hi);
+                Full[Slot] = B.w > 1.5f ? float4(1,1,-1,-1) :
+                    float4((A.xy-S0-Corner)*16 + Margin, (B.xy-S1-Corner)*16 - Margin);
+                float3 K = ReadGlassNode(i*3+2).xyz;
+                Ext[Slot] = select(K < 0, 1.e30f, K*(B.z-A.z)/GlassDirection.z);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (Count > 256)
+    {
+        IndexMap[T.xy] = float4(-1,0,0,0);
+        return;
+    }
+    if (Lane*4 < Count)
+    {
+        float4 Data = 0;
+        [unroll] for (uint c=0; c<4; ++c)
+            if (Lane*4+c < Count) Data[c] = float(Candidates[Lane*4+c]);
+        IndexMap[T.xy+uint2(0,512)] = Data;
+    }
+    float4 Ids = 0;
+    uint N = 0;
+    bool Complete = true;
+    float3 Optical = 0;
+    for (uint j=0; j<Count; ++j)
+    {
+        float4 Rect = Bounds[j];
+        if (all(Rect.xy <= float2(T.xy)+1) && all(Rect.zw >= float2(T.xy)))
+        {
+            float4 Inside = Full[j];
+            bool FullChord = all(Inside.xy <= float2(T.xy)) && all(Inside.zw >= float2(T.xy)+1);
+            Complete = Complete && FullChord;
+            // Only guaranteed chords may prove that the entire cell is dark.
+            // Receivers inside the tree still use the unabridged tile list.
+            if (FullChord) Optical += Ext[j];
+            if (McGlassExtinguished(Optical))
+            {
+                IndexMap[T.xy] = float4(-3-float(Count), 1.e30f, 1.e30f, 1.e30f);
+                return;
+            }
+            if (N < 4) Ids[N] = float(Candidates[j]);
+            ++N;
+        }
+    }
+    if (N > 4) Ids = float4(-2, Count, 0, 0);
+    if (Complete && N > 0) Ids = float4(-3-float(Count), Optical);
+    IndexMap[T.xy] = Ids;
+}

@@ -53,7 +53,7 @@
       "minecraft:block/oxidized_copper*", "minecraft:block/oxidized_cut_copper", "minecraft:block/oxidized_chiseled_copper"
     ]},
     {"roughness": 0.020, "porosity": 0.0, "textures": ["minecraft:block/water_*"]},
-    {"roughness": 0.025, "porosity": 0.0, "textures": [
+    {"roughness": 0.008, "porosity": 0.0, "textures": [
       "minecraft:block/glass", "minecraft:block/glass_pane_top", "minecraft:block/tinted_glass",
       "minecraft:block/*_stained_glass", "minecraft:block/*_stained_glass_pane_top"
     ]},

@@ -22,7 +22,7 @@ bool ABridgeViewer::ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size)
     {
         return false;
     }
-    if (Reader.U32() != SceneSerial || Height == 0)
+    if (Reader.U32() != SceneState.Serial() || Height == 0)
     {
         return true;
     }
@@ -33,9 +33,11 @@ bool ABridgeViewer::ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size)
         return false;
     }
     const bool bBlockAtlas = Id == DynamicBlockAtlas;
-    const auto& Albedo = TerrainAtlases[int32(ETerrainAtlas::Albedo)];
-    UTexture2D* Texture = bBlockAtlas ? Albedo.Texture.Get() : DynamicTextures.FindRef(Id).Get();
-    if (!Texture || (bBlockAtlas && (!Albedo.IsComplete() || TerrainMaterials.IsEmpty())))
+    const bool bAux = Id == AnimatedNormalAtlas || Id == AnimatedPbrAtlas;
+    const auto& Target = AtlasAssets.Read(int32(Id == AnimatedNormalAtlas ? ETerrainAtlas::Normal :
+        Id == AnimatedPbrAtlas ? ETerrainAtlas::Pbr : ETerrainAtlas::Albedo));
+    UTexture2D* Texture = bBlockAtlas || bAux ? Target.Texture.Get() : DynamicAssets.FindTexture(Id);
+    if (!Texture || ((bBlockAtlas || bAux) && (!Target.IsComplete() || TerrainMaterials.IsEmpty())))
     {
         return false;
     }
@@ -81,8 +83,9 @@ bool ABridgeViewer::ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size)
         return false;
     }
 
+    TArray<uint8> Upload(Payload, PayloadBytes);
     McTerrain::FShadowAtlasCoverage ChangedAlpha;
-    if (bBlockAtlas)
+    if (bBlockAtlas || bAux)
     {
         // A terrain filtering change can recreate the RHI texture from these mips.
         for (const FAtlasPatchRegion& Patch : Regions)
@@ -92,13 +95,17 @@ bool ABridgeViewer::ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size)
             const int64 AtlasPitch = int64(Mip.SizeX) * 4;
             const FUpdateTextureRegion2D& Region = Patch.Region;
             uint8* Dest = Pixels + int64(Region.DestY) * AtlasPitch + int64(Region.DestX) * 4;
-            const uint8* Src = Payload + Patch.Offset;
+            uint8* Src = Upload.GetData() + Patch.Offset;
+            TerrainPom.CheckPatch(SceneState.Serial(), Patch.Mip, Region.DestX, Region.DestY, Region.Width, Region.Height);
             bool bAlphaChanged = false;
             for (uint32 Row = 0; Row < Region.Height; ++Row)
             {
                 uint8* DestRow = Dest + int64(Row) * AtlasPitch;
-                const uint8* SrcRow = Src + Row * Patch.Pitch;
-                for (int32 A = 3; !bAlphaChanged && A < Patch.Pitch; A += 4)
+                uint8* SrcRow = Src + Row * Patch.Pitch;
+                // BGRA blue stores emission from the scene lighting classifier, not VGF1.
+                if (Id == AnimatedPbrAtlas)
+                    for (int32 B = 0; B < Patch.Pitch; B += 4) SrcRow[B] = DestRow[B];
+                for (int32 A = 3; bBlockAtlas && !bAlphaChanged && A < Patch.Pitch; A += 4)
                 {
                     bAlphaChanged = DestRow[A] != SrcRow[A];
                 }
@@ -115,10 +122,9 @@ bool ABridgeViewer::ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size)
         }
     }
 
-    TArray<uint8> Pixels(Payload, PayloadBytes);
     // Init, texture updates, and release are ordered on the render thread.
     ENQUEUE_RENDER_COMMAND(ApplyMinecraftAtlasPatch)(
-        [Resource, Regions = MoveTemp(Regions), Pixels = MoveTemp(Pixels)](FRHICommandListImmediate& RHICmdList) mutable
+        [Resource, Regions = MoveTemp(Regions), Pixels = MoveTemp(Upload)](FRHICommandListImmediate& RHICmdList) mutable
         {
             FRHITexture* RhiTexture = Resource->TextureRHI.GetReference();
             if (!RhiTexture)
@@ -139,7 +145,13 @@ bool ABridgeViewer::ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size)
 
     ++AtlasPatchFrames;
     AtlasPatchPixelBytes += PixelBytes;
-    if (bBlockAtlas)
+    if (bAux)
+    {
+        if (AnimatedPatchRegions == 0)
+            UE_LOG(LogTemp, Display, TEXT("Animated PBR live scene=%u regions=%d"), SceneState.Serial(), Count);
+        AnimatedPatchRegions += Count;
+    }
+    else if (bBlockAtlas)
     {
         BlockAtlasPatchRegions += Count;
         BlockAtlasPatchMips |= MipMask;
@@ -148,10 +160,7 @@ bool ABridgeViewer::ApplyAtlasPatch(BridgeWire::FReader Reader, int32 Size)
             // Anisotropic and rotated-grid taps can extend far along a grazing footprint.
             const bool bWideFilter = !bTerrainMip0 && (TerrainFiltering == ETerrainFiltering::Rgss ||
                 (TerrainFiltering == ETerrainFiltering::Anisotropic && !bTerrainNoAF && RequestedAnisotropy >= 2));
-            for (const auto& Pair : TerrainRegions)
-            {
-                Pair.Value->InvalidateMaskedShadows(bWideFilter ? nullptr : &ChangedAlpha);
-            }
+            RegionOwner.InvalidateMaskedShadows(bWideFilter ? nullptr : &ChangedAlpha);
         }
     }
     else

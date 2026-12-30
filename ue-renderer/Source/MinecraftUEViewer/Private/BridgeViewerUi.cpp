@@ -6,15 +6,9 @@
 #include "Engine/Texture2D.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
-struct ABridgeViewer::FUiUpload
-{
-    TArray<uint8> Pixels;
-    FUpdateTextureRegion2D Region;
-};
-
 bool ABridgeViewer::ApplyWindow(BridgeWire::FReader Reader, int32 Size)
 {
-    if (bWindowReceived || Size != 13)
+    if (WindowHandoff.HasWindow() || Size != 13)
     {
         return false;
     }
@@ -25,10 +19,9 @@ bool ABridgeViewer::ApplyWindow(BridgeWire::FReader Reader, int32 Size)
     {
         return false;
     }
-    bSingleWindow = Flags == 1;
-    bWindowReceived = true;
-    Camera->GetCameraComponent()->SetConstraintAspectRatio(!bSingleWindow);
-    if (bSingleWindow)
+    WindowHandoff.AcceptWindow(Flags == 1);
+    Camera->GetCameraComponent()->SetConstraintAspectRatio(!WindowHandoff.IsSingleWindow());
+    if (WindowHandoff.IsSingleWindow())
     {
         if (UBridgeViewportClient* Viewport = InputViewport.Get())
         {
@@ -36,15 +29,15 @@ bool ABridgeViewer::ApplyWindow(BridgeWire::FReader Reader, int32 Size)
         }
     }
     UpdateReportedViewport();
-    bInputDirty = true;
+    InputState.MarkDirty();
     UE_LOG(LogTemp, Display, TEXT("Minecraft window: client origin=%d,%d size=%dx%d singleWindow=%d."),
-        Position.X, Position.Y, Dimensions.X, Dimensions.Y, int32(bSingleWindow));
+        Position.X, Position.Y, Dimensions.X, Dimensions.Y, int32(WindowHandoff.IsSingleWindow()));
     return true;
 }
 
 bool ABridgeViewer::ApplyWindowMode(BridgeWire::FReader Reader, int32 Size)
 {
-    if (!bWindowReceived || !bSingleWindow || Size != 1)
+    if (!WindowHandoff.HasWindow() || !WindowHandoff.IsSingleWindow() || Size != 1)
     {
         return false;
     }
@@ -62,39 +55,36 @@ bool ABridgeViewer::ApplyWindowMode(BridgeWire::FReader Reader, int32 Size)
 
 bool ABridgeViewer::MatchesViewportGeneration(uint32 Generation) const
 {
-    if (!bSingleWindow)
-    {
-        return true;
-    }
-    if (!PresentingWindow)
+    if (!WindowHandoff.IsSingleWindow() || !WindowHandoff.GetPresentingWindow())
     {
         // The first CPU HUD frame makes the viewer visible so Minecraft can hand it the window.
-        return Generation == 0;
+        return ViewportState.Matches(Generation, WindowHandoff.IsSingleWindow(), bool(WindowHandoff.GetPresentingWindow()), false,
+            []() { return BridgePresentation::FViewportSize{}; });
     }
     const UBridgeViewportClient* Viewport = InputViewport.Get();
-    if (Generation == 0 || Generation != ViewportGeneration || !Viewport)
-    {
-        return false;
-    }
-    const FIntPoint ReportedSize(ReportedViewport >> 16, ReportedViewport & 0xffff);
-    return ReportedViewport != 0 && ReportedSize == Viewport->GetBridgeViewportSize();
+    return ViewportState.Matches(Generation, WindowHandoff.IsSingleWindow(), bool(WindowHandoff.GetPresentingWindow()), Viewport != nullptr,
+        [Viewport]()
+        {
+            const FIntPoint Size = Viewport->GetBridgeViewportSize();
+            return BridgePresentation::FViewportSize{Size.X, Size.Y};
+        });
 }
 
 bool ABridgeViewer::MatchesHudViewport(uint32 Generation, FIntPoint Dimensions) const
 {
-    return MatchesViewportGeneration(Generation) && (!bSingleWindow || !PresentingWindow ||
-        Dimensions == FIntPoint(ReportedViewport >> 16, ReportedViewport & 0xffff));
+    return MatchesViewportGeneration(Generation) &&
+        ViewportState.MatchesHudDimensions({Dimensions.X, Dimensions.Y}, WindowHandoff.IsSingleWindow(), bool(WindowHandoff.GetPresentingWindow()));
 }
 
 const UTexture2D* ABridgeViewer::GetUiTexture() const
 {
-    return UiTexture && MatchesViewportGeneration(UiTextureGeneration) ? UiTexture.Get() : nullptr;
+    return UiTexture && MatchesViewportGeneration(HudState.GetTextureGeneration()) ? UiTexture.Get() : nullptr;
 }
 
 bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
 {
     using namespace BridgeWire;
-    if (!bWindowReceived || Size != UiNoticeBytes)
+    if (!WindowHandoff.HasWindow() || Size != UiNoticeBytes)
     {
         return false;
     }
@@ -105,53 +95,42 @@ bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
     const uint32 ReadbackMicros = Reader.U32();
     const uint32 Generation = Reader.U32();
     if (!MemoryId.IsValid() || !IsUiSize(Dimensions.X, Dimensions.Y) || Slot >= UiSlots || Flags > 1 ||
-        Slot == PendingUiSlot || (ReleasedUiSlots & (1 << Slot)))
+        !HudState.CanAccept(Slot, UiSlots))
     {
         return false;
     }
-    if (UiMemory && UiMemoryId != MemoryId)
+    if (!CpuHudResources.MatchesMemory(MemoryId))
     {
         return false;
     }
     if (!MatchesHudViewport(Generation, Dimensions))
     {
         UE_CLOG(bTrace, LogTemp, Display, TEXT("Minecraft CPU HUD skipped generation=%u expected=%u size=%dx%d."),
-            Generation, ViewportGeneration, Dimensions.X, Dimensions.Y);
-        ReleasedUiSlots |= 1 << Slot;
-        bInputDirty = true;
+            Generation, ViewportState.GetGeneration(), Dimensions.X, Dimensions.Y);
+        HudState.ReleaseNotice(Slot);
+        InputState.MarkDirty();
         return true;
     }
-    if (!UiMemory)
-    {
-        UiMemory = FPlatformMemory::MapNamedSharedMemoryRegion(BridgeShm::MappingName(MemoryId),
-            false, FPlatformMemory::ESharedMemoryAccess::Read, UiSlots * UiSlotBytes);
-        UiMemoryId = MemoryId;
-    }
-    if (!UiMemory || UiMemoryId != MemoryId)
+    if (!CpuHudResources.EnsureMapped(MemoryId))
     {
         return false;
     }
 
-    if (PendingUiSlot != INDEX_NONE)
+    if (HudState.HasPending())
     {
-        if (PerfCapture.ContainsCounter(PendingCpuHudCounter))
-            PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneSerial, PendingCpuHudKey, PendingCpuHudDetail);
-        ReleasedUiSlots |= 1 << PendingUiSlot;
-        bInputDirty = true;
+        const auto Timing = HudState.GetPendingTiming();
+        if (PerfCapture.ContainsCounter(Timing.Counter))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneState.Serial(), Timing.Key, Timing.Detail);
+        HudState.ReleasePending();
+        InputState.MarkDirty();
     }
-    PendingUiSlot = Slot;
-    PendingUiSize = Dimensions;
-    PendingUiGeneration = Generation;
-    bPendingUiOpaque = Flags == 1;
-    UiReadbackMs = ReadbackMicros / 1000.0;
-    PendingCpuHudCounter = 0;
+    HudState.SetNotice({Slot, {Dimensions.X, Dimensions.Y}, Generation, Flags == 1}, ReadbackMicros);
     if (PerfCapture.IsCapturing())
     {
-        PendingCpuHudKey = ((uint64(MemoryId.A) << 32) | MemoryId.B) ^ uint64(Slot);
-        PendingCpuHudDetail = (uint64(Generation) << 32) | ReadbackMicros;
-        PendingCpuHudCounter = FPlatformTime::Cycles64();
-        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuReceived, SceneSerial, PendingCpuHudKey,
-            PendingCpuHudDetail, PendingCpuHudCounter);
+        const BridgePresentation::FHudTiming Timing{((uint64(MemoryId.A) << 32) | MemoryId.B) ^ uint64(Slot),
+            (uint64(Generation) << 32) | ReadbackMicros, FPlatformTime::Cycles64()};
+        HudState.SetPendingTiming(Timing);
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuReceived, SceneState.Serial(), Timing.Key, Timing.Detail, Timing.Counter);
     }
     return true;
 }
@@ -159,55 +138,39 @@ bool ABridgeViewer::ApplyUi(BridgeWire::FReader Reader, int32 Size)
 void ABridgeViewer::UploadUi()
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftHudUpload);
-    if (PendingUiSlot == INDEX_NONE || !UiMemory)
+    if (!HudState.HasPending() || !CpuHudResources.HasMemory())
     {
         return;
     }
-    if (!MatchesHudViewport(PendingUiGeneration, PendingUiSize))
+    const auto Notice = HudState.GetPending();
+    if (!MatchesHudViewport(Notice.Generation, FIntPoint(Notice.Size.X, Notice.Size.Y)))
     {
-        if (PerfCapture.ContainsCounter(PendingCpuHudCounter))
-            PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneSerial, PendingCpuHudKey, PendingCpuHudDetail);
-        PendingCpuHudCounter = 0;
-        ReleasedUiSlots |= 1 << PendingUiSlot;
-        PendingUiSlot = INDEX_NONE;
-        bInputDirty = true;
+        const auto Timing = HudState.GetPendingTiming();
+        if (PerfCapture.ContainsCounter(Timing.Counter))
+            PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneState.Serial(), Timing.Key, Timing.Detail);
+        HudState.ClearPendingTiming();
+        HudState.ReleasePending();
+        InputState.MarkDirty();
         return;
     }
     const double StartedAt = FPlatformTime::Seconds();
-    const int32 Width = PendingUiSize.X;
-    const int32 HeightPx = PendingUiSize.Y;
+    const int32 Width = Notice.Size.X;
+    const int32 HeightPx = Notice.Size.Y;
     const int32 Pitch = Width * 4;
 
-    TSharedPtr<FUiUpload> Upload;
-    for (TSharedPtr<FUiUpload>& Buffer : UiUploads)
-    {
-        if (!Buffer)
-        {
-            Buffer = MakeShared<FUiUpload>();
-        }
-        if (Buffer.IsUnique())
-        {
-            Upload = Buffer;
-            break;
-        }
-    }
+    TSharedPtr<FBridgeCpuHudResources::FUpload> Upload = CpuHudResources.AcquireUpload();
     if (!Upload)
     {
         // Keep the latest notice until a render-thread upload completes or a newer notice arrives.
         return;
     }
     TArray<uint8>& Pixels = Upload->Pixels;
-    Pixels.SetNumUninitialized(Pitch * HeightPx, EAllowShrinking::No);
-    // The producer cannot reuse a slot until we acknowledge this copy.
-    FPlatformMisc::MemoryBarrier();
-    const uint8* SharedPixels = static_cast<const uint8*>(UiMemory->GetAddress());
-    FMemory::Memcpy(Pixels.GetData(), SharedPixels + PendingUiSlot * BridgeWire::UiSlotBytes, Pixels.Num());
-    ReleasedUiSlots |= 1 << PendingUiSlot;
-    PendingUiSlot = INDEX_NONE;
-    bInputDirty = true;
+    CpuHudResources.CopyPixels(*Upload, Pitch * HeightPx, Notice.Slot);
+    HudState.ReleasePending();
+    InputState.MarkDirty();
 
     // MC's transparent target contains premultiplied sRGB bytes. UE samples straight sRGB.
-    if (!bPendingUiOpaque)
+    if (!Notice.bOpaque)
     {
         static const struct FUnpremulTable
         {
@@ -260,19 +223,18 @@ void ABridgeViewer::UploadUi()
         UiTexture->UpdateTextureRegions(0, 1, &Upload->Region, Pitch, 4, Upload->Pixels.GetData(),
             [Upload](uint8*, const FUpdateTextureRegion2D*) {});
     }
-    bUiOpaque = bPendingUiOpaque;
-    UE_CLOG(bTrace && (UiTextureGeneration != PendingUiGeneration || UiFrames == 0), LogTemp, Display,
+    HudState.SetOpaque(Notice.bOpaque);
+    UE_CLOG(bTrace && (HudState.GetTextureGeneration() != Notice.Generation || HudState.GetFrames() == 0), LogTemp, Display,
         TEXT("Minecraft CPU HUD uploaded generation=%u size=%dx%d opaque=%d."),
-        PendingUiGeneration, Width, HeightPx, int32(bPendingUiOpaque));
-    UiTextureGeneration = PendingUiGeneration;
-    UiUploadMs = (FPlatformTime::Seconds() - StartedAt) * 1000;
-    if (PerfCapture.ContainsCounter(UploadedCpuHudCounter))
-        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneSerial, UploadedCpuHudKey, UploadedCpuHudDetail);
-    UploadedCpuHudKey = PendingCpuHudKey;
-    UploadedCpuHudDetail = PendingCpuHudDetail;
-    UploadedCpuHudCounter = PendingCpuHudCounter;
-    PendingCpuHudCounter = 0;
-    if (PerfCapture.ContainsCounter(UploadedCpuHudCounter))
-        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuUploaded, SceneSerial, UploadedCpuHudKey, UploadedCpuHudDetail);
-    ++UiFrames;
+        Notice.Generation, Width, HeightPx, int32(Notice.bOpaque));
+    HudState.CommitTextureGeneration();
+    HudState.RecordUploadMs((FPlatformTime::Seconds() - StartedAt) * 1000);
+    const auto Previous = HudState.GetUploadedTiming();
+    if (PerfCapture.ContainsCounter(Previous.Counter))
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuSuperseded, SceneState.Serial(), Previous.Key, Previous.Detail);
+    HudState.PromoteTiming();
+    const auto Uploaded = HudState.GetUploadedTiming();
+    if (PerfCapture.ContainsCounter(Uploaded.Counter))
+        PerfCapture.Mark(FBridgePerfCommand::EStage::HudCpuUploaded, SceneState.Serial(), Uploaded.Key, Uploaded.Detail);
+    HudState.CountUpload();
 }

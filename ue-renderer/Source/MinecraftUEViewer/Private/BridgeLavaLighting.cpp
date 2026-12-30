@@ -1,4 +1,6 @@
 #include "BridgeLavaLighting.h"
+#include "BridgeProxySpecular.h"
+#include "BridgeGlassSun.h"
 
 #include "BridgeGlassLighting.h"
 #include "BridgeLightingLod.h"
@@ -42,8 +44,8 @@ namespace
         TEXT("Residual direct proxy multiplier for large GI-covered lava lakes (0 = pure Lumen GI + emissive material)."));
     TAutoConsoleVariable<float> CVarLavaBounce(TEXT("mcue.Lava.Bounce"), 0.0f,
         TEXT("Additional proxy indirect bounce lighting intensity when Lumen cards are active."));
-    TAutoConsoleVariable<float> CVarLavaSpecular(TEXT("mcue.Lava.Specular"), 0.12f,
-        TEXT("Specular scale for area-normalized lava proxy lights on external receivers."));
+    TAutoConsoleVariable<float> CVarLavaSpecular(TEXT("mcue.Lava.Specular"), -1.f,
+        TEXT("Specular from area-normalized lava proxies (-1 = follow proxy policy, 0..1 = override)."));
     TAutoConsoleVariable<float> CVarLavaVolumetric(TEXT("mcue.Lava.VolumetricScattering"), 0.02f,
         TEXT("Volumetric fog scattering scale for lava proxy lights (radiance-clamped to avoid fog blobs)."));
     TAutoConsoleVariable<int32> CVarLavaCardMaxEdge(TEXT("mcue.Lava.CardMaxEdge"), 16,
@@ -133,7 +135,7 @@ float FBridgeLavaLighting::IndirectBounceScale()
 
 float FBridgeLavaLighting::SpecularScale()
 {
-    return FMath::Clamp(CVarLavaSpecular.GetValueOnGameThread(), 0.0f, 1.0f);
+    return FBridgeProxySpecular::Read().WithOverride(CVarLavaSpecular.GetValueOnGameThread(), .12f);
 }
 
 float FBridgeLavaLighting::VolumetricScatteringScale()
@@ -1322,6 +1324,19 @@ int32 FBridgeLavaLighting::TotalSourceCount() const
     return Total;
 }
 
+int32 FBridgeLavaLighting::EruptionShadowMapCount() const
+{
+    int32 Count = 0;
+    for (const FEruption& Jet : Jets)
+    {
+        const UPointLightComponent* Light = Jet.Light.Get();
+        if (Light && Light->IsRegistered() && Light->IsVisible() && Light->Intensity > 0.f &&
+            Light->CastShadows && !Light->bAllowMegaLights)
+            ++Count;
+    }
+    return Count;
+}
+
 FLavaLightingStats FBridgeLavaLighting::GetStats() const
 {
     FLavaLightingStats S;
@@ -1479,7 +1494,11 @@ bool FBridgeLavaLighting::CreateEruption(FEruption& Jet)
     check(Verts.Num() == VertCount);
     Mesh->CreateMeshSection(0, Verts, Indices, {}, Radial, Profile, Seeds, Timing, {}, {}, false);
     Mesh->RegisterComponent();
+    return true;
+}
 
+void FBridgeLavaLighting::CreateEruptionLight(FEruption& Jet)
+{
     Jet.Light.Reset(NewObject<UPointLightComponent>(OwnerActor));
     auto* Light = Jet.Light.Get();
     Light->SetupAttachment(OwnerActor->GetRootComponent());
@@ -1490,12 +1509,10 @@ bool FBridgeLavaLighting::CreateEruption(FEruption& Jet)
     Light->MegaLightsShadowMethod = EMegaLightsShadowMethod::RayTracing;
     Light->bAllowMegaLights = false;
     Light->SetSourceRadius(42.f);
-    Light->SetSpecularScale(.38f);
     Light->SetIndirectLightingIntensity(0.f);
     Light->SetVolumetricScatteringIntensity(.18f);
     Light->SetVisibility(false);
     Light->RegisterComponent();
-    return true;
 }
 
 void FBridgeLavaLighting::UpdateEruptions(const FVector& EyeMC, const FVector& ForwardMC, const FBridgeLightingLod* Lod,
@@ -1571,7 +1588,9 @@ void FBridgeLavaLighting::UpdateEruptions(const FVector& EyeMC, const FVector& F
         }
     }
     const float Step = FMath::Min(.15f, FMath::Abs(Clock - LastJetClock));
-    const bool bEruptionMega = BridgeQuality::MegaLights() && CVarEruptionMegaLights.GetValueOnGameThread() != 0;
+    const float EruptionLightScale = BridgeQuality::AutomaticLightsEnabled()
+        ? FMath::Clamp(CVarEruptionLight.GetValueOnGameThread(), 0.f, 5.f) * LightScale : 0.f;
+    const bool bEruptionMega = EruptionLightScale > 0.f && BridgeQuality::MegaLights() && CVarEruptionMegaLights.GetValueOnGameThread() != 0;
     LastJetClock = Clock;
     for (int32 I = 0; I < 2; ++I)
     {
@@ -1634,19 +1653,19 @@ void FBridgeLavaLighting::UpdateEruptions(const FVector& EyeMC, const FVector& F
                 J.LastEvent = Cycle;
             }
             if (J.Mesh->IsVisible() != bVisible) J.Mesh->SetVisibility(bVisible);
-            if (J.Light.IsValid())
+            const float Power = Heat * J.Scale * EruptionLightScale;
+            if (Power > .001f)
             {
+                if (!J.Light.IsValid()) CreateEruptionLight(J);
+                J.Light->SetSpecularScale(FBridgeProxySpecular::Read().Scale(.38f));
                 if (J.Light->CastShadows != bEruptionMega) J.Light->SetCastShadows(bEruptionMega);
-                if (J.Light->bAllowMegaLights != bEruptionMega)
+                const bool bRouteMega = bEruptionMega && !BridgeUseGlassDeferredLights();
+                if (J.Light->bAllowMegaLights != bRouteMega)
                 {
-                    J.Light->bAllowMegaLights = bEruptionMega;
+                    J.Light->bAllowMegaLights = bRouteMega;
                     J.Light->MarkRenderStateDirty();
                 }
                 J.Light->SetIndirectLightingIntensity(bEruptionMega ? .35f : 0.f);
-            }
-            const float Power = Heat * J.Scale * FMath::Clamp(CVarEruptionLight.GetValueOnGameThread(), 0.f, 5.f) * LightScale;
-            if (Power > .001f)
-            {
                 const float Lift = J.Scale * Strength * Pulse * FMath::SmoothStep(.4f, 1.5f, T);
                 const float VerticalBlocks = bEruptionMega ? FMath::Max(.45f, .31f + 1.65f * Lift) : (.31f + 1.65f * Lift);
                 const FVector Centroid(Axis.X * 2.35f * Lift, Axis.Y * 2.35f * Lift, VerticalBlocks);
@@ -1655,7 +1674,7 @@ void FBridgeLavaLighting::UpdateEruptions(const FVector& EyeMC, const FVector& F
                 J.Light->SetLightColor(FLinearColor(1.f, .041f + .128f * Pulse, .008f + .013f * Pulse));
                 J.Light->SetIntensity(28500.f * Power);
             }
-            if (J.Light->IsVisible() != (Power > .001f)) J.Light->SetVisibility(Power > .001f);
+            if (J.Light.IsValid() && J.Light->IsVisible() != (Power > .001f)) J.Light->SetVisibility(Power > .001f);
             Hotspot = FLinearColor(FMath::Fmod(Pos.X, 1024.), FMath::Fmod(Pos.Y, 1024.), Pos.Z, Heat);
         }
         if (Surface) Surface->SetVectorParameterValue(I ? TEXT("VentB") : TEXT("VentA"), Hotspot);

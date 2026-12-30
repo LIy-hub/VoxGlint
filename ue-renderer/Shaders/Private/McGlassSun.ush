@@ -1,0 +1,151 @@
+#pragma once
+#include "/MinecraftUEViewer/Private/McGlassTrace.ush"
+#if LIGHT_SOURCE_SHAPE == 0
+// A filtered shadow averages several rays. A clear ray hitting the frame
+// cannot represent light arriving through the pane. Locate a lit sample on
+// this receiver without changing visibility or borrowing scene colour.
+bool McGlassLitOffset(float3 P, float2 UV, float Visibility, float Scale, out float3 Offset)
+{
+    Offset = 0;
+    [branch] if (Visibility <= 0.f || Visibility >= 1.f) return false;
+    float Z = LookupDeviceZ(UV);
+    float Depth = ConvertFromDeviceZ(Z);
+    const float MaxShift = .085f; // blocks, also bounds grazing-angle receivers
+    float Pixels = .5f * View.ViewSizeAndInvSize.y * View.ViewToClip[1][1] * MaxShift / (Depth * Scale);
+    float Radius = 2.f * clamp(round(.5f * Pixels), 1.f, 8.f);
+    float2 Step = View.BufferSizeAndInvSize.zw * Radius;
+    float2 Pixel = UV * View.BufferSizeAndInvSize.xy - View.ViewRectMin.xy;
+    if (any(min(Pixel, View.ViewSizeAndInvSize.xy - Pixel) < Radius)) return false;
+    // Sample off the edge itself. Along an axis-aligned beam, the two
+    // tangential samples of a cross would both be noisy partial shadows,
+    // spuriously steering clear openings towards an adjacent coloured pane.
+    float2 Diag = float2(Step.x, -Step.y);
+    float A = GetPerPixelLightAttenuation(UV + Step).x - GetPerPixelLightAttenuation(UV - Step).x;
+    float B = GetPerPixelLightAttenuation(UV + Diag).x - GetPerPixelLightAttenuation(UV - Diag).x;
+    float2 Gradient = float2(A + B, A - B);
+    float G2 = dot(Gradient, Gradient);
+    [branch] if (G2 < .01f) return false;
+
+    // Depth on a plane is affine in screen space. Use integer pixel centres
+    // so the midpoint check rejects steps and silhouettes.
+    float2 HalfStep = round(Gradient * (.5f * Radius * rsqrt(G2))) * View.BufferSizeAndInvSize.zw;
+    float2 LitUV = UV + 2.f * HalfStep;
+    float Lit = GetPerPixelLightAttenuation(LitUV).x;
+    float MidZ = LookupDeviceZ(UV + HalfStep);
+    float LitZ = LookupDeviceZ(LitUV);
+    if (Lit <= Visibility + .02f || LitZ <= 0.f || MidZ <= 0.f ||
+        abs(ConvertFromDeviceZ(.5f * (Z + LitZ)) - ConvertFromDeviceZ(MidZ)) * Scale > .003f) return false;
+    float3 Q = SvPositionToTranslatedWorld(float4(LitUV * View.BufferSizeAndInvSize.xy, LitZ, 1));
+    float3 Delta = (Q - P) * Scale;
+    Offset = Delta * min(1.f, MaxShift * rsqrt(max(dot(Delta, Delta), 1.e-12f)));
+    return true;
+}
+
+float3 McGlassProjectedSun(float3 O, float3 ToSun)
+{
+    float4 Local = float4(O, 1);
+    float2 UV = float2(dot(Local, MC_GLASS_MAP.Load(int3(3,0,0))),
+                       dot(Local, MC_GLASS_MAP.Load(int3(4,0,0)))) + .5f;
+    float Edge = max(abs(UV.x-.5f), abs(UV.y-.5f));
+    [branch] if (Edge >= .5f) return 1;
+    float Side = MC_GLASS_MAP.Load(int3(2,0,0)).w;
+    float4 Pane = View.AtmosphereTransmittanceTexture.Load(int3(int2(UV*Side),0));
+    if (dot(Local.xyz, ToSun) + .025f >= Pane.w) return 1;
+    // Fade only in the guard band allocated by FBridgeGlassSun::DrawLite.
+    return lerp(1.f.xxx, Pane.rgb, saturate((.5f - Edge) * 18.f));
+}
+
+float3 McGlassPhysicalSun(float3 O, float4 Sun, float4 Info)
+{
+    float3 D = Sun.xyz;
+    bool3 Parallel = abs(D) < 1.e-8f;
+    float3 Inv = rcp(select(Parallel, 1.f, D));
+    float3 RootMin = McGlassLoad(View.AtmosphereTransmittanceTexture, 0).xyz;
+    float3 RootMax = McGlassLoad(View.AtmosphereTransmittanceTexture, 1).xyz;
+    float2 Root = McGlassInterval(O, Inv, Parallel, RootMin, RootMax, 1.e7f);
+    [branch] if (Root.y <= Root.x) return 1;
+    int2 UV = 0;
+    float4 Ids = -1;
+    if (Sun.w > 0)
+    {
+        UV = int2(floor((O.xy - O.z*(D.xy/D.z) - Info.xy)*16));
+        if (all(UV >= 0) && all(UV < 512)) Ids = MC_GLASS_MAP.Load(int3(UV,0));
+    }
+    if (Ids.x <= -3 && O.z <= RootMin.z) return exp2(-Ids.yzw);
+    float3 Optical = 0;
+    uint Next;
+    if (Ids.x == -1)
+    {
+        uint Node = Info.z > 1 ? 1 : 0;
+        [loop] while (Node < uint(Info.z))
+        {
+            Optical += McGlassVisit(Node, O, D, Inv, Parallel, Optical, Root, Next);
+            if (McGlassExtinguished(Optical)) return 0;
+            Node = Next;
+        }
+    }
+    else
+    {
+        bool UseList = Ids.x < 0;
+        uint Count = Ids.x >= 0 ? 4u : uint(Ids.x == -2 ? Ids.y : -3-Ids.x);
+        [loop] for (uint j=0; j<Count; ++j)
+        {
+            if (UseList && (j & 3u) == 0)
+            {
+                uint2 Addr = (uint2(UV) & ~7u) + uint2((j/4)%8, 512+j/32);
+                Ids = MC_GLASS_MAP.Load(int3(Addr,0));
+            }
+            uint Id = uint(Ids[j & 3u]);
+            if (Id == 0) break;
+            Optical += McGlassVisit(Id-1, O, D, Inv, Parallel, Optical, Root, Next);
+            if (McGlassExtinguished(Optical)) return 0;
+        }
+    }
+    return exp2(-Optical);
+}
+
+float3 McGlassSunTransmission(float3 P, float2 ScreenUV, float Visibility)
+{
+    uint Width, Height;
+    MC_GLASS_MAP.GetDimensions(Width, Height);
+    [branch] if (Width == 66 && (Height == 2 || Height == 36))
+    {
+        float3 ToSun = MC_GLASS_MAP.Load(int3(0,0,0)).xyz;
+        if (dot(ToSun, DeferredLightUniforms.Direction.xyz) < .999999f) return 1;
+        float Scale = MC_GLASS_MAP.Load(int3(1,0,0)).w;
+        float3 Origin = (P - McGlassLiteAnchor()) * Scale;
+        float3 T = McGlassProjectedSun(Origin, ToSun);
+        [branch] if (all(T == 1.f))
+        {
+            float3 Offset;
+            if (McGlassLitOffset(P, ScreenUV, Visibility, Scale, Offset))
+                return McGlassProjectedSun(Origin + Offset, ToSun);
+        }
+        return T;
+    }
+    [branch] if (Width < 512 || Height < 1025) return 1;
+    float4 Info = MC_GLASS_MAP.Load(int3(4,1024,0));
+    float4 Sun = MC_GLASS_MAP.Load(int3(0,1024,0));
+    float3 D = Sun.xyz;
+    if (Info.w != 73521.f) return 1;
+    if (dot(D, DeferredLightUniforms.Direction.xyz) < .999999f)
+        return McGlassTrace(P, DeferredLightUniforms.Direction.xyz, 1.e7f);
+    float3 Tint = MC_GLASS_MAP.Load(int3(1,1024,0)).xyz;
+    float4 High = MC_GLASS_MAP.Load(int3(2,1024,0));
+    float3 Low = MC_GLASS_MAP.Load(int3(3,1024,0)).xyz;
+    float3 Anchor = DFFastToTranslatedWorld(MakeDFVector3(High.xyz, Low), ResolveView().PreViewTranslation);
+    float3 O = (P - Anchor) * High.w;
+    // Share the traversal. Only retry clear centre samples in partial shadow.
+    float3 T = 1;
+    [loop] for (uint Pass = 0; Pass < 2; ++Pass)
+    {
+        T = McGlassPhysicalSun(O, Sun, Info);
+        if (Pass != 0 || any(T != 1.f)) break;
+        float3 Offset;
+        if (!McGlassLitOffset(P, ScreenUV, Visibility, High.w, Offset)) break;
+        O += Offset;
+    }
+    return Tint * T;
+}
+#undef MC_GLASS_MAP
+#endif

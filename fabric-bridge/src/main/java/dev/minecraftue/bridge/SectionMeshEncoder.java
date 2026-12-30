@@ -21,6 +21,7 @@ import org.slf4j.Logger;
 
 final class SectionMeshEncoder {
     private static final Logger LOGGER = LogUtils.getLogger();
+    private static final boolean TRACE_FLUIDS = Boolean.getBoolean("minecraftue.fluidTrace");
     private static final AtomicLong LAST_LIMIT_WARN_NS = new AtomicLong();
 
     private SectionMeshEncoder() {}
@@ -123,7 +124,7 @@ final class SectionMeshEncoder {
         if (volumeBytes != 0) frame.put(volume.duplicate());
         frame.flip();
         if (shores.isEmpty()) {
-            return frame;
+            return finish(capture, frame, geometryBytes, volumeBytes);
         }
 
         int maxShores = Math.max(0, (BridgeWire.MAX_SECTION_FRAME_BYTES - 1 - baseBytes) / BridgeWire.SHORE_SEGMENT_BYTES);
@@ -133,7 +134,7 @@ final class SectionMeshEncoder {
                     pos, shores.size(), shoreCount);
         }
         if (shoreCount == 0) {
-            return frame;
+            return finish(capture, frame, geometryBytes, volumeBytes);
         }
         int payloadSize = Math.addExact(baseBytes, Math.multiplyExact(shoreCount, BridgeWire.SHORE_SEGMENT_BYTES));
         if (payloadSize + volumeBytes >= BridgeWire.MAX_SECTION_FRAME_BYTES) volumeBytes = 0;
@@ -146,7 +147,22 @@ final class SectionMeshEncoder {
             shore.segment().write(complete, shore.bucket(), shore.quad());
         }
         if (volumeBytes != 0) complete.put(volume.duplicate());
-        return complete.flip();
+        return finish(capture, complete.flip(), geometryBytes, volumeBytes);
+    }
+
+    private static ByteBuffer finish(SectionCapture capture, ByteBuffer frame, int geometry, int voxelBytes) {
+        if (capture == null || capture.fluidRuns == null) return frame;
+        var extended = capture.fluidRuns.finish(frame, geometry, voxelBytes, BridgeWire.MAX_SECTION_FRAME_BYTES);
+        if (extended != null) {
+            if (TRACE_FLUIDS && extended != frame) {
+                LOGGER.info("Fluid faces section=({},{},{}) bytes={} encoding={} id@bucket=count{}",
+                        frame.getInt(5), frame.getInt(9), frame.getInt(13), extended.remaining() - frame.remaining(),
+                        extended.getInt(extended.limit() - 12) < 0 ? "dense" : "runs", capture.fluidRuns.describe());
+            }
+            return extended;
+        }
+        warnThrottled("Fluid profile metadata exceeds section capacity, retaining complete legacy mesh");
+        return frame;
     }
 
     private static void countTrimmedQuads(MeshData mesh, int quadLimit, byte[] buckets, int[] counts) {
@@ -215,6 +231,8 @@ final class SectionMeshEncoder {
             if (sourceLevel > 0) faceFlags |= 0x40;
             ByteBuffer target = targets[bucket];
             int targetQuad = target.position() / BridgeWire.SECTION_QUAD_BYTES;
+            if (capture.fluidRuns != null)
+                capture.fluidRuns.emit(McLayers.index(layer), first / 4, bucket, targetQuad);
             var vertices = faces.select(first);
             int face = faceIndex(vertices.data, vertices.position, vertices.stride);
             WaterCapture.Cell waterCell = bucket == BridgeWire.WATER ? findWaterCell(runs, first / 4) : null;

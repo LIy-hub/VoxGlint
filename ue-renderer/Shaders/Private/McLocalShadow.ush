@@ -1,0 +1,127 @@
+#pragma once
+
+#include "/MinecraftUEViewer/Private/McGlassView.ush"
+
+bool McUseLocalShadow()
+{
+    return McShadowMarker() == 73522.f;
+}
+
+#if MC_VSM_READER
+// Map only the centre through the page table in the common case. Adjacent
+// virtual pages need not be adjacent in VRAM. Never fetch across a physical
+// page boundary without doing a fresh translation.
+struct FMcShadowKernel
+{
+    FVirtualShadowMapHandle Map;
+    float2 FracPos;
+    int2 Texel;
+    int2 Physical;
+    uint Mip;
+    float InvSize;
+    float Receiver;
+    float2 Slope;
+    float Center;
+};
+
+float McShadowDepth(FMcShadowKernel K, int2 Offset)
+{
+    int2 XY = K.Texel + Offset;
+    [branch] if (all((XY >> VSM_LOG2_PAGE_SIZE) == (K.Texel >> VSM_LOG2_PAGE_SIZE)))
+        return SampleVirtualShadowMapPhysicalDepth(uint2(K.Physical + Offset));
+    float2 UV = (float2(XY)+0.5f)*K.InvSize;
+    [branch] if (all(UV > 0) && all(UV < 1))
+    {
+        FVirtualShadowMapSample S = SampleVirtualShadowMap(K.Map, UV, K.Mip);
+        if (S.bValid) return S.Depth;
+    }
+    // Clamp the kernel at a cube edge or an unallocated neighbour. Do not
+    // turn missing filter support into extra light.
+    return K.Center;
+}
+
+float McShadowCompare(FMcShadowKernel K, int2 Offset, float Depth)
+{
+    return float(Depth <= K.Receiver + max(0.f, dot(K.Slope, float2(Offset) - K.FracPos)));
+}
+
+float McShadowBilinear(FMcShadowKernel K, float2 Delta)
+{
+    float2 Pos = K.FracPos + Delta;
+    int2 Base = int2(floor(Pos));
+    float2 F = frac(Pos);
+    float4 Values;
+    [unroll] for (uint I = 0; I < 4; ++I)
+    {
+        int2 Tap = Base + int2(I & 1, I >> 1);
+        Values[I] = McShadowCompare(K,Tap,McShadowDepth(K,Tap));
+    }
+    return lerp(lerp(Values.x,Values.y,F.x),lerp(Values.z,Values.w,F.x),F.y);
+}
+
+// Filter in light space. An anchored kernel avoids screen-space random
+// rotations and history-dependent jitter. The gap to the blockers controls
+// penumbra width and reduces to bilinear PCF at contact.
+float McLocalVisibility(int Id, float3 Position, float SceneDepth, float3 Normal)
+{
+    FVirtualShadowMapHandle Map = FVirtualShadowMapHandle::MakeFromId(Id);
+    FVirtualShadowMapProjectionShaderData P = GetVirtualShadowMapProjectionData(Map);
+    float3 Relative = Position + DFFastLocalSubtractDemote(P.PreViewTranslation,PrimaryView.PreViewTranslation);
+    float Bias = VirtualShadowMapGetNormalBiasLength(Position).x;
+    float3 N = dot(Normal,Relative) > 0 ? -Normal : Normal;
+    Relative += N*Bias;
+    if (P.LightType != LIGHT_TYPE_SPOT)
+    {
+        Map = Map.MakeOffset(VirtualShadowMapGetCubeFace(Relative));
+        P = GetVirtualShadowMapProjectionData(Map);
+    }
+    float4 H = mul(float4(Relative,1),P.TranslatedWorldToShadowUVMatrix);
+    if (H.w <= 1.e-5f) return 1;
+    float3 Q = H.xyz/H.w;
+    if (any(Q.xy < 0) || any(Q.xy >= 1)) return 1;
+    uint Level = VirtualShadowMapGetMipLevelLocalFromReceiver(P,Relative,SceneDepth);
+    FVirtualShadowMapSample S = SampleVirtualShadowMap(Map,Q.xy,max(P.MinMipLevel,Level));
+    [branch] if (!S.bValid) return 1;
+    FMcShadowKernel K;
+    K.Map = Map;
+    K.Mip = S.MipLevel;
+    K.InvSize = rcp(float(CalcLevelDimsTexels(K.Mip)));
+    K.Physical = int2(S.PhysicalTexelAddress);
+    K.Texel = int2(S.VirtualTexelAddress);
+    K.FracPos = S.VirtualTexelAddressFloat-float2(K.Texel)-0.5f;
+    K.Center = S.Depth;
+    K.Receiver = Q.z + abs(P.ShadowViewToClipMatrix._33) * (0.25f/H.w);
+    float4 Plane = mul(float4(N,-dot(N,Relative)),P.TranslatedWorldToShadowUVNormalMatrix);
+    K.Slope = abs(Plane.z) > 1.e-8f ? -Plane.xy * (K.InvSize/Plane.z) : 0;
+    float SourceInTexels = 0.5f*P.LightSourceRadius / max(H.w*K.InvSize,1.e-5f);
+    [branch] if (SourceInTexels < 0.5f) return McShadowBilinear(K,0);
+
+    float Visible = McShadowCompare(K,0,K.Center);
+    float Occluder = (1.f-Visible)*K.Center;
+    float Radius = clamp(SourceInTexels*0.65f,1.f,14.f);
+    [unroll] for (uint I=0; I<4; ++I)
+    {
+        float2 D = float2(I & 1, I >> 1)*2.f-1.f;
+        int2 Tap = int2(round(K.FracPos + D*Radius));
+        float Z = McShadowDepth(K,Tap);
+        float V = McShadowCompare(K,Tap,Z);
+        Visible += V;
+        Occluder += Z*(1.f-V);
+    }
+    [branch] if (Visible == 0.f || Visible == 5.f) return Visible*0.2f;
+    float Blocker = Occluder / (5.f-Visible);
+    float Ratio = max(0.f,(Blocker-Q.z) / max(abs(Q.z-P.ShadowViewToClipMatrix._33),1.e-7f));
+    // Limit the disk to the footprint actually searched for blockers.
+    // A kernel wider than that leaves a hard step at the uniform early exit.
+    float Width = min(SourceInTexels*Ratio,Radius);
+    float Sum = McShadowBilinear(K,0);
+    [branch] if (Width < 0.35f) return Sum;
+    [loop] for (uint J=0; J<12; ++J)
+    {
+        float2 Direction;
+        sincos(float(J)*2.39996323f,Direction.y,Direction.x);
+        Sum += McShadowBilinear(K,Direction*(sqrt((J+1.f)/13.f)*Width));
+    }
+    return Sum/13.f;
+}
+#endif

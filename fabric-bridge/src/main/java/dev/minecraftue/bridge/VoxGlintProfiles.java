@@ -137,30 +137,8 @@ final class VoxGlintProfiles {
                              SaveGraphics saveGraphics, BridgeSettings currentBridge,
                              BridgeSettings nextBridge) throws IOException {
         var previous = graphics.snapshot();
-        saveGraphics.run();
-        boolean bridgeSaved = false;
-        try {
-            if (nextBridge != null && !nextBridge.equals(currentBridge)) {
-                nextBridge.save();
-                bridgeSaved = true;
-            }
-            if (quality != null) {
-                quality.save();
-            }
-        } catch (IOException e) {
-            if (bridgeSaved) {
-                try {
-                    currentBridge.save();
-                } catch (IOException restoreError) {
-                    e.addSuppressed(restoreError);
-                }
-            }
-            try {
-                graphics.replaceOverrides(previous);
-            } catch (IOException restoreError) {
-                e.addSuppressed(restoreError);
-            }
-            throw e;
-        }
+        SettingsRestoreTransaction.save(saveGraphics::run, () -> nextBridge != null && !nextBridge.equals(currentBridge),
+                () -> nextBridge.save(), () -> currentBridge.save(), quality != null,
+                () -> quality.save(), () -> graphics.replaceOverrides(previous));
     }
 }

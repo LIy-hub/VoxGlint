@@ -194,6 +194,16 @@ final class BridgeWire {
     static final int WATER_BODIES = 57;
     @MessageId
     static final int ATLAS_SPRITE_BOUNDS = 58;
+    @MessageId
+    static final int TERRAIN_HEIGHT_BEGIN = 59;
+    @MessageId
+    static final int TERRAIN_HEIGHT_ROWS = 60;
+    @MessageId
+    static final int TERRAIN_HEIGHT_COMMIT = 61;
+    @MessageId
+    static final int TERRAIN_HEIGHT_ABORT = 62;
+    @MessageId
+    static final int CHUNK_WATER_HABITAT = 63;
     static final int MAX_CLIPMAP_MATERIAL_QUERY_BYTES = 16 * 1024;
     static final int CLIPMAP_MATERIAL_QUERY_HEADER_BYTES = 10;
     static final int MAX_CLIPMAP_QUERY_BLOCKS = 128;

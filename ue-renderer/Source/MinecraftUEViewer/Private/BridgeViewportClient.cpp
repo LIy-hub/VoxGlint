@@ -1,5 +1,7 @@
 #include "BridgeViewportClient.h"
+#include "BridgeSessionPerf.h"
 
+#include "BridgeDisplayColor.h"
 #include "BridgeFrameGeneration.h"
 #include "BridgeFrameGenerationHud.h"
 #include "BridgePerformanceHud.h"
@@ -398,7 +400,10 @@ void UBridgeViewportClient::StartRequestedPhoto()
         {
             Photo = MakeShared<FBridgePhotoCapture>();
         }
-        if (Photo->Start(*Target, *LocalPlayer, *Viewport))
+        if (Photo->Start(*Target, *LocalPlayer, *Viewport,
+            [Target]() { return Target->GetWorld(); },
+            [Target]() { return Target->IsPhotoReady(); },
+            [Target](FPostProcessSettings& Settings) { Target->StripPhotoWeather(Settings); }))
         {
             bResumeControlAfterPhoto = bCaptured;
             ReleaseControl(TEXT("path-traced photo"));
@@ -813,7 +818,22 @@ void UBridgeViewportClient::Draw(FViewport* InViewport, FCanvas* SceneCanvas)
     {
         Target->RefreshGpuUiForDraw();
     }
+#if PLATFORM_MAC
+    // Keep the HUD, bridge and simulation ticking, but do not submit a 3D
+    // scene behind Minecraft's opaque loading screen or before the first pose.
+    const ABridgeViewer* WorldViewer = Viewer.Get();
+    const bool bSkipWorld = !bDisableWorldRendering && WorldViewer && !WorldViewer->IsShotActive() &&
+        !WorldViewer->IsDrawingTerrain() && !IsRenderingPhoto();
+    if (bSkipWorld) bDisableWorldRendering = true;
+#endif
+    BridgeSessionPerf::Mark(TEXT("draw"));
+    BridgeSessionPerf::Submit(true);
     Super::Draw(InViewport, SceneCanvas);
+    BridgeSessionPerf::Submit(false);
+    BridgeSessionPerf::Mark(nullptr);
+#if PLATFORM_MAC
+    if (bSkipWorld) bDisableWorldRendering = false;
+#endif
     if (ABridgeViewer* Target = Viewer.Get())
     {
         Target->CaptureShotViewportFrame(InViewport);
@@ -822,35 +842,40 @@ void UBridgeViewportClient::Draw(FViewport* InViewport, FCanvas* SceneCanvas)
 
 void UBridgeViewportClient::DrawMinecraftUi(UCanvas* Canvas)
 {
-    if (!BridgeFrameGeneration::UsesIsolatedHud())
+    const bool bFrameGeneration = BridgeFrameGeneration::UsesIsolatedHud();
+    FRenderTarget* SceneTarget = Canvas && Canvas->Canvas ? Canvas->Canvas->GetRenderTarget() : nullptr;
+    const bool bHDR = SceneTarget && SceneTarget->GetSceneHDREnabled() &&
+        BridgeDisplayColor::Encoding(SceneTarget->GetDisplayOutputFormat()) != BridgeDisplayColor::EEncoding::SDR;
+    if (!bFrameGeneration && !bHDR)
     {
-        FrameGenerationHudTarget = nullptr;
+        IsolatedHudTarget = nullptr;
         DrawMinecraftUiOverlay(Canvas, false);
         return;
     }
 
     const TSharedPtr<SWindow> GameWindow = GetWindow();
-    if (!GameWindow || !Viewport || !Canvas || !Canvas->SceneView || !Canvas->Canvas ||
-        Viewport->GetSizeXY().GetMin() <= 0)
+    if (!SceneTarget || !Canvas->SceneView || (bFrameGeneration && (!GameWindow || !Viewport)) ||
+        SceneTarget->GetSizeXY().GetMin() <= 0)
     {
         return;
     }
 
-    const FIntPoint Size = Viewport->GetSizeXY();
+    // AHUD is drawn directly onto the tone-mapped scene, before Slate composites
+    // its own UI. Keep our SDR inputs linear until the display encoding is known.
+    const FIntPoint Size = SceneTarget->GetSizeXY();
     FCanvas& SceneCanvas = *Canvas->Canvas;
-    const bool bHDR = Viewport->GetSceneHDREnabled();
-    const float Gamma = bHDR ? 1.0f : SceneCanvas.GetRenderTarget()->GetDisplayGamma();
-    if (!FrameGenerationHudTarget || FrameGenerationHudTarget->SizeX != Size.X ||
-        FrameGenerationHudTarget->SizeY != Size.Y || FrameGenerationHudTarget->TargetGamma != Gamma)
+    const float Gamma = bHDR ? 1.0f : SceneTarget->GetDisplayGamma();
+    if (!IsolatedHudTarget || IsolatedHudTarget->SizeX != Size.X ||
+        IsolatedHudTarget->SizeY != Size.Y || IsolatedHudTarget->TargetGamma != Gamma)
     {
-        const FName Name = MakeUniqueObjectName(this, UTextureRenderTarget2D::StaticClass(), TEXT("MinecraftFrameGenerationHud"));
-        FrameGenerationHudTarget = NewObject<UTextureRenderTarget2D>(this, Name, RF_Transient);
-        FrameGenerationHudTarget->ClearColor = FLinearColor::Transparent;
-        FrameGenerationHudTarget->TargetGamma = Gamma;
-        FrameGenerationHudTarget->InitCustomFormat(Size.X, Size.Y, PF_FloatRGBA, true);
+        const FName Name = MakeUniqueObjectName(this, UTextureRenderTarget2D::StaticClass(), TEXT("MinecraftIsolatedHud"));
+        IsolatedHudTarget = NewObject<UTextureRenderTarget2D>(this, Name, RF_Transient);
+        IsolatedHudTarget->ClearColor = FLinearColor::Transparent;
+        IsolatedHudTarget->TargetGamma = Gamma;
+        IsolatedHudTarget->InitCustomFormat(Size.X, Size.Y, PF_FloatRGBA, true);
     }
 
-    FTextureRenderTargetResource* HudTarget = FrameGenerationHudTarget->GameThread_GetRenderTargetResource();
+    FTextureRenderTargetResource* HudTarget = IsolatedHudTarget->GameThread_GetRenderTargetResource();
     if (!ensure(HudTarget))
     {
         return;
@@ -859,22 +884,35 @@ void UBridgeViewportClient::DrawMinecraftUi(UCanvas* Canvas)
     HudCanvas.CopyTransformStack(SceneCanvas);
     HudCanvas.SetWriteDestinationAlpha(true);
     HudCanvas.Clear(FLinearColor::Transparent);
+    bool bHasHud;
     {
         TGuardValue<FCanvas*> RestoreSceneCanvas(Canvas->Canvas, &HudCanvas);
-        DrawMinecraftUiOverlay(Canvas, true);
+        bHasHud = DrawMinecraftUiOverlay(Canvas, true);
     }
-    HudCanvas.Flush_GameThread();
-    BridgeFrameGeneration::QueueHud(*HudTarget, GameWindow.ToSharedRef(), *Viewport);
+    if (bFrameGeneration)
+    {
+        // Publish even an empty frame so the vendor never reuses the previous UI.
+        HudCanvas.Flush_GameThread();
+        BridgeFrameGeneration::QueueHud(*HudTarget, GameWindow.ToSharedRef(), *Viewport);
+    }
+    else if (bHasHud)
+    {
+        SceneCanvas.Flush_GameThread();
+        HudCanvas.Flush_GameThread();
+        BridgeFrameGeneration::CompositeHdrHud(*HudTarget, *SceneTarget);
+    }
 }
 
-void UBridgeViewportClient::DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolated)
+bool UBridgeViewportClient::DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolated)
 {
+    bool bHasHud = false;
     UiRect = FIntRect(0, 0, 0, 0);
     ABridgeViewer* Target = Viewer.Get();
     const bool bShotActive = Target && Target->IsShotActive();
     if (PerformanceHud)
     {
-        PerformanceHud->Update(!bShotActive && bDebugPanelVisible && Target && Target->IsDrawingTerrain());
+        static const bool bTraceStages = FParse::Param(FCommandLine::Get(), TEXT("BridgeTraceGpuStages"));
+        PerformanceHud->Update(BridgeSessionPerf::Enabled() || ((bTraceStages || (!bShotActive && bDebugPanelVisible)) && Target && Target->IsDrawingTerrain()));
     }
     const UTexture2D* Ui = Target ? Target->GetUiTexture() : nullptr;
     const bool bGpuUi = Target && Target->HasGpuUi();
@@ -894,9 +932,11 @@ void UBridgeViewportClient::DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolat
             Target->DrawCpuUi(Canvas, *Ui, bIsolated);
         }
         bDrewMinecraftUi = true;
+        bHasHud = true;
     }
     if (Target && Target->ShouldRender3dCrosshair() && Canvas && Canvas->SizeX > 0 && Canvas->SizeY > 0)
     {
+        bHasHud = true;
         const FVector2D Center(Canvas->SizeX * 0.5, Canvas->SizeY * 0.5);
         const double AxisLen = FMath::Clamp(FMath::Min(Canvas->SizeX, Canvas->SizeY) * 0.022, 10.0, 28.0);
         const FQuat CamQuat = Target->GetCameraOrientationUE();
@@ -923,7 +963,9 @@ void UBridgeViewportClient::DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolat
     }
     if (Target)
     {
-        Target->SetDebugPanelBottom(bShotActive ? 0 : DrawDebugPanel(Canvas, *Target));
+        const uint16 Bottom = bShotActive ? 0 : DrawDebugPanel(Canvas, *Target);
+        Target->SetDebugPanelBottom(Bottom);
+        bHasHud |= Bottom != 0;
     }
     if (Canvas && Canvas->SceneView && Photo)
     {
@@ -934,8 +976,10 @@ void UBridgeViewportClient::DrawMinecraftUiOverlay(UCanvas* Canvas, bool bIsolat
                 UEngine::GetSmallFont(), FLinearColor::White);
             Text.EnableShadow(FLinearColor::Black);
             Canvas->DrawItem(Text);
+            bHasHud = true;
         }
     }
+    return bHasHud;
 }
 
 uint16 UBridgeViewportClient::DrawDebugPanel(UCanvas* Canvas, const ABridgeViewer& Target) const
@@ -1206,10 +1250,10 @@ void UBridgeViewportClient::ReleaseMinecraftPresentation()
 
 void UBridgeViewportClient::BeginDestroy()
 {
-    if (FrameGenerationHudTarget)
+    if (IsolatedHudTarget)
     {
         BridgeFrameGeneration::ReleaseHudOutput();
-        FrameGenerationHudTarget = nullptr;
+        IsolatedHudTarget = nullptr;
     }
     PerformanceHud.Reset();
     Photo.Reset();

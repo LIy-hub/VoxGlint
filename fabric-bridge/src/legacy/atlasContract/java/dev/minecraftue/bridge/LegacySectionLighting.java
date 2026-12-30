@@ -12,6 +12,7 @@ import java.util.Arrays;
 abstract class LegacySectionLighting extends SectionLightingChecks {
     static void checkLighting(java.util.function.Supplier<SpriteContents> spriteFactory) {
         var origin = checkWorld();
+        HeldItemEmissionContract.verify();
         testVegetationBuckets(origin, RenderType.cutout());
         testVegetationBuckets(origin, RenderType.cutoutMipped());
         check(McLayers.translucent(RenderType.translucent()) && McLayers.translucent(RenderType.tripwire()),

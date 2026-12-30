@@ -2,6 +2,7 @@
 
 #include "Algo/AllOf.h"
 #include "BridgeGlassLighting.h"
+#include "BridgeGlassMotion.h"
 #include "BridgeQuality.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
@@ -16,6 +17,9 @@
 #include "RenderUtils.h"
 #include "RHIGPUReadback.h"
 #include "UnrealClient.h"
+#if !UE_BUILD_SHIPPING
+#include "BridgeGlassBurst.inl"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogMinecraftBridgeExposure, Log, All);
 
@@ -77,6 +81,10 @@ FBridgeGlassCapture::FBridgeGlassCapture(const FAutoRegister& AutoReg, UWorld* W
         bReportSettings(bInReportSettings),
         bCaptureLateHdr(FParse::Param(FCommandLine::Get(), TEXT("BridgeCaptureLateHdr")))
 {
+#if !UE_BUILD_SHIPPING
+    if (FParse::Param(FCommandLine::Get(), TEXT("BridgeGlassBurst")))
+        Burst = MakeShared<FBridgeGlassBurst, ESPMode::ThreadSafe>();
+#endif
 }
 
 TSharedPtr<FBridgeGlassCapture, ESPMode::ThreadSafe> FBridgeGlassCapture::Create(UWorld* World)
@@ -138,8 +146,45 @@ void FBridgeGlassCapture::Tick(bool bSceneReady, const FBridgeGlassLighting& Lig
     {
         return;
     }
+#if !UE_BUILD_SHIPPING
+    if (Burst || BridgeGlassMotion::Mode() != BridgeGlassMotion::EMode::Off)
+    {
+        // A "-pNN" suffix requests a specific point along the path. Do not
+        // consume the request before that frame, even if the game thread runs fast.
+        const int32 N = Request.Len();
+        if (N >= 4 && Request[N - 4] == TEXT('-') && Request[N - 3] == TEXT('p') &&
+            FChar::IsDigit(Request[N - 2]) && FChar::IsDigit(Request[N - 1]))
+        {
+            const int32 Target = FCString::Atoi(*Request.Right(2));
+            if (Target >= BridgeGlassMotion::Period)
+            {
+                UE_LOG(LogTemp, Error, TEXT("Invalid glass replay phase %s"), *Request);
+                LastRequest = Request;
+                return;
+            }
+            if (BridgeGlassMotion::Phase() != Target)
+            {
+                NextCheck = 0.;
+                return;
+            }
+        }
+        UE_LOG(LogTemp, Display, TEXT("GlassMotion request=%s frame=%llu phase=%d"),
+            *Request, GFrameCounter, BridgeGlassMotion::Phase());
+    }
+#endif
     LastRequest = Request;
     const FString Basename = Directory / Request;
+#if !UE_BUILD_SHIPPING
+    if (Burst && Request.Len() >= 10 && Request.LeftChop(2).EndsWith(TEXT("-burst-p")))
+    {
+        ENQUEUE_RENDER_COMMAND(MinecraftGlassBurst)(
+            [Recorder = Burst, Basename, Start = GFrameCounter](FRHICommandListImmediate&)
+            {
+                Recorder->Begin(Basename, Start);
+            });
+        return;
+    }
+#endif
     const bool bHardwareLighting = BridgeQuality::HardwareLighting();
     const bool bMegaLights = BridgeQuality::MegaLights();
     const bool bFixedExposure = BridgeQuality::ExposureMode() == 0;
@@ -174,6 +219,8 @@ void FBridgeGlassCapture::SubscribeToPostProcessingPass(EPostProcessingPass Pass
         Callbacks.Add(FAfterPassCallbackDelegate::CreateRaw(this, &FBridgeGlassCapture::CaptureHdr));
     }
 #if !UE_BUILD_SHIPPING
+    if (Burst && (Pass == EPostProcessingPass::BeforeDOF || Pass == EPostProcessingPass::Tonemap))
+        Burst->Subscribe(View, Callbacks, Pass == EPostProcessingPass::BeforeDOF);
     if (Pass == EPostProcessingPass::Tonemap && bTraceExposure && bIsPassEnabled)
     {
         Callbacks.Add(FAfterPassCallbackDelegate::CreateRaw(this, &FBridgeGlassCapture::TraceExposure));
@@ -217,6 +264,15 @@ FScreenPassTexture FBridgeGlassCapture::CaptureHdr(FRDGBuilder& Graph, const FSc
     Readback->Region = FIntRect((Middle - Margin).ComponentMax(Output.ViewRect.Min),
         (Middle + Margin + FIntPoint(1, 1)).ComponentMin(Output.ViewRect.Max));
     Readback->ViewSize = Output.ViewRect.Size();
+#if !UE_BUILD_SHIPPING
+    if (BridgeGlassMotion::Mode() != BridgeGlassMotion::EMode::Off && View.Family)
+    {
+        const FVector Eye = View.ViewMatrices.GetViewOrigin();
+        const uint64 Frame = View.Family->FrameCounter;
+        UE_LOG(LogTemp, Display, TEXT("GlassMotion rendered=%s frame=%llu phase=%d eyeUE=%.3f,%.3f,%.3f"),
+            *Readback->Path, Frame, int32(Frame % BridgeGlassMotion::Period), Eye.X, Eye.Y, Eye.Z);
+    }
+#endif
     Readback->Format = Output.Texture->Desc.Format;
     Readback->PreExposure = View.State ? View.State->GetPreExposure() : 1.f;
     Readback->EyeAdaptationExposure = View.GetLastEyeAdaptationExposure();
@@ -240,6 +296,7 @@ FScreenPassTexture FBridgeGlassCapture::CaptureHdr(FRDGBuilder& Graph, const FSc
 void FBridgeGlassCapture::PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneViewFamily&)
 {
 #if !UE_BUILD_SHIPPING
+    if (Burst) Burst->Poll();
     if (bTraceExposure)
     {
         ExposureReadbacks.RemoveAll([](const auto& Sample)
@@ -309,7 +366,7 @@ void FBridgeGlassCapture::PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneV
         "\"hardware_lighting\":%s,\"virtual_shadow_maps\":%s,\"mega_lights\":%s,\"fixed_exposure\":%s,\"local_exposure_strength\":%d,"
         "\"eye_adaptation_exposure\":%.9g,\"local_highlight_contrast_scale\":%.9g,\"local_shadow_contrast_scale\":%.9g,"
         "\"exposure_min_ev100\":%.9g,\"exposure_max_ev100\":%.9g,\"exposure_span_ev100\":%.9g,"
-        "\"glass_ray_shadow_sources\":%d,\"glass_vsm_shadow_sources\":%d,\"glass_planar_grids\":%d}\n"),
+        "\"glass_ray_shadow_sources\":%d,\"glass_vsm_shadow_sources\":%d,\"glass_conventional_shadow_sources\":%d,\"glass_planar_grids\":%d}\n"),
         Linear.X, Linear.Y, Linear.Z, double(Completed->PreExposure), Size.X, Size.Y, Completed->ViewSize.X,
         Completed->ViewSize.Y, Completed->LumenDiffuseIndirect, BoolValue(Completed->bViewUsesLumenMethod),
         BoolValue(Completed->bHardwareLighting), BoolValue(Completed->bVirtualShadowMaps), BoolValue(Completed->bMegaLights),
@@ -317,7 +374,8 @@ void FBridgeGlassCapture::PreRenderViewFamily_RenderThread(FRDGBuilder&, FSceneV
         double(Completed->LocalHighlightContrastScale), double(Completed->LocalShadowContrastScale), double(Completed->ExposureMinEv100),
         double(Completed->ExposureMaxEv100), double(Completed->ExposureMaxEv100) - double(Completed->ExposureMinEv100),
         Completed->GlassShadows.RayTraced,
-        Completed->bVirtualShadowMaps ? Completed->GlassShadows.ShadowMapped : 0, Completed->PlanarGrids);
+        Completed->bVirtualShadowMaps ? Completed->GlassShadows.ShadowMapped : 0,
+        Completed->bVirtualShadowMaps ? 0 : Completed->GlassShadows.ShadowMapped, Completed->PlanarGrids);
     const FString Temp = Completed->Path + TEXT(".tmp");
     if (FFileHelper::SaveStringToFile(Json, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
     {

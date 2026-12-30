@@ -27,7 +27,7 @@ import java.util.Map;
 
 final class TerrainMaterialAtlas implements AutoCloseable {
     private static final Logger LOGGER = LogUtils.getLogger();
-    static final int MATERIAL_REVISION = 15;
+    static final int MATERIAL_REVISION = 18;
     private static final int MIN_WATER_NORMAL_EDGE = 32;
     private static final int MAX_SIDECAR_DECODE_EDGE = 4096;
     private static final long MAX_SOURCE_PIXELS = 1024L * 1024 * 1024;
@@ -53,6 +53,7 @@ final class TerrainMaterialAtlas implements AutoCloseable {
         int normalCount = 0;
         int specularCount = 0;
         int gradientCount = 0;
+        int builtinCount = 0, nativeCount = 0, animatedCount = 0;
         try {
             for (var sprite : albedoSprites) {
                 int defaultPbr = defaults.forSprite(sprite.name());
@@ -63,16 +64,29 @@ final class TerrainMaterialAtlas implements AutoCloseable {
                 }
                 var maps = new SpriteBuilder(sprite, mipCount, scaleShift, defaultPbr, defaultPorosity);
                 try {
-                    if (maps.readNormals(resources)) {
-                        normalCount++;
-                    } else if (relief.strengthPercent() > 0 && !maps.water && maps.generateNormals(relief)) {
+                    boolean packNormal = maps.readNormals(resources);
+                    var builtin = VanillaPbr.match(sprite);
+                    if (builtin == null) {
+                        var extra = SpecialPbr.match(sprite, resources);
+                        if (extra != null) {
+                            builtin = extra.first(sprite);
+                            if (extra.animated()) animatedCount++;
+                            else nativeCount++;
+                        }
+                    }
+                    if (packNormal) normalCount++;
+                    else if (builtin == null && relief.strengthPercent() > 0 && !maps.water && maps.generateNormals(relief)) {
                         gradientCount++;
                     }
-                    if (maps.readSpecular(resources)) {
-                        specularCount++;
-                    } else {
-                        maps.applyBuiltinEmission(byName);
+                    boolean packSpecular = maps.readSpecular(resources);
+                    if (packSpecular) specularCount++;
+                    if (builtin != null && !(packNormal && packSpecular)) {
+                        maps.ensureNormalPixels();
+                        maps.ensurePbrPixels();
+                        builtin.apply(maps.normal, maps.pbr, maps.tileW, maps.tileH, packNormal, packSpecular);
+                        builtinCount++;
                     }
+                    if (!packSpecular) maps.applyBuiltinEmission(byName);
                     prepared.add(maps.finish());
                 } catch (RuntimeException failure) {
                     LOGGER.warn("Falling back to default materials for sprite {}: {}", sprite.name(), failure.toString());
@@ -84,8 +98,10 @@ final class TerrainMaterialAtlas implements AutoCloseable {
             throw failure;
         }
         sprites = List.copyOf(prepared);
+        LOGGER.info("Special PBR matched native={} animated={}", nativeCount, animatedCount);
         LOGGER.info("Minecraft UE terrain materials: {} sprites, {} LabPBR normals, {} LabPBR specular maps, "
-                        + "{} gradient normals, {} ms", sprites.size(), normalCount, specularCount, gradientCount,
+                        + "{} gradient normals, {} built-in PBR, {} ms", sprites.size(), normalCount, specularCount,
+                gradientCount, builtinCount,
                 (System.nanoTime() - started) / 1_000_000L);
     }
 

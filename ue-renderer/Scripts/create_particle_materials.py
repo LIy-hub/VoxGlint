@@ -21,7 +21,13 @@ def build(mode, blend, overlay):
     library.delete_all_material_expressions(material)
     masked = mode == "Masked" and not overlay
     material.set_editor_property("blend_mode", blend)
-    material.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    # Additive effects and screen overlays have no physical diffuse surface.
+    lit = not overlay and mode != "Additive"
+    material.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_DEFAULT_LIT
+                                 if lit else unreal.MaterialShadingModel.MSM_UNLIT)
+    if lit and not masked:
+        material.set_editor_property("translucency_lighting_mode",
+                                     unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
     material.set_editor_property("two_sided", True)
     material.set_editor_property("disable_depth_test", overlay)
     material.set_editor_property("opacity_mask_clip_value", 0.1)
@@ -73,18 +79,29 @@ def build(mode, blend, overlay):
 
     rgb = node("ComponentMask", -570, -440, r=True, g=True, b=True, a=False)
     link(sample, rgb)
-    emission = custom(-125, 0, "Particle vertex tint and packed light", """
-        float3 Block = float3(1.0, 0.66, 0.37) * BlockFill * pow(Light.x, 3.0);
-        float3 Lighting = saturate(Block + SkyFill * pow(Light.y, 4.0) + AmbientFloor);
-        Lighting = lerp(Lighting, float3(1.0, 1.0, 1.0), step(0.999, min(Light.x, Light.y)));
-        return RGB * pow(saturate(Tint), 2.2) * Lighting;
-    """, unreal.CustomMaterialOutputType.CMOT_FLOAT3, RGB=rgb, Tint=vertex,
-        Light=node("TextureCoordinate", -800, 160, coordinate_index=1),
-        BlockFill=node("ScalarParameter", -800, 310, parameter_name="FallbackBlockFill"),
-        SkyFill=node("VectorParameter", -800, 445, parameter_name="FallbackSkyFill"),
-        AmbientFloor=node("VectorParameter", -800, 600, parameter_name="AmbientFloor"))
-    # Packed light already controls sprite brightness. Compensate for UE's HDR exposure so
-    # full-bright sprites remain visible against terrain lit at daylight intensity.
+    color = custom(-260, 80, "Linear particle albedo", """
+        return RGB * pow(saturate(Tint), 2.2);
+    """, unreal.CustomMaterialOutputType.CMOT_FLOAT3, RGB=rgb, Tint=vertex)
+    emission = color
+    if lit:
+        # UV3.x is the per-vertex emission weight (the foil byte on non-particle meshes).
+        weight = node("TextureCoordinate", -800, 260, coordinate_index=3)
+        diffuse = custom(40, 80, "Receive scene lighting", "return Color * (1.0 - Weight.x);",
+                         unreal.CustomMaterialOutputType.CMOT_FLOAT3, Color=color, Weight=weight)
+        output(diffuse, unreal.MaterialProperty.MP_BASE_COLOR)
+        if not masked:
+            # Forward translucency can receive unoccluded sky irradiance indoors.
+            # Occlude only indirect fill, leaving UE direct lights and shadows intact.
+            occlusion = custom(40, 610, "Translucent sky visibility", """
+                return saturate(max(Light.y, Light.x) * 2.0);
+            """, unreal.CustomMaterialOutputType.CMOT_FLOAT1,
+                Light=node("TextureCoordinate", -260, 610, coordinate_index=1))
+            output(occlusion, unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
+        output(node("Constant", 40, 390, r=0.0), unreal.MaterialProperty.MP_SPECULAR)
+        output(node("Constant", 40, 490, r=1.0), unreal.MaterialProperty.MP_ROUGHNESS)
+        emission = custom(40, 250, "Intrinsic particle emission", "return Color * Weight.x;",
+                          unreal.CustomMaterialOutputType.CMOT_FLOAT3, Color=color, Weight=weight)
+    # Only intrinsic emission is exposure compensated. Ordinary sprites emit zero.
     exposed = node("EyeAdaptationInverse", 105, 0)
     light_value_pin, alpha_pin = library.get_material_expression_input_names(exposed)
     link(emission, exposed, light_value_pin)

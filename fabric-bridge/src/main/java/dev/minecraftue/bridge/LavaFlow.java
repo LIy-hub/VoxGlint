@@ -2,7 +2,6 @@ package dev.minecraftue.bridge;
 
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
-import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.material.FluidState;
 
@@ -11,15 +10,22 @@ final class LavaFlow {
     private final Long2IntOpenHashMap corners = new Long2IntOpenHashMap();
     private final BlockGetter region;
 
+    private final FluidProfiles profiles;
+
     LavaFlow(BlockGetter region) {
+        this(region, FluidProfiles.EMPTY);
+    }
+
+    LavaFlow(BlockGetter region, FluidProfiles profiles) {
+        this.profiles = profiles;
         this.region = region;
     }
 
-    private static boolean isLava(FluidState fluid) {
-        return McBlockShading.lava(fluid) || fluid.is(FluidTags.LAVA);
+    private boolean isLava(FluidState fluid) {
+        return profiles.molten(fluid) || (McBlockShading.lava(fluid) && !profiles.captured(fluid));
     }
 
-    private static boolean falling(FluidState fluid) {
+    private boolean falling(FluidState fluid) {
         return isLava(fluid) && McBlockShading.falling(fluid);
     }
 

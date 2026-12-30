@@ -36,8 +36,19 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 final class SceneMeshStream {
+    private final WaterGridStream waterGrid;
+
+    SceneMeshStream(WaterGridStream waterGrid) {
+        this.waterGrid = waterGrid;
+    }
+
     private static final int WORKER_THREADS = BridgeMath.clamp(Runtime.getRuntime().availableProcessors() / 2, 2, 8);
     private static final Logger LOGGER = LogUtils.getLogger();
+    private static final boolean TIME_SECTIONS = Boolean.getBoolean("minecraftue.fluidTimings");
+    private static final com.sun.management.ThreadMXBean ALLOCATIONS =
+            TIME_SECTIONS && java.lang.management.ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean bean
+                    && bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled() ? bean : null;
+
     private static final boolean TRACE = Boolean.getBoolean("minecraftue.terrainTrace");
     private static final boolean EARLY_EDITS = BridgeLatencyCapture.EARLY_EDITS;
     private static final int BULK_WORKERS = WORKER_THREADS - 1;
@@ -72,6 +83,7 @@ final class SceneMeshStream {
     private ClientLevel level;
     private McSectionCompiler compiler;
     private TerrainAtlasTransfer atlas;
+    private HeightTransfer heightTransfer;
     private ByteBuffer clipmapBlockTextures;
     private Map<Identifier, TerrainEmission.Color> emissionColors = Map.of();
     private GlassFilterMaterials glassFilters = GlassFilterMaterials.EMPTY;
@@ -122,11 +134,16 @@ final class SceneMeshStream {
                         "Minecraft UE Section Compiler-" + name + "-" + workerIds.incrementAndGet(), task));
     }
 
+    private FluidProfiles fluidProfiles = FluidProfiles.EMPTY;
+
+    FluidProfiles fluids() { return fluidProfiles; }
+
     void start(Minecraft minecraft, ClientLevel level, TextureAtlas blocks, boolean stainedGlass, boolean editBatches,
-               boolean extendedAtlas) {
+               boolean extendedAtlas, FluidProfiles profiles) {
         this.level = level;
         editBatchesEnabled = editBatches;
         atlas = new TerrainAtlasTransfer(blocks, minecraft.getResourceManager(), extendedAtlas);
+        fluidProfiles = profiles;
         emissionColors = atlas.emissionColors();
         glassFilters = stainedGlass ? GlassFilterMaterials.load(minecraft.getResourceManager()) : GlassFilterMaterials.EMPTY;
         atlasSent = false;
@@ -150,10 +167,12 @@ final class SceneMeshStream {
         clearPredictions();
         level = null;
         compiler = null;
+        fluidProfiles = FluidProfiles.EMPTY;
         emissionColors = Map.of();
         glassFilters = GlassFilterMaterials.EMPTY;
         clipmapBlockTextures = null;
         closeAtlas();
+        if (heightTransfer != null) { heightTransfer.close(); heightTransfer = null; }
         notifiedReady = false;
         editBatchesEnabled = false;
         neighborhood.clear();
@@ -276,6 +295,7 @@ final class SceneMeshStream {
         if (published.contains(pos) || jobs.containsKey(pos) || sectionBatches.containsKey(pos)
                 || !chunk.getSection(chunk.getSectionIndexFromSectionY(pos.y())).hasOnlyAir()
                 || (voxelLighting && SectionVoxels.hasAirLight(pos, level))) {
+            waterGrid.sectionChanged(pos, 0);
             dirty.add(pos);
             CompileJob running = jobs.get(pos);
             boolean nearEdit = fromEdit && columnDistance(pos) <= 4 && Math.abs(pos.y() - focus.y()) <= 2;
@@ -335,6 +355,7 @@ final class SceneMeshStream {
                 }
                 clipmapBlockTextures = null;
             }
+            heightTransfer = atlas.takeHeightTransfer(scene, connection.controlShm.peerCapabilities());
             closeAtlas();
         }
         ChunkPos previousCenter = focus == null ? null : focus.chunk();
@@ -366,6 +387,12 @@ final class SceneMeshStream {
                 && jobs.keySet().stream().noneMatch(section -> section.chunk().equals(center))
                 && (dirty.isEmpty() || !dirty.first().chunk().equals(center))) {
             notifiedReady = connection.sendTerrain(BridgeWire.frame(BridgeWire.SCENE_READY, 4).putInt(scene).flip());
+        }
+        // Height is never part of SCENE_READY, and does not compete with
+        // dirty/urgent sections or queued baseline traffic.
+        if (heightTransfer != null && connection.readyScene == scene && dirty.isEmpty() && jobs.isEmpty()) {
+            if (heightTransfer.flush(scene, HeightTransfer.allowed(connection.controlShm.peerCapabilities()),
+                    connection::terrainDrained, connection::sendOptionalTerrain)) heightTransfer = null;
         }
         boolean canPredict = notifiedReady && PREDICT && !lead.equals(center) && speculative.size() < PREFETCH_LIMIT;
         if ((notifiedReady && connection.readyScene != scene) || (dirty.isEmpty() && !canPredict)) {
@@ -493,7 +520,9 @@ final class SceneMeshStream {
         boolean materialLights = connection.controlShm.supports(ControlSharedMemory.CAP_MATERIAL_LIGHTS);
         boolean textureEmission = connection.controlShm.supports(ControlSharedMemory.CAP_TEXTURE_EMISSION);
         boolean lavaFaces = connection.controlShm.supports(ControlSharedMemory.CAP_LAVA);
+        boolean glassFaces = connection.controlShm.supports(ControlSharedMemory.CAP_GLASS_FACES);
         boolean lavaFlow = lavaFaces && connection.controlShm.supports(ControlSharedMemory.CAP_LAVA_FLOW);
+        var profiles = fluidProfiles;
         boolean voxels = voxelLighting;
         boolean fixtureFaces = connection.controlShm.supports(ControlSharedMemory.CAP_SMALL_EMITTER_FACES);
         boolean cullInnerLeaves = BridgeSettings.cullInnerLeavesEnabled();
@@ -536,7 +565,7 @@ final class SceneMeshStream {
                     try {
                         return compile(source, scene, next, region, eye, colors, coveredFaces, vegetationShading,
                                 materialLights, textureEmission, mineralGlow, fixtureFaces, cullInnerLeaves,
-                                innerFoliageFaces, lavaFaces, lavaFlow, filters, voxels);
+                                innerFoliageFaces, lavaFaces, lavaFlow, glassFaces, filters, voxels, profiles);
                     } finally {
                         if (sample != null) sample.event("editCompileEnd", attempt, 0);
                     }
@@ -642,6 +671,7 @@ final class SceneMeshStream {
                     editTimes.remove(section);
                     var sample = timedEdits.remove(section);
                     if (sample != null) sample.event("editUnload", 0, 0);
+                    waterGrid.sectionChanged(section, 0);
                     published.remove(section);
                     publishedGlass.remove(section);
                 }
@@ -776,12 +806,19 @@ final class SceneMeshStream {
             sample.event("editPublishBegin", batch, 0);
             sample.publishing = true;
         }
+        int payload = 0;
+        if (TIME_SECTIONS) {
+            payload = update.mesh().remaining() + (update.lights() == null ? 0 : update.lights().remaining());
+            for (var part : parts) payload += part.remaining();
+        }
         long token = connection.sendSection(scene, urgent, batch, update.mesh(), update.lights(), parts,
                 sample == null ? null : sample.stamp);
         if (token != 0) {
+            if (TIME_SECTIONS) LOGGER.info("Fluid upload bytes={} section={},{},{}", payload, section.x(), section.y(), section.z());
             sectionBatches.remove(section);
             if (sample != null) sample.event("editDescriptorQueued", token, urgent ? 1 : 0);
             timedEdits.remove(section);
+            waterGrid.sectionChanged(section, token);
             tracePublication(scene, section, urgent, token, batch);
         }
         if (token != 0 && !parts.isEmpty()) {
@@ -811,17 +848,29 @@ final class SceneMeshStream {
                                   boolean coveredFaces, boolean vegetationShading, boolean materialLights,
                                   boolean textureEmission, boolean mineralGlow, boolean fixtureFaces,
                                   boolean cullInnerLeaves, boolean innerFoliageFaces, boolean lavaFaces,
-                                  boolean lavaFlow, GlassFilterMaterials filters, boolean voxels) {
+                                  boolean lavaFlow, boolean glassFaces, GlassFilterMaterials filters, boolean voxels, FluidProfiles profiles) {
+        long allocated = ALLOCATIONS == null ? 0L : ALLOCATIONS.getCurrentThreadAllocatedBytes();
+        long started = TIME_SECTIONS ? System.nanoTime() : 0L;
         SectionCapture capture = SectionCapture.begin(emissionColors, vegetationShading, materialLights,
                 textureEmission, mineralGlow, fixtureFaces, cullInnerLeaves, innerFoliageFaces);
         capture.lavaFaces = lavaFaces;
         capture.exportLavaFlow = lavaFlow;
+        capture.exportGlassFaces = glassFaces;
+        capture.profiles = profiles;
+        capture.water().profiles = profiles;
         try {
             var mesh = source.encode(section, region, eye, workerBuffers.get(), capture, voxels ? filters : null);
             var glass = filters.isEmpty() ? SectionGlass.EMPTY : SectionGlass.capture(scene, section, region, filters);
             int meshBytes = mesh.remaining() - 5;
-            return new SectionUpdate(mesh, capture.encodeLights(scene, section, coveredFaces,
+            var update = new SectionUpdate(mesh, capture.encodeLights(scene, section, coveredFaces,
                     TerrainSharedMemory.MAX_BODY_BYTES - meshBytes), glass);
+            if (TIME_SECTIONS) {
+                long elapsed = System.nanoTime() - started;
+                long delta = ALLOCATIONS == null ? -1 : ALLOCATIONS.getCurrentThreadAllocatedBytes() - allocated;
+                LOGGER.info("Fluid timing ns={} bytes={} section={},{},{} voxels={} allocated={}",
+                        elapsed, meshBytes, section.x(), section.y(), section.z(), voxels, delta);
+            }
+            return update;
         } finally {
             SectionCapture.end();
         }

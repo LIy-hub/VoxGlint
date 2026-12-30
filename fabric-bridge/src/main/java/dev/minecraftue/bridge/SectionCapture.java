@@ -102,6 +102,8 @@ public final class SectionCapture {
     private boolean litCandleCake;
     private List<SurfaceEmission.Patch> cakeSurfacePatches;
     private Boolean fixtureBody;
+    FluidProfiles profiles = FluidProfiles.EMPTY;
+    FluidRuns fluidRuns;
     boolean lavaFaces;
     boolean exportLavaFlow;
     private LavaFlow lavaFlow;
@@ -124,6 +126,8 @@ public final class SectionCapture {
     private boolean foliage;
     private boolean vegetation;
     private boolean glass;
+    boolean exportGlassFaces;
+    private boolean glassFace;
     private FluidState fluid;
     private final WaterCapture water = new WaterCapture();
     @SuppressWarnings("unchecked")
@@ -223,11 +227,12 @@ public final class SectionCapture {
     public void putModelQuad(List<BlockStateModelPart> parts, BlockQuadOutput output,
                              float x, float y, float z, BakedQuad quad, QuadInstance instance) {
         innerFoliageFace = false;
+        glassFace = exportGlassFaces && glass && ConnectedGlass.glassSurface(state, quad);
         if (glass && bakedModels != null) {
             if (connectedGlass == null) {
                 connectedGlass = new ConnectedGlass(bakedModels);
             }
-            quad = connectedGlass.connect(region, pos, state, quad);
+            quad = connectedGlass.connect(region, pos, state, quad, BridgeSettings.connectedGlassEnabled());
             if (quad == null) {
                 return;
             }
@@ -262,7 +267,8 @@ public final class SectionCapture {
         modelCutout = UNCLASSIFIED;
         foliage = isFoliage(state);
         vegetation = !foliage && isVegetation(state);
-        glass = BridgeSettings.connectedGlassEnabled() && ConnectedGlass.appliesTo(state);
+        glass = ConnectedGlass.appliesTo(state);
+        glassFace = false;
         int emission = state.getLightEmission();
         Block block = state.getBlock();
         sculkClusterEmitter = emission == 0 && (block == Blocks.SCULK || block == Blocks.SCULK_VEIN);
@@ -286,7 +292,7 @@ public final class SectionCapture {
     }
 
     private void addLight(int level, int flags) {
-        if (lavaFaces && isLava(state)) lavaLights.set(lights.size() / 2);
+        if (lavaFaces && isLava(state) && !profiles.captured(state.getFluidState())) lavaLights.set(lights.size() / 2);
         addLight(localBlock(pos), level, flags, lightColor(state));
     }
 
@@ -611,7 +617,7 @@ public final class SectionCapture {
         materialEmitterFace = false;
         innerFoliageFace = false;
         surfaceLevel = 0;
-        if (textureEmission && fluid != null && McBlockShading.lava(fluid)) {
+        if (textureEmission && fluid != null && McBlockShading.lava(fluid) && !profiles.captured(fluid)) {
             var lava = emissionColors.get(LAVA_STILL);
             if (lava != null) {
                 emissionMode = lava.mode();
@@ -622,7 +628,7 @@ public final class SectionCapture {
 
     public void selectLayer(ChunkSectionLayer layer, int firstVertex) {
         if (textureEmission) {
-            boolean lava = fluid != null && McBlockShading.lava(fluid);
+            boolean lava = fluid != null && McBlockShading.lava(fluid) && !profiles.captured(fluid);
             int owner = lava && lightColorIndex >= 0 ? lightColorIndex - 1 : -1;
             var spans = lavaRuns[McLayers.index(layer)];
             if (spans == null && owner >= 0) lavaRuns[McLayers.index(layer)] = spans = new ArrayList<>();
@@ -633,8 +639,13 @@ public final class SectionCapture {
             }
         }
         int bucket = nativeBucket(layer);
+        if (profiles != FluidProfiles.EMPTY) {
+            var profile = fluid == null ? null : profiles.get(fluid.getType());
+            if (profile != null && fluidRuns == null) fluidRuns = new FluidRuns(McLayers.COUNT);
+            if (fluidRuns != null) fluidRuns.select(McLayers.index(layer), firstVertex / 4, profile, bucket);
+        }
         if (fluid != null) {
-            if (fluid.is(FluidTags.WATER)) {
+            if (profiles.water(fluid)) {
                 bucket = BridgeWire.WATER;
                 var layerRuns = waterRuns[McLayers.index(layer)];
                 if (layerRuns == null) {
@@ -674,9 +685,12 @@ public final class SectionCapture {
         boolean fixture = fluid == null && Boolean.TRUE.equals(fixtureBody);
         if (fixture) bucket = fixtureFaces ? BridgeWire.CUTOUT : BridgeWire.CUTOUT_NO_SHADOW;
         boolean innerFoliage = fluid == null && !fixture && innerFoliageFaces && innerFoliageFace && bucket == BridgeWire.FOLIAGE;
-        boolean lavaSurface = lavaFaces && fluid != null && fluid.is(FluidTags.LAVA);
+        boolean lavaSurface = lavaFaces && fluid != null && profiles.molten(fluid);
         if (lavaSurface) bucket = BridgeWire.SOLID;
-        int entry = (lavaSurface || fixture && fixtureFaces
+        // Translucent bit 7 is negotiated separately. Older viewers reject it.
+        boolean window = fluid == null && !fixture && glassFace;
+        if (window) bucket = BridgeWire.TRANSLUCENT;
+        int entry = (window || lavaSurface || fixture && fixtureFaces
                 || vegetationShading && vegetation && bucket == BridgeWire.CUTOUT_NO_SHADOW
                 || innerFoliage)
                 ? (bucket | VEGETATION_BIT) : bucket;
@@ -701,7 +715,7 @@ public final class SectionCapture {
     }
 
     int lavaCorner(BlockPos base, float x, float y, float z) {
-        if (lavaFlow == null) lavaFlow = new LavaFlow(region);
+        if (lavaFlow == null) lavaFlow = new LavaFlow(region, profiles);
         return lavaFlow.corner(base, x, y, z);
     }
 

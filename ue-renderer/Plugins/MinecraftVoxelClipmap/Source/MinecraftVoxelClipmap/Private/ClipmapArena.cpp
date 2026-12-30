@@ -210,7 +210,12 @@ uint32 FClipmapArena::GetUnreservedSlabBytes() const
 
 FClipmapArenaSlab* FClipmapArena::AddSlab(uint32 NeededBytes)
 {
-    const uint32 Bytes = GetUnreservedSlabBytes();
+    uint32 Bytes = GetUnreservedSlabBytes();
+#if PLATFORM_MAC
+    // Metal shares memory with the client and editor. Grow in 32 MiB
+    // increments, retaining the full per-allocation and overall limits.
+    Bytes = FMath::Min(Bytes, FMath::Max(32u * 1024u * 1024u, Align(NeededBytes, ClipmapArenaPageBytes)));
+#endif
     if (Bytes < NeededBytes) return nullptr;
     FClipmapArenaSlab* Slab = Slabs.Add_GetRef(MakeUnique<FClipmapArenaSlab>(Bytes)).Get();
     SlabBytes += Bytes;
@@ -269,32 +274,22 @@ void FClipmapArena::Retire(TArray<FClipmapArenaAllocation>&& Allocations, ERetir
     check(IsInGameThread());
     if (Allocations.IsEmpty()) return;
     const TSharedRef<FRetirement, ESPMode::ThreadSafe> Signal = MakeShared<FRetirement, ESPMode::ThreadSafe>();
-    Retired.Add({MoveTemp(Allocations), Signal, Source});
+    Retirement.RegisterRanges(MoveTemp(Allocations), Signal, Source);
     ENQUEUE_RENDER_COMMAND(RetireClipmapArenaRanges)(
         [Arena = AsShared(), Signal](FRHICommandListImmediate& RHICmdList)
         {
             Signal->Fence = RHICreateGPUFence(TEXT("Clipmap.ArenaRetire"));
             RHICmdList.WriteGPUFence(Signal->Fence);
-            Arena->RetireFences.Add(Signal);
+            Arena->Retirement.RegisterFence(Signal);
         });
 }
 
 bool FClipmapArena::Pump()
 {
     check(IsInGameThread());
-    bool bPublishedRangeReleased = false;
-    for (int32 Index = Retired.Num() - 1; Index >= 0; --Index)
-    {
-        const FRetiredRanges& Ranges = Retired[Index];
-        if (!Ranges.Signal->bComplete.Load()) continue;
-        for (const FClipmapArenaAllocation& Allocation : Ranges.Allocations)
-        {
-            FreeUnsubmitted(Allocation);
-        }
-        bPublishedRangeReleased |= Ranges.Source == ERetirementSource::Published;
-        Retired.RemoveAtSwap(Index, EAllowShrinking::No);
-    }
-    if ((!Retired.IsEmpty() || GetOutstandingStagingBytes()) && !bPollQueued.Exchange(true))
+    const bool bPublishedRangeReleased = Retirement.ReclaimCompleted(
+        [this](const FClipmapArenaAllocation& Allocation) { FreeUnsubmitted(Allocation); });
+    if ((Retirement.HasPendingRanges() || GetOutstandingStagingBytes()) && !bPollQueued.Exchange(true))
     {
         ENQUEUE_RENDER_COMMAND(PollClipmapArena)(
             [Arena = AsShared()](FRHICommandListImmediate&) { Arena->PollFences_RenderThread(); });
@@ -304,30 +299,21 @@ bool FClipmapArena::Pump()
 
 int32 FClipmapArena::FindAvailableStagingSlot(uint32 PendingReceipts) const
 {
-    check(IsInGameThread());
-    for (int32 Index = 0; Index < ClipmapStagingSlots; ++Index)
-    {
-        const int32 Slot = (StagingCursor + Index) % ClipmapStagingSlots;
-        if (!(PendingReceipts & (1u << Slot)) && !Staging[Slot].Bytes.Load()) return Slot;
-    }
-    return INDEX_NONE;
+    return Staging.FindAvailable(PendingReceipts);
 }
 
 void FClipmapArena::QueueUploads(int32 Slot, TArray<FClipmapArenaUpload>&& Uploads, uint32 Bytes)
 {
-    check(IsInGameThread() && !Staging[Slot].Bytes.Load() && Bytes && Bytes <= ClipmapStagingSlotBytes);
-    Staging[Slot].Bytes.Store(Bytes);
-    StagingCursor = (Slot + 1) % ClipmapStagingSlots;
-    PeakStagingBytes = FMath::Max(PeakStagingBytes, GetOutstandingStagingBytes());
+    Staging.Reserve(Slot, Bytes);
     int64 QueuedCpuBytes = Uploads.GetAllocatedSize();
     for (const auto& Upload : Uploads)
         QueuedCpuBytes += int64(Upload.Quads.GetAllocatedSize()) + Upload.BlockLightWords.GetAllocatedSize();
-    Staging[Slot].QueuedCpuBytes.Store(QueuedCpuBytes);
+    Staging.RecordQueuedCpu(Slot, QueuedCpuBytes);
     ENQUEUE_RENDER_COMMAND(UploadClipmapArenaRanges)(
         [Arena = AsShared(), Slot, Uploads = MoveTemp(Uploads), Bytes](FRHICommandListImmediate& RHICmdList)
         {
             Arena->CopyUploads(RHICmdList, Slot, Uploads, Bytes);
-            Arena->Staging[Slot].QueuedCpuBytes.Store(0);
+            Arena->Staging.CompleteCpu_RenderThread(Slot);
         });
 }
 
@@ -351,23 +337,24 @@ int64 FClipmapArena::GetReservedBytes() const
 
 int32 FClipmapArena::GetRetiringTiles() const
 {
-    int32 Tiles = 0;
-    for (const FRetiredRanges& Group : Retired) Tiles += Group.Allocations.Num();
-    return Tiles;
+    return Retirement.CountTiles();
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+FClipmapArena::FRetirementEvidence FClipmapArena::GetRetirementEvidence() const
+{
+    return Retirement.GetEvidence();
+}
+#endif
 
 int64 FClipmapArena::GetQueuedCpuBytes() const
 {
-    int64 Result = 0;
-    for (const FStagingSlot& Slot : Staging) Result += Slot.QueuedCpuBytes.Load();
-    return Result;
+    return Staging.QueuedCpuBytes();
 }
 
 int64 FClipmapArena::GetOutstandingStagingBytes() const
 {
-    int64 Bytes = 0;
-    for (const FStagingSlot& Slot : Staging) Bytes += Slot.Bytes.Load();
-    return Bytes;
+    return Staging.OutstandingBytes();
 }
 
 FClipmapArena::FFreeGeometry FClipmapArena::GetFreeGeometry() const
@@ -464,8 +451,10 @@ void FClipmapArena::InitResources(FRHICommandListImmediate& RHICmdList)
         BrickRanges.GetCapacity() * sizeof(FPackedClipmapBrickGpu), sizeof(FPackedClipmapBrickGpu))
         .AddUsage(BUF_Static | BUF_ShaderResource).SetInitialState(ReadAccess));
     BrickView = MakeStructuredView(RHICmdList, BrickBuffer);
+#if !PLATFORM_MAC
     StagingBuffer = RHICmdList.CreateBuffer(FRHIBufferCreateDesc::CreateVertex(TEXT("Clipmap.Staging"), ClipmapStagingBytes)
         .AddUsage(BUF_Dynamic | BUF_SourceCopy).SetInitialState(ERHIAccess::CopySrc));
+#endif
 
     TArray<FPackedClipmapMaterialGpu> Materials;
     Materials.Reserve(ClipmapMaterialCount);
@@ -510,12 +499,21 @@ void FClipmapArena::CopyUploads(FRHICommandListImmediate& RHICmdList, int32 Slot
     const TArray<FClipmapArenaUpload>& Uploads, uint32 Bytes)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftVoxelClipmap_StagePackedQuads);
-    FStagingSlot& Slot = Staging[SlotIndex];
+#if PLATFORM_MAC
+    // Metal only supports ordinary write locks. Give this submission its own
+    // exact-size source so a dynamic buffer rename cannot invalidate other slots.
+    const uint32 Start = 0;
+    const FBufferRHIRef Source = RHICmdList.CreateBuffer(FRHIBufferCreateDesc::CreateVertex(TEXT("Clipmap.Upload"), Bytes)
+        .AddUsage(BUF_Dynamic | BUF_SourceCopy).SetInitialState(ERHIAccess::CopySrc));
+    auto* Mapped = static_cast<uint8*>(RHICmdList.LockBuffer(Source, 0, Bytes, RLM_WriteOnly));
+#else
+    const FBufferRHIRef& Source = StagingBuffer;
     const uint32 Start = SlotIndex * ClipmapStagingSlotBytes;
-    uint32 Offset = Start;
     // D3D12 maps this dynamic upload heap once. NoOverwrite and an explicit GPU
     // fence per slot keep it fixed-size and prevent renames or overlapping writes.
-    auto* Mapped = static_cast<uint8*>(RHICmdList.LockBuffer(StagingBuffer, 0, ClipmapStagingBytes, RLM_WriteOnly_NoOverwrite));
+    auto* Mapped = static_cast<uint8*>(RHICmdList.LockBuffer(Source, 0, ClipmapStagingBytes, RLM_WriteOnly_NoOverwrite));
+#endif
+    uint32 Offset = Start;
     TArray<FRHITransitionInfo, TInlineAllocator<9>> Enter, Leave;
     const auto AddTransitions = [&Enter, &Leave](FRHIBuffer* Buffer)
     {
@@ -545,7 +543,7 @@ void FClipmapArena::CopyUploads(FRHICommandListImmediate& RHICmdList, int32 Slot
         FMemory::Memcpy(Mapped + Offset, Upload.Bricks.GetData(), MetaBytes);
         Offset += MetaBytes;
     }
-    RHICmdList.UnlockBuffer(StagingBuffer);
+    RHICmdList.UnlockBuffer(Source);
     check(Offset == Start + Bytes);
     RHICmdList.Transition(Enter);
     Offset = Start;
@@ -555,15 +553,14 @@ void FClipmapArena::CopyUploads(FRHICommandListImmediate& RHICmdList, int32 Slot
         const uint32 GeometryBytes = Upload.Quads.Num() * sizeof(FPackedClipmapQuad) + Upload.BlockLightWords.Num() * sizeof(uint32);
         const uint32 MetaBytes = Upload.Bricks.Num() * sizeof(FPackedClipmapBrickGpu);
         check(GeometryBytes <= Allocation.QuadBytes.Size);
-        RHICmdList.CopyBufferRegion(Allocation.Slab->Buffer, Allocation.QuadBytes.Start, StagingBuffer, Offset, GeometryBytes);
+        RHICmdList.CopyBufferRegion(Allocation.Slab->Buffer, Allocation.QuadBytes.Start, Source, Offset, GeometryBytes);
         Offset += GeometryBytes;
         RHICmdList.CopyBufferRegion(BrickBuffer, Allocation.BrickIndices.Start * sizeof(FPackedClipmapBrickGpu),
-            StagingBuffer, Offset, MetaBytes);
+            Source, Offset, MetaBytes);
         Offset += MetaBytes;
     }
     RHICmdList.Transition(Leave);
-    if (!Slot.Fence) Slot.Fence = RHICreateGPUFence(TEXT("Clipmap.UploadSlot"));
-    RHICmdList.WriteGPUFence(Slot.Fence);
+    Staging.WriteFence_RenderThread(SlotIndex, RHICmdList);
 }
 
 void FClipmapArena::UploadRing0FaceLut_RenderThread(FRHICommandListImmediate& RHICmdList,
@@ -584,9 +581,15 @@ void FClipmapArena::UploadRing0FaceLut_RenderThread(FRHICommandListImmediate& RH
     RHICmdList.Transition(FRHITransitionInfo(Ring0FaceLutBuffer, ERHIAccess::CopyDest, ReadAccess));
 }
 
-void FClipmapArena::PollFences_RenderThread()
+void FClipmapArena::FStagingLedger::WriteFence_RenderThread(int32 SlotIndex, FRHICommandListImmediate& RHICmdList)
 {
-    for (FStagingSlot& Slot : Staging)
+    FStagingSlot& Slot = Slots[SlotIndex];
+    if (!Slot.Fence) Slot.Fence = RHICreateGPUFence(TEXT("Clipmap.UploadSlot"));
+    RHICmdList.WriteGPUFence(Slot.Fence);
+}
+void FClipmapArena::FStagingLedger::Poll_RenderThread()
+{
+    for (FStagingSlot& Slot : Slots)
     {
         if (Slot.Fence && Slot.Fence->Poll())
         {
@@ -594,14 +597,12 @@ void FClipmapArena::PollFences_RenderThread()
             Slot.Bytes.Store(0);
         }
     }
-    for (int32 Index = RetireFences.Num() - 1; Index >= 0; --Index)
-    {
-        if (RetireFences[Index]->Fence->Poll())
-        {
-            RetireFences[Index]->bComplete.Store(true);
-            RetireFences.RemoveAtSwap(Index, EAllowShrinking::No);
-        }
-    }
+}
+
+void FClipmapArena::PollFences_RenderThread()
+{
+    Staging.Poll_RenderThread();
+    Retirement.Poll_RenderThread();
     bPollQueued.Store(false);
 }
 

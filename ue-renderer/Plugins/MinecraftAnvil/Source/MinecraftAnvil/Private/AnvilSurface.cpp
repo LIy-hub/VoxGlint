@@ -268,6 +268,7 @@ void ExtractPyramidColumn(const FDecodedChunk& Chunk, TArray<FSurfaceVoxel>& Vox
             Sample.LocalIndex = uint32(Index);
             Sample.SkyLight = Section.SkyLight(Local);
             if (bSurface) Sample.Flags |= FSurfaceVoxel::Surface;
+            if (Block & BlockLeaves) Sample.Flags |= FSurfaceVoxel::Leaves;
             if (Visuals) Visuals->Add(Entry.Visual);
         }
     }
@@ -293,6 +294,13 @@ public:
 
     const FColumnRegionHeader& GetHeader() const override { return Header; }
     bool LastColumnUsesDynamicMaterials() const override { return Materials.bUsedDynamic; }
+    bool LastColumnIsEmptyProtochunk() const override
+    {
+        if (!Chunk || !Chunk->bBeforeTerrain) return false;
+        for (const FDecodedSection& Section : Chunk->Sections)
+            if (Section.bHasBlocks) return false;
+        return true;
+    }
 
     void PrefetchForBulkRead() override
     {

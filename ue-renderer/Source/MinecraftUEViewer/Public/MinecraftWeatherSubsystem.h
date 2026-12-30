@@ -4,7 +4,7 @@
 #include "Subsystems/WorldSubsystem.h"
 #include "MinecraftWeatherSubsystem.generated.h"
 
-class ABridgeViewer;
+class FBridgeWeatherWriter;
 class UTexture2D;
 
 UENUM(BlueprintType)
@@ -228,14 +228,26 @@ public:
     FMinecraftLightningReceived OnLightning;
 
 private:
-    friend class ABridgeViewer;
-
+    friend class FBridgeWeatherWriter;
     void ResetMinecraftWorld(bool bHasWorld);
     bool RecordLightning(uint32 Scene, uint32 EntityId, uint32 Seed, const FVector& PositionMC, float Remaining);
 
     static constexpr int32 MaxTrackedLightningEntities = 1024;
     static constexpr int32 MaxTrackedFlashesPerEntity = 16;
-    TWeakObjectPtr<ABridgeViewer> Bridge;
+    // Weak UObject identity and immutable function-table entries. Only the
+    // bridge adapter binds these functions; the subsystem never sees Viewer.
+    struct FColumnRead { uint16 Code = 0; int32 TopY = 0; };
+    struct FReadSource
+    {
+        FMinecraftWeatherSnapshot (*Snapshot)(const UObject&, FMinecraftWeatherSnapshot) = nullptr;
+        FColumnRead (*Column)(const UObject&, int32, int32) = nullptr;
+        uint16 (*ColumnCode)(const UObject&, int32, int32) = nullptr;
+        FMinecraftPrecipitationGrid (*Grid)(const UObject&) = nullptr;
+        bool (*Surface)(const UObject&, FIntPoint, int32&, EMinecraftPrecipitation&, bool&) = nullptr;
+        uint8 (*NearbyMask)(const UObject&, FIntPoint, int32) = nullptr;
+    };
+    TWeakObjectPtr<UObject> Bridge;
+    FReadSource ReadSource;
     TMap<uint32, TArray<uint32, TInlineAllocator<4>>> SeenLightningSeeds;
     uint32 RecentLightningEntities[MaxTrackedLightningEntities];
     int32 NextLightningEntity = 0;

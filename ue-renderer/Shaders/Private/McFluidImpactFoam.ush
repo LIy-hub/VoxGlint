@@ -1,0 +1,43 @@
+#pragma once
+
+// A smooth, tileable value field. The flow grid may recenter by a whole
+// chunk. Fold the lattice over exactly 256 blocks, including negative X/Z.
+float McImpactPoreValue(float2 Cell, float Period)
+{
+    float2 K = Cell - Period * floor(Cell / Period);
+    float3 H = frac(K.xyx * float3(.1031, .1030, .0973));
+    H += dot(H, H.yzx + 33.33);
+    return frac((H.x + H.y) * H.z) * 2.0 - 1.0;
+}
+
+float McImpactPatch(float2 P, float Period)
+{
+    float2 Cell = floor(P);
+    float2 F = frac(P);
+    F = F * F * (3.0 - 2.0 * F);
+    return lerp(lerp(McImpactPoreValue(Cell, Period), McImpactPoreValue(Cell + float2(1.,0.), Period), F.x),
+                lerp(McImpactPoreValue(Cell + float2(0.,1.), Period), McImpactPoreValue(Cell + 1., Period), F.x), F.y);
+}
+
+float McFluidImpactFoam(float2 PositionMC, float Coverage, float AgeSeconds, float TimeSeconds, float2 VelocityMC)
+{
+    float F = saturate(Coverage);
+#if PIXELSHADER
+    float Footprint = max(length(ddx(PositionMC)), length(ddy(PositionMC)));
+    float Visible = 1.0 - smoothstep(.03, .16, Footprint);
+    if (F <= 0.0 || Visible <= 0.0) return F;
+    // Two shedding phases. A phase has zero weight at its wrap, and the
+    // broad mask travels with the carrier independently of the fine pores.
+    float2 T = frac(TimeSeconds * .81 + float2(0.0, 0.5));
+    float2 P = PositionMC * 4.;
+    float2 V = VelocityMC * (4. / .81);
+    float A = McImpactPatch(P - V * T.x, 1024.);
+    float B = McImpactPatch(P - V * T.y + float2(47., 29.), 1024.);
+    float Holes = lerp(B, A, 1.0 - abs(2.0 * T.x - 1.0));
+    float Broken = smoothstep(.04, 1.28, AgeSeconds);
+    // The simulation owns mass and lifetime. Only modulate optical coverage.
+    return saturate(F + Visible * Holes * min(F, 1.0 - F) * lerp(.40, .96, Broken));
+#else
+    return F;
+#endif
+}

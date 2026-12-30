@@ -289,14 +289,14 @@ public final class TranslatorHostContract {
         }
     }
 
-    private static void lights() {
+    private static void lights() throws ReflectiveOperationException {
         var stream = new ApiLightStream();
         var source = source();
         var scope = new TranslatorHost.Scope("sample", 1, source.kind(), source.key());
         Light point = Light.shadedLamp(1, 4, 5, 6, 0xFF112233, 1200, 8);
         var lamp = new TranslatorHost.Lamp(scope, point);
         var selected = stream.select(List.of(lamp, lamp), 0, 0, 0, MAX_API_LIGHTS);
-        check(selected.size() == 1 && selected.get(0).id() != 0, "light identity deduplicates");
+        check(selected.size() == 1 && selected.get(0).id() > 0, "explicit light identity deduplicates and stays positive");
         check(selected.equals(stream.select(List.of(lamp), 0, 0, 0, MAX_API_LIGHTS)), "stable light ID");
         int id = selected.get(0).id();
         ByteBuffer wire = apiLights(source.scene(), List.of(new ApiLight(id, 0, point.flags(), point.rgb(), 0,
@@ -315,6 +315,14 @@ public final class TranslatorHostContract {
                 "shade geometry containment");
         var tiny = new TranslatorHost.Lamp(scope, Light.shadedLamp(2, 4, 5, 6, 0xFFFFFF, 120, 0.5f));
         var distant = new TranslatorHost.Lamp(scope, Light.shadedLamp(3, 14, 5, 6, 0xFFFFFF, 120, 8));
+        var nextId = ApiLightStream.class.getDeclaredField("nextId");
+        nextId.setAccessible(true);
+        nextId.setInt(stream, Integer.MAX_VALUE);
+        var wrapped = stream.select(List.of(tiny, lamp, distant), 0, 0, 0, MAX_API_LIGHTS);
+        check(wrapped.size() == 3 && wrapped.contains(selected.get(0))
+                        && wrapped.stream().allMatch(entry -> entry.id() > 0)
+                        && wrapped.stream().map(ApiLightStream.Entry::id).distinct().count() == 3,
+                "explicit lights keep distinct positive IDs across rollover");
         check(!TranslatorHost.enclosesAnyLight(inside, List.of())
                         && !TranslatorHost.enclosesAnyLight(inside, List.of(tiny, distant))
                         && TranslatorHost.enclosesAnyLight(inside, List.of(tiny, distant, lamp)),

@@ -48,6 +48,8 @@ abstract class DynamicVertices {
     final DynamicTextureStream textures;
     Minecraft minecraft;
     boolean particleCapture;
+    boolean waterParticleKinds;
+    boolean submergedCamera;
     boolean submergedItem;
     boolean dynamicRenderStates;
     boolean dynamicSpecialMaterials;
@@ -228,7 +230,8 @@ abstract class DynamicVertices {
         private boolean primitiveHasNormal;
         private int count;
         private float x, y, z, u, v;
-        private int color, light, overlay;
+        private int color, light, overlay, particleEmission, waterKind;
+        private float angularLimit, quadLimit;
         private byte nx, ny, nz;
 
         VertexSink(int texture, int blend, int topology) {
@@ -273,7 +276,9 @@ abstract class DynamicVertices {
                 this.z = z;
                 u = v = 0;
                 color = -1;
-                light = 0xff;
+                light = particleCapture ? 0 : 0xff;
+                particleEmission = waterKind = 0;
+                angularLimit = 0;
                 overlay = OverlayTexture.WHITE_OVERLAY_V << 4;
                 nx = nz = 0;
                 ny = 127;
@@ -303,6 +308,17 @@ abstract class DynamicVertices {
 
         @Override
         public VertexConsumer setUv2(int block, int sky) {
+            if (particleCapture) {
+                int kind = (sky >>> 8) & 255;
+                boolean water = kind == ParticleLighting.SPLASH || kind == ParticleLighting.BUBBLE;
+                boolean ambient = kind == ParticleLighting.SUSPENDED;
+                boolean rain = kind == ParticleLighting.RAIN;
+                if (water || ambient || rain) sky &= 255;
+                angularLimit = rain ? .012f : ambient && submergedCamera ? .020f : 0;
+                waterKind = water && waterParticleKinds && topology == QUADS ? kind : 0;
+                particleEmission = (block >>> 8) & 255;
+                block &= 255;
+            }
             light = (BridgeMath.clamp(sky >> 4, 0, 15) << 4) | BridgeMath.clamp(block >> 4, 0, 15);
             return this;
         }
@@ -319,6 +335,12 @@ abstract class DynamicVertices {
         @Override
         public VertexConsumer setUv1(int u, int v) {
             overlay = BridgeMath.clamp(u, 0, 15) | (BridgeMath.clamp(v, 0, 15) << 4);
+            // V=10 and V=11 both decode as no hurt flash. Escape custom
+            // overlay values that would otherwise identify unrelated sprites.
+            if (particleCapture && waterParticleKinds && topology == QUADS
+                    && (overlay == ParticleLighting.SPLASH || overlay == ParticleLighting.BUBBLE)) {
+                overlay -= 0x10;
+            }
             return this;
         }
 
@@ -356,8 +378,17 @@ abstract class DynamicVertices {
                 }
                 bytes.putFloat(x).putFloat(y).putFloat(z).putFloat(outU).putFloat(outV)
                         .put((byte) (color >>> 16)).put((byte) (color >>> 8)).put((byte) color).put((byte) (color >>> 24))
-                        .put(nx).put(ny).put(nz).put((byte) light).put((byte) overlay).put((byte) 0);
+                        .put(nx).put(ny).put(nz).put((byte) light)
+                        .put((byte) (waterKind != 0 ? waterKind : overlay)).put((byte) particleEmission);
                 count++;
+                if (particleCapture && waterParticleKinds && topology == QUADS) {
+                    // One complete sprite with four matching tags. Never resize a mixed quad.
+                    int corner = (count - 1) % QUADS;
+                    if (corner == 0) quadLimit = angularLimit;
+                    else if (angularLimit != quadLimit) quadLimit = 0;
+                    if (corner == QUADS - 1 && quadLimit > 0 && !invalidPrimitive)
+                        limitParticleSize(count - QUADS, quadLimit);
+                }
                 if (invalidPrimitive && count % topology == 0) {
                     count -= topology;
                     bytes.position(count * DYNAMIC_VERTEX_BYTES);
@@ -366,6 +397,32 @@ abstract class DynamicVertices {
                 } else if (!particleCapture && !foil && (topology == QUADS || topology == 3) && count % topology == 0) {
                     finalizePrimitive(count - topology);
                 }
+            }
+        }
+
+        // Vanilla rain splashes contain 1–3 opaque blue texels on an 8x8 sprite.
+        // Bound each to ~1.5 mrad near the camera without tinting the particle
+        // atlas shared with entry splashes. Preserve UVs, light and distant falloff.
+        // Both capture paths emit vertices relative to the extraction camera.
+        private void limitParticleSize(int first, float radians) {
+            int a = first * DYNAMIC_VERTEX_BYTES;
+            int b = a + DYNAMIC_VERTEX_BYTES;
+            int c = b + DYNAMIC_VERTEX_BYTES;
+            int d = c + DYNAMIC_VERTEX_BYTES;
+            float cx = .25f * (bytes.getFloat(a) + bytes.getFloat(b) + bytes.getFloat(c) + bytes.getFloat(d));
+            float cy = .25f * (bytes.getFloat(a + 4) + bytes.getFloat(b + 4) + bytes.getFloat(c + 4) + bytes.getFloat(d + 4));
+            float cz = .25f * (bytes.getFloat(a + 8) + bytes.getFloat(b + 8) + bytes.getFloat(c + 8) + bytes.getFloat(d + 8));
+            float dx = bytes.getFloat(a) - bytes.getFloat(b);
+            float dy = bytes.getFloat(a + 4) - bytes.getFloat(b + 4);
+            float dz = bytes.getFloat(a + 8) - bytes.getFloat(b + 8);
+            float edge2 = dx * dx + dy * dy + dz * dz;
+            float limit2 = radians * radians * (cx * cx + cy * cy + cz * cz);
+            if (edge2 <= 0.0f) return;
+            float scale = (float) Math.sqrt(limit2 / (edge2 + limit2));
+            for (int p = a; p <= d; p += DYNAMIC_VERTEX_BYTES) {
+                bytes.putFloat(p, cx + (bytes.getFloat(p) - cx) * scale);
+                bytes.putFloat(p + 4, cy + (bytes.getFloat(p + 4) - cy) * scale);
+                bytes.putFloat(p + 8, cz + (bytes.getFloat(p + 8) - cz) * scale);
             }
         }
 

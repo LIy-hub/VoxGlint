@@ -4,6 +4,12 @@
 int2 OriginInGridUnits;
 int TexelUnits;
 int RippleSize;
+int TopologyLayers;
+uint RippleGroup;
+Texture2D<float4> RippleTopology;
+Texture2D<float4> PreviousTopology;
+int2 TopologyShift;
+uint CheckHistory;
 Texture2D<float4> RippleWaterGrid;
 Texture2D<float4> RippleWaterField;
 
@@ -17,14 +23,16 @@ struct FRippleImpulse
 StructuredBuffer<uint> TileOffsets;
 StructuredBuffer<uint> TileImpulseIndices;
 StructuredBuffer<FRippleImpulse> RippleImpulses;
-RWTexture2D<float2> OutForcing;
+float4 PlungePhase;
+RWTexture2D<float4> OutForcing;
 
 int2 GridShift;
-float RippleStep;
+float RipplePressureStep;
+float RippleDriftStep;
 uint ResetRipple;
 uint ApplyForcing;
 Texture2D<float2> PreviousRipple;
-Texture2D<float2> RippleForcing;
+Texture2D<float4> RippleForcing;
 RWTexture2D<float2> OutRipple;
 
 float RippleFrameSeconds;
@@ -42,12 +50,31 @@ bool InsideRipple(int2 Pixel)
     return all(Pixel >= 0) && all(Pixel < RippleSize);
 }
 
-uint RippleColumn(int2 Block)
+int2 RipplePage(int2 Pixel, int Layer)
 {
+    return Pixel + int2(0, Layer * RippleSize);
+}
+
+// x = original cell, y = interaction group, z = four 2-bit edge destinations.
+uint3 ReadTopology(Texture2D<float4> Map, int2 Block, int Layer)
+{
+    if (any(Block < 0) || any(Block >= 256)) return 0;
+    uint4 T = uint4(Map.Load(int3(Block + int2(0, Layer * 256), 0)));
+    return uint3(T.x | (T.y << 16), T.z, T.w);
+}
+
+uint3 RippleColumn(int2 Block, int Layer)
+{
+    if (TopologyLayers > 0)
+    {
+        uint3 C=ReadTopology(RippleTopology,Block,Layer);
+        uint Preset=C.y>>16;
+        return (C.y==RippleGroup || (Preset>=1 && Preset<=4 && (C.y&65535u)>1)) ? C : uint3(0,0,0);
+    }
     if (any(Block < 0) || any(Block >= 256)) return 0;
     uint4 Bytes = uint4(round(RippleWaterGrid.Load(int3(Block, 0)) * 255.0));
     if ((Bytes.a & 12u) != 12u || RippleWaterField.Load(int3(Block, 0)).r == 0.0) return 0;
-    return Bytes.r | (Bytes.g << 8) | (Bytes.b << 16) | (Bytes.a << 24);
+    return uint3(Bytes.r | (Bytes.g << 8) | (Bytes.b << 16) | (Bytes.a << 24), 1u, 0u);
 }
 
 int RippleHeight64(uint Column)
@@ -55,7 +82,32 @@ int RippleHeight64(uint Column)
     return int((Column & 2047u) * 64u + ((Column >> 11) & 63u));
 }
 
-float RippleNeighbor(Texture2D<float2> History, int2 Pixel, int2 Offset, int2 Units, int Height64, float Center, int2 Shift)
+// A covered pond may become the top page after a roof pool drains.
+int RippleHistoryLayer(int2 Block, int Layer, uint3 Column)
+{
+    uint3 Old = ReadTopology(PreviousTopology, Block + TopologyShift, Layer);
+    if (Old.y == Column.y && (Old.z>>8)==(Column.z>>8) && (Old.x & 131071u) == (Column.x & 131071u)) return Layer;
+    if (TopologyLayers == 2)
+    {
+        Old = ReadTopology(PreviousTopology, Block + TopologyShift, 1 - Layer);
+        if (Old.y == Column.y && (Old.z>>8)==(Column.z>>8) && (Old.x & 131071u) == (Column.x & 131071u)) return 1 - Layer;
+    }
+    return -1;
+}
+
+bool CrossRippleEdge(int2 NextBlock, int Direction, inout int Layer, inout uint3 Column)
+{
+    int To = int((Column.z >> (Direction * 2)) & 3u) - 1;
+    if (To < 0 || To >= TopologyLayers) return false;
+    uint3 Next = ReadTopology(RippleTopology, NextBlock, To);
+    if (Next.y != Column.y || int((Next.z >> ((Direction ^ 1) * 2)) & 3u) != Layer + 1) return false;
+    Column = Next;
+    Layer = To;
+    return true;
+}
+
+float RippleNeighbor(Texture2D<float2> History, int2 Pixel, int2 Offset, int Direction, int2 Units,
+    int Layer, uint3 Column, float Center, int2 Shift, bool Validate)
 {
     int2 Adjacent = Pixel + Offset;
     if (!InsideRipple(Adjacent)) return Center;
@@ -63,30 +115,66 @@ float RippleNeighbor(Texture2D<float2> History, int2 Pixel, int2 Offset, int2 Un
     int2 NextBlock = (Units + Offset * TexelUnits) >> 5;
     [branch] if (any(NextBlock != Block))
     {
-        uint Neighbor = RippleColumn(NextBlock);
-        // Reflect across dry cells and between vertically disconnected pools. Equal ghost
-        // and interior heights give zero normal derivative at the block boundary.
-        if (Neighbor == 0 || abs(RippleHeight64(Neighbor) - Height64) > 35) return Center;
+        if (TopologyLayers > 0)
+        {
+            if (!CrossRippleEdge(NextBlock, Direction, Layer, Column)) return Center;
+        }
+        else
+        {
+            uint Neighbor = RippleColumn(NextBlock, 0).x;
+            if (Neighbor == 0 || abs(RippleHeight64(Neighbor) - RippleHeight64(Column.x)) > 35) return Center;
+        }
+    }
+    if (Validate)
+    {
+        Layer = RippleHistoryLayer(NextBlock, Layer, Column);
+        if (Layer < 0) return Center;
     }
     Adjacent += Shift;
-    return InsideRipple(Adjacent) ? History.Load(int3(Adjacent, 0)).x : 0.0;
+    return InsideRipple(Adjacent) ? History.Load(int3(RipplePage(Adjacent, Layer), 0)).x : 0.0;
 }
 
-float4 RippleHeights(Texture2D<float2> History, int2 Pixel, int2 Units, uint Column, float Center, int2 Shift)
+float4 RippleHeights(Texture2D<float2> History, int2 Pixel, int2 Units, int Layer, uint3 Column,
+    float Center, int2 Shift, bool Validate)
 {
-    int Height64 = RippleHeight64(Column);
     return float4(
-        RippleNeighbor(History, Pixel, int2(-1, 0), Units, Height64, Center, Shift),
-        RippleNeighbor(History, Pixel, int2(1, 0), Units, Height64, Center, Shift),
-        RippleNeighbor(History, Pixel, int2(0, -1), Units, Height64, Center, Shift),
-        RippleNeighbor(History, Pixel, int2(0, 1), Units, Height64, Center, Shift));
+        RippleNeighbor(History, Pixel, int2(-1, 0), 0, Units, Layer, Column, Center, Shift, Validate),
+        RippleNeighbor(History, Pixel, int2(1, 0), 1, Units, Layer, Column, Center, Shift, Validate),
+        RippleNeighbor(History, Pixel, int2(0, -1), 2, Units, Layer, Column, Center, Shift, Validate),
+        RippleNeighbor(History, Pixel, int2(0, 1), 3, Units, Layer, Column, Center, Shift, Validate));
 }
 
-float2 RippleImpulse(FRippleImpulse I, float2 Position)
+// A finite source (especially a boat) can span several blocks. Trace from
+// the recipient to the source along grid faces before adding pressure OR foam.
+bool RippleReachable(float2 P, FRippleImpulse I, int Layer, uint3 Column)
+{
+    if (TopologyLayers == 0) return abs(I.Shape.w - RippleHeight64(Column.x) / 64.0) <= 0.50;
+    float2 Start = P + OriginInGridUnits / 32.0;
+    float2 End = I.Position + OriginInGridUnits / 32.0;
+    float2 D = End - Start;
+    int2 Block = int2(floor(Start));
+    int2 Goal = int2(floor(End));
+    int2 Step = int2(sign(D));
+    float2 Inv = 1.0 / max(abs(D), 1e-7);
+    float2 T = abs(float2(Block + max(Step, 0)) - Start) * Inv;
+    [loop] while (any(Block != Goal))
+    {
+        bool X = Block.y == Goal.y || (Block.x != Goal.x && T.x <= T.y);
+        int2 Move = X ? int2(Step.x, 0) : int2(0, Step.y);
+        Block += Move;
+        int Direction = X ? (Step.x > 0 ? 1 : 0) : (Step.y > 0 ? 3 : 2);
+        if (!CrossRippleEdge(Block, Direction, Layer, Column)) return false;
+        T += abs(Move) * Inv;
+    }
+    return int(round(I.Shape.w * 64.0)) == RippleHeight64(Column.x);
+}
+
+float4 RippleImpulse(FRippleImpulse I, float2 Position)
 {
     float2 Delta = Position - I.Position;
     if (any(abs(Delta) >= I.Shape.x)) return 0.0;
-    if (dot(I.Heading, I.Heading) > 0.5)
+    const float Length2 = dot(I.Heading, I.Heading);
+    if (Length2 > 0.5)
     {
         float Along = dot(Delta, I.Heading);
         float Behind = -Along;
@@ -100,14 +188,53 @@ float2 RippleImpulse(FRippleImpulse I, float2 Position)
         float Stern = exp(-13.0 * Across * Across - 0.9 * (Behind - 0.64) * (Behind - 0.64)) * Tail;
         float BowRadius2 = 9.0 * (Along - 0.56) * (Along - 0.56) + 4.6 * Across * Across;
         float Bow = (1.0 - BowRadius2) * exp(-BowRadius2);
-        return float2(I.Shape.y * (0.74 * Bow + Tail * Arms),
-            I.Shape.z * max(Stern, 0.28 * Tail * max(0.0, Arms)));
+        return float4(I.Shape.y * (0.74 * Bow + Tail * Arms),
+            I.Shape.z * max(Stern, 0.28 * Tail * max(0.0, Arms)), 0., 0.);
+    }
+    if (Length2 > .0)
+    {
+        // Adjacent unit segments have complementary weights over their
+        // overlap, without repeating a circular foam ring at each centre.
+        const float2 Along = I.Heading * 2.;
+        const float X = abs(dot(Delta, Along));
+        const float W = 1. - smoothstep(.12, .88, X);
+        const float2 Out = float2(Along.y, -Along.x);
+        const float Range = dot(Delta, Out);
+        // Drive the pressure, entrainment and outflow by the position
+        // on the whole contact line. All three must agree in the overlap.
+        const float2 Axis = abs(Along);
+        const float U = dot(Position, Axis);
+        const float A = U * 3.71 + dot(PlungePhase.xy, Axis);
+        const float B = U * 8.93 + dot(PlungePhase.zw, Axis);
+        const float Large = sin(A + .51 * sin(B));
+        const float Small = cos(B - .84 * sin(A));
+        const float Turbulence = .63 * Large + .37 * Small;
+        const float D = (Range - .075 * Turbulence) / ((.39 + .052 * Small) * I.Shape.x);
+        const float D2 = saturate(D * D);
+        const float K = 1. - D2;
+        // d/dx [ x (1-x^2)^4 ] has zero integral on [-1,1] for any width.
+        const float Pressure = (1. - 9. * D2) * K * K * K * (sin(2. * B + Large) + .56 * cos(3. * A - Small));
+        const float Jet = K * K * exp(-2.1 * D2) * (1. + .42 * Turbulence);
+        const float Runout = smoothstep(-.34, .04, Range) * (1. - smoothstep(.24, I.Shape.x, Range));
+        const float2 Slip = I.Shape.z * ((.67 + .32 * Turbulence) * Out
+            + .24 * Along * sin(A + 1.8 * Range + .6 * Small));
+        return W * float4(I.Shape.y * Pressure, I.Shape.z * Jet, Slip * Runout);
     }
     float R = length(Delta) / I.Shape.x;
     float Window = 1.0 - smoothstep(0.72, 1.0, R);
     float Pressure = McWaterPressurePulse(R).x;
     float Bubbles = 0.45 + 0.55 * exp(-14.0 * (R - 0.52) * (R - 0.52));
-    return float2(I.Shape.y * Pressure, I.Shape.z * Bubbles * Window);
+    [branch] if (I.Shape.y < -0.8 && I.Shape.z > .12)
+    {
+        // Discrete strong entries aerate the rim more than the cavity.
+        // Disturb only the froth. Keep the pressure kernel balanced.
+        float2 Q = Delta / I.Shape.x;
+        float Fold = sin(6. * Q.x + 4. * Q.y) * sin(7. * Q.y - 2. * Q.x);
+        float Shred = cos(9. * Q.x - 5. * Q.y + 1.4 * Fold);
+        float D = R - .54 - .08 * Fold - .04 * Shred;
+        Bubbles = (.16 + .74 * exp(-22. * D * D)) * (.78 + .36 * Fold + .2 * Shred);
+    }
+    return float4(I.Shape.y * Pressure, I.Shape.z * Bubbles * Window, 0., 0.);
 }
 
 [numthreads(WATER_TILE_SIZE, WATER_TILE_SIZE, 1)]
@@ -116,22 +243,22 @@ void RippleForcesCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID)
     const uint Tile = Group.y * (RippleSize / WATER_TILE_SIZE) + Group.x;
     const uint Start = TileOffsets[Tile];
     const uint End = TileOffsets[Tile + 1];
-    float2 Force = 0.0;
+    float4 Force = 0.0;
     [branch] if (Start != End)
     {
-        uint Column = RippleColumn(RippleGridUnits(int2(Id.xy)) >> 5);
-        if (Column != 0)
+        uint3 Column = RippleColumn(RippleGridUnits(int2(Id.xy)) >> 5, Id.z);
+        if (Column.y != 0)
         {
-            float Top = RippleHeight64(Column) / 64.0;
             float2 P = (float2(Id.xy) + 0.5) * (TexelUnits / 32.0);
             [loop] for (uint Slot = Start; Slot < End; ++Slot)
             {
                 FRippleImpulse I = RippleImpulses[TileImpulseIndices[Slot]];
-                if (abs(I.Shape.w - Top) <= 0.50) Force += RippleImpulse(I, P);
+                if (any(abs(I.Position - P) >= I.Shape.x)) continue;
+                if (RippleReachable(P, I, Id.z, Column)) Force += RippleImpulse(I, P);
             }
         }
     }
-    OutForcing[Id.xy] = float2(clamp(Force.x, -7.5, 7.5), saturate(Force.y));
+    OutForcing[RipplePage(Id.xy, Id.z)] = float4(clamp(Force.x, -7.5, 7.5), saturate(Force.y), Force.zw);
 }
 
 [numthreads(WATER_TILE_SIZE, WATER_TILE_SIZE, 1)]
@@ -139,51 +266,94 @@ void RippleStepCS(uint3 Id : SV_DispatchThreadID)
 {
     int2 Pixel = int2(Id.xy);
     int2 Units = RippleGridUnits(Pixel);
-    uint Column = RippleColumn(Units >> 5);
+    uint3 Column = RippleColumn(Units >> 5, Id.z);
     float2 State = 0.0;
-    [branch] if (Column != 0)
+    [branch] if (Column.y != 0)
     {
         float Laplacian = 0.0;
         int2 Old = Pixel + GridShift;
-        [branch] if (!ResetRipple && InsideRipple(Old))
+        int Page = int(Id.z);
+        if (CheckHistory && !ResetRipple) Page = RippleHistoryLayer(Units >> 5, Page, Column);
+        [branch] if (!ResetRipple && InsideRipple(Old) && Page >= 0)
         {
-            State = PreviousRipple.Load(int3(Old, 0));
-            Laplacian = dot(RippleHeights(PreviousRipple, Pixel, Units, Column, State.x, GridShift), 1.0) - 4.0 * State.x;
+            State = PreviousRipple.Load(int3(RipplePage(Old, Page), 0));
+            // A frame can resume in the middle of a drift. Its pressure
+            // update already ran in the preceding frame.
+            [branch] if (RipplePressureStep > 0.0)
+                Laplacian = dot(RippleHeights(PreviousRipple, Pixel, Units, Id.z, Column, State.x, GridShift, CheckHistory != 0), 1.0) - 4.0 * State.x;
         }
-        float SpeedSquared = clamp(9.81 * (float((Column >> 17) & 31u) - 0.40), 2.25, 16.0);
+        float SpeedSquared = clamp(9.81 * (float((Column.x >> 17) & 31u) - 0.40), 2.25, 16.0);
         float InvDx = 32.0 / TexelUnits;
         float2 Edge = min(float2(Pixel) + 0.5, RippleSize - (float2(Pixel) + 0.5)) / InvDx;
         float Absorber = 1.0 - smoothstep(0.0, 2.0, min(Edge.x, Edge.y));
-        float Damping = 0.50 + 7.5 * Absorber + ((Column & (1u << 29)) ? 2.35 : 0.0);
-        float Velocity = State.y + (SpeedSquared * InvDx * InvDx * RippleStep) * Laplacian;
-        [branch] if (ApplyForcing) Velocity += RippleForcing.Load(int3(Pixel, 0)).x;
-        State.y = clamp(Velocity * exp(-Damping * RippleStep), -8.5, 8.5);
-        State.x = clamp((State.x + State.y * RippleStep) * exp(-(0.07 + 3.0 * Absorber) * RippleStep), -0.42, 0.42);
+        float Damping = 0.50 + 7.5 * Absorber + ((Column.x & (1u << 29)) ? 2.35 : 0.0);
+        // The adapter tags validated surfaces with a wave preset, never a wire palette index.
+        // Never increase the base wave speed beyond its CFL bound.
+        uint Preset=Column.y>>16;
+        if (Preset==1 || Preset==2) SpeedSquared*=.45*.45;
+        if (Preset==1 || Preset==3) Damping+=3.50;
+        float Velocity = State.y + (SpeedSquared * InvDx * InvDx * RipplePressureStep) * Laplacian;
+        [branch] if (ApplyForcing) Velocity += RippleForcing.Load(int3(RipplePage(Pixel, Id.z), 0)).x;
+        // Damping shares the pressure clock. Splitting a drift across two
+        // frames therefore preserves the free wave, up to FP16 rounding.
+        State.y = clamp(Velocity * exp(-Damping * RipplePressureStep), -8.5, 8.5);
+        float Height = State.x * exp(-(0.07 + 3.0 * Absorber) * RipplePressureStep);
+        State.x = clamp(Height + State.y * RippleDriftStep, -0.42, 0.42);
     }
-    OutRipple[Id.xy] = State;
+    OutRipple[RipplePage(Id.xy, Id.z)] = State;
 }
+
+#ifndef MC_FOAM_AGE
+#define MC_FOAM_AGE 0
+#endif
+#include "/MinecraftUEViewer/Private/McFluidTransport.ush"
 
 [numthreads(WATER_TILE_SIZE, WATER_TILE_SIZE, 1)]
 void RippleResolveCS(uint3 Id : SV_DispatchThreadID)
 {
     int2 Pixel = int2(Id.xy);
     int2 Units = RippleGridUnits(Pixel);
-    uint Column = RippleColumn(Units >> 5);
+    uint3 Column = RippleColumn(Units >> 5, Id.z);
     float4 Result = 0.0;
-    [branch] if (Column != 0)
+    float AgeMass = 0;
+    [branch] if (Column.y != 0)
     {
-        float2 State = CurrentRipple.Load(int3(Pixel, 0));
+        float2 State = CurrentRipple.Load(int3(RipplePage(Pixel, Id.z), 0));
         // The wave state is already scrolled. Foam still lives in the previous domain.
-        float4 H = RippleHeights(CurrentRipple, Pixel, Units, Column, State.x, int2(0, 0));
+        float4 H = RippleHeights(CurrentRipple, Pixel, Units, Id.z, Column, State.x, int2(0, 0), false);
         float InvDx = 32.0 / TexelUnits;
         float2 Slope = float2(H.w - H.z, H.x - H.y) * (0.72 * InvDx); // UE X/Y
         float Curvature = max(0.0, 4.0 * State.x - dot(H, 1.0)) * InvDx * InvDx;
         float Energy = smoothstep(0.38, 1.35, abs(State.y)) * smoothstep(0.25, 1.65, Curvature);
-        float Foam = RippleForcing.Load(int3(Pixel, 0)).y + Energy * min(1.0, 4.2 * RippleFrameSeconds);
-        int2 Old = Pixel + GridShift;
-        [branch] if (!ResetRipple && InsideRipple(Old))
-            Foam += PreviousSurface.Load(int3(Old, 0)).z * exp(-0.88 * RippleFrameSeconds);
-        Result = float4(clamp(Slope, -2.0, 2.0), saturate(Foam), State.x);
+        float4 Force = RippleForcing.Load(int3(RipplePage(Pixel, Id.z), 0));
+        float Foam = Force.y + Energy * min(1.0, 4.2 * RippleFrameSeconds);
+        [branch] if ((Column.y>>16)!=0) Foam=0;
+        else if (TransportMode != 0 && TopologyLayers != 0 && Column.y==TransportGroup)
+        {
+            // For a travelling wave h(x-ct), -dh/dt * grad(h) points
+            // along propagation even as the crest reverses its vertical
+            // velocity. Convert the UE slope to MC XZ, then bound the drift
+            // in the same departure calculation as the resolved current.
+            float2 Gradient = float2(-Slope.y, Slope.x) / 1.44;
+            float2 Drift = -State.y * Gradient / (.54 + dot(Gradient, Gradient));
+            if ((TransportMode & 8u) != 0) Drift = 0.;
+            float2 Advected = WaterFoamResponse(Pixel, Id.z, Column, Foam,
+                Force.zw + clamp(Drift, -.74, .74) * RippleFrameSeconds);
+            Foam = Advected.x;
+            AgeMass = Advected.y;
+        }
+        else
+        {
+            int2 Old = Pixel + GridShift;
+            int Page = int(Id.z);
+            if (TopologyLayers != 0 && !ResetRipple) Page = RippleHistoryLayer(Units >> 5, Page, Column);
+            [branch] if (!ResetRipple && InsideRipple(Old) && Page >= 0)
+                Foam += PreviousSurface.Load(int3(RipplePage(Old, Page), 0)).z * exp(-0.88 * RippleFrameSeconds);
+        }
+        Result = float4(clamp(Slope, -2.0, 2.0), saturate(Foam), (TransportMode&8u)!=0 ? AgeMass : State.x);
     }
-    OutSurface[Id.xy] = Result;
+    OutSurface[RipplePage(Id.xy, Id.z)] = Result;
+#if MC_FOAM_AGE
+    OutAge[RipplePage(Id.xy, Id.z)] = AgeMass;
+#endif
 }

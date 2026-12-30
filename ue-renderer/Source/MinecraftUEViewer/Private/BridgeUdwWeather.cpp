@@ -146,24 +146,21 @@ bool ABridgeViewer::TickUdwWeather(bool bClockPaused)
     // exits. The atlas may be installed before or after any of those events.
     ON_SCOPE_EXIT { UpdateTerrainFabWeatherTextures(); };
     if (!FBridgeUdwWeather::IsRequested() || !Environment || !BridgeScene::AllowsWeather(*Environment) ||
-        !Camera || CameraFrames == 0)
+        !Camera || CameraPose.Frames() == 0)
     {
         if (UdwWeather)
         {
             UdwWeather.Reset();
-            for (FLightningStrike& Strike : ActiveLightningStrikes)
-            {
-                Strike.bUdwVisual = false;
-            }
+            WeatherPresentation.ClearUdwMarks();
         }
-        PendingUdwLightning.Reset();
+        WeatherPresentation.ClearPending();
         return false;
     }
 
     UMinecraftWeatherSubsystem* Weather = GetWorld()->GetSubsystem<UMinecraftWeatherSubsystem>();
     if (!Weather)
     {
-        PendingUdwLightning.Reset();
+        WeatherPresentation.ClearPending();
         return false;
     }
     if (!UdwWeather)
@@ -172,7 +169,7 @@ bool ABridgeViewer::TickUdwWeather(bool bClockPaused)
     }
     if (!UdwWeather->IsReady())
     {
-        PendingUdwLightning.Reset();
+        WeatherPresentation.ClearPending();
         return false;
     }
 
@@ -181,10 +178,10 @@ bool ABridgeViewer::TickUdwWeather(bool bClockPaused)
     Frame.CameraTransform = Camera->GetActorTransform();
     Frame.CameraWeather = Weather->SampleWeatherAt(Frame.CameraTransform.GetLocation());
     Frame.PrecipitationGrid = Weather->GetPrecipitationGrid();
-    Frame.Overcast = WeatherSim.Overcast;
-    Frame.Thunder = WeatherSim.Thunder;
-    Frame.LocalRain = WeatherSim.LocalRain;
-    Frame.LocalSnow = WeatherSim.LocalSnow;
+    Frame.Overcast = WeatherSim.Climate.Overcast();
+    Frame.Thunder = WeatherSim.Climate.Thunder();
+    Frame.LocalRain = WeatherSim.Climate.LocalRain();
+    Frame.LocalSnow = WeatherSim.Climate.LocalSnow();
     Frame.WindStrength = AtmosphereBus.WindStrength;
     Frame.PrecipitationScale = Environment->Medium == ECameraMedium::Other ? BridgeQuality::PrecipDensityScale() : 0.0f;
     Frame.bClockPaused = bClockPaused || AtmosphereBus.bPhoto;
@@ -213,20 +210,6 @@ bool ABridgeViewer::TickUdwWeather(bool bClockPaused)
     Frame.bPhoto = AtmosphereBus.bPhoto;
 
     const bool bOwnsPrecipitation = UdwWeather->Apply(Frame);
-    for (const FMinecraftLightningEvent& Event : PendingUdwLightning)
-    {
-        if (UdwWeather->RenderLightning(Event))
-        {
-            for (FLightningStrike& Strike : ActiveLightningStrikes)
-            {
-                if (Strike.EntityId == Event.EntityId && Strike.Seed == Event.Seed)
-                {
-                    Strike.bUdwVisual = true;
-                    break;
-                }
-            }
-        }
-    }
-    PendingUdwLightning.Reset();
+    WeatherPresentation.DispatchPending(*UdwWeather);
     return bOwnsPrecipitation && UdwWeather->IsReady();
 }

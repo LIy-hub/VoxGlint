@@ -109,7 +109,19 @@ public final class RenderHandoffContract {
     private static void deadlines() {
         RenderHandoff handoff = new RenderHandoff();
         long grantAt = Long.MAX_VALUE - 1_000;
-        handoff.enter(Phase.GRANT, grantAt, FIRST_FRAME_TIMEOUT);
+        Grant world = new Grant(1, 6, true, 4, 10, grantAt);
+        handoff.enter(Phase.GRANT, grantAt, world.firstFrameTimeout());
+        long coldFrame = grantAt + 10_510_000_000L;
+        PresentationSample cold = new PresentationSample(11, coldFrame, coldFrame, 6, 6, 4, 99);
+        require(!handoff.startupExpired(coldFrame, Focus.MINECRAFT) && world.check(6, cold, 0) == Candidate.VALID,
+                "cold world draw rejected before the first candidate could arrive");
+        require(handoff.startupExpired(grantAt + 20_000_000_000L, Focus.MINECRAFT), "world grant exceeded 20s");
+        Grant title = new Grant(2, 0, false, 4, 10, grantAt);
+        require(world.awaitingWorldFrame(grantAt + 15_042_000_000L), "write stall preempted the first world frame");
+        require(!world.awaitingWorldFrame(grantAt + 20_000_000_000L), "write stall guard extended past the grant");
+        require(!title.awaitingWorldFrame(grantAt + 1), "title grant relaxed transport protection");
+        handoff.enter(Phase.GRANT, grantAt, title.firstFrameTimeout());
+        require(handoff.expired(grantAt + 10_000_000_000L), "title inherited the cold world timeout");
         require(!handoff.expired(grantAt + 4_500_000_000L), "slow first world frame consumed the focus timeout");
         require(handoff.expired(grantAt + FIRST_FRAME_TIMEOUT), "first frame wait is unbounded");
         require(handoff.startupExpired(grantAt + FIRST_FRAME_TIMEOUT, Focus.RENDERER),

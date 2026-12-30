@@ -1,5 +1,6 @@
 #include "ClipmapTileComponent.h"
 
+#include "ClipmapShaderPlatform.h"
 #include "ClipmapVertexFactory.h"
 #include "Containers/ResourceArray.h"
 #include "Materials/MaterialInterface.h"
@@ -290,7 +291,7 @@ void UClipmapTileComponent::OnComponentDestroyed(bool bDestroyingHierarchy)
 
 FPrimitiveSceneProxy* UClipmapTileComponent::CreateSceneProxy()
 {
-    return Resources && TerrainMaterial && WaterMaterial && GetScene()->GetShaderPlatform() == SP_PCD3D_SM6
+    return Resources && TerrainMaterial && WaterMaterial && MinecraftVoxelClipmap::SupportsBuiltinClipmap(GetScene()->GetShaderPlatform())
         ? new FClipmapTileSceneProxy(*this, *TerrainMaterial, *WaterMaterial)
         : nullptr;
 }

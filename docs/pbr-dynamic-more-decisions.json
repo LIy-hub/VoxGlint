@@ -1,0 +1,631 @@
+{
+  "scope": "Requested families only; no live renderer coverage claim",
+  "new_16px_candidate": 37,
+  "new_native_candidate": 4,
+  "excluded": [
+    "entity/enchantment/enchanting_table_book",
+    "block/enchanting_table_bottom",
+    "block/piston_bottom",
+    "block/piston_inner",
+    "block/piston_side",
+    "block/end_stone"
+  ],
+  "decisions": {
+    "block/dried_ghast_hydration_0_bottom": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_bottom.png"
+    },
+    "block/dried_ghast_hydration_0_east": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_east.png"
+    },
+    "block/dried_ghast_hydration_0_north": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_north.png"
+    },
+    "block/dried_ghast_hydration_0_south": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_south.png"
+    },
+    "block/dried_ghast_hydration_0_top": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_top.png"
+    },
+    "block/dried_ghast_hydration_0_west": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_west.png"
+    },
+    "block/dried_ghast_hydration_1_bottom": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_bottom.png"
+    },
+    "block/dried_ghast_hydration_1_east": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_east.png"
+    },
+    "block/dried_ghast_hydration_1_north": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_north.png"
+    },
+    "block/dried_ghast_hydration_1_south": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_south.png"
+    },
+    "block/dried_ghast_hydration_1_top": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_top.png"
+    },
+    "block/dried_ghast_hydration_1_west": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_west.png"
+    },
+    "block/dried_ghast_hydration_2_bottom": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_bottom.png"
+    },
+    "block/dried_ghast_hydration_2_east": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_east.png"
+    },
+    "block/dried_ghast_hydration_2_north": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_north.png"
+    },
+    "block/dried_ghast_hydration_2_south": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_south.png"
+    },
+    "block/dried_ghast_hydration_2_top": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_top.png"
+    },
+    "block/dried_ghast_hydration_2_west": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_west.png"
+    },
+    "block/dried_ghast_hydration_3_bottom": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_bottom.png"
+    },
+    "block/dried_ghast_hydration_3_east": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_east.png"
+    },
+    "block/dried_ghast_hydration_3_north": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_north.png"
+    },
+    "block/dried_ghast_hydration_3_south": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_south.png"
+    },
+    "block/dried_ghast_hydration_3_top": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_top.png"
+    },
+    "block/dried_ghast_hydration_3_west": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_west.png"
+    },
+    "block/creaking_heart": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; uprooted map copied exactly across awake/dormant, no emission authored",
+      "alpha": "opaque",
+      "face_blocks": [
+        "creaking_heart"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/creaking_heart.png"
+    },
+    "block/creaking_heart_awake": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; uprooted map copied exactly across awake/dormant, no emission authored",
+      "alpha": "opaque",
+      "face_blocks": [
+        "creaking_heart"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/creaking_heart_awake.png"
+    },
+    "block/creaking_heart_dormant": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; uprooted map copied exactly across awake/dormant, no emission authored",
+      "alpha": "opaque",
+      "face_blocks": [
+        "creaking_heart"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/creaking_heart_dormant.png"
+    },
+    "block/creaking_heart_top": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; uprooted map copied exactly across awake/dormant, no emission authored",
+      "alpha": "opaque",
+      "face_blocks": [
+        "creaking_heart"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/creaking_heart_top.png"
+    },
+    "block/creaking_heart_top_awake": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; uprooted map copied exactly across awake/dormant, no emission authored",
+      "alpha": "opaque",
+      "face_blocks": [
+        "creaking_heart"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/creaking_heart_top_awake.png"
+    },
+    "block/creaking_heart_top_dormant": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; uprooted map copied exactly across awake/dormant, no emission authored",
+      "alpha": "opaque",
+      "face_blocks": [
+        "creaking_heart"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/creaking_heart_top_dormant.png"
+    },
+    "block/piston_top": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; moving piston head not verified",
+      "alpha": "opaque",
+      "face_blocks": [
+        "piston",
+        "piston_head"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/piston_top.png"
+    },
+    "block/piston_top_sticky": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; moving piston head not verified",
+      "alpha": "opaque",
+      "face_blocks": [
+        "piston_head",
+        "sticky_piston"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/piston_top_sticky.png"
+    },
+    "block/enchanting_table_side": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; rotating book excluded",
+      "alpha": "cutout",
+      "face_blocks": [
+        "enchanting_table"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/enchanting_table_side.png"
+    },
+    "block/enchanting_table_top": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; rotating book excluded",
+      "alpha": "opaque",
+      "face_blocks": [
+        "enchanting_table"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/enchanting_table_top.png"
+    },
+    "block/end_portal_frame_eye": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; portal effect surface excluded",
+      "alpha": "cutout",
+      "face_blocks": [
+        "end_portal_frame"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/end_portal_frame_eye.png"
+    },
+    "block/end_portal_frame_side": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; portal effect surface excluded",
+      "alpha": "cutout",
+      "face_blocks": [
+        "end_portal_frame"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/end_portal_frame_side.png"
+    },
+    "block/end_portal_frame_top": {
+      "decision": "candidate_special_16px",
+      "reason": "fixed source model face only, no runtime or emission qualification; portal effect surface excluded",
+      "alpha": "opaque",
+      "face_blocks": [
+        "end_portal_frame"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/end_portal_frame_top.png"
+    },
+    "block/dried_ghast_hydration_0_tentacles": {
+      "decision": "candidate_native_DYN1",
+      "reason": "32x32 source, 128x128 auxiliary map, independent format; no native runtime consumer",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        32,
+        32
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_0_tentacles.png"
+    },
+    "block/dried_ghast_hydration_1_tentacles": {
+      "decision": "candidate_native_DYN1",
+      "reason": "32x32 source, 128x128 auxiliary map, independent format; no native runtime consumer",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        32,
+        32
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_1_tentacles.png"
+    },
+    "block/dried_ghast_hydration_2_tentacles": {
+      "decision": "candidate_native_DYN1",
+      "reason": "32x32 source, 128x128 auxiliary map, independent format; no native runtime consumer",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        32,
+        32
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_2_tentacles.png"
+    },
+    "block/dried_ghast_hydration_3_tentacles": {
+      "decision": "candidate_native_DYN1",
+      "reason": "32x32 source, 128x128 auxiliary map, independent format; no native runtime consumer",
+      "alpha": "opaque",
+      "face_blocks": [
+        "dried_ghast"
+      ],
+      "size": [
+        32,
+        32
+      ],
+      "source": "assets/minecraft/textures/block/dried_ghast_hydration_3_tentacles.png"
+    },
+    "entity/enchantment/enchanting_table_book": {
+      "decision": "defer_entity",
+      "reason": "Dynamic rotating book uses distinct entity path, no renderer test",
+      "alpha": "opaque",
+      "face_blocks": [],
+      "size": [
+        64,
+        32
+      ],
+      "source": "assets/minecraft/textures/entity/enchantment/enchanting_table_book.png"
+    },
+    "block/enchanting_table_bottom": {
+      "decision": "existing_runtime_record_preserved",
+      "reason": "Already covered by earlier runtime library; preserve record bytes",
+      "alpha": "opaque",
+      "face_blocks": [
+        "enchanting_table"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/enchanting_table_bottom.png"
+    },
+    "block/piston_bottom": {
+      "decision": "existing_runtime_record_preserved",
+      "reason": "Already covered by earlier runtime library; preserve record bytes",
+      "alpha": "opaque",
+      "face_blocks": [
+        "piston",
+        "sticky_piston"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/piston_bottom.png"
+    },
+    "block/piston_inner": {
+      "decision": "existing_runtime_record_preserved",
+      "reason": "Already covered by earlier runtime library; preserve record bytes",
+      "alpha": "opaque",
+      "face_blocks": [
+        "piston",
+        "sticky_piston"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/piston_inner.png"
+    },
+    "block/piston_side": {
+      "decision": "existing_runtime_record_preserved",
+      "reason": "Already covered by earlier runtime library; preserve record bytes",
+      "alpha": "opaque",
+      "face_blocks": [
+        "piston",
+        "piston_head",
+        "sticky_piston"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/piston_side.png"
+    },
+    "block/end_stone": {
+      "decision": "existing_runtime_record_preserved",
+      "reason": "Already covered by earlier runtime library; preserve record bytes",
+      "alpha": "opaque",
+      "face_blocks": [
+        "end_portal_frame",
+        "end_stone"
+      ],
+      "size": [
+        16,
+        16
+      ],
+      "source": "assets/minecraft/textures/block/end_stone.png"
+    }
+  }
+}

@@ -1,5 +1,6 @@
 #include "ClipmapVertexFactory.h"
 
+#include "ClipmapShaderPlatform.h"
 #include "LocalVertexFactory.h"
 #include "MaterialDomain.h"
 #include "MeshBatch.h"
@@ -45,12 +46,22 @@ TGlobalResource<FClipmapLocalUniform> GClipmapQuadLocalUniform(8);
 
 bool FClipmapVertexFactory::ShouldCompilePermutation(const FVertexFactoryShaderPermutationParameters& Parameters)
 {
+    if (!SupportsBuiltinClipmap(Parameters.Platform)) return false;
     const FMaterialShaderParameters& Material = Parameters.MaterialParameters;
-    const bool bSupportedBlend = Material.BlendMode == BLEND_Opaque || Material.BlendMode == BLEND_Masked
-        || (Material.BlendMode == BLEND_Translucent && Material.ShadingModels.HasOnlyShadingModel(MSM_Unlit));
-    return Parameters.Platform == SP_PCD3D_SM6
-        && (Material.bIsSpecialEngineMaterial
-            || (Material.MaterialDomain == MD_Surface && bSupportedBlend && Material.bIsUsedWithStaticMesh));
+    if (Material.bIsSpecialEngineMaterial) return true;
+    if (Material.MaterialDomain != MD_Surface || !Material.bIsUsedWithStaticMesh) return false;
+
+    // Built-in rings reject WPO in MatchesSurfaceMaterial. Avoid compiling both
+    // packed factories for near water and moving foliage during Metal startup.
+    // Only the D3D external provider also draws translucent model pages.
+    const bool bExternalModels = Parameters.Platform == SP_PCD3D_SM6;
+    // Keep Metal in sync with the built-in terrain, edge and water graphs.
+    // Static mesh usage alone would also compile sky and hand materials.
+    if (!bExternalModels && (Material.bHasVertexPositionOffsetConnected ||
+        !(Material.ShadingModels.HasOnlyShadingModel(MSM_ClearCoat) ||
+          Material.ShadingModels.HasOnlyShadingModel(MSM_SingleLayerWater)))) return false;
+    return Material.BlendMode == BLEND_Opaque || Material.BlendMode == BLEND_Masked
+        || (bExternalModels && Material.BlendMode == BLEND_Translucent && Material.ShadingModels.HasOnlyShadingModel(MSM_Unlit));
 }
 
 void FClipmapVertexFactory::ModifyCompilationEnvironment(const FVertexFactoryShaderPermutationParameters& Parameters,

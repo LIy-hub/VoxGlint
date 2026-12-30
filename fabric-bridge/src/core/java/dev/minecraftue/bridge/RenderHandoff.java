@@ -75,6 +75,14 @@ final class RenderHandoff {
     }
 
     record Grant(int transition, int scene, boolean world, int viewportGeneration, long sampleSequence, long queuedAt) {
+        long firstFrameTimeout() {
+            return world ? FIRST_WORLD_FRAME_TIMEOUT : FIRST_FRAME_TIMEOUT;
+        }
+
+        boolean awaitingWorldFrame(long now) {
+            return world && now - queuedAt < firstFrameTimeout();
+        }
+
         Candidate check(int currentScene, PresentationSample sample, long acceptedWindow) {
             if (currentScene != scene) return Candidate.SCENE_CHANGED;
             if (sample.sequence <= sampleSequence || sample.receivedAt - queuedAt < 0) return Candidate.WAITING;
@@ -88,9 +96,10 @@ final class RenderHandoff {
     static final long IRIS_TIMEOUT = Duration.ofSeconds(5).toNanos();
     static final long SCENE_TIMEOUT = Duration.ofSeconds(35).toNanos();
     static final long FOREGROUND_TIMEOUT = Duration.ofSeconds(30).toNanos();
-    // UE only starts drawing the world on Grant. Its first HUD draw and RHI
-    // fence can take several seconds, independently of Windows focus switching.
     static final long FIRST_FRAME_TIMEOUT = Duration.ofSeconds(10).toNanos();
+    // Grant starts actual world rendering. Cold Shipping frames have taken over
+    // 10 seconds before a window can be reported. Keep title and focus waits short.
+    static final long FIRST_WORLD_FRAME_TIMEOUT = Duration.ofSeconds(20).toNanos();
     static final long FOCUS_CONFIRMATION_TIMEOUT = Duration.ofMillis(1500).toNanos();
     static final long RELEASE_TIMEOUT = Duration.ofMillis(250).toNanos();
     static final long REDRAW_TIMEOUT = Duration.ofSeconds(2).toNanos();

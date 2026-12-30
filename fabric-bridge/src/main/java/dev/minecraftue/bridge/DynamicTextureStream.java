@@ -86,6 +86,19 @@ final class DynamicTextureStream {
         return Math.max(1, (edge + (1 << shift) - 1) >> shift);
     }
 
+    // Approximate colour from the last complete upload. Animated atlas patches
+    // still change the rendered sprite, but don't require a new light readback.
+    EmissionClusters.Swatch emissionSwatch(int id) {
+        TextureEntry e = entryById(id);
+        return e == null || e.needsUpload() ? null : e.swatch;
+    }
+
+    TextureAtlas atlas(Minecraft client, int id) {
+        if (id == DYNAMIC_BLOCK_ATLAS) return McAtlas.blocks(client);
+        TextureEntry entry = entryById(id);
+        return entry == null || entry.managed != null ? null : McTextureSource.atlasOf(entry.source);
+    }
+
     void reset() {
         if (uploading != null) {
             uploading.discard();
@@ -312,6 +325,7 @@ final class DynamicTextureStream {
             scenePixels += pixels - entry.pixels;
             entry.pixels = pixels;
             entry.publishedRevision = uploading.revision;
+            entry.swatch = uploading.swatch;
             entry.retry.reset();
             TextureAtlas atlas = McTextureSource.atlasOf(entry.source);
             if (atlas != null && isCurrent(entry) && uploading.revision == entry.revision) {
@@ -539,7 +553,9 @@ final class DynamicTextureStream {
                 ByteBuffer frame = frame(DYNAMIC_TEXTURE_ROWS, size).putInt(scene).putInt(upload.entry.id)
                         .putShort((short) width).putShort((short) height)
                         .putShort((short) row).putShort((short) count);
+                int dataStart = frame.position();
                 rows.write(frame.order(ByteOrder.LITTLE_ENDIAN), row, count);
+                if (upload.swatch != null) upload.swatch.rows(frame, dataStart, row, count);
                 packets.add(frame.order(ByteOrder.BIG_ENDIAN).position(frame.capacity()).flip());
                 row += count;
             }
@@ -703,6 +719,7 @@ final class DynamicTextureStream {
         final TextureReadbackRetry retry = new TextureReadbackRetry();
         int revision;
         int publishedRevision;
+        EmissionClusters.Swatch swatch;
         long pixels;
 
         private TextureEntry(Identifier location, int id, long lease, AbstractTexture source, GpuTexture gpu,
@@ -741,6 +758,7 @@ final class DynamicTextureStream {
 
     private static final class Upload {
         final TextureEntry entry;
+        final EmissionClusters.Swatch swatch;
         final int revision;
         volatile PixelRows rows;
         volatile RuntimeException failure;
@@ -750,6 +768,12 @@ final class DynamicTextureStream {
 
         private Upload(TextureEntry entry) {
             this.entry = entry;
+            // Bound the high-resolution proxy to the single vanilla atlas.
+            // Unknown mod paths receive the same small proxy as entity skins.
+            int samples = entry.location == null ? 0
+                    : entry.location.getPath().equals("textures/atlas/particles.png")
+                    && entry.location.getNamespace().equals("minecraft") ? 512 : 32;
+            swatch = samples == 0 ? null : new EmissionClusters.Swatch(entry.width, entry.height, samples);
             this.revision = entry.revision;
         }
 

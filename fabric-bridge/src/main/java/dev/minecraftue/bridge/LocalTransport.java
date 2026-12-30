@@ -30,6 +30,9 @@ final class LocalTransport {
     private static final InetSocketAddress ENDPOINT = new InetSocketAddress("127.0.0.1",
         Integer.getInteger("minecraftue.port", BridgeWire.PORT));
 
+    private static final boolean MAC_VIEWER = com.sun.jna.Platform.isMac()
+            && Long.getLong("minecraftue.viewerPid", 0L) > 0;
+
     private final Thread worker;
     private final RendererProcess renderer;
     private volatile boolean running = true;
@@ -252,7 +255,15 @@ final class LocalTransport {
                     }
                 }
             }
-            if (outgoing != null && now - streamProgress > (connection.ready ? 15_000_000_000L : 3_000_000_000L)) {
+            long writeTimeout = connection.ready ? 15_000_000_000L : 3_000_000_000L;
+            if (MAC_VIEWER && connection.ready) {
+                writeTimeout = Math.max(writeTimeout, connection.sceneDeadline - streamProgress);
+            }
+            // UE may not drain the socket while its first world frame is in flight.
+            // Bound this exception by the original grant, never by incoming traffic.
+            if (outgoing != null && now - streamProgress > writeTimeout && !connection.awaitingWorldFrame(now)) {
+                LOGGER.warn("Minecraft UE Bridge write stalled for {} ms (readyScene={})",
+                        (now - streamProgress) / 1_000_000L, connection.readyScene);
                 return;
             }
             if (!connection.ready && now >= handshakeDeadline) {
@@ -391,6 +402,7 @@ final class LocalTransport {
             if (viewport != previousViewport.packedSize() || viewportGeneration != previousViewport.generation()) {
                 connection.viewport = new Viewport(viewport, viewportGeneration);
             }
+            if (presentingWindow != 0 && connection.pendingGrant != null) connection.pendingGrant = null;
             connection.presentingWindow = presentingWindow;
             connection.readyScene = readyScene;
             connection.atlasReply = (Integer.toUnsignedLong(atlasScene) << 8) | atlasStatus;
@@ -523,6 +535,8 @@ final class LocalTransport {
         volatile RenderHandoff.PresentationSample presentationSample = RenderHandoff.PresentationSample.EMPTY;
         volatile RenderHandoff.Release presentationReleased = RenderHandoff.Release.NONE;
         volatile int readyScene;
+        private volatile long sceneDeadline = System.nanoTime();
+        private volatile RenderHandoff.Grant pendingGrant;
         volatile long atlasReply;
         volatile WorldBridge.DebugStats debugStats;
 
@@ -563,9 +577,21 @@ final class LocalTransport {
             return valid;
         }
 
+        private boolean awaitingWorldFrame(long now) {
+            var grant = pendingGrant;
+            return grant != null && grant.awaitingWorldFrame(now);
+        }
+
+        boolean sendGrant(RenderHandoff.Grant grant) {
+            pendingGrant = grant;
+            return sendPresentation(BridgeWire.PRESENTATION_GRANT, grant.transition());
+        }
+
         boolean sendPresentation(int command, int transition) {
+            if (command != BridgeWire.PRESENTATION_GRANT) pendingGrant = null;
             if (!valid || !presentation.offer(BridgeWire.frame(BridgeWire.RUNTIME_PRESENTATION,
                     BridgeWire.RUNTIME_PRESENTATION_BYTES).put((byte) command).putInt(transition).flip())) {
+                pendingGrant = null;
                 return false;
             }
             selector.wakeup();
@@ -586,8 +612,25 @@ final class LocalTransport {
             } else {
                 terrainQueued++;
             }
+            SessionPerf.counter("terrain", bytes, terrainBytes.get(), terrainQueued - terrainSent);
             selector.wakeup();
             return valid;
+        }
+
+        // Optional terrain never invalidates a healthy connection on backpressure.
+        // Same reliable FIFO as the accepted base, and no queue if baseline is busy.
+        boolean sendOptionalTerrain(ByteBuffer frame) {
+            int bytes = frame.remaining();
+            if (!terrainDrained() || !canQueueTerrain()
+                    || terrainBytes.get() + bytes > TERRAIN_QUEUE_BUDGET_BYTES) return false;
+            terrainBytes.addAndGet(bytes);
+            if (!valid || !terrain.offer(new FrameTransfer(List.of(frame)))) {
+                terrainBytes.addAndGet(-bytes);
+                return false;
+            }
+            terrainQueued++;
+            selector.wakeup();
+            return true;
         }
 
         long sendSection(int scene, boolean urgent, long batch, ByteBuffer mesh, ByteBuffer lights, List<ByteBuffer> glass, FrameStamp stamp) {
@@ -647,6 +690,11 @@ final class LocalTransport {
         }
 
         void changeInputScene(int scene) {
+            // UE can acknowledge the scene before Metal finishes its first frame.
+            // Keep the shared mappings alive for a bounded interval from the scene change.
+            if (MAC_VIEWER) {
+                sceneDeadline = System.nanoTime() + RendererProcess.STARTUP_TIMEOUT.toNanos();
+            }
             input.changeScene(scene);
             appliedLookSerial = 0;
             appliedLookCapture = 0;

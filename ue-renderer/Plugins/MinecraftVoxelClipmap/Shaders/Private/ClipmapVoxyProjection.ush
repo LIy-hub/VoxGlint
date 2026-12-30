@@ -100,7 +100,14 @@ float4 ClipmapSampleVoxyProjection(Texture2D Atlas, float2 ModelUV, float2 Model
     const float2 Y = ddy(ModelUV) * 16.0;
     Span = sqrt(max(dot(X, X), dot(Y, Y)));
 #endif
-    const float4 Filtered = ClipmapFilterVoxyFace(Atlas, Slot, Face, frac(ModelUV), Span,
+    float4 Filtered = ClipmapFilterVoxyFace(Atlas, Slot, Face, frac(ModelUV), Span,
         TintState, Tint, bCutout, bTranslucent);
+    // A merged canopy may recover coverage at distance. Supply the face's
+    // alpha-weighted pigment in a native hole instead of exposing black texels.
+    [branch] if ((Flags & 8u) != 0u && Filtered.a < 0.001)
+    {
+        Filtered.rgb = ClipmapFilterVoxyFace(Atlas, Slot, Face, 0.5, 16.0,
+            TintState, Tint, bCutout, bTranslucent).rgb;
+    }
     return float4(ClipmapVoxySrgbToLinear(Filtered.rgb), bFaceVisible ? Filtered.a : 0.0);
 }

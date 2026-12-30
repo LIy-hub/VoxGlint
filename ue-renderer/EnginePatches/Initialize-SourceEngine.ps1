@@ -46,14 +46,15 @@ function Test-VoxGlintInstalledEngine([string]$Root) {
 }
 
 function Get-VoxGlintGitBash {
-    $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
-    $gitDir = Split-Path $git
-    $bash = Join-Path (Split-Path $gitDir) 'bin\bash.exe'
-    if (!(Test-Path -LiteralPath $bash)) {
-        $bash = Join-Path (Split-Path (Split-Path $gitDir)) 'bin\bash.exe'
+    foreach ($git in (Get-Command git.exe -CommandType Application -All -ErrorAction Stop)) {
+        $root = Split-Path (Split-Path $git.Source)
+        foreach ($base in @($root, (Split-Path $root))) {
+            if (!$base) { continue }
+            $bash = Join-Path $base 'bin\bash.exe'
+            if (Test-Path -LiteralPath $bash -PathType Leaf) { return $bash }
+        }
     }
-    if (!(Test-Path -LiteralPath $bash)) { throw "Git for Windows with Bash required. Missing $bash" }
-    return $bash
+    throw 'Git for Windows with Bash required. No matching bin\bash.exe found.'
 }
 
 function Initialize-VoxGlintEngine([string]$Root, [string]$Project, [switch]$Packaging) {

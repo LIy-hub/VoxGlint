@@ -14,7 +14,7 @@ public final class FarTerrainControls {
         if (input.equalsIgnoreCase("voxglint farcache clear")) {
             Minecraft minecraft = Minecraft.getInstance();
             var player = minecraft.player;
-            WorldBridge.INSTANCE.remoteCache().clearCurrentCache().whenComplete((bytes, failure) -> minecraft.execute(() -> {
+            WorldBridge.INSTANCE.clearFarCache().whenComplete((bytes, failure) -> minecraft.execute(() -> {
                 if (player == null || player != minecraft.player) return;
                 String message = failure == null ? "VoxGlint far cache cleared. Released " + bytes + " bytes."
                         : "VoxGlint far cache clear failed. " + failure.getMessage();

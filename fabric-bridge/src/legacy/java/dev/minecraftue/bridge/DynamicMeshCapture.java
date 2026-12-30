@@ -56,7 +56,12 @@ final class DynamicMeshCapture extends DynamicVertices implements MultiBufferSou
         blockEmission = emission;
         try {
             glint = (int) Math.round(BridgeMath.clamp(client.options.glintStrength().get(), 0.0, 1.0) * 255.0);
-            draw.run();
+            if (particles) ParticleLighting.begin();
+            try {
+                draw.run();
+            } finally {
+                if (particles) ParticleLighting.end();
+            }
             return finishGeometry(glint);
         } finally {
             combined.clear();

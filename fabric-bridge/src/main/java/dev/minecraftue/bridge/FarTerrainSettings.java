@@ -99,7 +99,7 @@ record FarTerrainSettings(boolean enabled, boolean autoLoad, int radius,
             save(BridgeSettings.instanceFile(FILE_NAME));
             Instance.current = this;
             if (!allowsGeneration()) IntegratedChunkPreloader.suspend();
-            if (!allowsCache(true)) WorldBridge.INSTANCE.remoteCache().suspend();
+            if (!allowsCache(true)) WorldBridge.INSTANCE.suspendFarCache();
         }
     }
 

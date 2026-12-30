@@ -5,6 +5,7 @@ import dev.minecraftue.bridge.BridgeLatencyCapture;
 import dev.minecraftue.bridge.BridgeThreads;
 import dev.minecraftue.bridge.FarTerrainControls;
 import dev.minecraftue.bridge.RenderModeController;
+import dev.minecraftue.bridge.SessionPerf;
 import dev.minecraftue.bridge.WorldBridge;
 import dev.minecraftue.bridge.McClient;
 import net.minecraft.client.Minecraft;
@@ -24,14 +25,14 @@ import java.util.concurrent.TimeUnit;
 public final class VoxGlintCommands {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final String HELP = "/voxglint help | native | far | farcache clear | status | inspect | missed [1..120] "
-            + "| translators [retry <id>] | perf [2..60]";
+            + "| translators [retry <id>] | perf [2..60|session]";
     private static final ScheduledExecutorService WORKER = Executors.newSingleThreadScheduledExecutor(task ->
             BridgeThreads.daemon("VoxGlint diagnostics", task));
     private static boolean recording;
     private static long missedUntil;
     private static int missedSeconds;
 
-    public enum Action { HELP, NATIVE, FAR, FARCACHE_CLEAR, STATUS, INSPECT, MISSED, TRANSLATORS, RETRY, PERF, INVALID }
+    public enum Action { HELP, NATIVE, FAR, FARCACHE_CLEAR, STATUS, INSPECT, MISSED, TRANSLATORS, RETRY, PERF, PERF_SESSION, INVALID }
     public record Command(Action action, int seconds, String translatorId) {}
 
     private VoxGlintCommands() {}
@@ -51,10 +52,10 @@ public final class VoxGlintCommands {
             case "missed" -> Action.MISSED;
             case "translators" -> words.length == 4 && words[2].equalsIgnoreCase("retry") ? Action.RETRY
                     : words.length == 2 ? Action.TRANSLATORS : Action.INVALID;
-            case "perf" -> Action.PERF;
+            case "perf" -> words.length == 3 && words[2].equalsIgnoreCase("session") ? Action.PERF_SESSION : Action.PERF;
             default -> Action.INVALID;
         };
-        if (action == Action.FARCACHE_CLEAR || action == Action.RETRY) {
+        if (action == Action.FARCACHE_CLEAR || action == Action.RETRY || action == Action.PERF_SESSION) {
             return new Command(action, 0, action == Action.RETRY ? words[3] : null);
         }
         if (action == Action.MISSED || action == Action.PERF) {
@@ -145,6 +146,11 @@ public final class VoxGlintCommands {
                 write(client, "translators.json", report, "Translator report");
             }
             case PERF -> startPerf(client, command.seconds);
+            case PERF_SESSION -> {
+                String path = SessionPerf.reportPath();
+                reply(client, path != null ? "VoxGlint P95 session report · " + path
+                        : "Session perf capture is not active (set VOXGLINT_SESSION_DIR or launch via Start-Bridge).");
+            }
         }
     }
 

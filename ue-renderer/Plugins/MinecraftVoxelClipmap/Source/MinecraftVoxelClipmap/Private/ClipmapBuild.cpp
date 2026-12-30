@@ -21,14 +21,6 @@ int32 FloorDiv(int32 Value, int32 Divisor)
     return Value / Divisor - (Value % Divisor < 0 ? 1 : 0);
 }
 
-FIntRect GetBandBounds(FIntPoint Center, int32 Lod, int32 NumBands, int32 Radius)
-{
-    const int32 Snap = (TileEdge / ChunkEdge) << FMath::Min(Lod + 1, NumBands - 1);
-    const FIntPoint Min(FloorDiv(Center.X - Radius, Snap), FloorDiv(Center.Y - Radius, Snap));
-    const FIntPoint Max(-FloorDiv(-Center.X - Radius, Snap), -FloorDiv(-Center.Y - Radius, Snap));
-    return FIntRect(Min * (Snap * ChunkEdge), Max * (Snap * ChunkEdge));
-}
-
 uint32 ToLinearUnits(float Value)
 {
     return FMath::IsFinite(Value) ? FMath::RoundToInt(FMath::Clamp(Value, 0.0f, 1.0f) * 65535.0f) : 0;
@@ -211,7 +203,8 @@ bool ReadPyramidStack(IPyramidVoxelSource& Source, const FTileStack& Stack, FLay
         FIntPoint(FMath::Min(Footprint.Max.X, Requested.Max.X), FMath::Min(Footprint.Max.Y, Requested.Max.Y)));
     Source.VisitColumns(FIntRect(Crop.Min / ChunkEdge, Crop.Max / ChunkEdge), [&](FIntPoint Chunk)
     {
-        if (Layout.bBuildSaveDistance && !Result.bLocalRefresh) MarkCovered(Result, Requested, Chunk);
+        if (Layout.bBuildSaveDistance && !Result.bLocalRefresh && !Source.HasKnownEmptyColumn(Chunk))
+            MarkCovered(Result, Requested, Chunk);
     });
     FPyramidBrick& Brick = Scratch.Brick;
     for (int32 Layer = 0; Layer < Stack.Height; ++Layer)
@@ -286,7 +279,14 @@ void DecodeBrick(const FPyramidBrick& Brick, FWorkingTile& Tile, const FIntRect&
                     const bool bWater = (Material & PyramidWater) != 0;
                     if (bBoundary || ((bPacked || bWater) && !Tile.bAllOpaque))
                     {
-                        Tile.Cells.Add(Shading(Material, Index));
+                        FCellMaterial& Sample = Tile.Cells.Add_GetRef(Shading(Material, Index));
+                        if (bPacked && Step > 1)
+                        {
+                            static_assert(FCellMaterial::Mixed == PyramidMixedLog);
+                            Sample.Shape = GetPyramidLeafOctants(Cell);
+                            if (Step == 2 && bFullWidth && GetPyramidLogShape(Cell))
+                                Sample.Shape = FCellMaterial::Log | GetPyramidLogShape(Cell);
+                        }
                     }
                     else if (!bPacked && !Tile.bAllOpaque)
                     {
@@ -591,7 +591,7 @@ int32 GetClipmapBandRadii(const FBuildSettings& Settings, bool bFullResolutionJo
         {
             Base = 32;
         }
-        // A complete coarser tile must fit between adjacent ring edges, including after snapping.
+        // Minimum nominal spacing. GetClipmapBandBounds enforces this again after snapping.
         // Keep the single-block join wide enough to cover the active live view distance plus hysteresis.
         const int32 MinBand = Lod == 0 ? (bFullResolutionJoin ? FMath::Max(JoinRingRadii[0], Settings.MinRing0Chunks) : 1)
             : BandRadii[Lod - 1] + (TileChunks << Lod);
@@ -601,6 +601,41 @@ int32 GetClipmapBandRadii(const FBuildSettings& Settings, bool bFullResolutionJo
         if (bOuterBand) break;
     }
     return BandRadii.Num();
+}
+
+void GetClipmapBandBounds(TConstArrayView<int32> Radii, TConstArrayView<FIntPoint> Centers,
+    FIntPoint CameraChunk, int32 MinRing0Chunks, TArrayView<FIntRect> OutBounds)
+{
+    const int32 Outer = Radii.Num() - 1;
+    check(Outer >= 0 && Centers.Num() > Outer && OutBounds.Num() > Outer);
+    const auto SnapOut = [](FIntPoint Min, FIntPoint Max, int32 Step)
+    {
+        return FIntRect(FIntPoint(FloorDiv(Min.X, Step), FloorDiv(Min.Y, Step)) * Step,
+            FIntPoint(-FloorDiv(-Max.X, Step), -FloorDiv(-Max.Y, Step)) * Step);
+    };
+    constexpr int32 TileChunks = TileEdge / ChunkEdge;
+    const FIntRect Limit = SnapOut(Centers[Outer] - FIntPoint(Radii[Outer]),
+        Centers[Outer] + FIntPoint(Radii[Outer]), TileChunks << Outer);
+    FIntRect Previous = Limit;
+    for (int32 Lod = 0; Lod <= Outer; ++Lod)
+    {
+        FIntRect Band = Limit;
+        if (Lod < Outer)
+        {
+            // Independently snapped centers can put two edges on the same line. Expand
+            // only the deficient side, on the *next* tile grid. At the extent of the
+            // entire draw there is no coarser neighbor, so no padding is needed there.
+            const FIntPoint Margin(Lod ? TileChunks << Lod : MinRing0Chunks);
+            const FIntPoint Min = Lod ? Previous.Min : CameraChunk;
+            const FIntPoint Max = Lod ? Previous.Max : CameraChunk;
+            Band = SnapOut((Centers[Lod] - FIntPoint(Radii[Lod])).ComponentMin(Min - Margin),
+                (Centers[Lod] + FIntPoint(Radii[Lod])).ComponentMax(Max + Margin), TileChunks << (Lod + 1));
+            Band.Min = Band.Min.ComponentMax(Limit.Min);
+            Band.Max = Band.Max.ComponentMin(Limit.Max);
+        }
+        OutBounds[Lod] = FIntRect(Band.Min * ChunkEdge, Band.Max * ChunkEdge);
+        Previous = Band;
+    }
 }
 
 int32 MakeSaveEdgeDistance(TArray<uint8>& Distance, int32 Width, int64& ScratchPeak)
@@ -625,10 +660,14 @@ bool FLayout::Schedule(FIntPoint CenterChunk, bool bFullResolutionJoin, const FB
     NumBands = GetClipmapBandRadii(Settings, bFullResolutionJoin, bOverworldSave, BandRadii);
     RequestedBounds = FIntRect((CenterChunk - FIntPoint(Radius)) * ChunkEdge,
         (CenterChunk + FIntPoint(Radius)) * ChunkEdge);
+    TArray<FIntPoint, TInlineAllocator<MaxLevelCount>> Centers;
+    Centers.Init(CenterChunk, NumBands);
+    FIntRect Bounds[MaxLevelCount];
+    GetClipmapBandBounds(BandRadii, Centers, CenterChunk, bFullResolutionJoin ? Settings.MinRing0Chunks : 0, Bounds);
     for (int32 Lod = 0; Lod < NumBands; ++Lod)
     {
         FBand& Band = Bands[Lod];
-        Band.Bounds = GetBandBounds(CenterChunk, Lod, NumBands, BandRadii[Lod]);
+        Band.Bounds = Bounds[Lod];
         const int32 Span = TileEdge << Lod;
         const int32 TileHeight = FMath::DivideAndRoundUp(Height, Span);
         Band.Width = Band.Bounds.Width() / Span;

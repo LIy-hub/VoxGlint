@@ -48,6 +48,7 @@ public final class RendererInstallContract {
         Path archive = archive(root.resolve("renderer.zip"), manifest, contents);
         Path target = RendererInstaller.installedDirectory(game, release);
         require(RendererInstaller.installedExecutable(game, release) == null, "Empty instance reported as installed");
+        checkManualUpgrade(game, manual, release, contents, manifest);
 
         Path lockPath = Files.createDirectories(target.getParent()).resolve(release.version() + ".lock");
         try (var channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
@@ -58,6 +59,10 @@ public final class RendererInstallContract {
         RendererInstaller.install(game, release, archive, progress -> { });
         require(target.resolve(RendererInstaller.EXECUTABLE).equals(RendererInstaller.installedExecutable(game, release)),
                 "Complete installation was not discoverable");
+        require(target.resolve(RendererInstaller.EXECUTABLE).equals(RendererInstaller.selectedExecutable(game, release, null)),
+                "The managed renderer should take precedence over the manual directory");
+        require(RendererInstaller.selectedExecutable(game, release, "missing") == null,
+                "An explicit missing renderer must not launch a different installed renderer");
         RendererInstaller.install(game, release, root.resolve("unneeded.zip"), progress -> {
             throw new AssertionError("A valid installation should be reused");
         });
@@ -108,7 +113,7 @@ public final class RendererInstallContract {
         RendererInstaller.install(game, pinned, archive, progress -> { });
         require(RendererInstaller.installedExecutable(game, release) != null, "A valid archive did not repair the renderer");
         require("manual files".equals(Files.readString(existing)), "The manual renderer directory was touched");
-        System.out.println("RendererInstallContract OK (manifest, exact pair, protocol, SHA-256, isolation, lock, repair)");
+        System.out.println("RendererInstallContract OK (manual upgrade, explicit path, exact pair, protocol, SHA-256, isolation, lock, repair)");
 
         if (args.length == 3) {
             Path zip = Path.of(args[1]);
@@ -122,6 +127,52 @@ public final class RendererInstallContract {
             require(installed != null, "The real renderer ZIP did not install");
             System.out.println("Installed renderer " + packaged.version() + " executable: " + installed);
         }
+    }
+
+    private static void checkManualUpgrade(Path game, Path manual, RendererInstaller.Release release,
+                                           Map<String, byte[]> contents, byte[] manifest) throws Exception {
+        for (var entry : contents.entrySet()) {
+            Path file = manual.resolve(entry.getKey());
+            Files.createDirectories(file.getParent());
+            Files.write(file, entry.getValue());
+        }
+        String relative = RendererInstaller.MANUAL_DIRECTORY;
+        String absolute = manual.toAbsolutePath().normalize().toString();
+        Path executable = manual.resolve(RendererInstaller.EXECUTABLE).toAbsolutePath().normalize();
+        Path marker = manual.resolve(RendererInstaller.MANIFEST_NAME);
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(manifest));
+        var pinned = new RendererInstaller.Release(release.modVersion(), release.version(), release.protocol(), null, digest);
+        require(RendererInstaller.selectedExecutable(game, release, null) == null,
+                "A bare layout must not block installation of the current release");
+        require(executable.equals(RendererInstaller.selectedExecutable(game, release, relative)),
+                "Explicit development staging directories should still work");
+        require(RendererInstaller.selectedExecutable(game, pinned, absolute) == null,
+                "A pinned release must not accept an unsealed explicit path");
+        Files.write(marker, manifest("1.2.2", release.protocol(), contents));
+        require(RendererInstaller.selectedExecutable(game, release, null) == null,
+                "A matching protocol must not admit a previous manual release");
+        require(RendererInstaller.selectedExecutable(game, release, absolute) == null,
+                "An explicit shared directory must not bypass version checks");
+        Files.write(marker, manifest(release.version(), release.protocol() + 1, contents));
+        require(RendererInstaller.selectedExecutable(game, release, null) == null,
+                "A manual renderer with a different protocol was selected");
+        Files.writeString(marker, "invalid manifest");
+        require(RendererInstaller.selectedExecutable(game, release, relative) == null,
+                "Invalid manifest mistaken for an unsealed development build");
+        Files.write(marker, manifest);
+        require(executable.equals(RendererInstaller.selectedExecutable(game, pinned, null)),
+                "The correct manual release was rejected");
+        require(executable.equals(RendererInstaller.selectedExecutable(game, pinned, absolute)),
+                "The correct shared release was rejected");
+        Files.writeString(marker, "\n# different build\n", StandardOpenOption.APPEND);
+        require(RendererInstaller.selectedExecutable(game, pinned, null) == null
+                        && RendererInstaller.selectedExecutable(game, pinned, relative) == null,
+                "The manual or shared renderer ignored the pinned manifest");
+        Files.write(marker, manifest);
+        Files.write(manual.resolve(DLL), new byte[] {1, 2});
+        require(RendererInstaller.selectedExecutable(game, pinned, null) == null,
+                "An incomplete manual release was selected");
+        Files.write(manual.resolve(DLL), contents.get(DLL));
     }
 
     private static void expectInvalidRelease(Properties properties) {

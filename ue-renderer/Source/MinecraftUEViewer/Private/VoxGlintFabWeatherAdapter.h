@@ -4,6 +4,7 @@
 #include "VoxGlintFabWeatherAdapter.generated.h"
 
 class UCameraComponent;
+class UBridgeDisplayEffect;
 class UMaterialInstanceDynamic;
 class UNiagaraComponent;
 class UNiagaraSystem;
@@ -50,7 +51,7 @@ private:
     UPROPERTY(Transient)
     TObjectPtr<UNiagaraSystem> DripSystem;
     UPROPERTY(Transient)
-    TObjectPtr<UMaterialInstanceDynamic> RainbowMaterial;
+    TObjectPtr<UBridgeDisplayEffect> RainbowMaterial;
     UPROPERTY(Transient)
     TArray<TObjectPtr<UMaterialInstanceDynamic>> GridMaterials;
     UPROPERTY(Transient)

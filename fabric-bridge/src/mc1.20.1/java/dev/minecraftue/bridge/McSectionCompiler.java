@@ -108,6 +108,7 @@ final class McSectionCompiler {
 
     private void render(BlockPos origin, RenderChunkRegion region, Buffers buffers, SectionCapture capture) {
         var poses = new PoseStack();
+        var modelView = capture.profiles.hasProxies() ? new FluidBlockProxy.ModelView(region, capture.profiles) : region;
         var random = RandomSource.create();
         for (var pos : BlockPos.betweenClosed(origin, origin.offset(15, 15, 15))) {
             var state = region.getBlockState(pos);
@@ -123,12 +124,28 @@ final class McSectionCompiler {
                     capture.setFluid(null);
                 }
             }
+            // A real model or FluidState always owns its geometry. Only an explicit MI
+            // block profile with an empty model can reach the static proxy path.
+            boolean proxy = capture.profiles.hasProxies() && capture.profiles.proxy(state) != null;
             if (state.getRenderShape() != RenderShape.INVISIBLE) {
                 var out = buffers.select(ItemBlockRenderTypes.getChunkRenderType(state), capture);
+                int before = proxy ? ((BufferBuilderAccessor) out).minecraftUe$getVertexCount() : 0;
                 poses.pushPose();
                 poses.translate(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-                renderer.renderBatched(state, pos, region, poses, out, true, random);
+                renderer.renderBatched(state, pos, proxy ? region : modelView, poses, out, true, random);
                 poses.popPose();
+                if (proxy && before != ((BufferBuilderAccessor) out).minecraftUe$getVertexCount()) continue;
+            }
+            if (proxy) {
+                var source = capture.profiles.resolve(state);
+                boolean water = capture.profiles.water(source);
+                capture.setFluid(source);
+                try {
+                    var out = buffers.select(water ? RenderType.translucent() : RenderType.solid(), capture);
+                    FluidBlockProxy.emit(region, pos, state, out, water, capture.profiles);
+                } finally {
+                    capture.setFluid(null);
+                }
             }
         }
     }

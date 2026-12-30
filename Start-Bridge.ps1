@@ -8,13 +8,23 @@
     [switch]$BridgeHardwareRayTracing,
     [switch]$BridgeNoHardwareRayTracing,
     [switch]$BridgeGradientNormals,
+    [switch]$BridgeWaterCurves,
+    [ValidateSet('Auto', 'On', 'Off')][string]$NaturalWater = 'Auto',
     [switch]$BridgeReleaseShortcut,
     [switch]$BridgeHideDebugPanel,
     [switch]$BridgeCpuHud,
     [ValidateSet('Auto', 'Baseline', 'Performance', 'Balanced', 'High', 'Ultra', 'Cinematic', 'RasterHigh', '2K_HighVisual_40Plus', '0', '1', '2', '3', '4', '5')][string]$BridgeQuality = 'High',
     [int]$BridgeHudMaxFps,
     [ValidateSet('Off', 'OnReady', 'OnRequest')][string]$PerformanceCapture = 'Off',
-    [ValidatePattern('^\d+\.\d+(\.\d+)?$')][string]$MinecraftVersion
+    [ValidatePattern('^\d+\.\d+(\.\d+)?$')][string]$MinecraftVersion,
+    [ValidateSet('auto','humilis','congestus','sc','ac','ns','cb','ci','clear','legacy')][string]$VoxCloud,
+    [ValidateSet('live','clear','rain','storm')][string]$VoxWeather,
+    [ValidateRange(0,65535)][int]$VoxCloudSeed,
+    [ValidateSet('auto','off','depression','typhoon','mature','decay')][string]$VoxCyclone,
+    [ValidateRange(0,1)][int]$VoxCloudScaleMode,
+    [ValidateRange(0,1)][int]$VoxLocalClouds,
+    [ValidateRange(0,1)][int]$VoxCloudValley,
+    [ValidateSet('0','1','preview')][string]$VoxCloudAdaptive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,11 +63,21 @@ foreach ($variable in 'JAVA_HOME', 'GRADLE_USER_HOME') {
 }
 
 $viewerArgs = @($editor, $project, '-game', '-windowed', '-NoSplash', '-NoLoadingScreen', '-NoLiveCoding', "-BridgeQuality=$BridgeQuality")
+if ($VoxCloud) { $viewerArgs += "-VoxCloud=$VoxCloud" }
+if ($VoxWeather) { $viewerArgs += "-VoxWeather=$VoxWeather" }
+if ($PSBoundParameters.ContainsKey('VoxCloudSeed')) { $viewerArgs += "-VoxCloudSeed=$VoxCloudSeed" }
+foreach ($name in @('VoxCyclone', 'VoxCloudScaleMode', 'VoxLocalClouds', 'VoxCloudValley', 'VoxCloudAdaptive')) {
+    if ($PSBoundParameters.ContainsKey($name)) { $viewerArgs += "-$name=$($PSBoundParameters[$name])" }
+}
 if ($LocalFab) {
     $viewerArgs += '-BridgeLocalFab'
     if ($PSBoundParameters.ContainsKey('BridgeQuality')) { $viewerArgs += '-BridgeLockLaunchQuality' }
 }
 if ($BridgeTrace) { $viewerArgs += '-BridgeTrace' }
+# Auto is resolved by UE after loading the same player settings as a packaged launch.
+if ($NaturalWater -eq 'On') { $viewerArgs += '-BridgeNaturalWater' }
+elseif ($NaturalWater -eq 'Off') { $viewerArgs += '-BridgeNoNaturalWater' }
+if ($BridgeWaterCurves -and $NaturalWater -ne 'On') { $viewerArgs += '-ExecCmds=mc.Water.Curves 1' }
 if ($BridgeTerrainLighting -or $BridgeHardwareRayTracing) { $viewerArgs += @('-dx12', '-sm6') }
 if ($BridgeNoHardwareRayTracing) {
     $viewerArgs += @('-noraytracing', '-ini:Engine:[/Script/Engine.RendererSettings]:r.RayTracing=0')
@@ -78,6 +98,17 @@ if ($PerformanceCapture -ne 'Off') {
 }
 $rendererCommandFile = [IO.Path]::GetTempFileName()
 $priorRendererCommand = $env:VOXGLINT_DEV_RENDERER_COMMAND
+$priorSession = $env:VOXGLINT_SESSION_DIR
+if ($env:VG_PERF -ne '0') {
+    try {
+        $mc = if ($MinecraftVersion) { $MinecraftVersion } else { 'default' }
+        $session = & python -B (Join-Path $PSScriptRoot 'tools/session_perf.py') start --parent $PID --version $mc
+        if ($LASTEXITCODE -eq 0 -and $session) {
+            $env:VOXGLINT_SESSION_DIR = $session
+            Write-Host "VoxGlint P95 · $session/report.html"
+        }
+    } catch { Write-Warning "VoxGlint session capture unavailable: $_" }
+}
 try {
     [IO.File]::WriteAllLines($rendererCommandFile, [string[]]$viewerArgs, [Text.UTF8Encoding]::new($false))
     $env:VOXGLINT_DEV_RENDERER_COMMAND = $rendererCommandFile
@@ -93,6 +124,10 @@ try {
         Pop-Location
     }
 } finally {
+    if ($env:VOXGLINT_SESSION_DIR -and $env:VOXGLINT_SESSION_DIR -ne $priorSession) {
+        New-Item -ItemType File -Path (Join-Path $env:VOXGLINT_SESSION_DIR 'stop') -Force -ErrorAction SilentlyContinue | Out-Null
+    }
+    $env:VOXGLINT_SESSION_DIR = $priorSession
     $env:VOXGLINT_DEV_RENDERER_COMMAND = $priorRendererCommand
     Remove-Item -LiteralPath $rendererCommandFile -ErrorAction SilentlyContinue
 }

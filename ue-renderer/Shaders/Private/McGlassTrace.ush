@@ -1,0 +1,219 @@
+#pragma once
+
+#define MC_GLASS_MAP View.AtmosphereIrradianceTexture
+#include "/MinecraftUEViewer/Private/McGlassCutoff.ush"
+
+// RGBA32F preorder nodes: min/escape, max/type, base-2 extinction or cell offset.
+// A negative extinction means exact opacity for any strictly positive chord.
+float3 McGlassDepth(float3 Sigma, float Distance)
+{
+    return select(Sigma < 0.f, 1.e30f, Sigma * Distance);
+}
+
+// Three R32G32B32A32 texels per node, followed by one texel per packed grid cell.
+// As in BridgeGlassLighting.cpp, rows are 512 texels.
+float4 McGlassLoad(Texture2D Volumes, uint Index)
+{
+    return Volumes.Load(int3(Index & 511u, Index >> 9u, 0));
+}
+
+float2 McGlassInterval(float3 Origin, float3 InverseDirection, bool3 Parallel,
+    float3 MinCorner, float3 MaxCorner, float Limit)
+{
+    // Half-open faces ensure a ray on the boundary of two neighboring cubes counts exactly one cube.
+    const bool3 Outside = select(Origin < MinCorner, true, Origin >= MaxCorner);
+    if (any(select(Parallel, Outside, false))) return 0.f;
+    const float3 A = (MinCorner - Origin) * InverseDirection;
+    const float3 B = (MaxCorner - Origin) * InverseDirection;
+    const float3 Entry = select(Parallel, -1.e10f, min(A, B));
+    const float3 Exit = select(Parallel, 1.e10f, max(A, B));
+    const float First = max(0.f, max(Entry.x, max(Entry.y, Entry.z)));
+    const float Last = min(Limit, min(Exit.x, min(Exit.y, Exit.z)));
+    return float2(First, Last);
+}
+
+float3 McGlassPlanarDepth(Texture2D Volumes, uint FirstCell, uint Axis, float3 MinCorner, float3 MaxCorner,
+    float3 Origin, float3 Direction, float2 Interval, float3 PriorDepth)
+{
+    const uint U = (Axis + 1u) % 3u;
+    const uint V = (Axis + 2u) % 3u;
+    const int2 Size = int2(MaxCorner[U] - MinCorner[U], MaxCorner[V] - MinCorner[V]);
+    const float3 Enter = (Origin - MinCorner) + Direction * Interval.x;
+    const float2 Start = clamp(float2(Enter[U], Enter[V]), 0.f, float2(Size));
+    const float2 Slope = float2(Direction[U], Direction[V]);
+    const bool2 Parallel = abs(Slope) < 1.e-8f;
+    const bool2 Decreasing = Slope < 0.f;
+    const int2 Step = select(Decreasing, -1, 1);
+    // In the decreasing direction an exact boundary starts in the preceding cell.
+    const int2 EntryCell = int2(select(Decreasing, ceil(Start) - 1.f, floor(Start)));
+    int2 Cell = clamp(EntryCell, 0, Size - 1);
+    const float2 Inverse = rcp(select(Parallel, 1.f, Slope));
+    const float2 Boundary = float2(Cell + max(Step, 0));
+    float2 Next = select(Parallel, 1.e10f, max(0.f, (Boundary - Start) * Inverse));
+    const float2 Delta = abs(Inverse);
+    const float Limit = Interval.y - Interval.x;
+
+    float3 Depth = 0.f;
+    float Distance = 0.f;
+    [loop]
+    for (uint Crossings = 0; Crossings < 32u && Distance < Limit; ++Crossings)
+    {
+        const float Exit = min(Limit, min(Next.x, Next.y));
+        const float Thickness = Exit - Distance;
+        if (Thickness > 0.f)
+        {
+            const uint Index = FirstCell + uint(Cell.x + Cell.y * Size.x);
+            Depth += McGlassDepth(McGlassLoad(Volumes, Index).xyz, Thickness);
+            if (McGlassExtinguished(PriorDepth + Depth)) break;
+        }
+        if (Exit >= Limit) break;
+
+        // True corners advance both axes, avoiding an extra zero-width cell at a tie.
+        const bool2 Crossed = Next <= Exit;
+        Cell += select(Crossed, Step, 0);
+        if (any(Cell < 0) || any(Cell >= Size)) break;
+        Next += select(Crossed, Delta, 0.f);
+        Distance = Exit;
+    }
+    return Depth;
+}
+
+// A direct list and the exact BVH walk share the same box/grid integration.
+// Skip to the preorder escape index only when traversing the tree.
+float3 McGlassVisit(uint Node, float3 O, float3 D, float3 Inv, bool3 Parallel, float3 PriorDepth, float2 Range, out uint Next)
+{
+    float4 A = McGlassLoad(View.AtmosphereTransmittanceTexture, Node*3);
+    float4 B = McGlassLoad(View.AtmosphereTransmittanceTexture, Node*3+1);
+    float2 Hit = McGlassInterval(O, Inv, Parallel, A.xyz, B.xyz, Range.y);
+    Hit.x = max(Hit.x, Range.x);
+    Next = Node+1;
+    if (Hit.y <= Hit.x)
+    {
+        Next = uint(A.w);
+        return 0;
+    }
+    if (B.w < .5f) return 0;
+    float3 Data = McGlassLoad(View.AtmosphereTransmittanceTexture, Node*3+2).xyz;
+    if (B.w < 1.5f) return McGlassDepth(Data, Hit.y-Hit.x);
+    return McGlassPlanarDepth(View.AtmosphereTransmittanceTexture, uint(Data.x), uint(B.w)-2, A.xyz, B.xyz, O, D, Hit, PriorDepth);
+}
+
+// The grid and the BVH share leaf IDs. Each cell owns only the chord
+// between its two crossing times. A box spanning several cells is never
+// counted twice. Dense cells restart the exact tree with a fresh accumulator.
+bool McGlassGrid(float3 O, float3 D, float3 Inv, bool3 Parallel, float3 RootMin,
+    float2 Hit, float4 Grid, out float3 Optical)
+{
+    Optical = 0;
+    float3 GridPos = (O - floor(RootMin)) / Grid.xyz;
+    float3 Start = GridPos + D * Hit.x / Grid.xyz;
+    int3 Sign = select(D < 0, -1, 1);
+    int3 Cell = clamp(int3(select(D < 0, ceil(Start) - 1.f, floor(Start))), 0, 15);
+    float3 Delta = abs(Grid.xyz * Inv);
+    float3 Boundary = float3(Cell + max(Sign, 0));
+    float3 Crossing = select(Parallel, 1.e30f, (Boundary - GridPos) * Grid.xyz * Inv);
+    float Begin = Hit.x;
+    // At most 15 interior boundaries per axis, plus the first cell.
+    [loop] for (uint Visit = 0; Visit < 46; ++Visit)
+    {
+        float End = min(Hit.y, min(Crossing.x, min(Crossing.y, Crossing.z)));
+        if (End > Begin)
+        {
+            uint Offset = uint(Grid.w) + uint(Cell.x + 16 * (Cell.y + 16 * Cell.z));
+            float2 List = McGlassLoad(View.AtmosphereTransmittanceTexture, Offset).xy;
+            if (List.y > 32) return false;
+            float4 Ids = 0;
+            [loop] for (uint I = 0; I < uint(List.y); ++I)
+            {
+                if ((I & 3u) == 0)
+                    Ids = McGlassLoad(View.AtmosphereTransmittanceTexture, uint(List.x) + (I >> 2));
+                uint Unused;
+                Optical += McGlassVisit(uint(Ids[I & 3u]), O, D, Inv, Parallel, Optical, float2(Begin, End), Unused);
+                if (McGlassExtinguished(Optical)) return true;
+            }
+        }
+        if (End >= Hit.y) return true;
+        bool3 Crossed = Crossing <= End;
+        Cell += select(Crossed, Sign, 0);
+        if (any(Cell < 0) || any(Cell > 15)) return false;
+        Crossing += select(Crossed, Delta, 0.f);
+        Begin = max(Begin, End);
+    }
+    return false;
+}
+
+float3 McGlassTrace(float3 P, float3 D, float Limit)
+{
+    uint W, H;
+    MC_GLASS_MAP.GetDimensions(W, H);
+    [branch] if (W < 512 || H < 1025) return 1;
+    float4 Info = MC_GLASS_MAP.Load(int3(4,1024,0));
+    if (Info.w != 73521.f) return 1;
+    float4 High = MC_GLASS_MAP.Load(int3(2,1024,0));
+    float3 Low = MC_GLASS_MAP.Load(int3(3,1024,0)).xyz;
+    float3 Anchor = DFFastToTranslatedWorld(MakeDFVector3(High.xyz, Low), ResolveView().PreViewTranslation);
+    float3 O = (P - Anchor) * High.w;
+    bool3 Parallel = abs(D) < 1.e-8f;
+    float3 Inv = rcp(select(Parallel, 1.f, D));
+    float3 Lo = McGlassLoad(View.AtmosphereTransmittanceTexture, 0).xyz;
+    float3 Hi = McGlassLoad(View.AtmosphereTransmittanceTexture, 1).xyz;
+    float2 Root = McGlassInterval(O, Inv, Parallel, Lo, Hi, Limit * High.w);
+    [branch] if (Root.y <= Root.x) return 1;
+    float3 Optical = 0;
+    if (Info.z > 15)
+    {
+        float4 Grid = McGlassLoad(View.AtmosphereTransmittanceTexture, 2);
+        [branch] if (Grid.w > 0)
+        {
+            if (McGlassGrid(O, D, Inv, Parallel, Lo, Root, Grid, Optical))
+                return McGlassExtinguished(Optical) ? 0 : exp2(-Optical);
+            Optical = 0;
+        }
+    }
+    uint Node = Info.z > 1 ? 1 : 0;
+    [loop] while (Node < uint(Info.z))
+    {
+        uint Next;
+        Optical += McGlassVisit(Node, O, D, Inv, Parallel, Optical, Root, Next);
+        if (McGlassExtinguished(Optical)) return 0;
+        Node = Next;
+    }
+    return exp2(-Optical);
+}
+
+#ifdef MC_GLASS_DEEP
+#include "/MinecraftUEViewer/Private/McGlassDeep.ush"
+#endif
+#include "/MinecraftUEViewer/Private/McGlassPlanes.ush"
+
+// Width 66 is separate from every physical atlas. Two rows carry only the
+// directional parameters and motion, 36 rows also contain local colour masks.
+float3 McGlassLiteAnchor()
+{
+    float3 High = MC_GLASS_MAP.Load(int3(1,0,0)).xyz;
+    float3 Low = MC_GLASS_MAP.Load(int3(2,0,0)).xyz;
+    return DFFastToTranslatedWorld(MakeDFVector3(High,Low), ResolveView().PreViewTranslation);
+}
+
+float3 McGlassLocal(float3 P, float3 Light)
+{
+    uint W,H;
+    MC_GLASS_MAP.GetDimensions(W,H);
+    [branch] if (W < 512)
+    {
+        if (W != 66 || H != 36) return 1;
+        uint Count = uint(MC_GLASS_MAP.Load(int3(0,0,0)).w);
+        [branch] if (Count == 0u) return 1;
+        float3 Anchor = McGlassLiteAnchor();
+        float Scale = MC_GLASS_MAP.Load(int3(1,0,0)).w;
+        return McGlassPlanesTransmission((P-Anchor)*Scale, (Light-Anchor)*Scale, Count);
+    }
+#ifdef MC_GLASS_DEEP
+    float3 Transmission;
+    [branch] if (McGlassReadDeep(P,Light,Transmission)) return Transmission;
+#endif
+    float3 Segment = Light - P;
+    float Distance = length(Segment);
+    if (Distance <= 1.e-5f) return 1;
+    return McGlassTrace(P, Segment / Distance, Distance);
+}

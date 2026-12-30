@@ -49,7 +49,7 @@ namespace BridgeScene
     inline float AtmosphereWeatherFade(bool bHasOverworldSky, float HeightKm, float LayerBottomKm, float LayerHeightKm)
     {
         if (!bHasOverworldSky) return 0.f;
-        const float CloudTopKm = LayerBottomKm + FMath::Max(0.5f, LayerHeightKm);
+        const float CloudTopKm = LayerBottomKm + FMath::Max(0.001f, LayerHeightKm);
         return 1.f - FMath::SmoothStep(LayerBottomKm, CloudTopKm, HeightKm);
     }
 

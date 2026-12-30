@@ -1,4 +1,7 @@
 #include "BridgeApiLights.h"
+#include "BridgeProxySpecular.h"
+#include "BridgeGlassMotion.h"
+#include "BridgeGlassSun.h"
 #include "BridgeAdoptionTrace.h"
 
 #include "BridgeQuality.h"
@@ -51,13 +54,16 @@ bool FBridgeApiLights::Validate(const BridgeWire::FApiLights& Frame)
 }
 
 TArray<FBridgeApiLights::FSelection> FBridgeApiLights::Select(
-    const TArray<BridgeWire::FApiLightRecord>& Lights, const FVector& Eye, bool bMegaLights)
+    const TArray<BridgeWire::FApiLightRecord>& Lights, const FVector& Eye, bool bMegaLights, bool bAutomaticLights)
 {
     struct FRank { double DistanceSq; uint32 Id; bool bShadows; };
     TArray<FRank> Ranked;
     Ranked.Reserve(Lights.Num());
     for (const auto& Light : Lights)
     {
+        // Filter before ranking so an old client or an in-flight frame cannot
+        // consume a translator's slots after a live quality downgrade.
+        if (!bAutomaticLights && FBridgeProxySpecular::IsAutomatic(Light.LightId)) continue;
         Ranked.Add({FVector::DistSquared(Light.PositionMC, Eye), Light.LightId, (Light.Flags & CastShadows) != 0});
     }
     Ranked.Sort([](const FRank& A, const FRank& B)
@@ -145,9 +151,17 @@ void FBridgeApiLights::Release(FSlot Slot)
 
 void FBridgeApiLights::Present(AActor& Owner, const FVector& Eye, float DeltaSeconds)
 {
+    Motion.Reset();
     if (Targets.IsEmpty() && Active.IsEmpty()) return;
     const bool bMegaLights = BridgeQuality::MegaLights();
-    const auto Selected = Select(Targets, Eye, bMegaLights);
+    bool bFullBudget = bMegaLights;
+#if !UE_BUILD_SHIPPING
+    // For paired stress replays only: use the existing 64-light selection budget
+    // without changing the production path or the renderer that does the shading.
+    static const bool Stress = FParse::Param(FCommandLine::Get(), TEXT("BridgeGlassReplayAllShadows"));
+    bFullBudget |= Stress && BridgeGlassMotion::Mode() != BridgeGlassMotion::EMode::Off;
+#endif
+    const auto Selected = Select(Targets, Eye, bFullBudget, BridgeQuality::AutomaticLightsEnabled());
     TSet<uint32> SelectedIds;
     for (const auto& Pick : Selected) SelectedIds.Add(Pick.Id);
     for (auto It = Active.CreateIterator(); It; ++It)
@@ -162,16 +176,33 @@ void FBridgeApiLights::Present(AActor& Owner, const FVector& Eye, float DeltaSec
     }
     for (auto& Pair : Tracks) Pair.Value.Elapsed += DeltaSeconds;
     const float LightScale = BridgeQuality::BlockLightScale();
+    const auto Specular = FBridgeProxySpecular::Read();
+#if !UE_BUILD_SHIPPING
+    const auto ReplayMotion = BridgeGlassMotion::Mode();
+    const bool bLogReplay = ReplayMotion != BridgeGlassMotion::EMode::Off;
+    int32 Shadows = 0;
+    int32 MegaShadows = 0;
+#endif
     for (const auto& Pick : Selected)
     {
         const auto& Target = Targets[TargetIndex.FindChecked(Pick.Id)];
-        const FSample Sample = Tracks.FindChecked(Pick.Id).Sample();
+        FSample Sample = Tracks.FindChecked(Pick.Id).Sample();
+#if !UE_BUILD_SHIPPING
+        if (ReplayMotion == BridgeGlassMotion::EMode::Lights && Target.Kind == 0)
+            Sample.Position.X += BridgeGlassMotion::OffsetX();
+        if (bLogReplay && Pick.bShadows) ++Shadows;
+#endif
         const bool bNew = !Active.Contains(Pick.Id);
-        if (bNew) Active.Add(Pick.Id, Acquire(Owner, Target.Kind == 1, bMegaLights));
+        // Native emitter tracks (high bit set) also illuminate forward-lit sprites.
+        // Keep this bounded set in the forward light grid even on MegaLights presets.
+        const bool bUseMegaLights = bMegaLights && !BridgeUseGlassDeferredLights() && !FBridgeProxySpecular::IsAutomatic(Pick.Id);
+        if (bNew) Active.Add(Pick.Id, Acquire(Owner, Target.Kind == 1, bUseMegaLights));
         auto& Light = Component(Active.FindChecked(Pick.Id));
-        if (Light.bAllowMegaLights != bMegaLights)
+        // Automatic and explicit emitters reuse the same slots. Restore both directions.
+        Light.SetSpecularScale(Specular.Api(Pick.Id));
+        if (Light.bAllowMegaLights != bUseMegaLights)
         {
-            Light.bAllowMegaLights = bMegaLights;
+            Light.bAllowMegaLights = bUseMegaLights;
             Light.MarkRenderStateDirty();
         }
         const bool bInverseSquared = (Target.Flags & InverseSquared) != 0;
@@ -179,10 +210,16 @@ void FBridgeApiLights::Present(AActor& Owner, const FVector& Eye, float DeltaSec
         Light.SetIntensityUnits(bInverseSquared ? ELightUnits::Lumens : ELightUnits::Unitless);
         Light.SetIntensity((bInverseSquared ? Sample.Lumens : Sample.Lumens / 100.0f) * LightScale);
         Light.SetLightColor(Sample.Color);
+        const FVector Before = Light.GetComponentLocation();
+        const FQuat PreviousRotation = Light.GetComponentQuat();
+        const float OldRadius = Light.AttenuationRadius;
         Light.SetAttenuationRadius(Target.RadiusBlocks * BridgeWire::BlockSize);
         Light.SetSourceRadius(Target.SourceRadiusCm);
         Light.SetVolumetricScatteringIntensity((Target.Flags & Volumetric) ? Target.VolumetricScaleFixed * VolumetricScale : 0.0f);
         Light.SetCastShadows(Pick.bShadows);
+#if !UE_BUILD_SHIPPING
+        if (bLogReplay && Light.bAllowMegaLights && Light.CastShadows) ++MegaShadows;
+#endif
         Light.SetRelativeLocationAndRotation(ToUnreal(Sample.Position) * BridgeWire::BlockSize, Sample.Rotation);
         if (auto* Spot = Cast<USpotLightComponent>(&Light))
         {
@@ -190,13 +227,67 @@ void FBridgeApiLights::Present(AActor& Owner, const FVector& Eye, float DeltaSec
             Spot->SetOuterConeAngle(Outer);
             Spot->SetInnerConeAngle(FMath::Clamp(float(Target.InnerConeHalfDeg), 0.0f, Outer));
         }
+        // Test the actual interpolated transform, including rotating spot lights.
+        // The swept sphere also covers the trailing edge as the lamp moves away.
+        const FVector Center = Light.GetComponentLocation();
+        if (!bNew && Light.Intensity > 0.f && !bUseMegaLights &&
+            (!Before.Equals(Center, 0.01) || !FMath::IsNearlyEqual(OldRadius, Light.AttenuationRadius) ||
+                (Target.Kind == 1 && !Light.GetComponentQuat().Equals(PreviousRotation))))
+        {
+            const double Distance = FVector::Distance(Before, Center);
+            const double Radius = FMath::Max(OldRadius, Light.AttenuationRadius);
+            if (Distance <= Radius)
+                Motion.Emplace((Center + Before) * 0.5, Radius + 0.5 * Distance);
+            else
+                Motion.Emplace(Center, Light.AttenuationRadius);
+        }
         Light.SetVisibility(true);
         if (bNew) BridgeAdoptionTrace::Record(PresentedScene, TEXT("light"), Pick.Id, TEXT("add"));
     }
+#if !UE_BUILD_SHIPPING
+    if (bLogReplay)
+    {
+        TArray<FVector> Positions;
+        AppendGlassOrigins(Positions);
+        const FVector First = Positions.IsEmpty() ? FVector::ZeroVector : Positions[0];
+        UE_LOG(LogTemp, Display,
+            TEXT("GlassMotion frame=%llu phase=%d requested=%d active=%d points=%d shadows=%d firstUE=%.3f,%.3f,%.3f megaShadows=%d"),
+            GFrameCounter, BridgeGlassMotion::Phase(), Targets.Num(), Active.Num(), Positions.Num(), Shadows,
+            First.X, First.Y, First.Z, MegaShadows);
+    }
+#endif
+}
+
+int32 FBridgeApiLights::AppendGlassOrigins(TArray<FVector>& Out, TArray<float>* Radii, TArray<FSphere>* Projected) const
+{
+    int32 Shadows = 0;
+    TArray<uint32, TInlineAllocator<64>> Ids;
+    for (const auto& Pair : Active)
+    {
+        if (Pair.Value.bSpot && !Radii) continue;
+        const UPointLightComponent& Light = Component(Pair.Value);
+        if (Light.IsRegistered() && Light.IsVisible() && Light.Intensity > 0.f)
+            Ids.Add(Pair.Key);
+    }
+    Ids.Sort();
+    Out.Reserve(Out.Num() + Ids.Num());
+    for (uint32 Id : Ids)
+    {
+        const UPointLightComponent& Light = Component(Active.FindChecked(Id));
+        Out.Add(Light.GetComponentLocation());
+        if (Radii) Radii->Add(Light.AttenuationRadius);
+        if (Light.CastShadows && !Light.bAllowMegaLights)
+        {
+            ++Shadows;
+            if (Projected) Projected->Emplace(Light.GetComponentLocation(), Light.AttenuationRadius);
+        }
+    }
+    return Shadows;
 }
 
 void FBridgeApiLights::Reset()
 {
+    Motion.Reset();
     for (const auto& Pair : Active)
     {
         BridgeAdoptionTrace::Record(PresentedScene, TEXT("light"), Pair.Key, TEXT("reset"));
@@ -219,7 +310,7 @@ bool ABridgeViewer::ApplyApiLights(BridgeWire::FReader Reader, int32 Size)
 {
     BridgeWire::FApiLights Frame;
     if (!BridgeWire::DecodeApiLights(Reader, Size, Frame) || !FBridgeApiLights::Validate(Frame)) return false;
-    if (Frame.WorldSerial == SceneSerial && Height != 0)
+    if (Frame.WorldSerial == SceneState.Serial() && Height != 0)
     {
         ApiLights.Receive(MoveTemp(Frame), FPlatformTime::Seconds());
     }
@@ -228,5 +319,5 @@ bool ABridgeViewer::ApplyApiLights(BridgeWire::FReader Reader, int32 Size)
 
 void ABridgeViewer::PresentApiLights(float DeltaSeconds)
 {
-    ApiLights.Present(*this, CameraPositionMC, DeltaSeconds);
+    ApiLights.Present(*this, CameraPose.Position(), DeltaSeconds);
 }

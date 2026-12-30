@@ -1,6 +1,6 @@
 #include "MinecraftWeatherSubsystem.h"
 
-#include "BridgeViewer.h"
+#include "BridgeWire.h"
 #include "Engine/Texture2D.h"
 
 namespace
@@ -15,77 +15,29 @@ namespace
 
 FMinecraftWeatherSnapshot UMinecraftWeatherSubsystem::GetWeatherSnapshot() const
 {
-    const ABridgeViewer* Viewer = Bridge.Get();
+    const UObject* Source = Bridge.Get();
     FMinecraftWeatherSnapshot Snapshot;
     Snapshot.WorldGeneration = WorldGeneration;
-    if (!Viewer || Viewer->Height == 0)
-    {
-        return Snapshot;
-    }
-    Snapshot.bHasWorld = true;
-    Snapshot.SceneSerial = Viewer->SceneSerial;
-    if (!Viewer->Environment)
-    {
-        return Snapshot;
-    }
-
-    const BridgeWire::FEnvironmentState& State = *Viewer->Environment;
-    Snapshot.Dimension = static_cast<EMinecraftWeatherDimension>(State.Dimension);
-    Snapshot.GlobalPrecipitation = State.GlobalRain;
-    Snapshot.Thunder = State.Thunder;
-    Snapshot.SkyFlash = State.SkyFlash;
-    Snapshot.ReportedCameraRain = State.LocalRain;
-    Snapshot.ReportedCameraSnow = State.LocalSnow;
-    Snapshot.GameTimeSeconds = State.GameTimeSec;
-    if ((State.Flags & BridgeWire::WeatherCapabilityKnown) != 0)
-    {
-        Snapshot.Capability = (State.Flags & BridgeWire::WeatherCapabilityAllowed) != 0
-            ? EMinecraftWeatherCapability::Supported : EMinecraftWeatherCapability::Disabled;
-        Snapshot.bIsRaining = (State.Flags & BridgeWire::WeatherRaining) != 0;
-        Snapshot.bIsThundering = (State.Flags & BridgeWire::WeatherThundering) != 0;
-        if (Snapshot.Capability == EMinecraftWeatherCapability::Disabled)
-        {
-            Snapshot.Condition = EMinecraftWeatherCondition::Clear;
-        }
-        else
-        {
-            Snapshot.Condition = Snapshot.bIsThundering ? EMinecraftWeatherCondition::Thunderstorm :
-                Snapshot.bIsRaining ? EMinecraftWeatherCondition::Rain : EMinecraftWeatherCondition::Clear;
-        }
-        return Snapshot;
-    }
-
-    const bool bLegacyWeather = State.Dimension != BridgeWire::EDimension::Nether &&
-        State.Dimension != BridgeWire::EDimension::End;
-    Snapshot.bIsRaining = bLegacyWeather && State.GlobalRain > 0.2f;
-    Snapshot.bIsThundering = bLegacyWeather && State.Thunder > 0.9f;
-    if (!Snapshot.bIsRaining)
-    {
-        Snapshot.Condition = EMinecraftWeatherCondition::Clear;
-    }
-    else if (State.Dimension == BridgeWire::EDimension::Overworld)
-    {
-        Snapshot.Condition = Snapshot.bIsThundering ? EMinecraftWeatherCondition::Thunderstorm : EMinecraftWeatherCondition::Rain;
-    }
-    return Snapshot;
+    return Source ? ReadSource.Snapshot(*Source, Snapshot) : Snapshot;
 }
 
 FMinecraftWeatherSample UMinecraftWeatherSubsystem::SampleWeatherAt(FVector WorldLocation) const
 {
-    const ABridgeViewer* Viewer = Bridge.Get();
+    const UObject* Source = Bridge.Get();
     FVector PositionMC;
-    if (!Viewer || !ToMinecraftPosition(WorldLocation, PositionMC))
+    if (!Source || !ToMinecraftPosition(WorldLocation, PositionMC))
     {
         return {};
     }
 
     FMinecraftWeatherSample Sample;
     Sample.ColumnXZ = FIntPoint(FMath::FloorToInt32(PositionMC.X), FMath::FloorToInt32(PositionMC.Z));
-    const uint16 Cell = Viewer->GetPrecipColumnCode(Sample.ColumnXZ.X, Sample.ColumnXZ.Y);
+    const auto Column = ReadSource.Column(*Source, Sample.ColumnXZ.X, Sample.ColumnXZ.Y);
+    const uint16 Cell = Column.Code;
     if (Cell != 0)
     {
         Sample.Source = EMinecraftWeatherColumnSource::MinecraftMotionBlockingHeightmap;
-        Sample.ColumnTopY = Viewer->MinY + int32(Cell & BridgeWire::PrecipHeightMask);
+        Sample.ColumnTopY = Column.TopY;
         Sample.bCovered = PositionMC.Y < double(Sample.ColumnTopY);
         Sample.Climate = static_cast<EMinecraftClimate>(1u + BridgeWire::PrecipClimate(Cell));
         Sample.ColumnType = static_cast<EMinecraftPrecipitation>(1u + BridgeWire::PrecipType(Cell));
@@ -109,9 +61,9 @@ FMinecraftWeatherSample UMinecraftWeatherSubsystem::SampleWeatherAt(FVector Worl
 
 FMinecraftClimateWeights UMinecraftWeatherSubsystem::SampleClimateWeightsAt(FVector WorldLocation) const
 {
-    const ABridgeViewer* Viewer = Bridge.Get();
+    const UObject* Source = Bridge.Get();
     FVector PositionMC;
-    if (!Viewer || !ToMinecraftPosition(WorldLocation, PositionMC))
+    if (!Source || !ToMinecraftPosition(WorldLocation, PositionMC))
     {
         return {};
     }
@@ -124,7 +76,7 @@ FMinecraftClimateWeights UMinecraftWeatherSubsystem::SampleClimateWeightsAt(FVec
     float Weights[5]{};
     for (int32 Index = 0; Index < UE_ARRAY_COUNT(Blend); ++Index)
     {
-        const uint16 Cell = Viewer->GetPrecipColumnCode(Corner.X + (Index & 1), Corner.Y + (Index >> 1));
+        const uint16 Cell = ReadSource.ColumnCode(*Source, Corner.X + (Index & 1), Corner.Y + (Index >> 1));
         const uint8 Climate = Cell != 0 ? uint8(1u + BridgeWire::PrecipClimate(Cell)) : 0;
         Weights[Climate] += Blend[Index];
     }
@@ -133,75 +85,26 @@ FMinecraftClimateWeights UMinecraftWeatherSubsystem::SampleClimateWeightsAt(FVec
 
 FMinecraftPrecipitationGrid UMinecraftWeatherSubsystem::GetPrecipitationGrid() const
 {
-    const ABridgeViewer* Viewer = Bridge.Get();
-    FMinecraftPrecipitationGrid Grid;
-    if (Viewer && Viewer->bPrecipGridReady && Viewer->PrecipGridTexture)
-    {
-        Grid.Texture = Viewer->PrecipGridTexture;
-        Grid.OriginXZ = Viewer->PrecipGridOriginChunk * 16;
-        Grid.SizeInBlocks = Grid.Texture->GetSizeX();
-        Grid.bValid = true;
-    }
-    return Grid;
+    const UObject* Source = Bridge.Get();
+    return Source ? ReadSource.Grid(*Source) : FMinecraftPrecipitationGrid{};
 }
 
 bool UMinecraftWeatherSubsystem::SampleWeatherSurfaceColumn(FIntPoint Column, int32& TopY,
     EMinecraftPrecipitation& Type, bool& bOpenWater) const
 {
-    const ABridgeViewer* Viewer = Bridge.Get();
-    uint8 RawType = 0;
-    if (!Viewer || !Viewer->SamplePrecipColumn(Column.X, Column.Y, TopY, RawType))
-    {
-        return false;
-    }
-
-    Type = static_cast<EMinecraftPrecipitation>(1u + RawType);
-    constexpr uint32 OpenSurface = 7u << 26;
-    const uint32 Water = Viewer->WaterColumn(Column);
-    const int32 WaterTopY = Viewer->MinY + int32(Water & 2047u) + (((Water >> 11) & 63u) != 0);
-    bOpenWater = (Water & OpenSurface) == OpenSurface && WaterTopY >= TopY;
-    return true;
+    const UObject* Source = Bridge.Get();
+    return Source && ReadSource.Surface(*Source, Column, TopY, Type, bOpenWater);
 }
 
 uint8 UMinecraftWeatherSubsystem::GetNearbyPrecipitationMask(FIntPoint Center, int32 RadiusInBlocks) const
 {
-    const ABridgeViewer* Viewer = Bridge.Get();
-    if (!Viewer)
+    const UObject* Source = Bridge.Get();
+    if (!Source)
     {
         return 0;
     }
 
-    const int32 Radius = FMath::Clamp(RadiusInBlocks, 0, 128);
-    const FIntPoint Min = Center - FIntPoint(Radius, Radius);
-    const FIntPoint Max = Center + FIntPoint(Radius, Radius);
-    uint8 Mask = 0;
-    for (int32 Z = Min.Y >> 4; Z <= Max.Y >> 4; ++Z)
-    {
-        const int32 FromZ = FMath::Max(Min.Y - Z * 16, 0);
-        const int32 ToZ = FMath::Min(Max.Y - Z * 16, 15);
-        for (int32 X = Min.X >> 4; X <= Max.X >> 4; ++X)
-        {
-            const auto* Cells = Viewer->ChunkPrecipData.Find(FIntPoint(X, Z));
-            if (!Cells)
-            {
-                continue;
-            }
-            const int32 FromX = FMath::Max(Min.X - X * 16, 0);
-            const int32 ToX = FMath::Min(Max.X - X * 16, 15);
-            for (int32 Lz = FromZ; Lz <= ToZ; ++Lz)
-            {
-                for (int32 Lx = FromX; Lx <= ToX; ++Lx)
-                {
-                    Mask |= BridgeWire::PrecipType((*Cells)[Lz * 16 + Lx]);
-                }
-                if (Mask == 3u)
-                {
-                    return Mask;
-                }
-            }
-        }
-    }
-    return Mask;
+    return ReadSource.NearbyMask(*Source, Center, RadiusInBlocks);
 }
 
 bool UMinecraftWeatherSubsystem::GetLastLightningEvent(FMinecraftLightningEvent& Event) const

@@ -44,6 +44,7 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.level.material.FogType;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 
@@ -75,6 +76,8 @@ final class DynamicSceneStream {
     private final Map<Model, ByteBuffer> apiVertices = new WeakHashMap<>();
     private final DynamicAdmission admission = new DynamicAdmission();
     private final DynamicTextureStream textures = new DynamicTextureStream();
+    private final HeldItemEmission heldItemEmission = new HeldItemEmission();
+    private final EmissionClusters emissionClusters = new EmissionClusters(textures);
     private final DynamicMeshCapture geometry = new DynamicMeshCapture(textures);
     private boolean textureEmission;
     private boolean dynamicRenderStates;
@@ -106,8 +109,10 @@ final class DynamicSceneStream {
     void reset() {
         translators.resetWorld();
         apiLights.reset();
+        emissionClusters.setEnabled(false);
         admission.reset();
         textures.reset();
+        heldItemEmission.reset();
         world.reset();
         hand.reset();
         localPlayer.reset();
@@ -225,17 +230,22 @@ final class DynamicSceneStream {
         boolean inspectPlayer = inspect.inFrame() && inspect.matches(client.player, null);
         boolean capturePlayer = localPlayer.due(connection, now, playerPresent != localPlayer.wasVisible || inspectPlayer);
         boolean inspectWorld = inspect.wantsDynamic() && !inspectPlayer;
-        boolean captureWorld = world.due(connection, now, inspectWorld);
+        long caps = connection.controlShm.peerCapabilities();
+        boolean lights = (caps & ControlSharedMemory.CAP_API_LIGHTS) != 0;
+        boolean renderStates = (caps & ControlSharedMemory.CAP_DYNAMIC_RENDER_STATES) != 0;
+        boolean lightingChanged = emissionClusters.setEnabled(lights && renderStates
+                && connection.controlShm.automaticLights(scene));
+        // A downgrade still publishes the explicit API lights (or an empty list) to retire old tracks.
+        boolean captureWorld = world.due(connection, now, inspectWorld || lightingChanged);
         var timing = BridgeLatencyCapture.current(connection);
         if (timing != null && !captureWorld && (inspectWorld || now - world.nextCapture >= 0)) {
             timing.event("worldQueueBusy", scene, 0, 0, 0);
         }
         if (inspect.inFrame()) inspect.event("capture-schedule", "world", captureWorld,
                 "worldQueueAvailable", connection.canQueueDynamic(DYNAMIC_WORLD), "localPlayer", capturePlayer);
-        boolean emission = connection.controlShm.supports(ControlSharedMemory.CAP_TEXTURE_EMISSION);
-        boolean renderStates = connection.controlShm.supports(ControlSharedMemory.CAP_DYNAMIC_RENDER_STATES);
-        boolean specialMaterials = connection.controlShm.supports(ControlSharedMemory.CAP_DYNAMIC_SPECIAL_MATERIALS);
-        boolean waterBodies = connection.controlShm.supports(ControlSharedMemory.CAP_WATER_BODIES);
+        boolean emission = (caps & ControlSharedMemory.CAP_TEXTURE_EMISSION) != 0;
+        boolean specialMaterials = (caps & ControlSharedMemory.CAP_DYNAMIC_SPECIAL_MATERIALS) != 0;
+        boolean waterBodies = (caps & ControlSharedMemory.CAP_WATER_BODIES) != 0;
         if (emission != textureEmission || renderStates != dynamicRenderStates || specialMaterials != dynamicSpecialMaterials
                 || waterBodies != waterBodiesSupported) {
             invalidateWorldCaptureCache();
@@ -244,6 +254,9 @@ final class DynamicSceneStream {
         dynamicRenderStates = renderStates;
         dynamicSpecialMaterials = specialMaterials;
         waterBodiesSupported = waterBodies;
+        particles.waterParticleKinds = (caps & ControlSharedMemory.CAP_WATER_PARTICLE_KINDS) != 0;
+        geometry.waterParticleKinds = particles.waterParticleKinds;
+        geometry.submergedCamera = cameraState.fogType == FogType.WATER;
         geometry.setDynamicRenderStates(dynamicRenderStates);
         geometry.setDynamicSpecialMaterials(dynamicSpecialMaterials);
         boolean captureParticles = particles.due(connection, now, false);
@@ -264,6 +277,13 @@ final class DynamicSceneStream {
                     try {
                         var capture = captureEntity(client, cameraState, context, client.player,
                                 delta.camera(), localPlayer, forceAuthoritative, false, null);
+                        if (capture != null && dynamicRenderStates && !client.player.isSpectator()) {
+                            try {
+                                capture = heldItemEmission.apply(client, textures, capture, localPlayer.remaining);
+                            } catch (RuntimeException failure) {
+                                logFailure("held item emission", failure);
+                            }
+                        }
                         if (capture != null) {
                             int added = localPlayer.add(capture.parts, capture.position, capture.yaw, null, false, false);
                             if (inspectPlayer) inspectGeometry(inspect, capture, 1, false, added);
@@ -275,29 +295,30 @@ final class DynamicSceneStream {
                 localPlayer.publish(connection, scene, 0);
                 localPlayer.wasVisible = playerPresent;
             }
+            // Refresh particle samples before encoding this frame's lights. A long frame
+            // may have expired the previous sample. Keep the world first on the wire.
+            if (captureParticles) {
+                particles.begin(now, null);
+                captureParticles(client, camera, cameraState, delta, context, now);
+            }
             if (captureWorld) {
                 // Request zero carries only the world motion clock, never a diagnostic session.
-                FrameStamp stamp = connection.controlShm.supports(ControlSharedMemory.CAP_FRAME_TIMING)
+                FrameStamp stamp = (caps & ControlSharedMemory.CAP_FRAME_TIMING) != 0
                         ? new FrameStamp(connection.timingRequest, FrameStamp.counterNow(), FrameStamp.frequencyHz()) : null;
                 world.begin(now, stamp);
                 world.timing = stamp != null && stamp.request() != 0 ? timing : null;
                 translators.beginFrame();
                 try {
-                    boolean lights = connection.controlShm.supports(ControlSharedMemory.CAP_API_LIGHTS);
                     var water = waterBodiesSupported ? new WaterBodyStream(cameraState.pos) : null;
                     var lamps = captureWorld(client, level, camera, cameraState, delta, context, scene, lights, water);
                     world.compatibilityFrame = worldCaptureTick;
-                    world.publish(connection, scene, 0, lights ? encodeLights(cameraState.pos, lamps, scene) : null,
+                    world.publish(connection, scene, 0, lights ? encodeLights(cameraState.pos, lamps, scene, now) : null,
                             water == null ? null : water.snapshot());
                 } finally {
                     translators.endFrame();
                 }
             }
-            if (captureParticles) {
-                particles.begin(now, null);
-                captureParticles(client, camera, cameraState, delta, context);
-                particles.publish(connection, scene, 0);
-            }
+            if (captureParticles) particles.publish(connection, scene, 0);
         }
         world.protectTextures(connection, protectedTextures);
         hand.protectTextures(connection, protectedTextures);
@@ -307,9 +328,10 @@ final class DynamicSceneStream {
     }
 
     private void captureParticles(Minecraft client, Camera camera, CameraRenderState cameraState, McFrameTime delta,
-                                  DynamicMeshCapture.Context context) {
+                                  DynamicMeshCapture.Context context, long now) {
         try {
             var parts = geometry.particles(client, camera, cameraState, delta, context, particles.remaining);
+            emissionClusters.particles(parts, cameraState.pos, now);
             if (!parts.isEmpty()) particles.add(parts, cameraState.pos, 0);
         } catch (RuntimeException failure) {
             logFailure("particles", failure);
@@ -327,8 +349,10 @@ final class DynamicSceneStream {
     }
 
     private record CapturedLamps(int scene, List<TranslatorHost.Lamp> dependent, List<TranslatorHost.Lamp> independent,
-                                 Set<TranslatorHost.Scope> inspected) {
-        CapturedLamps(int scene) { this(scene, new ArrayList<>(), new ArrayList<>(), new HashSet<>()); }
+                                 Set<TranslatorHost.Scope> inspected, EntityEmission.Lamps emitters) {
+        CapturedLamps(int scene, boolean automatic) {
+            this(scene, new ArrayList<>(), new ArrayList<>(), new HashSet<>(), automatic ? new EntityEmission.Lamps() : null);
+        }
     }
 
     private CapturedLamps captureWorld(Minecraft client, ClientLevel level, Camera camera,
@@ -347,7 +371,7 @@ final class DynamicSceneStream {
         Entity pickedEntity = client.hitResult instanceof EntityHitResult hit ? hit.getEntity() : client.crosshairPickEntity;
         var pickedBlock = client.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK
                 ? hit.getBlockPos() : null;
-        CapturedLamps lamps = new CapturedLamps(scene);
+        CapturedLamps lamps = new CapturedLamps(scene, emissionClusters.enabled());
         boolean hasObjectCallbacks = translators.hasObjectCallbacks();
         boolean hasHooks = translators.hasActiveHooks();
         int viewDistance = client.options.getEffectiveRenderDistance();
@@ -436,8 +460,10 @@ final class DynamicSceneStream {
                     if (claimIssue == null && issue.claim()) claimIssue = issue;
                 }
                 boolean vanillaCaptured = false;
+                boolean collectEmission = lamps.emitters != null && (translated == null || translated.lightCount() == 0);
                 if (object.vanilla && !claimed) {
-                    if (world.hasRoom()) vanillaCaptured = captureWorldObject(client, level, cameraState, delta, context, object);
+                    if (world.hasRoom()) vanillaCaptured = captureWorldObject(client, level, cameraState, delta, context, object,
+                            collectEmission);
                     else if (MissedCaptureTracker.hooksEnabled) world.noteBudgetLoss("world object", 1);
                 }
                 if (target) inspect.event("object-route", "distance", Math.sqrt(object.distance), "vanillaEligible", object.vanilla,
@@ -463,6 +489,9 @@ final class DynamicSceneStream {
                     for (var attachment : translated.additions()) {
                         attached |= submitApiCapture(client, attachment, lamps, lightsSupported, false).admitted();
                     }
+                }
+                if (collectEmission && vanillaCaptured && object.entity != null) {
+                    lamps.emitters.offer(object.entity, object.distance, level, delta);
                 }
                 if (trackTiming) {
                     ++timedObjects;
@@ -647,7 +676,7 @@ final class DynamicSceneStream {
                         .withClickEvent(McClient.runCommand("/voxglint native")))));
     }
 
-    private List<BridgeWire.ApiLight> encodeLights(Vec3 eye, CapturedLamps lamps, int scene) {
+    private List<BridgeWire.ApiLight> encodeLights(Vec3 eye, CapturedLamps lamps, int scene, long now) {
         List<BridgeWire.ApiLight> encoded = new ArrayList<>();
         for (var entry : apiLights.select(lamps.dependent, lamps.independent, eye.x, eye.y, eye.z, MAX_API_LIGHTS)) {
             var light = entry.lamp().light();
@@ -666,11 +695,13 @@ final class DynamicSceneStream {
             translatorOutcomes.merge(TranslatorOutcome.LIGHT_LIMIT, (long) dropped, Long::sum);
             if (MissedCaptureTracker.hooksEnabled) MissedCaptureTracker.note(TRANSLATOR_LIGHT_LIMIT, "independent lights", dropped);
         }
+        if (lamps.emitters != null) lamps.emitters.appendTo(encoded);
+        emissionClusters.appendTo(encoded, eye, scene, now);
         return encoded;
     }
 
     private boolean captureWorldObject(Minecraft client, ClientLevel level, CameraRenderState cameraState, McFrameTime delta,
-                                    DynamicMeshCapture.Context context, WorldObject object) {
+                                    DynamicMeshCapture.Context context, WorldObject object, boolean collectEmission) {
         Entity entity = object.entity;
         BlockEntity block = object.block;
         int stride = DynamicSelection.samplingStrideForDistanceSq(object.distance);
@@ -720,6 +751,9 @@ final class DynamicSceneStream {
                 ? capture.position.add(samplePosition.subtract(cached.samplePosition))
                 : capture.position;
         int added = world.add(capture.parts, submitPosition, capture.yaw, key, capture.explicitRigid, track);
+        if (collectEmission && entity != null && added == capture.parts.size() && object.distance < 14 * 14) {
+            emissionClusters.entity(entity, entity.getPosition(partial), capture.parts);
+        }
         if (target) inspectGeometry(inspect, capture, stride, reuse, added);
         if (stride == 1 || added != capture.parts.size()
                 || (!reuse && (textures.unavailableUses() != unavailableBefore || !world.hasRoom()))) {
@@ -771,8 +805,10 @@ final class DynamicSceneStream {
         try {
             boolean local = stream == localPlayer;
             if (local) initializeEntityPosition(entity);
-            return geometry.entity(client, cameraState, context, entity, partial, stream.remaining, local,
+            var captured = geometry.entity(client, cameraState, context, entity, partial, stream.remaining, local,
                     forceAuthoritative, submergedItem, reusableItem);
+            return dynamicRenderStates && !local ? EntityEmission.apply(entity,
+                    EmissionClusters.classify(entity, captured, client.level, partial)) : captured;
         } catch (RuntimeException failure) {
             logFailure(entity.getType(), failure);
             return null;
@@ -869,6 +905,7 @@ final class DynamicSceneStream {
     static final class Stream {
         private final int space;
         private int vertexBudget;
+        private boolean waterParticleKinds;
         private int instanceBudget = MAX_DYNAMIC_INSTANCES;
         private float scaleBudget = 16;
         private Map<ApiPartKey, Integer> previousApiParts = new HashMap<>();
@@ -1127,7 +1164,7 @@ final class DynamicSceneStream {
             List<ByteBuffer> messages = new ArrayList<>();
             for (var entry : meshes.entrySet()) {
                 if (!previousMeshes.containsKey(entry.getKey())) {
-                    messages.add(entry.getKey().encode(scene, space, entry.getValue()));
+                    messages.add(entry.getKey().encode(scene, space, entry.getValue(), waterParticleKinds));
                 }
             }
             ByteBuffer snapshot = frame(INSTANCE_BATCH, DYNAMIC_BATCH_HEADER_BYTES + instances.size() * DYNAMIC_INSTANCE_BYTES + FrameStamp.bytes(sample))

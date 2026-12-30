@@ -1,4 +1,5 @@
 #include "BridgeFrameGeneration.h"
+#include "BridgeDisplayColor.h"
 #include "BridgeFrameGenerationHud.h"
 
 #include "DynamicRHI.h"
@@ -47,6 +48,21 @@ extern ENGINE_API float GAverageFPS;
 
 namespace BridgeFrameGeneration
 {
+    void* GetGameSwapchain()
+    {
+        const UGameEngine* GameEngine = Cast<UGameEngine>(GEngine);
+        const TSharedPtr<SWindow> Window = GameEngine ? GameEngine->GameViewportWindow.Pin() : nullptr;
+        if (Window && FSlateApplication::IsInitialized() && !FSlateApplication::Get().IsRenderingOffScreen())
+        {
+            if (FSlateRenderer* Renderer = FSlateApplication::Get().GetRenderer())
+            {
+                FRHIViewport* Viewport = static_cast<FRHIViewport*>(Renderer->GetViewportResource(*Window));
+                return Viewport ? Viewport->GetNativeSwapChain() : nullptr;
+            }
+        }
+        return nullptr;
+    }
+
     namespace
     {
         enum EBackend { XeSS = 1, FSR, DLSS };
@@ -54,6 +70,7 @@ namespace BridgeFrameGeneration
         int32 StartupBackend = FSR;
         int32 ActiveMultiplier = 0;
         int32 AppliedMultiplier = INDEX_NONE;
+        bool bDisplayTransition = false;
 
 #if MCUE_WITH_DLSSG
         constexpr EStreamlineDLSSGMode DlssModes[] = {
@@ -66,21 +83,6 @@ namespace BridgeFrameGeneration
         int32 ResolveBackend(int32 Value)
         {
             return Value == INDEX_NONE ? FSR : FMath::Clamp(Value, int32(XeSS), int32(DLSS));
-        }
-
-        void* GetGameSwapchain()
-        {
-            const UGameEngine* GameEngine = Cast<UGameEngine>(GEngine);
-            const TSharedPtr<SWindow> Window = GameEngine ? GameEngine->GameViewportWindow.Pin() : nullptr;
-            if (Window && FSlateApplication::IsInitialized() && !FSlateApplication::Get().IsRenderingOffScreen())
-            {
-                if (FSlateRenderer* Renderer = FSlateApplication::Get().GetRenderer())
-                {
-                    FRHIViewport* Viewport = static_cast<FRHIViewport*>(Renderer->GetViewportResource(*Window));
-                    return Viewport ? Viewport->GetNativeSwapChain() : nullptr;
-                }
-            }
-            return nullptr;
         }
 
 #if MCUE_WITH_FSR
@@ -167,7 +169,7 @@ namespace BridgeFrameGeneration
                 break;
 #if MCUE_WITH_DLSSG
             case DLSS:
-                if ((!bHDR || !IsScRGB(Viewport->GetDisplayOutputFormat())) &&
+                if ((!bHDR || BridgeDisplayColor::Encoding(Viewport->GetDisplayOutputFormat()) == BridgeDisplayColor::EEncoding::PQ) &&
                     FModuleManager::Get().IsModuleLoaded(TEXT("StreamlineDLSSGBlueprint")) &&
                     UStreamlineLibraryDLSSG::IsDLSSGSupported())
                 {
@@ -287,10 +289,27 @@ namespace BridgeFrameGeneration
 #endif
     }
 
+    void SetDisplayTransition(bool bTransitioning)
+    {
+        check(IsInGameThread());
+        if (bDisplayTransition == bTransitioning)
+        {
+            return;
+        }
+        bDisplayTransition = bTransitioning;
+        if (bTransitioning)
+        {
+            // Stop the provider before resize. Update also retires its HUD on the render
+            // thread; the following present can unregister FidelityFX's previous UI.
+            Update(StartupBackend, 0);
+        }
+    }
+
     FStatus Update(int32 RequestedBackend, int32 RequestedMultiplier)
     {
         const bool bWasIsolated = UsesIsolatedHud();
-        const int32 Mask = SupportedModes();
+        const bool bFsrFormatBlocked = StartupBackend == FSR && IsFsrHudFormatBlocked();
+        const int32 Mask = (bDisplayTransition || bFsrFormatBlocked) ? 0 : SupportedModes();
         const int32 Requested = RequestedMultiplier == INDEX_NONE ? 2 : RequestedMultiplier;
         const int32 Mode = (Mask & (1 << Requested)) != 0 ? Requested : (Requested != 0 && (Mask & (1 << 2)) ? 2 : 0);
         if (Mode != AppliedMultiplier && (Mode != 0 || AppliedMultiplier > 0))
@@ -304,7 +323,7 @@ namespace BridgeFrameGeneration
             ApplyMultiplier(Mode);
         }
         AppliedMultiplier = Mode;
-        bool bNeedsRestart = ResolveBackend(RequestedBackend) != StartupBackend;
+        bool bNeedsRestart = ResolveBackend(RequestedBackend) != StartupBackend || (bFsrFormatBlocked && Requested != 0);
         ActiveMultiplier = Mode;
 #if MCUE_WITH_XESS
         if (StartupBackend == XeSS && Mode != 0 && UXeFGBlueprintLibrary::IfRelaunchRequiredByXeFG())

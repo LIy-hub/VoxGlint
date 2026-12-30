@@ -66,7 +66,11 @@ prepare_patch_set "Lumen emissive-only card optimization" "$here/UE-5.8.4-lumen-
 while read -r digest file; do
     [[ -f "$stage/old/$file" ]] || continue
     # Diff the actual on-disk line endings. Preserve a missing final newline.
-    if grep -q $'\r$' "$file"; then
+    # Git Bash grep can strip CR in text mode. Compare with the normalized copy byte-for-byte.
+    if cmp -s "$file" "$stage/old/$file"; then
+        continue
+    else
+        [[ $? == 1 ]] || fail "Cannot compare line endings for $file."
         cp "$file" "$stage/old/$file"
         rule=$'s/$/\r/'
         if [[ -n "$(tail -c 1 "$stage/new/$file")" ]]; then rule='$!'"$rule"; fi

@@ -1,0 +1,26 @@
+#pragma once
+
+// UE 5.8.4 project view binding: one marker, a row of moving light bounds,
+// or the glass direction atlas. The absolute value selects the local shadow
+// route. Only a negative, recognized tag limits hit retries to the front layer.
+float McGlassViewTag()
+{
+    uint W, H;
+    View.AtmosphereIrradianceTexture.GetDimensions(W,H);
+    [branch] if (W == 1 && H == 1) return View.AtmosphereIrradianceTexture.Load(int3(0,0,0)).r;
+    [branch] if (W == 66 && (H == 1 || H == 2 || H == 36))
+        return View.AtmosphereIrradianceTexture.Load(int3(1,H-1,0)).w;
+    [branch] if (W < 512 || H < 1025) return 0.f;
+    return View.AtmosphereIrradianceTexture.Load(int3(1,1024,0)).w;
+}
+
+bool McFrontRetryOnly()
+{
+    float Tag = McGlassViewTag();
+    return Tag == -73522.f || Tag == -73523.f || Tag == -73524.f;
+}
+
+float McShadowMarker()
+{
+    return abs(McGlassViewTag());
+}

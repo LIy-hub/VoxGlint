@@ -141,6 +141,9 @@ namespace BridgeWire
     constexpr int32 MaxDynamicInstances = 512;
     constexpr uint32 DynamicWhite = 0;
     constexpr uint32 DynamicBlockAtlas = 1;
+    // Reserved AtlasPatch targets, outside the dynamic texture ID space.
+    constexpr uint32 AnimatedNormalAtlas = 0xfffffffeu;
+    constexpr uint32 AnimatedPbrAtlas = 0xffffffffu;
     constexpr int32 DynamicWorld = 0;
     constexpr int32 DynamicHand = 1;
     constexpr int32 DynamicLocalPlayer = 2;
@@ -243,7 +246,12 @@ namespace BridgeWire
         PerfCaptureResult = 55,
         ExternalLodShm = 56,
         WaterBodies = 57,
-        AtlasSpriteBounds = 58
+        AtlasSpriteBounds = 58,
+        TerrainHeightBegin = 59,
+        TerrainHeightRows = 60,
+        TerrainHeightCommit = 61,
+        TerrainHeightAbort = 62,
+        ChunkWaterHabitat = 63
     };
 
     enum class EPresentationCommand : uint8 { Prepare = 1, Grant, Detach, Released, Exit };
@@ -295,6 +303,9 @@ namespace BridgeWire
         float SkyFlash = 0.0f;
         FColor SkyColor = FColor::White;
         FVector3f FogRgb = FVector3f::ZeroVector;
+        bool bFluidAppearance = false;
+        FVector3f FluidTransmission = FVector3f::ZeroVector;
+        uint16 FluidSettings = 0;
         float GameTimeSec = 0.0f;
         float NightVision = 0.0f;
         float Blindness = 0.0f;

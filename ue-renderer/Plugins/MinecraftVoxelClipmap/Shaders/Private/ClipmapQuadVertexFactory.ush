@@ -66,6 +66,7 @@ struct FClipmapVisibleQuad
     int4 Brick;
     uint CornerIndex;
     uint SourceQuad;
+    float HeightLift;
 };
 
 static const uint ClipmapWaterReceiverStepCode = 3u;
@@ -94,7 +95,11 @@ FClipmapVisibleQuad ClipmapReadVisibleQuad(uint VertexId)
     FClipmapVisibleQuad Result;
     const uint Quad = VertexId >> 2u;
     const uint Address = 2u * (ClipmapFirstVisibleBlock + (Quad >> 6u));
-    const uint First = ClipmapVisibleBlocks[Address];
+    const uint Header = ClipmapVisibleBlocks[Address];
+    const bool Morph = (Header & 0x80000000u) != 0u;
+    const uint Tail = Header & 0x7fffffffu;
+    uint First = Header;
+    [branch] if (Morph) First = ClipmapVisibleBlocks[Tail];
     const uint Packed = ClipmapVisibleBlocks[Address + 1u];
     const uint Local = Quad & 63u;
     const bool Valid = Local <= (Packed >> 26u);
@@ -104,10 +109,20 @@ FClipmapVisibleQuad ClipmapReadVisibleQuad(uint VertexId)
     Result.CornerIndex = Valid ? VertexId & 3u : 0u;
     Result.Words = ClipmapQuadBuffer[SourceQuad];
     Result.SourceQuad = SourceQuad;
+    Result.HeightLift = 0.0;
+    [branch] if (Morph)
+    {
+        // Repeated padding vertices of the final block use quad zero, including
+        // its height, so they remain exactly degenerate in every raster pass.
+        const uint At = Valid ? Local : 0u;
+        const uint Corner = ClipmapQuadCorner(Result.Words.y >> 24u, ClipmapQuadFace(Result.Words.x), Result.CornerIndex);
+        const uint Mask = ClipmapVisibleBlocks[Tail + 2u + (At >> 3u)];
+        Result.HeightLift = asfloat(ClipmapVisibleBlocks[Tail + 1u]) * float((Mask >> (4u * (At & 7u) + Corner)) & 1u);
+    }
     return Result;
 }
 
-float4 ClipmapQuadPosition(uint2 Quad, uint Face, uint Corner, int4 Brick, out float2 FaceUV)
+float4 ClipmapQuadPosition(uint2 Quad, uint Face, uint Corner, int4 Brick, float HeightLift, out float2 FaceUV)
 {
     const uint PositionWord = Quad.x;
     const uint Axis = Face >> 1u;
@@ -144,7 +159,7 @@ float4 ClipmapQuadPosition(uint2 Quad, uint Face, uint Corner, int4 Brick, out f
     {
         FaceUV = float2(Relative.x, -Relative.y);
     }
-    const float3 Local = float3(Relative.z, -Relative.x, Relative.y);
+    const float3 Local = float3(Relative.z, -Relative.x, Relative.y + HeightLift);
     return float4(Local * 100.0, 1.0);
 }
 
@@ -165,6 +180,9 @@ static const uint ClipmapNativeVoxyModel = 1u << 26u;
 static const uint ClipmapNativeVoxyShaded = 1u << 27u;
 static const uint ClipmapNativeVoxyDoubleSided = 1u << 28u;
 static const uint ClipmapNativeVoxyMergedCutout = 1u << 30u;
+static const uint ClipmapNativeVoxyLeaf = 1u << 31u;
+static const uint ClipmapModelWaterContact = 1u;
+static const uint ClipmapSolidWaterContact = 1u << 27u;
 
 uint4 ClipmapUnpackWaterHeights(uint2 Packed)
 {
@@ -284,7 +302,8 @@ FClipmapQuadDecodedInput ClipmapDecodeVoxyQuadVertex(FVertexFactoryInput Input, 
     const uint FaceData = ClipmapQuadBuffer[Visible.SourceQuad + 2u].x;
     const bool bCutout = (FaceData & (1u << 22u)) != 0u || (Visual.x & ClipmapNativeVoxyMergedCutout) != 0u;
     const uint Flags = uint(bCutout) | (uint((Visual.x & ClipmapNativeVoxyShaded) != 0u) << 1u)
-        | (uint((Visual.x & ClipmapNativeVoxyDoubleSided) != 0u) << 2u);
+        | (uint((Visual.x & ClipmapNativeVoxyDoubleSided) != 0u) << 2u)
+        | (uint((Visual.x & ClipmapNativeVoxyLeaf) != 0u) << 3u);
     Decoded.TexCoords1.xy = float2(float((FaceData >> 24u) & 3u), float(Flags));
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 3
@@ -299,6 +318,7 @@ FClipmapQuadDecodedInput ClipmapDecodeVoxyQuadVertex(FVertexFactoryInput Input, 
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
     const uint VoxyFace = Face < 2u ? 5u - Face : Face < 4u ? 3u - Face : 7u - Face;
+    Decoded.TexCoords2.w = float((Visual.x & ClipmapModelWaterContact) != 0u);
     Decoded.TexCoords3.xy = float2(float((Visual.x & ClipmapNativeWaterReceiver) != 0u), float(VoxyFace));
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 7
@@ -331,7 +351,9 @@ FClipmapQuadDecodedInput ClipmapDecodeNativeQuadVertex(FVertexFactoryInput Input
     Decoded.TexCoords0.zw = float2(float((Info >> 21u) & 255u) / 255.0, float(Info >> 31u));
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
-    Decoded.TexCoords1.xy = float2(float((Info >> 30u) & 1u), float((Info >> 29u) & 1u));
+    const uint NativeId = (Info >> 11u) & 1023u;
+    const bool Leaf = NativeId < 512u && (ClipmapRing0FaceLut[min(NativeId, 511u)].z & 16u) != 0u;
+    Decoded.TexCoords1.xy = float2(float((Info >> 30u) & 1u), Leaf ? 2.0 : float((Info >> 29u) & 1u));
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 3
     Decoded.TexCoords1.zw = FaceUV;
@@ -344,6 +366,7 @@ FClipmapQuadDecodedInput ClipmapDecodeNativeQuadVertex(FVertexFactoryInput Input
     Decoded.TexCoords2.z = float((Info >> 7u) & 15u) / 15.0;
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
+    Decoded.TexCoords2.w = float((Visual.x & ClipmapSolidWaterContact) != 0u);
     Decoded.TexCoords3.x = (Visual.x & ClipmapNativeWaterReceiver) != 0u ? 1.0 : 0.0;
 #endif
     return Decoded;
@@ -372,7 +395,7 @@ FClipmapQuadDecodedInput ClipmapDecodeQuadVertex(FVertexFactoryInput Input)
     FClipmapQuadDecodedInput Decoded = (FClipmapQuadDecodedInput)0;
     CLIPMAP_COPY_INSTANCE(Decoded, Input);
     float2 FaceUV;
-    Decoded.Position = ClipmapQuadPosition(Quad, Face, Corner, Brick, FaceUV);
+    Decoded.Position = ClipmapQuadPosition(Quad, Face, Corner, Brick, Visible.HeightLift, FaceUV);
     const float3 Normal = ClipmapQuadNormal(Face);
     Decoded.TangentX = abs(Normal.x) > 0.5 ? float3(0, 1, 0) : float3(1, 0, 0);
     Decoded.TangentZ = float4(Normal, 1);
@@ -380,9 +403,11 @@ FClipmapQuadDecodedInput ClipmapDecodeQuadVertex(FVertexFactoryInput Input)
     uint Slice = 0xFFFFu;
     uint OverlaySlice = 0xFFFFu;
     uint bFaceTinted = 0u;
+    bool Leaf = false;
     if (MaterialId >= 1536u && MaterialId < 2048u)
     {
         const uint4 Lut = ClipmapRing0FaceLut[MaterialId - 1536u];
+        Leaf = (Lut.z & 16u) != 0u;
         Slice = (Face == 2u) ? (Lut.x & 0xFFFFu) : (Face == 3u) ? (Lut.y & 0xFFFFu) : (Lut.x >> 16u);
         OverlaySlice = (Face != 2u && Face != 3u && ((Lut.z & 32u) != 0u)) ? (Lut.y >> 16u) : 0xFFFFu;
         const uint FaceTintBit = (Face == 2u) ? 1u : (Face == 3u) ? 4u : 2u;
@@ -406,7 +431,7 @@ FClipmapQuadDecodedInput ClipmapDecodeQuadVertex(FVertexFactoryInput Input)
     Decoded.TexCoords0.zw = float2(saturate(Roughness + Variation * (AmbientOcclusion - 0.5)), Water);
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
-    Decoded.TexCoords1.xy = float2(float((Flags >> 2u) & 1u), Vegetation);
+    Decoded.TexCoords1.xy = float2(float((Flags >> 2u) & 1u), Leaf ? 2.0 : Vegetation);
 #endif
 #if NUM_MATERIAL_TEXCOORDS_VERTEX > 3
     Decoded.TexCoords1.zw = FaceUV;
@@ -424,7 +449,11 @@ FClipmapQuadDecodedInput ClipmapDecodeQuadVertex(FVertexFactoryInput Input)
         const uint2 Pair = ClipmapBlockLightBuffer[LightWord >> 1u];
         const uint Word = (LightWord & 1u) != 0u ? Pair.y : Pair.x;
         const uint Code = (Word >> ((Visible.SourceQuad & 3u) << 3u)) & 255u;
-        const uint SlopeU = (Code >> 4u) & 3u;
+        // U=2,V=0 is reserved for coarse beds. It carries the original
+        // four-bit light level and must not introduce a half-step gradient.
+        const bool CoarseBed = (Code & 0xf0u) == 0x20u;
+        Decoded.TexCoords2.w = float(CoarseBed);
+        const uint SlopeU = CoarseBed ? 0u : (Code >> 4u) & 3u;
         const uint SlopeV = Code >> 6u;
         const bool HighU = Corner == 1u || Corner == 2u;
         const bool HighV = Corner >= 2u;
@@ -509,7 +538,7 @@ float4 VertexFactoryGetWorldPosition(FPositionOnlyVertexFactoryInput Input)
         const uint Face = ClipmapQuadFace(Visible.Words.x);
         const uint Ao = (uint(Visible.Brick.w) & 32u) != 0u ? 255u : Visible.Words.y >> 24u;
         const uint Corner = ClipmapQuadCorner(Ao, Face, Visible.CornerIndex);
-        Position = ClipmapQuadPosition(Visible.Words, Face, Corner, Visible.Brick, UnusedUV);
+        Position = ClipmapQuadPosition(Visible.Words, Face, Corner, Visible.Brick, Visible.HeightLift, UnusedUV);
     }
     return TransformLocalToTranslatedWorld(Position.xyz,
         VF_GPUSCENE_GET_INTERMEDIATES(Input).InstanceData.LocalToWorld);

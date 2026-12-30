@@ -21,7 +21,6 @@ final class BridgeGraphicsSettings {
     static final int FOLLOW = -1;
     static final int DEFAULT_VOXEL_GI = 0;
     static final int DEFAULT_LIGHTING_LOD = 1;
-    static final int DEFAULT_GLASS_LIGHTING = 0;
     static final int DEFAULT_END_SKY_FLASH = 1;
 
     enum Domain {
@@ -44,6 +43,10 @@ final class BridgeGraphicsSettings {
         DYNAMIC_RES("dynamicRes", "r.DynamicRes.OperationMode", 0, 1, Domain.QUALITY),
         DYNAMIC_RES_TARGET_FPS("dynamicResTargetFps", "r.DynamicRes.FrameTimeBudget", 30, 240, Domain.QUALITY),
         SHARPEN("sharpen", "r.Tonemapper.Sharpen", 0, 200, Domain.PREFERENCE),
+        HDR_OUTPUT("hdrOutput", "HdrOutput", 0, 2, Domain.PREFERENCE),
+        HDR_PEAK_NITS("hdrPeakNits", "HdrPeakNits", 0, 10000, Domain.PREFERENCE),
+        HDR_PAPER_WHITE_NITS("hdrPaperWhiteNits", "HdrPaperWhiteNits", 80, 500, Domain.PREFERENCE),
+        HDR_UI_NITS("hdrUiNits", "HdrUiNits", 80, 500, Domain.PREFERENCE),
 
         // --- Lighting & Shadows ---
         SHADOW_QUALITY("shadowQuality", "sg.ShadowQuality", 1, 4, Domain.QUALITY),
@@ -69,7 +72,8 @@ final class BridgeGraphicsSettings {
         FALLBACK_LIGHT_BUDGET("fallbackLightBudget", "mcue.PointLights.FallbackMax", 0, 128, Domain.EXPERT),
         BLOCK_LIGHT_INTENSITY("blockLightIntensity", "BlockLightIntensity", 25, 250, Domain.PREFERENCE),
         COLORED_LIGHT_STRENGTH("coloredLightStrength", "ColoredLightStrength", 0, 250, Domain.PREFERENCE),
-        GLASS_LIGHTING("glassLighting", "mcue.Glass.Lighting", 0, 1, Domain.PREFERENCE),
+        // Missing = follow the renderer preset. Preserve legacy 0 (off) and 1 (physical).
+        GLASS_LIGHTING("glassLighting", "mcue.Glass.Lighting", 0, 3, Domain.PREFERENCE),
         HIGH_VISUAL_GI("highVisualGi", "r.Lumen.ScreenProbeGather.HardwareRayTracing", 0, 2, Domain.QUALITY),
         HIGH_VISUAL_SHADOWS("highVisualShadows", "r.Shadow.Virtual.Enable", 0, 2, Domain.QUALITY),
         HIGH_VISUAL_PROBE_DOWNSAMPLE("highVisualProbeDownsample", "r.Lumen.ScreenProbeGather.DownsampleFactor", 8, 64, Domain.QUALITY),
@@ -97,6 +101,7 @@ final class BridgeGraphicsSettings {
         CLOUD_RENDER_MODE("cloudRenderMode", "r.VolumetricRenderTarget.Mode", 0, 2, Domain.QUALITY),
         CLOUD_SCALE("cloudScale", "CloudSamples", 0, 100, Domain.QUALITY),
         CLOUD_COVERAGE("cloudCoverage", "mcue.Clouds.Coverage", 0, 100, Domain.PREFERENCE),
+        LOCAL_CLOUDS("localClouds", "mcue.Clouds.Local", 0, 1, Domain.PREFERENCE),
         CLOUD_LAYERS("cloudLayers", "CloudLayers", 1, 3, Domain.QUALITY),
         CLOUD_SHADOWS("cloudShadows", "CloudShadows", 0, 1, Domain.QUALITY),
         FOG_GRID("fogGrid", "r.VolumetricFog.GridPixelSize", 0, 32, Domain.QUALITY),
@@ -117,12 +122,14 @@ final class BridgeGraphicsSettings {
         // --- Water (P1 / P2 / P3) ---
         WATER_P1("waterP1", "mc.Water.P1", 0, 1, Domain.QUALITY),
         WATER_P2("waterP2", "mc.Water.P2", 0, 1, Domain.QUALITY),
+        NATURAL_WATER("naturalWater", "NaturalWater", 0, 1, Domain.PREFERENCE),
         WATER_P3("waterP3", "WaterP3", 0, 1, Domain.QUALITY),
         WATER_WAVES("waterWaves", "WaterWaves", 0, 1, Domain.QUALITY),
         WATER_VOLUME("waterVolume", "mc.Water.P2.Volume", 0, 1, Domain.QUALITY),
         WATER_CAUSTICS("waterCaustics", "mc.Water.P2.Caustics", 0, 1, Domain.QUALITY),
         WATER_PARTICLES("waterParticles", "mc.Water.P2.Plankton", 0, 1, Domain.QUALITY),
         WATER_SURFACE_PARTICLES("waterSurfaceParticles", "mc.Water.P3.SurfaceParticles", 0, 1, Domain.PREFERENCE),
+        WATER_SMOOTHING("waterSmoothing", "mc.Water.Smoothing", 0, 1, Domain.PREFERENCE),
         WATER_FOAM("waterFoam", "mc.Water.Foam", 0, 1, Domain.PREFERENCE),
         WATER_LENS_FX("waterLensFx", "mc.Water.P2.Film", 0, 1, Domain.PREFERENCE),
         WATER_ABSORPTION("waterAbsorption", "WaterAbsorption", 25, 200, Domain.PREFERENCE),
@@ -157,6 +164,7 @@ final class BridgeGraphicsSettings {
         // --- Live System Controls ---
         DEBUG_OVERLAY("debugOverlay", "DebugOverlay", 0, 1, Domain.SYSTEM),
         PHOTO_TRIGGER("photoTrigger", "PhotoTrigger", 0, 1_000_000, Domain.SYSTEM),
+        HDR_CALIBRATION_REQUEST("hdrCalibrationRequest", "HdrCalibrationActive", 0, 1_000_000, Domain.SYSTEM),
         WINDOW_RESIZE_REQUEST("windowResizeRequest", "RenderOutput", 0, 10_000_000, Domain.SYSTEM);
 
         final String key;
@@ -181,6 +189,7 @@ final class BridgeGraphicsSettings {
                     && (this != AA_METHOD || value != 3)
                     && (this != FOG_GRID || value == 0 || value >= 4)
                     && (this != RENDER_RESOLUTION || value == 0 || value >= 360)
+                    && (this != HDR_PEAK_NITS || value == 0 || value >= 200)
                     && (this != HIGH_VISUAL_PROBE_TRACE_RESOLUTION || value == 4 || value == 8 || value == 16)
                     && (this != HIGH_VISUAL_RADIANCE_PROBE_RESOLUTION || value == 16 || value == 32);
         }
@@ -261,15 +270,16 @@ final class BridgeGraphicsSettings {
     }
 
     boolean hasQualityOrExpertOverrides() {
-        return values.keySet().stream().anyMatch(s -> s.domain == Domain.QUALITY || s.domain == Domain.EXPERT);
+        return hasDomainOverrides(Domain.QUALITY) || hasDomainOverrides(Domain.EXPERT);
     }
 
     boolean hasDomainOverrides(Domain domain) {
-        return values.keySet().stream().anyMatch(s -> s.domain == domain);
+        // Retain the old mode for profile round trips. UE now always traces in Mode 3.
+        return values.keySet().stream().anyMatch(s -> s != Setting.CLOUD_RENDER_MODE && s.domain == domain);
     }
 
     boolean hasAnyUserOverrides() {
-        return values.keySet().stream().anyMatch(Setting::isUserSetting);
+        return hasQualityOrExpertOverrides() || hasDomainOverrides(Domain.PREFERENCE);
     }
 
     void change(Setting setting, int value) throws IOException {
@@ -298,6 +308,12 @@ final class BridgeGraphicsSettings {
 
     void clearQualityOverrides() throws IOException {
         clearDomains(EnumSet.of(Domain.QUALITY, Domain.EXPERT));
+    }
+
+    void restoreCloudSampling() throws IOException {
+        if (get(Setting.CLOUD_SCALE) == 0) return;
+        // Clear the obsolete mode together with the active sample override.
+        clearSettings(Set.of(Setting.CLOUD_RENDER_MODE, Setting.CLOUD_SCALE));
     }
 
     void clearSettings(Set<Setting> settings) throws IOException {

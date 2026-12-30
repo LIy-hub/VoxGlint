@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>五格落水 · 双轨审片</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;background:#0d141b;color:#e9f4f8;font:15px/1.55 "Microsoft YaHei",sans-serif;max-width:1960px;padding:2vw}
+header,.bar,.meta,.pair{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:clamp(24px,3vw,38px);font-weight:600;letter-spacing:.03em;margin:0 0 4px}
+.tag,small,footer,.metrics{font-size:13px;color:#aabac8}.tag{color:#66e1ce;letter-spacing:.15em}
+button,select,a{font:inherit;background:#1b2a39;color:inherit;border:1px solid #304050;padding:6px 12px;border-radius:6px;cursor:pointer;text-decoration:none}
+button:hover,a:hover,select:focus{border-color:#73e5d1}button:disabled{opacity:.4}select{max-width:100%}
+#play{color:#081916;background:#71dfca;font-weight:bold;min-width:90px}
+.bar{margin:20px 0;justify-content:flex-start}output{font:20px Consolas,monospace;color:#83f6df;min-width:90px}
+#clock{flex:1;min-width:140px;accent-color:#71dfca}
+.pair{align-items:stretch;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article{background:#121f29;border:1px solid #253646;border-radius:12px;overflow:hidden;min-width:0}
+.meta,.metrics{padding:12px}.meta>select{flex:1}.metrics{font-variant-numeric:tabular-nums}
+img{display:block;width:100%;height:auto;transform-origin:50% var(--y);transform:scale(var(--zoom,1))}
+.crop{overflow:hidden;background:#070d14;aspect-ratio:16/9}
+canvas{width:100%;height:74px;display:block;cursor:crosshair}
+.warn{color:#ffbd68}.aqua{color:#71dfca}.gray{color:#94a5ba}footer{margin:18px 0}
+@media(max-width:930px){.pair{grid-template-columns:1fr}.bar{gap:7px}body{padding:12px}}
+</style></head><body>
+<header><div><div class="tag">V01　/　V07　·　水花画面复核</div>
+<h1>五格落水，双轨审片</h1><small>深池盔甲架自由落水 · 固定机位独立复放 · 以各自实测入水事件为零点</small></div>
+<div><select id="view" aria-label="机位"></select> <a href="index.json">逐帧索引 ↗</a></div></header>
+<div class="bar">
+<button id="play">播放</button><select id="speed" aria-label="播放速率">
+<option value=".125">⅛ 倍</option><option value=".25" selected>¼ 倍</option><option value=".5">½ 倍</option><option value="1">原速</option></select>
+<button id="zero">入水</button><input id="clock" aria-label="相对入水时间" type="range" step="0.000001"><output id="time"></output>
+<select id="zoom" aria-label="局部放大"><option value="1">全图</option><option value="2">落点 ×2</option><option value="4">落点 ×4</option></select>
+</div>
+<div class="pair"></div><div class="meta" id="compare"></div>
+<footer>
+<span class="aqua">落点帧差</span> 和 <span class="gray">背景帧差</span> 为原图相邻帧 RGB 平均绝对差，双轨共用纵轴。白线为当前原帧，虚线为入水。点击曲线定位，左右键逐帧浏览左轨，空格播放。<br>
+每轨取距离目标时间最近的原帧，不插帧。慢放按模拟时间推进，解码慢时停等。局部放大仅供检查。速度、轨迹和随机碎滴可能不同。
+帧差含正常运动、光照变化与时域重建，需结合原图判断。此片段不用于性能结论。
+</footer>
+<div id="error" role="alert" class="warn"></div>
+<script>
+"use strict";
+const data=__IMPACT_INDEX__;
+const $=s=>document.querySelector(s), clock=$("#clock"), play=$("#play"), view=$("#view");
+const choices=(el,items)=>el.replaceChildren(...items.map(([value,text])=>new Option(text,value)));
+choices(view,data.plan.views.map(v=>[v,v==="top"?"俯视":"侧视"]));
+const ms=t=>(t>=0?"+":"")+Math.round(t*1000)+" ms";
+const fmt=n=>n==null?"—":n.toFixed(2);
+const near=(clip,time)=>clip.frames.reduce((a,b)=>Math.abs(b.time-time)<Math.abs(a.time-time)?b:a);
+const panes=[0,1].map(i=>{
+  const el=document.createElement("article");
+  el.innerHTML='<div class="meta"><select aria-label="画面版本"></select><button>‹</button><button>›</button><a target="_blank" rel="noopener">原帧 ↗</a></div>'+
+    '<div class="crop"><img alt="加载原帧"></div><div class="metrics"></div><canvas width="900" height="82"></canvas>';
+  $(".pair").append(el);
+  const p={el,select:el.querySelector("select"),img:el.querySelector("img"),chart:el.querySelector("canvas")};
+  p.select.onchange=()=>reset(false);
+  el.querySelectorAll("button").forEach((b,j)=>b.onclick=()=>step(p,j?1:-1));
+  p.chart.onclick=e=>seek(+clock.min+e.offsetX/p.chart.clientWidth*(clock.max-clock.min));
+  return p;
+});
+let epoch=0, playing=false, peak=1;
+function stop(){playing=false;play.textContent="播放"}
+function reset(choose){
+  stop();
+  const list=data.clips.filter(c=>c.view===view.value);
+  panes.forEach((p,i)=>{
+    if(choose){
+      const prev=p.select.value;
+      choices(p.select,list.map(c=>[c.key,c.name+" · "+c.scale+"%"]));
+      const preferred=i?"B@67":"ALegacy@67";
+      p.select.value=(list.find(c=>c.key===prev)||list.find(c=>c.key===preferred)||list[Math.min(i,list.length-1)]).key;
+    }
+    p.clip=list.find(c=>c.key===p.select.value);
+  });
+  clock.min=Math.max(...panes.map(p=>p.clip.frames[0].time));
+  clock.max=Math.min(...panes.map(p=>p.clip.frames.at(-1).time));
+  peak=Math.max(1,...panes.flatMap(p=>p.clip.frames.flatMap(f=>[f.water,f.context])));
+  const [a,b]=panes.map(p=>p.clip.frames[p.clip.event]);
+  const dv=Math.abs(a.speed[1]-b.speed[1]),dist=Math.hypot(...a.at.map((v,i)=>v-b.at[i]));
+  const note=$("#compare");
+  note.textContent="两轨事件差　垂直速度 "+fmt(dv)+" m/s　落点 "+fmt(dist)+" m　·　输入与随机序列均为独立实测，时间对齐不能消除这些差异。";
+  note.className="meta "+(dv>1||dist>.05?"warn":"gray");
+  seek(0);
+}
+function graph(p,f){
+  const g=p.chart.getContext("2d"), x=t=>900*(t-clock.min)/(clock.max-clock.min);
+  g.clearRect(0,0,900,82);
+  for(const [field,color] of [["context","#748ba3"],["water","#71dfca"]]){
+    g.beginPath();g.strokeStyle=color;g.lineWidth=2;
+    for(const r of p.clip.frames)if(r[field]!=null)g.lineTo(x(r.time),79-75*r[field]/peak);
+    g.stroke();
+  }
+  g.strokeStyle="#ffffff";
+  for(const t of [0,f.time]){
+    g.setLineDash(t===0?[3,4]:[]);g.beginPath();g.moveTo(x(t),0);g.lineTo(x(t),82);g.stroke();
+  }
+  g.setLineDash([]);
+}
+function show(p,f,t,img){
+  const c=p.clip,h=c.frames[c.event],d=f.time-t;
+  if(p.current!==f.file){
+    img.alt=c.name+" #"+f.n;img.style.setProperty("--y",view.value==="side"?"61%":"50%");
+    p.img.replaceWith(img);p.img=img;p.current=f.file;
+  }
+  p.el.querySelector("a").href=f.file;
+  p.el.querySelector(".metrics").innerHTML=
+    '<b class="aqua">#'+f.n+'　'+ms(f.time)+'</b>　<span class="'+(Math.abs(d)>.025?"warn":"")+'">偏差 '+ms(d)+'</span>　UE '+f.frame+
+    '　输入 '+c.internal.join("×")+' → '+c.output.join("×")+'<br>'+
+    '帧间隔　模拟 '+(f.simStep?ms(f.simStep):"—")+'　采样 '+(f.wallStep?ms(f.wallStep):"—")+
+    '　落点差 '+fmt(f.water)+'　背景差 '+fmt(f.context)+(f.duplicate?' <span class="warn">落点重复</span>':'')+'<br>'+
+    '垂直入水 '+fmt(h.speed[1])+' m/s　旧水花 '+h.legacy+'　粒子开关 '+f.particles+
+    '　泡沫输运 '+f.transport+'　冠 / 立体 / 像素 / 其他 '+f.draw.join(" / ");
+  graph(p,f);
+}
+async function render(t){
+  clock.value=t;t=+clock.value;
+  const token=++epoch;
+  const frames=panes.map(p=>near(p.clip,t));
+  const images=frames.map((f,i)=>{
+    if(panes[i].current===f.file)return panes[i].img;
+    const im=new Image();im.src=f.file;return im;
+  });
+  try{await Promise.all(images.map((im,i)=>im===panes[i].img?null:im.decode()))}
+  catch(e){if(token===epoch){stop();$("#error").textContent="原帧无法解码，请核对 "+frames.map(f=>f.file).join(" / ")}return false}
+  if(token!==epoch)return false;
+  $("#error").textContent="";$("#time").textContent=ms(t);
+  panes.forEach((p,i)=>show(p,frames[i],t,images[i]));
+  return true;
+}
+function seek(t){stop();render(t)}
+function step(p,d){
+  const i=near(p.clip,+clock.value).n+d;
+  if(p.clip.frames[i])seek(p.clip.frames[i].time);
+}
+play.onclick=async()=>{
+  if(playing){stop();return}
+  playing=true;play.textContent="暂停";
+  if(+clock.value>=+clock.max && !await render(+clock.min))return;
+  let last=performance.now(), target=+clock.value;
+  while(playing){
+    const token=epoch;
+    const now=await new Promise(requestAnimationFrame);
+    if(!playing||token!==epoch)return;
+    const dt=Math.min(.05,Math.max(0,now-last)/1000)*+$("#speed").value;
+    last=now;
+    target+=dt;
+    const t=+clock.value;
+    const next=Math.min(...panes.map(p=>p.clip.frames.find(f=>f.time>t+.0000005)?.time??Infinity));
+    if(!await render(Math.min(next,target)))return;
+    if(+clock.value>=+clock.max)stop();
+  }
+};
+view.onchange=()=>reset(true);clock.oninput=()=>seek(+clock.value);
+$("#zoom").onchange=e=>document.body.style.setProperty("--zoom",e.target.value);
+document.onkeydown=e=>{
+  if(e.target.matches("select,input,button,a"))return;
+  if(e.key===" "){e.preventDefault();play.click()}
+  if(e.key==="ArrowLeft"||e.key==="ArrowRight")step(panes[0],e.key==="ArrowLeft"?-1:1);
+};
+reset(true);
+</script></body></html>

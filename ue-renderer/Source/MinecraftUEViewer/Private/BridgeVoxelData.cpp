@@ -85,7 +85,7 @@ namespace BridgeVoxel
         for (int32 I = 0; I < Words; ++I) Out[Cells + I] = Data.U32();
     }
 
-    TOptional<uint8> FWindow::SampleLight(const FVector& Eye) const
+    TOptional<uint8> FWindow::SampleLight(const FVector& Eye, bool bIncludeShapes) const
     {
         const FIntVector Block(FMath::FloorToInt(Eye.X), FMath::FloorToInt(Eye.Y), FMath::FloorToInt(Eye.Z));
         const FSection* Entry = Sections.Find(FIntVector(Block.X >> 4, Block.Y >> 4, Block.Z >> 4));
@@ -98,10 +98,80 @@ namespace BridgeVoxel
             const uint32 Word = Runs.U32();
             if (Index < 0)
             {
-                if ((Word & (Shape | ShapeLight)) == (Shape | ShapeLight)) return uint8(Word >> ShapeLightShift);
+                if (bIncludeShapes && (Word & (Shape | ShapeLight)) == (Shape | ShapeLight)) return uint8(Word >> ShapeLightShift);
                 return Word <= 255 ? TOptional<uint8>(uint8(Word)) : TOptional<uint8>();
             }
         }
+    }
+
+    bool FWindow::SeesDaylight(const FVector& Eye, const FVector& Forward, const FVector& Right, const FVector& Up) const
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(MinecraftBridge_CaveDaylight);
+        if (Sections.IsEmpty() || Forward.IsNearlyZero()) return false;
+
+        // Decode only touched sections, once per probe. Repeated SampleLight calls
+        // would rescan the compressed runs for every voxel on every ray.
+        TMap<FIntVector, TArray<uint8>> Sky;
+        const auto Trace = [&](const FVector& Ray)
+        {
+            const FVector Direction = Ray.GetSafeNormal();
+            FIntVector Cell(FMath::FloorToInt(Eye.X), FMath::FloorToInt(Eye.Y), FMath::FloorToInt(Eye.Z));
+            FIntVector Step;
+            FVector Next, Delta;
+            constexpr double Range = 96.0;
+            for (int32 Axis = 0; Axis < 3; ++Axis)
+            {
+                Step[Axis] = Direction[Axis] < 0.0 ? -1 : 1;
+                Delta[Axis] = 1.0 / FMath::Max(FMath::Abs(Direction[Axis]), 1.e-12);
+                const double Fraction = Eye[Axis] - Cell[Axis];
+                Next[Axis] = (Step[Axis] > 0 ? 1.0 - Fraction : Fraction) * Delta[Axis];
+            }
+            const uint8* Light = nullptr;
+            FIntVector Current = FIntVector::ZeroValue;
+            for (;;)
+            {
+                const FIntVector Key(Cell.X >> 4, Cell.Y >> 4, Cell.Z >> 4);
+                if (!Light || Key != Current)
+                {
+                    Current = Key;
+                    TArray<uint8>* Page = Sky.Find(Key);
+                    if (!Page)
+                    {
+                        const FSection* Entry = Sections.Find(Key);
+                        if (!Entry) return false; // Never infer an opening across unloaded terrain.
+                        Page = &Sky.Add(Key);
+                        Page->SetNumUninitialized(Cells);
+                        BridgeWire::FReader Runs{Entry->Volume.GetData() + 8};
+                        for (int32 Index = 0; Index < Cells;)
+                        {
+                            const int32 Count = Runs.U16();
+                            const uint32 Word = Runs.U32();
+                            // Only open cells qualify. Block light is in the high nibble.
+                            FMemory::Memset(Page->GetData() + Index, Word <= 255 ? Word & 15u : 255u, Count);
+                            Index += Count;
+                        }
+                    }
+                    Light = Page->GetData();
+                }
+                const uint8 Level = Light[((Cell.Y & 15) << 8) | ((Cell.Z & 15) << 4) | (Cell.X & 15)];
+                if (Level == 255) return false;
+                if (Level == 15) return true;
+
+                int32 Axis = Next.X <= Next.Y ? 0 : 1;
+                if (Next.Z < Next[Axis]) Axis = 2;
+                if (Next[Axis] > Range) return false;
+                Cell[Axis] += Step[Axis];
+                Next[Axis] += Delta[Axis];
+            }
+        };
+        // Test the crosshair first, then the rest of the frustum.
+        if (Trace(Forward)) return true;
+        for (int32 Y = -3; Y <= 3; ++Y)
+        for (int32 X = -5; X <= 5; ++X)
+        {
+            if ((X || Y) && Trace(Forward + Right * (X / 5.5) + Up * (Y / 3.5))) return true;
+        }
+        return false;
     }
 
     void FWindow::Commit(const FIntVector& Section, TArray<uint8>&& Volume)

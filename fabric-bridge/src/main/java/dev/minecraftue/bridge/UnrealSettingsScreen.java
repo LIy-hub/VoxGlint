@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import static dev.minecraftue.bridge.BridgeGraphicsSettings.Setting;
 import static dev.minecraftue.bridge.VoxGlintOptionCatalog.Category;
 import static dev.minecraftue.bridge.VoxGlintOptionCatalog.ControlKind;
 import static dev.minecraftue.bridge.VoxGlintOptionCatalog.OptionEntry;
@@ -60,17 +61,14 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
 
     private final Screen parent;
     private final boolean chinese;
-    private final TerrainReliefSettings initialRelief;
-    private final int initialMipmap;
-
-    private BridgeSettings bridgeSettings;
-    private BridgeQuality quality;
-    private final BridgeGraphicsSettings graphics;
-    private Map<String, String> effective;
+    private final SettingsSession settings;
 
     private Category activeCategory = Category.GENERAL;
     private boolean expertExpanded;
     private boolean manualPreview;
+    private long calibrationUntilNs;
+    private boolean calibrationSeen;
+    private List<OptionEntry> calibrationSliders;
     private String searchQuery = "";
     private EditBox searchBox;
 
@@ -111,12 +109,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
         super(Component.literal(chinese ? "VoxGlint 渲染设置" : "VoxGlint Settings"));
         this.parent = parent;
         this.chinese = chinese;
-        this.bridgeSettings = BridgeSettings.read();
-        this.initialRelief = bridgeSettings.effectiveRelief();
-        this.initialMipmap = minecraft.options.mipmapLevels().get();
-        this.quality = BridgeQuality.read();
-        this.graphics = BridgeGraphicsSettings.read();
-        this.effective = BridgeGraphicsSettings.effective();
+        this.settings = new SettingsSession(minecraft);
     }
 
     public static UnrealSettingsScreen create(Screen parent) {
@@ -148,6 +141,13 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     @Override
     protected void init() {
         allOptions = VoxGlintOptionCatalog.build(this);
+        calibrationSliders = allOptions.stream().filter(e -> e.backingSettings.contains(Setting.HDR_PEAK_NITS)
+                || e.backingSettings.contains(Setting.HDR_PAPER_WHITE_NITS)
+                || e.backingSettings.contains(Setting.HDR_UI_NITS)).toList();
+        if (calibrationUntilNs != 0 && draggingSlider != null) {
+            draggingSlider.setter.accept(draggingPreviewValue);
+            draggingSlider = null;
+        }
         computeLayout();
 
         int searchW = BridgeMath.clamp(width / 4, 110, 190);
@@ -243,13 +243,24 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     }
 
     private boolean isPreviewActive() {
-        return minecraft.level != null && (manualPreview || (draggingSlider != null && draggingSlider.livePreview));
+        return minecraft.level != null && (manualPreview || calibrationUntilNs != 0
+                || (draggingSlider != null && draggingSlider.livePreview));
     }
 
     @Override
     public void tick() {
         if (++tickCounter % 10 == 0) {
-            effective = BridgeGraphicsSettings.effective();
+            settings.refreshEffective();
+        }
+        if (calibrationUntilNs != 0) {
+            calibrationSeen |= "1".equals(effective().get(Setting.HDR_CALIBRATION_REQUEST.effectiveKey));
+            boolean expired = System.nanoTime() - calibrationUntilNs >= 0;
+            if (minecraft.level == null || expired || HdrDisplay.calibrationEnded(effective(), calibrationSeen)) {
+                if (expired && !calibrationSeen) {
+                    notifyInfo("渲染器未确认 HDR 校准，请检查输出状态", "HDR chart not confirmed. Check the renderer output.");
+                }
+                stopHdrCalibration();
+            }
         }
     }
 
@@ -268,6 +279,10 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
+        if (calibrationUntilNs != 0) {
+            renderHdrCalibration(g, mouseX, mouseY);
+            return;
+        }
         if (isPreviewActive()) {
             renderPreviewMode(g, mouseX, mouseY, partialTick);
             return;
@@ -286,6 +301,94 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
             renderDetailPane(g);
         }
         renderFooter(g, mouseX, mouseY);
+    }
+
+    @Override
+    public void startHdrCalibration() {
+        try {
+            int previous = graphics().getOrDefault(Setting.HDR_CALIBRATION_REQUEST, 0);
+            graphics().change(Setting.HDR_CALIBRATION_REQUEST, HdrDisplay.nextRequest(previous, true));
+            calibrationUntilNs = System.nanoTime() + HdrDisplay.CALIBRATION_SECONDS * 1_000_000_000L;
+            calibrationSeen = false;
+            focusedEntry = calibrationSliders.get(0);
+        } catch (IOException e) {
+            notifyError("无法启动 HDR 校准", "Could not start HDR calibration", e);
+        }
+    }
+
+    private void stopHdrCalibration() {
+        if (calibrationUntilNs == 0) return;
+        calibrationUntilNs = 0;
+        try {
+            int previous = graphics().get(Setting.HDR_CALIBRATION_REQUEST);
+            // Commit the last drag and dismiss the chart together even on Esc or timeout.
+            int cancel = HdrDisplay.nextRequest(previous, false);
+            if (draggingSlider != null) {
+                Setting edited = draggingSlider.backingSettings.iterator().next();
+                draggingSlider = null;
+                graphics().changeAll(Map.of(edited, draggingPreviewValue, Setting.HDR_CALIBRATION_REQUEST, cancel));
+            } else {
+                graphics().change(Setting.HDR_CALIBRATION_REQUEST, cancel);
+            }
+        } catch (IOException e) {
+            notifyError("未能保存 HDR 校准状态", "Could not save HDR calibration state", e);
+        }
+    }
+
+    @Override
+    public void removed() {
+        stopHdrCalibration();
+        super.removed();
+    }
+
+    private int calibrationTrackWidth() {
+        return Math.min(212, (width - 36) / 3);
+    }
+
+    private int calibrationTrackX(int index) {
+        int w = calibrationTrackWidth();
+        return (width - 3 * w - 16) / 2 + index * (w + 8);
+    }
+
+    private void renderHdrCalibration(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        // UE draws the luminance patches in output space. Keep the central 13–63% entirely transparent.
+        // Cover the hotbar, status rows and mod overlays behind the instructions and controls.
+        g.fill(0, 0, width, (int) (height * 0.13), 0xFF000000);
+        g.fill(0, (int) Math.ceil(height * 0.63), width, height, 0xFF000000);
+        int seconds = Math.max(0, (int) Math.ceil((calibrationUntilNs - System.nanoTime()) / 1_000_000_000.0));
+        String title = (chinese ? "HDR 亮度校准" : "HDR Calibration") + " · " + seconds + " s";
+        g.text(font, title, 10, previewBtnY + 5, COL_TEXT_PRIMARY);
+        drawButton(g, previewBtnX, previewBtnY, previewBtnW, previewBtnH,
+                chinese ? "结束校准" : "Done",
+                inRect(mouseX, mouseY, previewBtnX, previewBtnY, previewBtnW, previewBtnH), true, true);
+        String instructions = !calibrationSeen
+                ? (chinese ? "等待渲染器显示测试图…" : "Waiting for calibration chart…")
+                : (chinese ? "左侧检查暗阶。中间上方是场景参考白，下方是界面白。调节峰值，直到右侧的＋刚好消失，下方三格仍能分辨。"
+                : "Check shadows on the left. Center shows paper white above UI white. Adjust peak until the + just disappears and the three patches below stay distinct.");
+        int guideWidth = Math.min(width - 20, 660);
+        drawWrapped(g, instructions, (width - guideWidth) / 2, (int) (height * 0.65), guideWidth, COL_TEXT_SECONDARY);
+        int w = calibrationTrackWidth();
+        for (int i = 0; i < calibrationSliders.size(); i++) {
+            OptionEntry entry = calibrationSliders.get(i);
+            int x = calibrationTrackX(i);
+            int y = height - 26;
+            boolean hover = inRect(mouseX, mouseY, x, y, w, 18);
+            if (hover && draggingSlider == null) focusedEntry = entry;
+            int value = draggingSlider == entry ? draggingPreviewValue : entry.getter.getAsInt();
+            String label = font.plainSubstrByWidth(entry.name(chinese), w);
+            g.centeredText(font, label, x + w / 2, y - 14, entry == focusedEntry ? COL_ACCENT : COL_TEXT_PRIMARY);
+            drawSliderTrack(g, x, y, w, 18, entry, value, true, hover || entry == draggingSlider);
+            String formatted = entry.formatter.apply(value);
+            if (HdrDisplay.active(effective()) && effective().containsKey(entry.effectiveKey)) {
+                String actual = effective().get(entry.effectiveKey);
+                if (value == 0) {
+                    formatted += " · " + actual + (chinese ? " 尼特" : " nits");
+                } else if (draggingSlider != entry && !Integer.toString(value).equals(actual)) {
+                    formatted = value + " → " + actual + (chinese ? " 尼特" : " nits");
+                }
+            }
+            g.centeredText(font, font.plainSubstrByWidth(formatted, w - 6), x + w / 2, y + 5, COL_TEXT_PRIMARY);
+        }
     }
 
     private void renderPreviewMode(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
@@ -326,7 +429,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
 
             int sy = cy + 23;
             int sh = 12;
-            drawSliderTrack(g, sx, sy, sw, sh, active.min, active.max, val, true, true);
+            drawSliderTrack(g, sx, sy, sw, sh, active, val, true, true);
         } else {
             String msg = chinese ? "实时画面预览中 — 点击右上角或按 Esc 退出预览"
                     : "Live Preview — click top-right button or press Esc to return";
@@ -352,21 +455,25 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
                     ? RenderModeController.INSTANCE.label(chinese).getString()
                     : chinese ? "Minecraft 窗口" : "Minecraft window";
             badgeCol = COL_TEXT_SECONDARY;
-        } else if (effective.isEmpty()) {
+        } else if (settings.effective().isEmpty()) {
             pathBadge = chinese ? "● 等待 UE 连接" : "● Waiting UE";
             badgeCol = 0xFFD9B44A;
-        } else if ("1".equals(effective.get("HWRT"))) {
+        } else if ("1".equals(settings.effective().get("HWRT"))) {
             pathBadge = chinese ? "● 硬件光追" : "● Hardware RT";
             badgeCol = 0xFF5CD68D;
-        } else if ("1".equals(effective.get("VoxelGi"))) {
+        } else if ("1".equals(settings.effective().get("VoxelGi"))) {
             pathBadge = chinese ? "● 体素 DDA" : "● Voxel DDA";
             badgeCol = 0xFF5CC8E6;
-        } else if ("1".equals(effective.get("SoftwareLumen"))) {
+        } else if ("1".equals(settings.effective().get("SoftwareLumen"))) {
             pathBadge = chinese ? "● 软件 Lumen" : "● Software Lumen";
             badgeCol = 0xFF5CC8E6;
         } else {
             pathBadge = chinese ? "● 光栅化" : "● Raster";
             badgeCol = 0xFFE8B44C;
+        }
+        if (HdrDisplay.active(effective()) && (!RenderModeController.INSTANCE.available() || RenderModeController.INSTANCE.active())) {
+            String withHdr = pathBadge + " · " + effective().get("HdrFormat");
+            if (searchBox == null || font.width(withHdr) + 16 < searchBox.getX()) pathBadge = withHdr;
         }
         g.text(font, pathBadge, 10, 19, badgeCol);
 
@@ -411,8 +518,8 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
         if (stats != null && stats.frameMs() > 0.01f) {
             parts.add(Math.round(1000.0f / stats.frameMs()) + " FPS");
         }
-        String inRaw = effective.get("RenderInput");
-        String outRaw = effective.get("RenderOutput");
+        String inRaw = settings.effective().get("RenderInput");
+        String outRaw = settings.effective().get("RenderOutput");
         if (inRaw != null && !inRaw.equals("0x0")) {
             String inFmt = inRaw.replace('x', '×');
             if (outRaw != null && !outRaw.equals("0x0") && !outRaw.equals(inRaw)) {
@@ -421,7 +528,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
                 parts.add(inFmt);
             }
         } else {
-            String scaleRaw = effective.get("r.ScreenPercentage");
+            String scaleRaw = settings.effective().get("r.ScreenPercentage");
             if (scaleRaw != null && !"0".equals(scaleRaw)) {
                 try {
                     int pct = (int) Math.round(Double.parseDouble(scaleRaw));
@@ -502,7 +609,8 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
             }
 
             OptionEntry entry = row.entry;
-            boolean active = entry.disabledReason() == null;
+            String disabled = entry.disabledReason();
+            boolean active = disabled == null;
             boolean hovered = inRect(mouseX, mouseY, listX, ry, listW - 6, row.height)
                     && mouseY >= listY && mouseY <= listY + listH;
             boolean modified = Boolean.TRUE.equals(entry.modifiedCheck.get());
@@ -541,7 +649,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
                 }
                 case SLIDER -> {
                     int val = draggingSlider == entry ? draggingPreviewValue : entry.getter.getAsInt();
-                    drawSliderTrack(g, cx, cy, ctrlW, ch, entry.min, entry.max, val, active, ctrlHover || draggingSlider == entry);
+                    drawSliderTrack(g, cx, cy, ctrlW, ch, entry, val, active, ctrlHover || draggingSlider == entry);
                     String formatted = font.plainSubstrByWidth(entry.formatter.apply(val), ctrlW - 8);
                     g.centeredText(font, formatted, cx + ctrlW / 2, cy + (ch - font.lineHeight) / 2,
                             active ? COL_TEXT_PRIMARY : COL_TEXT_MUTED);
@@ -550,6 +658,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
                     String btnTxt = entry.kind == ControlKind.FOLD_TOGGLE
                             ? entry.formatter.apply(entry.getter.getAsInt())
                             : (chinese ? "执行" : "Run");
+                    if (!active && detailW == 0 && entry.id.equals("hdr_calibration")) btnTxt = disabled;
                     drawButton(g, cx, cy, ctrlW, ch, btnTxt, ctrlHover, active,
                             entry.kind == ControlKind.FOLD_TOGGLE && expertExpanded);
                 }
@@ -570,9 +679,11 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     }
 
     private void drawSliderTrack(GuiGraphicsExtractor g, int x, int y, int w, int h,
-                                 int min, int max, int val, boolean active, boolean highlight) {
+                                 OptionEntry entry, int val, boolean active, boolean highlight) {
         g.fill(x, y, x + w, y + h, COL_CTRL_BG);
-        double frac = max > min ? BridgeMath.clamp((val - min) / (double) (max - min), 0.0, 1.0) : 0.0;
+        double frac = entry.max > entry.min
+                ? BridgeMath.clamp((val - entry.min) / (double) (entry.max - entry.min), 0.0, 1.0) : 0.0;
+        if (entry.backingSettings.contains(Setting.HDR_PEAK_NITS)) frac = HdrDisplay.peakFraction(val);
         int fillW = (int) Math.round((w - 2) * frac);
         if (fillW > 0) {
             int fillCol = !active ? 0xFF283244 : (highlight ? COL_SLIDER_FILL_HOVER : COL_SLIDER_FILL);
@@ -683,7 +794,9 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
         if (needsResourceReload()) {
             footerHint = chinese ? "● 关闭时将自动重载资源包" : "● Will reload resource packs on close";
         } else if (detailW == 0 && focusedEntry != null) {
-            footerHint = focusedEntry.name(chinese) + " · " + focusedEntry.impact.label(chinese);
+            footerHint = focusedEntry.backingSettings.contains(Setting.HDR_OUTPUT)
+                    ? HdrDisplay.report(effective(), chinese)
+                    : focusedEntry.name(chinese) + " · " + focusedEntry.impact.label(chinese);
         }
         if (footerHint != null) {
             int hx = resetAllX + resetAllW + 10;
@@ -726,6 +839,28 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
         double mx = event.x();
         double my = event.y();
         int button = event.button();
+
+        if (calibrationUntilNs != 0) {
+            if (button == InputConstants.MOUSE_BUTTON_LEFT && inRect(mx, my, previewBtnX, previewBtnY, previewBtnW, previewBtnH)) {
+                stopHdrCalibration();
+                return true;
+            }
+            for (int i = 0; i < calibrationSliders.size(); i++) {
+                int x = calibrationTrackX(i);
+                if (!inRect(mx, my, x, height - 26, calibrationTrackWidth(), 18)) continue;
+                focusedEntry = calibrationSliders.get(i);
+                if (button == InputConstants.MOUSE_BUTTON_LEFT) {
+                    draggingSlider = focusedEntry;
+                    dragTrackX = x;
+                    dragTrackW = calibrationTrackWidth();
+                    updateSliderDrag(mx, dragTrackX, dragTrackW, true);
+                } else if (button == InputConstants.MOUSE_BUTTON_RIGHT) {
+                    focusedEntry.resetter.run();
+                }
+                break;
+            }
+            return true;
+        }
 
         // Preview button works even in preview mode
         if (button == InputConstants.MOUSE_BUTTON_LEFT && minecraft.level != null
@@ -896,6 +1031,10 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     @Override
     public boolean keyPressed(KeyEvent event) {
         if (event.key() == InputConstants.KEY_ESCAPE) {
+            if (calibrationUntilNs != 0) {
+                stopHdrCalibration();
+                return true;
+            }
             if (manualPreview) {
                 manualPreview = false;
                 return true;
@@ -908,6 +1047,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
             onClose();
             return true;
         }
+        if (calibrationUntilNs != 0 && !calibrationSliders.contains(focusedEntry)) return true;
         if (searchBox != null && searchBox.isFocused()) {
             return keySearch(searchBox, event);
         }
@@ -920,7 +1060,8 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
             if (focusedEntry.kind == ControlKind.SLIDER && (event.key() == InputConstants.KEY_LEFT || event.key() == InputConstants.KEY_RIGHT)) {
                 int cur = focusedEntry.getter.getAsInt();
                 int dir = event.key() == InputConstants.KEY_LEFT ? -1 : 1;
-                int next = BridgeMath.clamp(cur + dir * focusedEntry.step, focusedEntry.min, focusedEntry.max);
+                int next = focusedEntry.backingSettings.contains(Setting.HDR_PEAK_NITS) ? HdrDisplay.stepPeak(cur, dir)
+                        : BridgeMath.clamp(cur + dir * focusedEntry.step, focusedEntry.min, focusedEntry.max);
                 if (next != cur) {
                     focusedEntry.setter.accept(next);
                 }
@@ -948,7 +1089,8 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
         double frac = BridgeMath.clamp((mouseX - trackX) / Math.max(1.0, trackW), 0.0, 1.0);
         int raw = e.min + (int) Math.round(frac * (e.max - e.min));
         int stepped = e.min + Math.round((raw - e.min) / (float) e.step) * e.step;
-        int clamped = BridgeMath.clamp(stepped, e.min, e.max);
+        int clamped = e.backingSettings.contains(Setting.HDR_PEAK_NITS) ? HdrDisplay.peakNits(frac)
+                : BridgeMath.clamp(stepped, e.min, e.max);
         boolean changed = clamped != draggingPreviewValue;
         draggingPreviewValue = clamped;
         long now = System.nanoTime();
@@ -993,33 +1135,13 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     }
 
     private boolean needsResourceReload() {
-        return !bridgeSettings.effectiveRelief().equals(initialRelief)
-                || minecraft.options.mipmapLevels().get() != initialMipmap;
+        return settings.needsResourceReload(minecraft);
     }
 
     private void resetCurrentCategory() {
         try {
-            var settings = VoxGlintOptionCatalog.settingsForCategory(allOptions, activeCategory);
-            BridgeQuality nextQuality = null;
-            BridgeSettings nextBridge = bridgeSettings;
-            if (activeCategory == Category.GENERAL) {
-                nextQuality = BridgeQuality.Startup;
-                nextBridge = bridgeSettings.withDisableRayTracing(false);
-            } else if (activeCategory == Category.DISTANT_TERRAIN) {
-                FarTerrainSettings.DEFAULT.save();
-            } else if (activeCategory == Category.MATERIALS) {
-                nextBridge = new BridgeSettings(bridgeSettings.debugPanel(),
-                        BridgeSettings.Toggle.STARTUP, TerrainReliefSettings.DEFAULT, true, false,
-                        bridgeSettings.disableRayTracing(), BridgeSettings.DEFAULT_TERRAIN_FILTERING,
-                        BridgeSettings.DEFAULT_TERRAIN_ANISOTROPY);
-            } else if (activeCategory == Category.PHOTO_ADVANCED) {
-                nextBridge = bridgeSettings.withDebugPanel(BridgeSettings.Toggle.STARTUP);
-            }
-            VoxGlintProfiles.reset(nextQuality, graphics, settings, bridgeSettings, nextBridge);
-            bridgeSettings = nextBridge;
-            if (nextQuality != null) {
-                quality = nextQuality;
-            }
+            var categorySettings = VoxGlintOptionCatalog.settingsForCategory(allOptions, activeCategory);
+            settings.resetCategory(activeCategory, categorySettings);
             notifyInfo("已重置本页设置", "Reset settings on this page");
             rebuildRows();
         } catch (IOException e) {
@@ -1029,10 +1151,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
 
     private void resetAllSettings() {
         try {
-            VoxGlintProfiles.resetAll(graphics, bridgeSettings);
-            FarTerrainSettings.DEFAULT.save();
-            quality = BridgeQuality.Startup;
-            bridgeSettings = BridgeSettings.DEFAULT;
+            settings.resetAll();
             notifyInfo("已恢复全部默认设置", "Restored all defaults");
             rebuildRows();
         } catch (IOException e) {
@@ -1054,20 +1173,19 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     // -------------------------------------------------------------------------
     @Override public Minecraft minecraft() { return minecraft; }
     @Override public boolean chinese() { return chinese; }
-    @Override public BridgeQuality quality() { return quality; }
-    @Override public void setQuality(BridgeQuality quality) { this.quality = quality; }
-    @Override public BridgeGraphicsSettings graphics() { return graphics; }
-    @Override public BridgeSettings bridge() { return bridgeSettings; }
-    @Override public void setBridge(BridgeSettings bridge) { this.bridgeSettings = bridge; }
-    @Override public Map<String, String> effective() { return effective; }
+    @Override public BridgeQuality quality() { return settings.quality(); }
+    @Override public void setQuality(BridgeQuality quality) { settings.setQuality(quality); }
+    @Override public BridgeGraphicsSettings graphics() { return settings.graphics(); }
+    @Override public BridgeSettings bridge() { return settings.bridge(); }
+    @Override public void setBridge(BridgeSettings bridge) { settings.setBridge(bridge); }
+    @Override public Map<String, String> effective() { return settings.effective(); }
     @Override public boolean expertExpanded() { return expertExpanded; }
     @Override public void setExpertExpanded(boolean expanded) { this.expertExpanded = expanded; }
 
     @Override
     public void saveQuality(BridgeQuality next) {
         try {
-            VoxGlintProfiles.applyPreset(next, graphics);
-            quality = next;
+            settings.saveQuality(next);
             rebuildRows();
         } catch (IOException e) {
             notifyError("无法保存画质预设", "Could not save quality preset", e);
@@ -1077,7 +1195,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     @Override
     public void saveGraphics(Map<BridgeGraphicsSettings.Setting, Integer> updates) {
         try {
-            graphics.changeAll(updates);
+            settings.saveGraphics(updates);
         } catch (IOException e) {
             notifyError("无法保存图形设置", "Could not save graphics settings", e);
         }
@@ -1086,8 +1204,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     @Override
     public void saveBridge(BridgeSettings next) {
         try {
-            next.save();
-            bridgeSettings = next;
+            settings.saveBridge(next);
         } catch (IOException e) {
             notifyError("无法保存设置", "Could not save settings", e);
         }
@@ -1096,7 +1213,7 @@ public final class UnrealSettingsScreen extends McScreen implements VoxGlintOpti
     @Override
     public void saveFarTerrain(FarTerrainSettings next) {
         try {
-            next.save();
+            settings.saveFarTerrain(next);
         } catch (IOException e) {
             notifyError("无法保存远景地形设置", "Could not save distant terrain settings", e);
         }

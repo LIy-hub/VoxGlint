@@ -108,7 +108,7 @@ bool FBridgeOrbitVisibilityTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("A second overworld sky does not imply orbital terrain hiding"),
         BridgeScene::AllowsOrbit(TEXT("test:overworld"), OptIn));
     TestTrue(TEXT("Additional dimensions must be explicitly named"), BridgeScene::AllowsOrbit(TEXT("test:orbital"), OptIn));
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS || PLATFORM_MAC
     FLodContractSnapshot Snapshot;
     Snapshot.SetNearCoverage(77, 77, true);
     TestEqual(TEXT("Hidden columns remain resident"), Snapshot.ResidentNearColumns, 77);

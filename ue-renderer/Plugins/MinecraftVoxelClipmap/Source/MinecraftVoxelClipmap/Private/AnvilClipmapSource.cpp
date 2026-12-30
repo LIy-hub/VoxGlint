@@ -69,6 +69,11 @@ public:
         Store->VisitStreamingColumns(Bounds, MarkColumn);
     }
 
+    bool HasKnownEmptyColumn(FIntPoint Chunk) const override
+    {
+        return Store->HasKnownEmptyColumn(Chunk);
+    }
+
     bool SupportsDeferredRegionBake() const override { return true; }
 
     EPyramidBrickLookup ReadPreparedStreamBrick(const FTileKey& Key, FPyramidBrick& Brick, FString&) override
@@ -83,6 +88,18 @@ public:
     }
 
     TArray<FIntPoint> TakeBootstrapRevalidation() override { return Store->TakeBootstrapRevalidation(); }
+
+    TBitArray<>* FindDeferredStreamSaves(FIntPoint Region) override
+    {
+        return Store->FindDeferredStreamSaves(Region);
+    }
+
+    bool TakeStreamBrickChanges(TArray<FTileKey>& Out) override
+    {
+        if (!bStreaming) return false;
+        Store->TakeStreamBrickChanges(Out);
+        return true;
+    }
 
     int64 GetStreamingRegionScratchBytes() const override
     {

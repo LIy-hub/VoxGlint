@@ -3,7 +3,57 @@
 #include "CoreMinimal.h"
 #include "Async/Future.h"
 
-class ABridgeViewer;
+// A synchronous capability interface; only shot-specific values/actions cross.
+class IBridgeShotHost
+{
+public:
+    struct FCameraCommand
+    {
+        FVector PosMC;
+        double YawDeg;
+        double PitchDeg;
+        float VerticalFov;
+    };
+    virtual ~IBridgeShotHost() = default;
+    virtual bool IsTerrainReady() const = 0;
+    virtual bool IsHudReady() const = 0;
+    virtual bool HasHand() const = 0;
+    virtual bool HasCamera() const = 0;
+    virtual int32 LoadedSectionCount() const = 0;
+    virtual int32 PendingSectionCount() const = 0;
+    virtual bool HasVisualEffects() const = 0;
+    virtual uint64 VisualSequence() const = 0;
+    virtual bool IsWorldTimed() const = 0;
+    virtual float IndoorMetering() const = 0;
+    virtual FVector2f AutoExposureBounds() const = 0;
+    virtual void ResetEnvironmentForPass(float Clock) = 0;
+    virtual bool ApplyCamera(const FCameraCommand& Command) = 0;
+#if PLATFORM_WINDOWS || PLATFORM_MAC
+    struct FLodPreflight
+    {
+        bool bContractExists = false;
+        bool bStrictMode = false;
+        bool bSatisfied = false;
+        uint32 WorldEpoch = 0;
+        bool bConclusiveFailure = false;
+        FString Reason;
+    };
+    struct FClipmapStats
+    {
+        int32 Visible = 0;
+        int32 Staged = 0;
+        int32 Pending = 0;
+    };
+    virtual FLodPreflight ReadLodPreflight(bool bStrictRequested) const = 0;
+    virtual FClipmapStats ReadClipmapStats() const = 0;
+    virtual bool BeginLodCapture(const FString& Name) = 0;
+    virtual TOptional<FString> LodDirectory() const = 0;
+    virtual void EndLodCapture(bool bSucceeded, const FString& Reason = {}) = 0;
+    virtual TOptional<FString> LodCaptureFailure() const = 0;
+    virtual bool FlushLodCapture() = 0;
+    virtual TOptional<FString> RecordLodFrameFailure(int32 Frame) = 0;
+#endif
+};
 class FViewport;
 class IFileHandle;
 
@@ -26,9 +76,9 @@ public:
     double GetEarthScrollX() const { return EarthScrollX; }
     double GetEarthScrollY() const { return EarthScrollY; }
 
-    void PreFrameTick(ABridgeViewer& Viewer);
-    bool ApplyCameraOverride(ABridgeViewer& Viewer);
-    void CaptureViewportFrame(ABridgeViewer& Viewer, FViewport* InViewport);
+    void PreFrameTick(IBridgeShotHost& Host);
+    bool ApplyCameraOverride(IBridgeShotHost& Host);
+    void CaptureViewportFrame(IBridgeShotHost& Host, FViewport* InViewport);
 
 private:
     struct FShotRow
@@ -70,9 +120,9 @@ private:
 
     bool LoadConfig(const FString& ConfigPath);
     bool LoadTrajectory(const FString& TrajectoryPath);
-    bool StartPass(ABridgeViewer& Viewer, int32 NextPassIndex);
-    bool FinishPass(ABridgeViewer& Viewer);
-    void Abort(ABridgeViewer& Viewer, const FString& Reason);
+    bool StartPass(IBridgeShotHost& Host, int32 NextPassIndex);
+    bool FinishPass(IBridgeShotHost& Host);
+    void Abort(IBridgeShotHost& Host, const FString& Reason);
     void ApplyRowCVars(const FShotRow& Row);
 
     bool bEnabled = false;
@@ -85,6 +135,7 @@ private:
     double FixedFps = 60.0;
     float BaseClock = 100.0f;
     bool bRequireClipmap = true;
+    bool bRequireLocalVolume = false;
     bool bStrictLod = false;
     bool bWriteRaw = true;
     bool bWritePng = false;
@@ -94,6 +145,7 @@ private:
     TArray<FShotRow> Rows;
     TArray<FPassSpec> Passes;
     TArray<FString> VoxelModes;
+    TArray<FString> CloudModes;
 
     int32 PassIndex = -1;
     int32 WarmupCounter = 0;

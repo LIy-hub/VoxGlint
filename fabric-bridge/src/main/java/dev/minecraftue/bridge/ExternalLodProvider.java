@@ -69,7 +69,7 @@ interface ExternalLodProvider extends AutoCloseable {
      * the requested area, refreshing already published data as well as initial DB keys.
      */
     final class DirtyKeys {
-        private static final int MAX_KEYS = 8192;
+        static final int MAX_KEYS = 8192;
         private LongLinkedOpenHashSet incoming = new LongLinkedOpenHashSet();
         private boolean overflow;
         private long dropped;

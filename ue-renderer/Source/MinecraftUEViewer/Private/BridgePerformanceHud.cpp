@@ -1,4 +1,5 @@
 #include "BridgePerformanceHud.h"
+#include "BridgeSessionPerf.h"
 
 #include "BridgeFrameGeneration.h"
 #include "DynamicRHI.h"
@@ -182,24 +183,49 @@ namespace
         FLighting Result;
         float WaterLumen = 0;
         bool bMatched = false;
+        const bool bCollectPasses = BridgeSessionPerf::Enabled();
+        FString PassLine;
         for (const FStatMessage& Msg : Packet->StatMessages)
         {
-            if (Msg.NameAndInfo.GetField<EStatDataType>() != EStatDataType::ST_double ||
-                Msg.NameAndInfo.GetRawName().GetNumber() != int32(FGPUStat::EType::Busy))
+            if (Msg.NameAndInfo.GetField<EStatDataType>() != EStatDataType::ST_double)
+            {
+                continue;
+            }
+            const int32 StatKind = Msg.NameAndInfo.GetRawName().GetNumber();
+            const bool bBusy = StatKind == int32(FGPUStat::EType::Busy);
+            const bool bWait = StatKind == int32(FGPUStat::EType::Wait);
+            if (!bBusy && !bWait)
             {
                 continue;
             }
             const FName Name = Msg.NameAndInfo.GetShortName();
+            const double Val = Msg.GetValue_double();
+            if (bCollectPasses && Val >= 0.02)
+            {
+                const FString S = Name.ToString();
+                if (S.StartsWith(TEXT("STAT_GPU0_")))
+                {
+                    // STAT_GPU0_Graphics0_<Pass> / STAT_GPU0_Compute0_<Pass> / STAT_GPU0_Copy0_<Pass>
+                    FString Rest = S.Mid(10).Replace(TEXT("\t"), TEXT(" ")).Replace(TEXT(";"), TEXT(" "));
+                    if (!PassLine.IsEmpty()) PassLine += TEXT(";");
+                    PassLine.Appendf(TEXT("%c:%s=%.4f"), bWait ? TEXT('W') : TEXT('B'), *Rest, Val);
+                }
+            }
+            if (!bBusy) continue;
             for (uint32 Index = 0; Index < UE_ARRAY_COUNT(Counters); ++Index)
             {
                 if ((Mask & (1u << Index)) && Names[Index] == Name)
                 {
                     const auto Bucket = Counters[Index].Bucket;
-                    (Bucket ? Result.*Bucket : WaterLumen) += float(Msg.GetValue_double());
+                    (Bucket ? Result.*Bucket : WaterLumen) += float(Val);
                     bMatched = true;
                     break;
                 }
             }
+        }
+        if (bCollectPasses && !PassLine.IsEmpty())
+        {
+            BridgeSessionPerf::GpuPasses(Stages.SessionFrame, MoveTemp(PassLine));
         }
         if (Result.LumenMs > 0 && Result.WaterTransMs > 0)
         {
@@ -230,7 +256,7 @@ void FBridgePerformanceHud::BindBeforeEnginePostInit()
 
 void FBridgePerformanceHud::Update(bool bVisible)
 {
-    bEnabled.Store(bVisible);
+    bEnabled.Store(bVisible || BridgeSessionPerf::Enabled());
     if (!bVisible)
     {
         NextSampleAt = 0;
@@ -283,17 +309,30 @@ void FBridgePerformanceHud::Update(bool bVisible)
 
 void FBridgePerformanceHud::PreRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& ViewFamily)
 {
-    if (!ViewFamily.bIsMainViewFamily || !bEnabled.Load() || !GSupportsTimestampRenderQueries)
+    if (!ViewFamily.bIsMainViewFamily || !bEnabled.Load())
     {
         return;
     }
     const double Now = FPlatformTime::Seconds();
+    if (BridgeSessionPerf::Enabled() && ViewFamily.Views.Num() == 1)
+    {
+        RtFamily = &ViewFamily;
+        RtGraph = &GraphBuilder;
+        RtFrame = ViewFamily.FrameCounter;
+        RtPreView = Now;
+        RtPreBase = RtPostBase = RtPrePost = 0;
+    }
+    if (!GSupportsTimestampRenderQueries)
+    {
+        return;
+    }
     ReadGpuQueries(Now);
     if (GpuFence.IsValid() || Now < NextGpuSampleAt || ViewFamily.Views.Num() != 1 || ViewFamily.EngineShowFlags.PathTracing)
     {
         return;
     }
-    NextGpuSampleAt = Now + SampleInterval;
+    NextGpuSampleAt = Now + (BridgeSessionPerf::Enabled() ? 0.0 : SampleInterval);
+    SourceFrame = ViewFamily.FrameCounter;
     MeasuredFamily = &ViewFamily;
     MeasuredGraph = &GraphBuilder;
     RecordedMarkers = 0;
@@ -308,6 +347,10 @@ void FBridgePerformanceHud::PreRenderViewFamily_RenderThread(FRDGBuilder& GraphB
 
 void FBridgePerformanceHud::PreRenderBasePass_RenderThread(FRDGBuilder& GraphBuilder, bool)
 {
+    if (&GraphBuilder == RtGraph && RtPreBase == 0)
+    {
+        RtPreBase = FPlatformTime::Seconds();
+    }
     if (&GraphBuilder == MeasuredGraph)
     {
         Mark(GraphBuilder, EMarker::BaseBegin);
@@ -317,6 +360,10 @@ void FBridgePerformanceHud::PreRenderBasePass_RenderThread(FRDGBuilder& GraphBui
 void FBridgePerformanceHud::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& View,
     const FRenderTargetBindingSlots&, TRDGUniformBufferRef<FSceneTextureUniformParameters>)
 {
+    if (View.Family == RtFamily && RtPostBase == 0)
+    {
+        RtPostBase = FPlatformTime::Seconds();
+    }
     if (View.Family == MeasuredFamily)
     {
         Mark(GraphBuilder, EMarker::BaseEnd);
@@ -332,6 +379,10 @@ void FBridgePerformanceHud::PostRenderBasePassDeferred_RenderThread(FRDGBuilder&
 void FBridgePerformanceHud::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View,
     const FPostProcessingInputs&)
 {
+    if (View.Family == RtFamily && RtPrePost == 0)
+    {
+        RtPrePost = FPlatformTime::Seconds();
+    }
     if (View.Family == MeasuredFamily)
     {
 #if STATS && HAS_GPU_STATS && RDG_EVENTS
@@ -351,6 +402,12 @@ void FBridgePerformanceHud::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBu
 
 void FBridgePerformanceHud::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& ViewFamily)
 {
+    if (&ViewFamily == RtFamily)
+    {
+        BridgeSessionPerf::RtStages(RtFrame, RtPreView, RtPreBase, RtPostBase, RtPrePost, FPlatformTime::Seconds());
+        RtFamily = nullptr;
+        RtGraph = nullptr;
+    }
     if (&ViewFamily != MeasuredFamily)
     {
         return;
@@ -439,12 +496,14 @@ void FBridgePerformanceHud::ReadGpuQueries(double Now)
     if (bValid)
     {
         // RQT_AbsoluteTime returns microseconds. The stamps describe the graphics queue timeline.
+        BridgeSessionPerf::GPU(SourceFrame, Timestamps);
         FGpuStages Stages{
             (Timestamps[1] - Timestamps[0]) * 0.001f,
             (Timestamps[2] - Timestamps[1]) * 0.001f,
             (Timestamps[3] - Timestamps[2]) * 0.001f,
             (Timestamps[4] - Timestamps[3]) * 0.001f
         };
+        Stages.SessionFrame = SourceFrame;
         const uint32 FsrIndex = uint32(EMarker::FsrEnd);
         if ((RecordedMarkers & (1u << FsrIndex)) != 0)
         {
@@ -455,7 +514,7 @@ void FBridgePerformanceHud::ReadGpuQueries(double Now)
             }
         }
 #if STATS && HAS_GPU_STATS && RDG_EVENTS
-        if (LightingCounters)
+        if (LightingCounters || (LightingSample && BridgeSessionPerf::Enabled()))
         {
             GStatsPipe.Launch(UE_SOURCE_LOCATION,
                 [Hud = StaticCastSharedRef<FBridgePerformanceHud>(AsShared()), Stages, Now, Id = LightingSample, Mask = LightingCounters]() mutable
@@ -472,6 +531,12 @@ void FBridgePerformanceHud::ReadGpuQueries(double Now)
 
 void FBridgePerformanceHud::Publish(FGpuStages Stages, double Now)
 {
+    if (BridgeSessionPerf::Enabled() && Stages.Lighting)
+    {
+        const auto& Fx = Stages.Lighting.GetValue();
+        BridgeSessionPerf::Lighting(Stages.SessionFrame, FString::Printf(TEXT("%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f"),
+            Fx.ShadowMs, Fx.LumenMs, Fx.MegaLightsMs, Fx.CloudFogMs, Fx.WaterTransMs, Fx.SkyMs, Fx.OtherMs));
+    }
     static const bool bTraceStages = FParse::Param(FCommandLine::Get(), TEXT("BridgeTraceGpuStages"));
     if (bTraceStages)
     {
