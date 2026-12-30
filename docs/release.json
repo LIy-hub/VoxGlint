@@ -1,20 +1,20 @@
 {
-  "tag_name": "v0.32.0",
-  "html_url": "https://github.com/LIy-hub/VoxGlint/releases/tag/v0.32.0",
-  "published_at": "2026-12-26T14:04:19Z",
+  "tag_name": "v0.33.0",
+  "html_url": "https://github.com/LIy-hub/VoxGlint/releases/tag/v0.33.0",
+  "published_at": "2026-12-30T08:21:57Z",
   "assets": [
     {
       "name": "SHA256SUMS.txt",
-      "size": 100,
-      "digest": "sha256:69a941b55fc5bd2bb45bee679b3f80945e64975e9853978ee001397d5644a19a",
-      "browser_download_url": "https://github.com/LIy-hub/VoxGlint/releases/download/v0.32.0/SHA256SUMS.txt",
+      "size": 99,
+      "digest": "sha256:21a03debab9dfc8c2162b21421bba04001b74a907f9dfb45ec9ae5a8108b7680",
+      "browser_download_url": "https://github.com/LIy-hub/VoxGlint/releases/download/v0.33.0/SHA256SUMS.txt",
       "state": "uploaded"
     },
     {
-      "name": "VoxGlint-v0.32.0-Windows-x64.zip",
-      "size": 710805323,
-      "digest": "sha256:06f36b88cac21a954d6725b2c84d6e6fe0e27a71c75f5a3d338aa0ece2b89f68",
-      "browser_download_url": "https://github.com/LIy-hub/VoxGlint/releases/download/v0.32.0/VoxGlint-v0.32.0-Windows-x64.zip",
+      "name": "VoxGlint-v0.33.0-Windows-x64.zip",
+      "size": 762545779,
+      "digest": "sha256:ae83152168b99bf57c99a240b2acfc9ea48e24ba3ec011a2b02a6d797b28287d",
+      "browser_download_url": "https://github.com/LIy-hub/VoxGlint/releases/download/v0.33.0/VoxGlint-v0.33.0-Windows-x64.zip",
       "state": "uploaded"
     }
   ]
