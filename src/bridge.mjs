@@ -61,14 +61,19 @@ function landscape() {
   }
   // Group tiles by pigment within each diagonal and draw the grass caps last.
   const floor = layers
-    .map((facets) => {
+    .map((facets, i) => {
       for (const cap of ["leaf", "moss"]) {
         const d = facets.get(cap);
         if (!d) continue;
         facets.delete(cap);
         facets.set(cap, d);
       }
-      return [...facets].map(([color, d]) => path(color, d)).join("");
+      const tiles = [...facets].map(([color, d]) => path(color, d)).join("");
+      return (
+        (i % 4 === 0 ? "<g>" : "") +
+        tiles +
+        (i % 4 === 3 || i === layers.length - 1 ? "</g>" : "")
+      );
     })
     .join("");
   const block = (x, y, z, w, h, top, left, right) =>
@@ -97,11 +102,13 @@ function landscape() {
   };
   return (
     floor +
+    "<g>" +
     pine(7.5, 1.5, 3, 0.5) +
     pine(1.5, 6.5, 5, 1) +
     pine(2.5, 9, 4, 0.5) +
     block(6, 8, 3.5, 1, 0.5, "sun", "dark", "leaf") +
-    block(8, 9, 3.5, 0.5, 0.5, "shade", "dark", "moss")
+    block(8, 9, 3.5, 0.5, 0.5, "shade", "dark", "moss") +
+    "</g>"
   );
 }
 
@@ -115,11 +122,13 @@ const terrain = `<svg viewBox="0 0 440 360" class="vb-draft" aria-hidden="true">
     <filter id="vb-shadow" x="-30%" y="-50%" width="160%" height="200%">
       <feGaussianBlur stdDeviation="8"/>
     </filter>
+    <g id="vb-torch"><path d="M234 160l6 3v19l-6-3Z" fill="#75421c"/><path d="M240 163l6-3v19l-6 3Z" fill="#ca7634"/><path d="M234 159v-8h3v-6h6v6h3v10l-6 3-6-3Z" fill="#fe9b24"/><path d="M237 154h6v6h-6Z" fill="#fffcbc"/></g>
   </defs>
   ${contact}
   ${rules}
   <path d="M60 252V125l160-80 160 80v127M60 125l160 80 160-80M220 205v127" fill="none" stroke="currentColor" stroke-width=".8" stroke-dasharray="4 4"/>
   <g id="vb-world" stroke="var(--vb-line)" stroke-width="var(--vb-width, .9)" stroke-linejoin="round">${landscape()}</g>
+  <use class="vb-ignite" href="#vb-torch"/>
   <path d="M60 125l160 80 160-80M220 205v127" fill="none" stroke="#516e89" stroke-width=".8" opacity=".42" stroke-dasharray="4 4"/>
   <path d="M57 125h6m-3-3v6m157 77h6m-3-3v6m157-80h6m-3-3v6" stroke="#215681" stroke-width="1.4"/>
 </svg>`;
@@ -157,7 +166,7 @@ const relay = `<svg viewBox="0 0 440 360" aria-hidden="true" class="vb-relay">
   </defs>
   <path d="M84 256l136-68 136 68-136 68Z" fill="#0065b0" fill-opacity=".22" filter="url(#vb-shadow)"/>
   <path d="M220 21V332M84 84V270M356 84V270M152 59V296M288 59V296M118 86V283M322 86V283" stroke="currentColor" stroke-dasharray="2 5"/>
-  <use href="#vb-slice" y="54"/>
+  <g class="vb-slab vb-lower"><use href="#vb-slice" y="54"/>
   <ellipse cx="220" cy="235" rx="121" ry="54" fill="url(#vb-lit)"/>
   <g class="vb-packets">
     <use href="#vb-unit" x="118" y="215"/>
@@ -165,14 +174,14 @@ const relay = `<svg viewBox="0 0 440 360" aria-hidden="true" class="vb-relay">
     <use href="#vb-unit" x="288" y="232"/>
     <use href="#vb-unit" x="322" y="170"/>
   </g>
-  <use href="#vb-slice"/>
+  </g><g class="vb-slab vb-middle"><use href="#vb-slice"/>
   <ellipse cx="220" cy="182" rx="126" ry="58" fill="url(#vb-lit)"/>
   <g class="vb-packets vb-echo">
     <use href="#vb-unit" x="288" y="158"/>
     <use href="#vb-unit" x="220" y="196"/>
     <use href="#vb-unit" x="152" y="143"/>
   </g>
-  <use href="#vb-slice" y="-54"/>
+  </g><g class="vb-slab vb-upper"><use href="#vb-slice" y="-54"/>
   <ellipse cx="220" cy="128" rx="118" ry="51" fill="url(#vb-lit)"/>
   <path d="M118 111l136 68m-102-85 136 68m-102-85 136 68M118 145l136-68m-102 85 136-68m-102 85 136-68" fill="none" stroke="#effbff" stroke-width=".7"/>
   <g class="vb-packets">
@@ -180,7 +189,7 @@ const relay = `<svg viewBox="0 0 440 360" aria-hidden="true" class="vb-relay">
     <use href="#vb-unit" x="220" y="49"/>
     <use href="#vb-unit" x="254" y="115"/>
     <use href="#vb-unit" x="288" y="63"/>
-  </g>
+  </g></g>
 </svg>`;
 
 const result = `<svg viewBox="0 0 440 360" class="vb-render" aria-hidden="true">
@@ -204,16 +213,18 @@ const result = `<svg viewBox="0 0 440 360" class="vb-render" aria-hidden="true">
     </linearGradient>
   </defs>
   ${contact}
-  <circle cx="268" cy="81" r="81" fill="url(#vb-glow)" opacity=".7"/>
+  <g class="vb-sun"><circle cx="268" cy="81" r="81" fill="url(#vb-glow)" opacity=".7"/>
   <circle cx="268" cy="81" r="27" fill="url(#vb-gold)"/>
-  <path d="M180 84h75v-3h-26v-3h-24v4h-25Zm96 10h100v-2h-36v-6h-30v4h-34Z" fill="#f3b361" opacity=".86"/>
+  <path d="M180 84h75v-3h-26v-3h-24v4h-25Zm96 10h100v-2h-36v-6h-30v4h-34Z" fill="#f3b361" opacity=".86"/></g>
   <use href="#vb-world"/>
-  <path d="M236 288l64-32v36l-64 32Z" fill="url(#vb-flow)"/>
+  <g class="vb-lightpass"><path d="M236 288l64-32v36l-64 32Z" fill="url(#vb-flow)"/>
   <path d="M236 288l64-32M244 284v16m8-20v9m18-18v25m12-31v15m9-20v22" stroke="#fffed9" opacity=".65"/>
-  <path d="M207 187h14m-10 4h18m-5 11h13m-8 7h10m-7 14h15m-12 9h10m0 9h6m4 4h9m-21 14h20m-2 8h10" stroke="#fff6c7" stroke-width="2"/>
+  <path class="vb-ripple" d="M207 187h14m-10 4h18m-5 11h13m-8 7h10m-7 14h15m-12 9h10m0 9h6m4 4h9m-21 14h20m-2 8h10" stroke="#fff6c7" stroke-width="2"/>
   <path fill="url(#vb-rays)" d="M249 95 84 221 153 231 258 94ZM268 100 156 262 170 267 273 100Z"/>
   <path fill="#ffde8f" d="M188 141h3v3h-3ZM228 123h2v2h-2ZM173 161h2v2h-2ZM219 150h3v3h-3ZM196 117h2v2h-2Z"/>
-  <ellipse class="vb-flare" cx="276" cy="144" rx="128" ry="88" fill="url(#vb-glow)" opacity=".33"/>
+  <use href="#vb-torch"/><circle cx="240" cy="154" r="41" fill="url(#vb-glow)" opacity=".9"/>
+  <ellipse class="vb-flare" cx="276" cy="144" rx="128" ry="88" fill="url(#vb-glow)" opacity=".33"/></g>
+  <g class="vb-proof vb-draft"><use href="#vb-world"/></g>
 </svg>`;
 
 export function bridge(t) {
@@ -227,5 +238,7 @@ export function bridge(t) {
       ([art, name, detail]) =>
         `<li>${art}<div><strong>${name}</strong><span>${detail}</span></div></li>`,
     )
-    .join("")}</ol>`;
+    .join(
+      "",
+    )}</ol><button type="button" class="vb-replay" hidden><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11a9 9 0 1 1 2.4 7M3 4v7h7"/></svg>${t("Replay animation", "重播演示")}</button>`;
 }

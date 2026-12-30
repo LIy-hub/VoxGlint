@@ -1,5 +1,145 @@
-// Sources are 0.33.0 stills or paths relative to the approved camera sessions.
+// Dedicated gallery photographs. No frames from the home or architecture reels.
 export const photos = [
+  [
+    "shore-shrine",
+    "shoot3/OnTour/Shoreline.png",
+    "water sky structures",
+    "Coastal pyramid",
+    "海边的沙漠神殿",
+    "Two red emblems overlook turquoise shallows at a desert pyramid.",
+    "沙漠神殿的双塔立在岸上，脚下的浅海透出青绿。",
+  ],
+  [
+    "prism-stair",
+    "lightset3/OnVeilNear/f001.png",
+    "light structures",
+    "Stained glass",
+    "彩窗映阶",
+    "Amber and turquoise light falls through stained glass, crossing a pale staircase and climbing the far wall.",
+    "高窗的彩色玻璃把阳光染成琥珀色和青蓝色，光带横过白石台阶，延伸到墙上。",
+  ],
+  [
+    "sentries",
+    "shoot3/OnTourB/TowerPine.png",
+    "sky structures",
+    "Spruce outpost",
+    "林间哨塔",
+    "A pillager outpost rises above a dense spruce forest on a rocky hilltop.",
+    "掠夺者前哨站立在岩坡上，塔楼越过层层云杉。",
+  ],
+  [
+    "glow-berries",
+    "shoot3/OnTour/Lush.png",
+    "light",
+    "Glow berries",
+    "发光浆果",
+    "Glow berries illuminate trailing vines and a narrow opening in a lush cave.",
+    "繁茂洞穴里，发光浆果照亮垂下的藤蔓，枝叶间透出一道石缝。",
+  ],
+  [
+    "badlands",
+    "shoot3/OnTourB/NewFires.png",
+    "sky light",
+    "Terracotta spires",
+    "陶瓦石林",
+    "Bands of orange and white terracotta catch the late sun above a lone acacia.",
+    "夕阳照亮橙白相间的陶瓦岩柱，金合欢树舒展在坡上。",
+  ],
+  [
+    "blue-hour",
+    "lightset3/station/OnBlueHour/f006.png",
+    "light structures water",
+    "Blue Hour Terminal",
+    "蓝调终点站",
+    "At a hand-built station, a glass roof casts cool light over a locomotive. Warm platform lamps reflect in the canal.",
+    "人工搭建的车站里，天窗的冷光落在机车上。站台一侧，暖色灯列映入水渠。",
+  ],
+  [
+    "maple-court",
+    "lightset3/OnGroveGallery/f001.png",
+    "light water structures",
+    "Crystal garden",
+    "枫火晶庭",
+    "A stone footpath crosses the pool between amethyst clusters and red leaves in a hand-built garden.",
+    "人工庭院里，石径穿过水池，紫水晶簇伸向红叶。",
+  ],
+  [
+    "wreck",
+    "shoot3/OnTourB/Marooned.png",
+    "water structures",
+    "Stranded hull",
+    "搁浅的船",
+    "Sunlight ripples across the shallows beside the half-buried hull of a shipwreck.",
+    "丛林外的海滩上，一截木船陷进白沙，浅水里泛起细碎的亮光。",
+  ],
+  [
+    "manor",
+    "shoot3/OnTourB/Manor.png",
+    "structures sky",
+    "Woodland mansion",
+    "林地府邸",
+    "Giant red mushrooms flank a woodland mansion tucked into a dark oak hillside.",
+    "深色橡木林顺着山坡长到府邸的屋檐，林间藏着两朵巨大的红蘑菇。",
+  ],
+  [
+    "stone-headland",
+    "shoot3/OnTour/Cape.png",
+    "sky water",
+    "Open water",
+    "岬角以外",
+    "Reeds and a stone headland frame a strip of open water below streaks of cloud.",
+    "石岬与长着甘蔗的浅滩伸向海面，云影在远处相接。",
+  ],
+  [
+    "mushroom-isle",
+    "shoot3/OnTour/Island.png",
+    "sky water",
+    "Mushroom isle",
+    "蘑菇岛",
+    "Long shadows from giant mushrooms cross a low island with the ocean on the horizon.",
+    "巨型蘑菇的影子斜穿海岛，远处是开阔的海面。",
+  ],
+  [
+    "cherry-bank",
+    "shoot3/OnTour/Garden.png",
+    "sky light",
+    "Cherry hillside",
+    "樱花坡",
+    "Morning light picks out the edges of the terraced hillside beneath the cherry canopy.",
+    "樱花树冠之间透进天光，照亮层叠草坡的边缘。",
+  ],
+];
+export const originals = [
+  ...photos,
+  [
+    "kelp-drift",
+    "shoot3/OnTourB/Drowned.png",
+    "water",
+    "Under the waves",
+    "水面之下",
+    "Kelp fronds rise from a shadowed seabed into the turquoise water.",
+    "一丛海带从水底伸向海面，日光透进浅蓝的海水。",
+  ],
+
+  [
+    "river-first",
+    "shoot3/OnMeanderStudy/f001.png",
+    "sky light water",
+    "First light",
+    "晨光",
+    "Low light turns the clouds above the savanna river gold.",
+    "太阳贴近地平线，稀树草原上空的云染上金色。",
+  ],
+  [
+    "river-noon",
+    "shoot3/OnMeanderStudy/f002.png",
+    "sky light water",
+    "Daylight",
+    "日光",
+    "From the same spot, higher sunlight reveals sand under the clear river.",
+    "同一机位，太阳升高后，可以看清河岸浅水下的沙地。",
+  ],
+
   [
     "falls",
     "v033/Pool",
@@ -17,16 +157,6 @@ export const photos = [
     "潜入水下",
     "Bubbles rise through blue water beneath the white foam of the falls.",
     "从潭底抬头，气泡穿过蓝色的水，向瀑布下方的白色泡沫升去。",
-  ],
-
-  [
-    "forest",
-    "OnForest/frame0252.png",
-    "water light",
-    "Pine shadows",
-    "云杉倒影",
-    "Ripples on a forest stream.",
-    "云杉林间蓝色的河面泛起细密的波纹。",
   ],
   [
     "ridge",
@@ -65,15 +195,6 @@ export const photos = [
     "日光照亮石峰与河湾。",
   ],
   [
-    "dawn",
-    "OnDawn/frame0084.png",
-    "water light sky",
-    "First light",
-    "破晓",
-    "First light through the trees.",
-    "清晨的光从树冠之间透出。",
-  ],
-  [
     "sand",
     "OnSunset/Mountain.png",
     "sky light",
@@ -91,9 +212,6 @@ export const photos = [
     "Blue water below the autumn trees.",
     "红叶映衬下的碧蓝水湾。",
   ],
-];
-export const originals = [
-  ...photos,
   [
     "vanilla033",
     "Vanilla84/vanilla.png",
@@ -105,5 +223,7 @@ export const originals = [
   ],
 ];
 export const widths = (source) =>
-  source.startsWith("v033/") ? [640, 1120, 1920, 2560] : [640, 800, 1120, 1920];
+  /^(v033|shoot3|lightset3)\//.test(source)
+    ? [640, 1120, 1920, 2560]
+    : [640, 800, 1120, 1920];
 export const heightOf = (source) => (widths(source).at(-1) * 9) / 16;

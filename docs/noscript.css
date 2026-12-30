@@ -1,29 +1,58 @@
-.no-js :is(.transport, .mobile-menu, .scene-tabs, .gallery-controls, .handle) {
-  display: none;
+.no-js
+:is(
+.appearance,
+.transport,
+.mobile-menu,
+.scene-tabs,
+.gallery-controls,
+.handle
+) {
+display: none;
 }
 .no-js .header {
-  position: relative;
-  height: auto;
-  display: block;
-  background: white;
-  color: var(--ink) !important;
-  margin: 0;
-  padding-block: 12px;
+position: relative;
+height: auto;
+display: block;
+background: var(--paper);
+color: var(--ink) !important;
+margin: 0;
+padding-block: 12px;
 }
 .no-js .header nav,
 .no-js .nav-center {
-  position: static;
-  transform: none;
-  padding: 0;
+position: static;
+transform: none;
+padding: 0;
 }
 
 .no-js .header nav {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 12px;
+display: flex;
+flex-wrap: wrap;
+justify-content: space-between;
+gap: 12px;
 }
 .no-js .header .compact {
-  color: white !important;
-  background: var(--blue) !important;
+color: white !important;
+background: var(--action) !important;
+}
+
+.no-js .landmark-list {
+display: none;
+}
+.no-js .landmark-media noscript img {
+width: 100%;
+height: 100%;
+object-fit: cover;
+}
+.no-js .landmarks figcaption noscript {
+display: flex;
+justify-content: center;
+gap: 14px 22px;
+flex-wrap: wrap;
+}
+.no-js .landmarks noscript a {
+display: inline-flex;
+align-items: center;
+color: var(--blue);
+gap: 6px;
 }

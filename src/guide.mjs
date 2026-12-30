@@ -1,3 +1,4 @@
+import { macPreview } from "./mac.mjs";
 import { repo, describe, size } from "./github.js";
 const versions = [
   ["26.4.1", 25, "0.20.1"],
@@ -17,6 +18,7 @@ const guideTag = `v${guideVersion}`;
 const bundle = `VoxGlint-${guideTag}-Windows-x64.zip`;
 const renderer = `VoxGlint-Renderer-${guideTag}-Windows-x64.zip`;
 export function guide({ t, intro, release, arrow, img }) {
+  const mac = macPreview(t, arrow);
   const table = `<table><caption>${guideTag} · ${t("Select one JAR per instance", "每个实例只选一个 JAR")}</caption><thead><tr><th scope="col">Minecraft</th><th scope="col">Java</th><th scope="col">Fabric Loader</th><th scope="col">JAR</th></tr></thead><tbody>${versions.map(([mc, java, loader]) => `<tr><th scope="row">${mc}</th><td>${java}</td><td>${loader}+</td><td><code>Fabric/${mc}/voxglint-${mc === "26.2" ? "" : "mc" + mc + "-"}${guideVersion}.jar</code></td></tr>`).join("")}</tbody></table>`;
   const requirements = t(
     "Windows x64 with DirectX 12 and Shader Model 6. The Unreal Engine runtime is included. No editor installation is required.",
@@ -52,7 +54,7 @@ export function guide({ t, intro, release, arrow, img }) {
       ),
     ],
   ];
-  const install = `<ol class="install-steps">${steps.map(([k, v], i) => `<li><strong>0${i + 1}　/　${k}</strong><p>${v}</p></li>`).join("")}</ol>`;
+  const install = `<ol class="install-steps">${steps.map(([k, v], i) => `<li><strong><span class="step-index">0${i + 1}</span>${k}</strong><p>${v}</p></li>`).join("")}</ol>`;
   const faq = [
     [
       t("The renderer never takes over.", "渲染器没有接管画面怎么办？"),
@@ -62,7 +64,10 @@ export function guide({ t, intro, release, arrow, img }) {
       ),
     ],
     [
-      t("Which ZIP should I import?", "导入 ZIP 时提示版本不匹配怎么办？"),
+      t(
+        "Which ZIP should I import on Windows?",
+        "Windows 导入 ZIP 时提示版本不匹配怎么办？",
+      ),
       t(
         `Use the inner ZIP named <code>${renderer}</code>. Update the JAR and renderer together, even if you tried a development build of the same version. If the title screen has no installer button, open VoxGlint Settings → General &amp; Display → Manage Windows Renderer.`,
         `选择内层的 <code>${renderer}</code>。用过同版本开发版也请同时更换 JAR 和渲染器。标题页没有安装入口时，可打开「VoxGlint 渲染设置 → 概览与显示 → 管理 Windows 渲染器」。`,
@@ -76,7 +81,10 @@ export function guide({ t, intro, release, arrow, img }) {
       ),
     ],
     [
-      t("Why does HDR Output still show SDR?", "为什么 HDR 输出仍显示 SDR？"),
+      t(
+        "Why does HDR Output still show SDR on Windows?",
+        "为什么 Windows 上的 HDR 输出仍显示 SDR？",
+      ),
       t(
         "Check that Windows HDR is on for the display that contains most of the game window. If that display does not report peak brightness, choose On and set the peak manually. The settings panel shows the active format and the reason for any fallback.",
         "多屏时以游戏窗口覆盖面积最大的屏幕为准，先在 Windows 中为它开启 HDR。如果屏幕没有报告峰值亮度，可将「自动」改为「开启」，再手动设定峰值。设置页会显示实际输出格式和回退原因。",
@@ -100,7 +108,7 @@ export function guide({ t, intro, release, arrow, img }) {
       ),
     ],
     [
-      t("Do I need an RTX card?", "需要 RTX 显卡吗？"),
+      t("Do I need an RTX card on Windows?", "Windows 版需要 RTX 显卡吗？"),
       t(
         "Software Lumen, voxel DDA and raster modes do not require hardware ray tracing. The DX12 and Shader Model 6 requirements still apply. Frame rate depends on scene, resolution and hardware.",
         "软件 Lumen、体素 DDA 和光栅模式无需硬件光追，仍需满足 DX12 与 Shader Model 6 要求。帧率取决于场景、分辨率和硬件。",
@@ -109,21 +117,22 @@ export function guide({ t, intro, release, arrow, img }) {
     [
       t("Is there a Mac download?", "有 Mac 版下载吗？"),
       t(
-        `The ${guideTag} player bundle targets Windows x64. The repository describes a separate developer build for Apple Silicon.`,
-        `${guideTag} 玩家整合包面向 Windows x64。代码仓库另有 Apple Silicon 开发构建说明。`,
+        `Choose the <a class="inline-link" href="download.html#macos">Mac preview</a> for Apple Silicon and Minecraft 26.2.`,
+        `搭载 Apple 芯片的 Mac 可选择独立的 <a class="inline-link" href="download.html#macos">Mac 预览版</a>，仅支持 Minecraft 26.2。`,
       ),
     ],
   ];
   const parts = [
     [
       "install",
-      t("Installation", "安装指南"),
-      `<p>${requirements}</p>${install}${arrow("download.html", t("Get VoxGlint", "下载 VoxGlint"))}`,
+      t("Windows installation", "Windows 安装"),
+      `<p>${requirements}</p>${install}${arrow("download.html#windows", t("Download for Windows", "下载 Windows 版"))}`,
     ],
-    ["versions", t("Version matrix", "版本对照"), table],
+    ["macos", t("macOS installation", "macOS 安装"), mac.install],
+    ["versions", t("Windows versions", "Windows 版本对照"), table],
     [
       "verify",
-      t("Verify the archive", "校验下载文件"),
+      t("Verify Windows ZIP", "Windows 文件校验"),
       `<p>${t("Open PowerShell in the download folder and run the following command. Compare every digit of the hash with SHA256SUMS.txt from the same GitHub release. If they differ, discard the ZIP and download it again.", "在下载目录中打开 PowerShell 并执行下方命令。将结果与同一发布页的 SHA256SUMS.txt 逐位比对。如果不一致，请弃用该 ZIP 并重新下载。")}</p><pre><code>Get-FileHash -LiteralPath "${bundle}" -Algorithm SHA256</code></pre>${arrow(repo + "/releases/tag/" + guideTag, t(`${guideTag} files and checksums`, `${guideTag} 文件与校验值`))}`,
     ],
     [
@@ -142,14 +151,17 @@ export function guide({ t, intro, release, arrow, img }) {
       `<div class="download-faq">${faq.map(([q, a]) => `<details><summary>${q}</summary><p>${a}</p></details>`).join("")}</div><p>${t("When reporting an issue, include the mod and game versions, GPU, driver, steps to reproduce and the relevant log excerpt. Remove personal information before posting.", "反馈时请提供模组与游戏版本、显卡、驱动、复现步骤及相关日志片段。公开前请移除个人信息。")}</p>${arrow(repo + "/issues", t("Report an issue", "反馈问题"))}`,
     ],
   ];
-  const docs = `${intro(`DOCUMENTATION / ${guideTag}`, t("Player guide", "玩家指南"), t(`This guide covers the ${guideTag} Windows bundle. If you have a different version, check its release notes.`, `本指南适用于 ${guideTag} Windows 整合包。安装其他版本时，请查阅对应的发布说明。`), arrow(repo + "/releases", t("All releases", "全部版本")))}
+  const docs = `${intro(`DOCUMENTATION / ${guideTag}`, t("Player guide", "玩家指南"), t(`Choose your platform for the Windows x64 bundle or the standalone Apple Silicon preview.`, `Windows x64 整合包与 Apple 芯片 Mac 预览版的安装方式不同，请按平台查看。`), arrow("#macos", t("Jump to Mac setup", "查看 Mac 安装步骤")))}
  <div class="manual shell"><nav aria-label="${t("On this page", "页内导航")}">${parts.map(([id, k], i) => `<a href="#${id}">0${i + 1}　${k}</a>`).join("")}${arrow(repo + "#readme", t("Project README", "项目说明"))}</nav><div>${parts.map(([id, k, v]) => `<section id="${id}"><h2>${k}</h2>${v}</section>`).join("")}</div></div>`;
   const { primary, others } = describe(release);
-  const download = `<section class="download shell">
+  const download = `<span id="windows" class="platform-anchor"></span><span id="macos" class="platform-anchor"></span>
+ <section class="download shell">
  <div class="download-intro"><p class="eyebrow">GET VOXGLINT</p><h1>${t("Get VoxGlint", "下载 VoxGlint")}</h1>
- <p>${t("Download one Windows bundle for all five Minecraft versions. When upgrading, replace your Fabric JAR and import the new renderer ZIP in game.", "五个 Minecraft 版本共用一份 Windows 整合包。升级时请更换对应版本的 Fabric 模组，并在游戏内导入同一包里的渲染器 ZIP。")}</p>
+ <nav class="platforms" aria-label="${t("Choose a platform", "选择平台")}"><a href="#windows" aria-controls="windows-panel">Windows</a><a href="#macos" aria-controls="mac-panel">macOS</a></nav>
+ <p class="mac-copy">${mac.requirements}</p>
+ <p class="windows-copy">${t("Download one Windows bundle for all five Minecraft versions. When upgrading, replace your Fabric JAR and import the new renderer ZIP in game.", "五个 Minecraft 版本共用一份 Windows 整合包。升级时请更换对应版本的 Fabric 模组，并在游戏内导入同一包里的渲染器 ZIP。")}</p>
  ${img("falls", "(max-width:760px) 95vw, 47vw", "download-image", true)}</div>
- <aside aria-label="${t("Release files", "发布文件")}"><div class="status-line"><span role="status" id="status">${t("Stable release", "正式版")}</span></div>
+ ${mac.panel}<aside id="windows-panel" aria-label="${t("Release files", "发布文件")}"><div class="status-line"><span role="status" id="status">${t("Windows x64 · Stable release", "Windows x64 · 正式版")}</span></div>
  <div class="download-meta"><strong id="tag">${release.tag_name}</strong><span id="date">${release.published_at.slice(0, 10)} UTC</span></div>
  <a class="button" id="main-download" href="${primary?.browser_download_url || release.html_url}">${primary ? t("Download for Windows", "下载 Windows 版") : t("Open release on GitHub", "前往 GitHub 发布页")}</a>
  <span id="package">${primary ? primary.name + " · " + size(primary.size) : ""}</span>
@@ -158,7 +170,8 @@ export function guide({ t, intro, release, arrow, img }) {
  <a id="notes" href="${release.html_url}">${t("Release notes", "版本说明")} ↗</a>
  <a href="${repo}/releases/latest">${t("Latest on GitHub", "前往 GitHub 查看最新版")} ↗</a>
  <p id="different" ${release.tag_name === guideTag ? "hidden" : ""}>${t(`This download differs from the ${guideTag} guide below. Check its release notes before installing.`, `本次下载与下方 ${guideTag} 指南对应的版本不同。请按下载版本的发布说明安装。`)}</p></aside></section>
- <section class="quick shell"><div><p class="eyebrow">WINDOWS / ${guideTag}</p><h2>${t("Before you install", "安装之前")}</h2><p>${requirements}</p>${arrow("docs.html", t("Read the installation guide", "查看安装指南"))}</div><div>${table}</div></section>
+ <section class="quick shell mac-quick"><div><p class="eyebrow">MACOS / ARM64</p><h2>${t("Start on Mac", "在 Mac 上启动")}</h2>${arrow("docs.html#macos", t("Read the Mac guide", "查看 Mac 安装指南"))}</div><div><p>${t("Extract the entire archive and install voxglint-0.33.0.jar as described in the README. Run Start.command and wait for the renderer window before starting Fabric 26.2.", "完整解压后，按包内 README 安装 voxglint-0.33.0.jar。先运行 Start.command，等渲染窗口打开后再启动 Fabric 26.2。")}</p></div></section>
+ <section class="quick shell win-quick"><div><p class="eyebrow">WINDOWS / ${guideTag}</p><h2>${t("Before you install", "安装之前")}</h2><p>${requirements}</p>${arrow("docs.html#install", t("Windows installation guide", "查看 Windows 安装指南"))}</div><div>${table}</div></section>
  `;
   return { docs, download };
 }

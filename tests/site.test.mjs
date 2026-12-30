@@ -186,7 +186,7 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
       async () => {
         await width(1280);
         await visit("gallery.html");
-        for (const category of ["sky", "light", "all", "water"]) {
+        for (const category of ["sky", "light", "structures", "all", "water"]) {
           await $('[data-gallery-filter="' + category + '"]').click();
           const shots = await $(".gallery-card:visible").evaluateAll((nodes) =>
             nodes.map((n) => n.dataset.galleryCategory),

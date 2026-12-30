@@ -4,6 +4,17 @@
   document.documentElement.classList.remove("no-js");
   const zh = document.documentElement.lang === "zh-CN";
   const init = () => {
+    // Deep links should open at their destination. Only animate in-page
+    // navigation after the reader chooses a link, avoiding a fly-by of
+    // everything above it (and unnecessary video requests along the way).
+    document.addEventListener(
+      "click",
+      (event) => {
+        if (event.target.closest('a[href^="#"]'))
+          document.documentElement.classList.add("smooth-links");
+      },
+      { capture: true },
+    );
     const legacy = {
       "#download": "download.html",
       "#install-guide": "docs.html#install",
@@ -15,23 +26,162 @@
     )
       location.replace(legacy[location.hash]);
     const language = document.querySelector(".language");
-    language?.addEventListener("click", () => {
-      language.hash = location.hash;
-    });
+    const platforms = document.querySelectorAll(".platforms a");
+    const guideLinks = document.querySelectorAll(
+      '.header a[href="docs.html"], .footer a[href="docs.html"]',
+    );
+    const downloadLink = document.querySelector(".header .compact");
+    const guidePage = document.querySelector(".manual");
+    const syncLinks = () => {
+      if (language) language.hash = location.hash;
+      const mac =
+        location.hash === "#macos" ||
+        (!platforms.length && location.hash === "#mac-verify");
+      if (platforms.length) {
+        const selected = mac ? "#macos" : "#windows";
+        for (const link of platforms) {
+          if (link.hash === selected)
+            link.setAttribute("aria-current", "location");
+          else link.removeAttribute("aria-current");
+        }
+        document.querySelector(".skip").setAttribute("href", selected);
+        for (const link of guideLinks)
+          link.setAttribute(
+            "href",
+            mac ? "docs.html#macos" : "docs.html#install",
+          );
+      }
+      if (downloadLink && (platforms.length || guidePage))
+        downloadLink.setAttribute(
+          "href",
+          mac ? "download.html#macos" : "download.html",
+        );
+    };
+    syncLinks();
+    addEventListener("hashchange", syncLinks);
 
-    const bridge = document.querySelector(".vb-sequence");
-    if (bridge && typeof IntersectionObserver === "function")
-      new IntersectionObserver(
-        ([entry], observer) => {
-          if (entry.isIntersecting) {
-            bridge.classList.add("in-view");
-            observer.disconnect();
-          }
-        },
-        { threshold: 0.2 },
-      ).observe(bridge);
-    // Cancel in-flight section animations when the preference changes.
+    // System mode has no stored override. The browser can react to OS changes
+    // with CSS alone, and tabs use the same preference after a page restore.
+    const appearance = document.querySelector(".appearance");
+    const themeToggle = document.getElementById("theme-toggle");
+    const options = document.getElementById("theme-options");
+    const nightChrome = document.getElementById("night-chrome");
+    if (appearance && themeToggle && options && nightChrome) {
+      const themeKey = "voxglint.theme";
+      const root = document.documentElement;
+      const setTheme = (value) => {
+        const theme = value === "light" || value === "dark" ? value : "system";
+        if (theme === "system") {
+          delete root.dataset.theme;
+          nightChrome.media = "(prefers-color-scheme: dark)";
+        } else {
+          root.dataset.theme = theme;
+          nightChrome.media = theme === "dark" ? "all" : "not all";
+        }
+        const radio = options.querySelector('input[value="' + theme + '"]');
+        radio.checked = true;
+        const title =
+          options.querySelector("legend").textContent +
+          " · " +
+          radio.nextElementSibling.textContent;
+        themeToggle.title = title;
+        themeToggle.setAttribute("aria-label", title);
+      };
+      const closeTheme = (restoreFocus = false) => {
+        if (options.hidden) return;
+        options.hidden = true;
+        themeToggle.setAttribute("aria-expanded", "false");
+        if (restoreFocus) themeToggle.focus({ preventScroll: true });
+      };
+      const restorePreference = () => {
+        let value;
+        try {
+          value = localStorage.getItem(themeKey);
+        } catch {
+          value = root.dataset.theme;
+        }
+        setTheme(value);
+      };
+      restorePreference();
+      themeToggle.addEventListener("click", (event) => {
+        // Moving focus to a radio and back during two quick taps makes mobile
+        // WebKit scroll the document. Only move focus on keyboard activation.
+        const keyboard = event.detail === 0;
+        if (!options.hidden) return closeTheme(keyboard);
+        options.hidden = false;
+        themeToggle.setAttribute("aria-expanded", "true");
+        if (keyboard)
+          options.querySelector(":checked").focus({ preventScroll: true });
+      });
+      options.addEventListener("change", ({ target }) => {
+        setTheme(target.value);
+        try {
+          if (target.value === "system") localStorage.removeItem(themeKey);
+          else localStorage.setItem(themeKey, target.value);
+        } catch {
+          // Browsers may deny storage. The selection still applies to this page.
+        }
+      });
+      options.addEventListener("click", (event) => {
+        if (event.target.matches("input") && event.detail > 0) closeTheme();
+      });
+      appearance.addEventListener("keydown", (event) => {
+        if (
+          !options.hidden &&
+          (event.key === "Escape" ||
+            (event.target.matches("input") &&
+              ["Enter", " "].includes(event.key)))
+        ) {
+          event.preventDefault();
+          closeTheme(true);
+        }
+      });
+      const dismissTheme = (event) => {
+        if (!options.hidden && !appearance.contains(event.target)) closeTheme();
+      };
+      document.addEventListener("focusin", dismissTheme);
+      document.addEventListener("pointerdown", dismissTheme);
+      addEventListener("storage", (event) => {
+        if (event.key === themeKey || event.key === null)
+          setTheme(event.newValue);
+      });
+      addEventListener("pageshow", (event) => {
+        if (!event.persisted) return;
+        closeTheme();
+        restorePreference();
+      });
+    }
     const motionPreference = matchMedia("(prefers-reduced-motion: reduce)");
+    const bridge = document.querySelector(".vb-sequence");
+    if (bridge) {
+      const replay = document.querySelector(".vb-replay");
+      replay.hidden = false;
+      const playDiagram = () => {
+        bridge.classList.remove("in-view");
+        void bridge.offsetWidth;
+        bridge.classList.add("in-view");
+      };
+      replay.addEventListener("click", playDiagram);
+      motionPreference.addEventListener?.("change", () => {
+        if (motionPreference.matches) bridge.classList.remove("in-view");
+      });
+      if (typeof IntersectionObserver === "function") {
+        const observer = new IntersectionObserver(
+          ([entry]) => {
+            if (!entry.isIntersecting) bridge.classList.remove("in-view");
+            else if (
+              entry.intersectionRatio >= 0.24 &&
+              !motionPreference.matches &&
+              !document.hidden
+            )
+              bridge.classList.add("in-view");
+          },
+          { threshold: [0, 0.24] },
+        );
+        observer.observe(bridge);
+      }
+    }
+    // Cancel in-flight section animations when the preference changes.
     const activeMotion = new Map();
     const motion = (target, frames, duration = 260, delay = 0) => {
       if (
@@ -74,7 +224,7 @@
     let currentSection;
     function markSection() {
       if (!contents.length) return;
-      // The guide has five headings. Only change the navigation on crossing one.
+      // Change the navigation only when crossing a section heading.
       const line = Math.max(125, innerHeight * 0.3);
       let next = contents[0].link;
       for (const { link, section } of contents) {
@@ -141,6 +291,16 @@
           const delay = arrived ? 0 : order * 60;
           const rise = arrived ? 8 : desktop ? 26 : 18;
           const duration = arrived ? 320 : desktop ? 580 : 500;
+          // The buttons below a playing scene must stay at a fixed hit
+          // position. Moving the box also makes scroll anchoring follow it.
+          if (el.matches(".landmark-frame")) {
+            motion(
+              el,
+              [{ opacity: arrived ? 0.86 : 0.5 }, { opacity: 1 }],
+              duration,
+            );
+            continue;
+          }
           if (el.matches(".exhibit, .cta")) {
             const image = el.querySelector(
               "article:not([hidden]) img, :scope > img",
@@ -187,6 +347,7 @@
         ".exhibit article:not([hidden]) .exhibit-copy",
         ".scene-tabs",
         ".engine > :is(p,h2,a)",
+        ".landmark-frame",
         ".cta",
         ".cta > div",
         ".gallery-card",
@@ -476,8 +637,9 @@
       );
     });
     if (filterButtons.length) {
+      const requested = new URLSearchParams(location.search).get("view");
       const initial = filterButtons.find(
-        (button) => button.getAttribute("aria-pressed") === "true",
+        (button) => button.dataset.galleryFilter === requested,
       );
       filterGallery(initial?.dataset.galleryFilter || "all");
     }
@@ -504,13 +666,41 @@
         document.getElementById("number").textContent =
           visibleItems().indexOf(item) + 1 + " / " + visibleItems().length;
 
-        preview.src = item.dataset.gallerySrc;
-        if (preview.tagName === "IMG")
-          preview.alt = item.dataset.galleryAlt || detail;
+        // Keep the already decoded thumbnail visible while fetching the
+        // 1440p photo. Only the most recent selection may finish the fade.
+        const thumb = item.querySelector("img");
+        const stage = preview.parentElement;
+        const haveThumb = thumb?.complete && thumb.naturalWidth;
+        stage.style.backgroundImage = haveThumb
+          ? "url(" + JSON.stringify(thumb.currentSrc) + ")"
+          : "";
+        activeMotion.get(preview)?.cancel();
+        preview.style.opacity = haveThumb ? "0" : "";
+        preview.setAttribute("aria-busy", "true");
+        preview.alt = item.dataset.galleryAlt || detail;
         if (caption) caption.textContent = detail;
-        if (switched) {
-          motion(preview, [{ opacity: 0.78 }, { opacity: 1 }], 210);
-        }
+        preview.onload = () => {
+          if (current !== item) return;
+          preview.removeAttribute("aria-busy");
+          preview.style.opacity = "";
+          if (switched || haveThumb)
+            motion(
+              preview,
+              [{ opacity: haveThumb ? 0 : 0.8 }, { opacity: 1 }],
+              230,
+            );
+        };
+        preview.onerror = () => {
+          if (current !== item) return;
+          preview.removeAttribute("aria-busy");
+          if (caption)
+            caption.textContent =
+              detail +
+              (document.documentElement.lang === "zh-CN"
+                ? " · 原图加载失败"
+                : " · Full image unavailable");
+        };
+        preview.src = item.dataset.gallerySrc;
         const disabled = visibleItems().length < 2;
         for (const control of [previous, next]) {
           if (control) {
@@ -536,6 +726,10 @@
           origin.focus({ preventScroll: true });
         origin = null;
         current = null;
+        preview.onload = preview.onerror = null;
+        preview.removeAttribute("aria-busy");
+        preview.parentElement.style.backgroundImage = "";
+        preview.style.opacity = "";
         activeMotion.get(preview)?.cancel();
       };
       const close = () => {

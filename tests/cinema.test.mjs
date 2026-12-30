@@ -36,9 +36,9 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
           v.currentSrc.includes(id) && v.muted && !v.paused && v.currentTime > 0
         );
       }, id);
-    await waitReel("inlet-wide");
+    await waitReel("wilds-wide");
     await page.locator(".next").click();
-    await waitReel("coast-wide");
+    await waitReel("nether-wide");
     await page.locator(".playback").click();
     await page.locator(".next").click();
     assert.equal(await page.locator("#counter").textContent(), "03");
@@ -50,7 +50,7 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
     );
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".playback").click();
-    await waitReel("grove-tall");
+    await waitReel("orrery-tall");
     assert.ok(!movies.some((url) => url.includes("voxglint-film")));
     await page.locator(".watch").click();
     await page.waitForFunction(
@@ -98,7 +98,7 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
     });
     await page.keyboard.press("Escape");
     await page.locator(".film").waitFor({ state: "hidden" });
-    await waitReel("grove-tall");
+    await waitReel("orrery-tall");
     assert.ok(await screen.evaluate((v) => v.paused));
     for (const btn of await page.locator(".scene-tabs button").all()) {
       await btn.click();

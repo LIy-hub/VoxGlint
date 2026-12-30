@@ -1,8 +1,11 @@
+import { mediaFiles } from "./media.mjs";
+import { fontFiles } from "./fonts.mjs";
 import { cp, readFile, readdir } from "node:fs/promises";
-import { originals, widths } from "../src/photos.mjs";
 // Only allow production files into the public Pages folder.
 const allow = new Set([
   ".nojekyll",
+  ...mediaFiles.map((file) => "assets/" + file),
+  ...fontFiles.map((file) => "assets/fonts/" + file),
   "release.json",
   "interactions.js",
   "download.js",
@@ -11,21 +14,8 @@ const allow = new Set([
   "noscript.css",
   "bridge.css",
   "cinema.js",
-  "assets/cinema/voxglint-film.mp4",
-  "assets/cinema/voxglint-film-mobile.mp4",
   "assets/voxglint.svg",
-  "assets/voxglint-48.png",
-  "assets/voxglint-180.png",
 ]);
-for (const scene of ["inlet", "coast", "grove"])
-  for (const ratio of ["wide", "tall"])
-    for (const ext of ["webp", "mp4"])
-      allow.add("assets/cinema/" + scene + "-" + ratio + "." + ext);
-for (const [id, source] of originals)
-  for (const w of widths(source))
-    allow.add(
-      `assets/${source.startsWith("v033/") ? "" : "cinema/"}${id}-${w}.webp`,
-    );
 for (const prefix of ["", "zh/"])
   for (const p of ["index", "download", "docs", "technology", "gallery"])
     allow.add(prefix + p + ".html");

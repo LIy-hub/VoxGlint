@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { restoreTheme } from "./src/appearance.mjs";
 import http from "node:http";
 import { open, realpath } from "node:fs/promises";
 import { resolve, extname, sep } from "node:path";
@@ -13,13 +15,16 @@ const types = {
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".webp": "image/webp",
+  ".avif": "image/avif",
   ".mp4": "video/mp4",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
 };
+const themeHash = createHash("sha256").update(restoreTheme).digest("base64");
 const headers = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
-  "Content-Security-Policy":
-    "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; connect-src 'self'",
+  "Content-Security-Policy": `default-src 'self'; script-src 'self' 'sha256-${themeHash}'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; connect-src 'self'`,
 };
 
 // Support one media seek per request. Unknown units and multipart requests

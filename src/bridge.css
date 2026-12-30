@@ -18,7 +18,7 @@
 .vb-sequence svg {
   display: block;
   width: 100%;
-  color: #63809a;
+  color: var(--diagram, #63809a);
   height: auto;
 }
 .vb-sequence strong,
@@ -91,45 +91,178 @@
   background-repeat: no-repeat;
   background-position: 50%;
 }
-@media (prefers-reduced-motion: no-preference) {
-  .vb-sequence.in-view li + li::after {
-    animation: vb-transfer 1.1s linear;
+.vb-replay:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  font-size: 14px;
+  font-weight: 520;
+  color: var(--blue);
+}
+#bridge .vb-replay:not([hidden]) {
+  display: flex;
+  margin: 24px auto 0;
+}
+.engine .vb-replay + .text-link {
+  margin-inline-start: 22px;
+}
+.vb-proof {
+  opacity: 0;
+  pointer-events: none;
+}
+.vb-sequence .vb-draft #vb-world > g:nth-child(2) {
+  --beat: 0.08s;
+}
+.vb-sequence .vb-draft #vb-world > g:nth-child(3) {
+  --beat: 0.16s;
+}
+.vb-sequence .vb-draft #vb-world > g:nth-child(4) {
+  --beat: 0.24s;
+}
+.vb-sequence .vb-draft #vb-world > g:nth-child(5) {
+  --beat: 0.32s;
+}
+.vb-sequence .vb-draft #vb-world > g:nth-child(6) {
+  --beat: 0.4s;
+}
+.vb-sequence.in-view .vb-draft #vb-world > g {
+  animation: vb-assemble 0.68s cubic-bezier(0.21, 0.75, 0.2, 1) var(--beat, 0s)
+    backwards;
+}
+.vb-sequence.in-view .vb-ignite {
+  animation: vb-place 0.5s cubic-bezier(0.2, 0.75, 0.22, 1) 0.84s backwards;
+}
+.vb-sequence.in-view li + li::after {
+  animation: vb-transfer 0.9s ease-in-out 1.1s both;
+}
+.vb-sequence.in-view li:last-child::after {
+  animation-delay: 2.53s;
+}
+.vb-lower {
+  --lift: 42px;
+}
+.vb-middle {
+  --lift: 0px;
+}
+.vb-upper {
+  --lift: -42px;
+}
+.vb-sequence.in-view .vb-slab {
+  animation: vb-split 1.66s cubic-bezier(0.45, 0, 0.3, 1) 1.26s;
+}
+.vb-sequence.in-view .vb-packets {
+  animation: vb-rise 1.18s ease-in-out 1.5s;
+}
+.vb-sequence.in-view .vb-echo {
+  animation-delay: 1.66s;
+}
+.vb-sequence.in-view .vb-sun {
+  animation: vb-sun 1.2s ease-out 2.82s backwards;
+}
+.vb-sequence.in-view .vb-proof {
+  animation: vb-develop 1.24s cubic-bezier(0.45, 0.05, 0.2, 1) 2.8s backwards;
+}
+.vb-sequence.in-view .vb-lightpass {
+  animation: vb-gold 0.94s ease-out 3.32s backwards;
+}
+.vb-sequence.in-view .vb-flare {
+  animation: vb-light 1.35s ease 3.26s;
+}
+.vb-sequence.in-view .vb-ripple {
+  animation: vb-sparkle 0.92s ease 3.28s 2;
+}
+@keyframes vb-assemble {
+  from {
+    opacity: 0.25;
+    transform: translateY(27px);
   }
-  .vb-sequence.in-view li:last-child::after {
-    animation-delay: 1.9s;
+  to {
+    opacity: 1;
+    transform: none;
   }
-  .vb-sequence.in-view .vb-packets {
-    animation: vb-rise 1.55s ease-in-out 0.6s;
+}
+@keyframes vb-place {
+  from {
+    opacity: 0;
+    transform: translateY(-35px);
   }
-  .vb-sequence.in-view .vb-echo {
-    animation-delay: 0.9s;
+  74% {
+    opacity: 1;
+    transform: translateY(1px);
   }
-  .vb-sequence.in-view .vb-flare {
-    animation: vb-light 1.3s ease-in-out 2.5s;
+}
+@keyframes vb-transfer {
+  from {
+    background-position: -50%;
+    opacity: 0;
   }
-  @keyframes vb-transfer {
-    from {
-      background-position: -50%;
-      opacity: 0;
-    }
-    20%,
-    72% {
-      opacity: 1;
-    }
-    to {
-      background-position: 150%;
-      opacity: 0;
-    }
+  20%,
+  72% {
+    opacity: 1;
   }
-  @keyframes vb-rise {
-    50% {
-      transform: translateY(-15px);
-    }
+  to {
+    background-position: 150%;
+    opacity: 0;
   }
-  @keyframes vb-light {
-    45% {
-      opacity: 0.83;
-    }
+}
+@keyframes vb-rise {
+  40% {
+    transform: translateY(-23px);
+  }
+  62% {
+    transform: translateY(-17px);
+  }
+}
+@keyframes vb-split {
+  0%,
+  100% {
+    transform: none;
+  }
+  28% {
+    transform: translateY(calc(-1 * var(--lift)));
+  }
+  63% {
+    transform: translateY(calc(0.4 * var(--lift)));
+  }
+}
+@keyframes vb-sun {
+  from {
+    opacity: 0;
+    transform: translate(-17px, 72px);
+  }
+  54% {
+    opacity: 1;
+  }
+}
+@keyframes vb-develop {
+  0% {
+    opacity: 1;
+    clip-path: inset(0);
+  }
+  95% {
+    opacity: 1;
+    clip-path: inset(0 0 0 100%);
+  }
+  to {
+    opacity: 0;
+    clip-path: inset(0 0 0 100%);
+  }
+}
+@keyframes vb-gold {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes vb-light {
+  45% {
+    opacity: 0.82;
+  }
+}
+@keyframes vb-sparkle {
+  50% {
+    transform: translateX(5px);
+    opacity: 0.36;
   }
 }
 @media (max-width: 1050px) {
@@ -167,5 +300,198 @@
   }
   .vb-sequence span {
     font-size: clamp(12px, 2.9vw, 15px);
+  }
+}
+
+/* Architecture reel. The image size is stable while the scene changes. */
+.landmarks {
+  margin: clamp(44px, 6vw, 104px) auto 0;
+}
+.landmark-frame {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  aspect-ratio: 2.03;
+  /* Clip both video layers together. Rounded overflow stalled their first
+     crossfade on desktop Edge, even when both clips were already buffered. */
+  clip-path: inset(0 round clamp(16px, 2vw, 28px));
+  touch-action: pan-y pinch-zoom;
+  background: #0a2130;
+  color: #fff;
+}
+.landmark-underlay,
+.landmark-media,
+.landmark-media > * {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.landmark-underlay {
+  filter: blur(6px);
+  transform: scale(1.06);
+}
+.landmark-media video {
+  opacity: 0;
+}
+.landmark-media .ready {
+  opacity: 1;
+}
+.landmark-toggle:not([hidden]) {
+  position: absolute;
+  bottom: clamp(12px, 2.1vw, 28px);
+  right: clamp(12px, 2.1vw, 28px);
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid #ffffff4a;
+  background: #050c136b;
+  -webkit-backdrop-filter: blur(15px);
+  backdrop-filter: blur(15px);
+  transition: background 0.22s;
+}
+.landmark-toggle:not(.running) .ico:last-child,
+.landmark-toggle.running .ico:first-child {
+  display: none;
+}
+.landmark-toggle .ico {
+  width: 18px;
+  height: 18px;
+}
+.landmark-toggle .ico:first-child {
+  margin-left: 2px;
+}
+.landmark-toggle:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 3px;
+}
+.landmark-list {
+  margin: clamp(14px, 1.8vw, 26px) auto 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  max-width: 740px;
+  gap: clamp(6px, 1.6vw, 28px);
+}
+.landmark-list button {
+  position: relative;
+  padding: 12px 0 15px;
+  line-height: 1.3;
+  font-weight: 550;
+  color: var(--mute);
+  transition: color 0.25s;
+  text-wrap: balance;
+}
+.landmark-list button[aria-pressed="true"] {
+  color: var(--ink);
+}
+.landmark-list span {
+  display: block;
+  position: absolute;
+  bottom: 0;
+  width: 100%;
+  height: 2px;
+  background: var(--line);
+  overflow: hidden;
+  border-radius: 2px;
+}
+.landmark-list [aria-pressed="true"] span {
+  background: color-mix(in srgb, var(--ink) 35%, transparent);
+}
+.landmark-list [aria-pressed="true"] span::after {
+  content: "";
+  display: block;
+  height: 100%;
+  background: var(--ink);
+  transform-origin: left;
+  transform: scaleX(var(--played, 0));
+  transition: transform 0.32s linear;
+}
+.landmarks:not(:has(.running)) .landmark-list [aria-pressed="true"] span {
+  background: var(--ink);
+}
+.landmark-caption {
+  color: var(--mute);
+  font-size: clamp(14px, 1.18vw, 17px);
+  line-height: 1.66;
+  min-height: 3.32em;
+  margin: 20px auto 0;
+  max-width: 40em;
+  text-wrap: balance;
+}
+@media (hover: hover) {
+  .landmark-toggle:hover {
+    background: #090e17b0;
+  }
+  .landmark-list button:hover {
+    color: var(--ink);
+  }
+}
+@media (max-width: 760px) {
+  .landmark-frame {
+    aspect-ratio: 1.48;
+  }
+  .landmark-list {
+    font-size: 14px;
+  }
+  .landmark-caption {
+    margin-top: 16px;
+  }
+}
+@media (max-width: 540px) {
+  .landmark-frame {
+    aspect-ratio: 4/3;
+  }
+  .landmark-list:lang(en) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 16px;
+  }
+  .landmark-list:lang(zh-CN) {
+    font-size: clamp(13px, 3.7vw, 15px);
+  }
+  .landmark-list button {
+    min-height: 44px;
+  }
+  .landmark-caption:lang(en) {
+    min-height: 4.98em;
+  }
+}
+
+/* Keep the full frame and its controls together on a phone turned sideways. */
+@media (min-width: 550px) and (max-width: 1200px) and (max-height: 530px) and (orientation: landscape) {
+  .landmarks {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(184px, 31vw, 320px);
+    gap: clamp(16px, 3.2vw, 38px);
+    align-items: center;
+  }
+  .landmark-frame {
+    aspect-ratio: 16/9;
+  }
+  .landmark-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 12px;
+    font-size: clamp(13px, 1.68vw, 16px);
+    margin-top: 0;
+  }
+  .landmark-list button {
+    min-height: 44px;
+    padding: 7px 0 9px;
+  }
+  .landmark-caption {
+    font-size: clamp(13px, 1.65vw, 15px);
+    line-height: 1.54;
+    margin: 14px auto 0;
+    min-height: 4.62em;
+  }
+  .landmark-caption:lang(en) {
+    min-height: 6.16em;
+  }
+  .landmark-toggle:not([hidden]) {
+    bottom: 8px;
+    right: 8px;
   }
 }

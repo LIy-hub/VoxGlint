@@ -9,6 +9,12 @@
   const portrait = matchMedia("(orientation:portrait)"),
     reduced = matchMedia("(prefers-reduced-motion:reduce)");
   const sources = hero.dataset.assets;
+  const compactLabel = matchMedia("(max-width:760px)");
+  const paintScene = () => {
+    $("#shot").textContent = compactLabel.matches
+      ? keys[active].dataset.short
+      : keys[active].getAttribute("aria-label");
+  };
   let automatic = !reduced.matches && !navigator.connection?.saveData;
   let active = 0,
     visible = false,
@@ -16,6 +22,7 @@
     queued;
   const runnable = () => automatic && visible && !document.hidden && !film.open;
   function paint() {
+    $("#shot").setAttribute("aria-live", automatic ? "off" : "polite");
     toggle.setAttribute(
       "aria-label",
       automatic
@@ -40,32 +47,97 @@
       keys[i].dataset.scene +
       "-" +
       (portrait.matches ? "tall" : "wide");
-    v.poster = path + ".webp";
+    const initial = hero.querySelector(".poster img").currentSrc;
+    const sameView =
+      i === 0 &&
+      initial &&
+      initial.startsWith(new URL(path + ".", document.baseURI).href);
+    // On initial load the picture already covers the hero. Wait for its own
+    // format selection, avoiding an extra WebP on slow networks.
+    if (sameView) v.poster = initial;
+    else if (i !== 0 || reel.hasAttribute("src")) v.poster = path + ".webp";
     v.src = path + ".mp4";
     return v;
+  }
+  // When a page opens on moving footage, show its matching first frame
+  // until both the decoder and the page are ready. Keep a hard limit for
+  // mobile clients that only load metadata before the first play().
+  const warming = new WeakSet();
+  function warmOpening(clip, start) {
+    if (reduced.matches || navigator.connection?.saveData) return;
+    clip.preload = "auto";
+    warming.add(clip);
+    let first, previous;
+    function finish() {
+      clearTimeout(deadline);
+      if (warming.delete(clip) && clip.isConnected && !clip.error) start();
+    }
+    function check(time) {
+      if (!warming.has(clip) || !clip.isConnected || clip.error)
+        return finish();
+      if (
+        clip.readyState >= 3 &&
+        clip.buffered.length &&
+        clip.buffered.end(0) >= 0.8
+      ) {
+        if (!previous || time - previous > 50) first = time;
+        if (time - first >= 120) return finish();
+        previous = time;
+      } else previous = undefined;
+      requestAnimationFrame(check);
+    }
+    const deadline = setTimeout(finish, 1500);
+    requestAnimationFrame(check);
+  }
+  // A buffered video can fire 'playing' before its first paint. Give the
+  // blend explicit endpoints so that even a warm cache gets the same cut.
+  function revealVideo(clip, state, duration) {
+    if (clip.classList.contains(state)) return;
+    clip.classList.add(state);
+    if (!reduced.matches && clip.animate) {
+      clip.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration,
+        easing: "ease-in-out",
+      });
+    }
+  }
+  function discard(v) {
+    v.onplaying = v.onended = v.onerror = v.ontimeupdate = null;
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+    v.remove();
+  }
+  function clearQueue() {
+    if (queued) discard(queued.video);
+    queued = null;
   }
   function sync() {
     paint();
     if (!runnable()) {
-      reel.pause();
+      for (const video of hero.querySelectorAll(".reel")) video.pause();
+      clearQueue();
       return;
     }
     if (!reel.hasAttribute("src")) {
       select(active);
       return;
     }
+    if (warming.has(reel)) return;
     const playing = reel;
     playing.play().catch((e) => {
       if (playing !== reel || e.name === "AbortError") return;
       automatic = false;
+      if (playing.poster) playing.onplaying?.();
       paint();
     });
   }
-  function select(index) {
+  function select(index, overlap = false) {
     active = (index + keys.length) % keys.length;
     const old = reel;
-    old.pause();
-    const v = queued?.index === active ? queued.video : stage(active, "none");
+    if (!overlap) old.pause();
+    if (queued?.index !== active) clearQueue();
+    const v = queued?.video ?? stage(active, "none");
     queued = null;
     reel = v;
     keys.forEach((el, i) => {
@@ -73,30 +145,36 @@
       el.style.setProperty("--progress", i < active ? 1 : 0);
     });
     $("#counter").textContent = String(active + 1).padStart(2, "0");
-    $("#shot").textContent = keys[active].getAttribute("aria-label");
+    paintScene();
     old.after(v);
     const reveal = () => {
-      if (v !== reel) return;
-      v.classList.add("playing");
+      if (v !== reel || v.classList.contains("playing")) return;
+      revealVideo(v, "playing", 850);
       setTimeout(
         () => {
+          if (!v.isConnected) return;
           for (const item of hero.querySelectorAll(".reel")) {
             if (item === v) break;
-            item.remove();
+            discard(item);
           }
         },
         reduced.matches ? 0 : 920,
       );
     };
-    const frame = new Image();
-    frame.onload = reveal;
-    frame.src = v.poster;
+    // Under normal playback the incoming clip is already decoded. Avoid
+    // showing its still over moving footage when both players are ready.
+    if (!overlap && v.poster) {
+      const frame = new Image();
+      frame.onload = reveal;
+      frame.src = v.poster;
+    }
     v.onplaying = reveal;
     v.onerror = () => {
       if (v === reel) {
         automatic = false;
         paint();
         toggle.hidden = true;
+        if (v.poster) reveal();
       }
     };
     toggle.hidden = false;
@@ -106,17 +184,31 @@
     v.ontimeupdate = () => {
       if (v !== reel || !v.duration) return;
       keys[active].style.setProperty("--progress", v.currentTime / v.duration);
-      if (runnable() && v.duration - v.currentTime < 1.8 && !queued) {
+      if (!runnable()) return;
+      const remaining = v.duration - v.currentTime;
+      if (remaining < 2.3 && !queued) {
         const index = (active + 1) % keys.length;
         queued = { index, video: stage(index, "auto") };
       }
+      if (
+        !reduced.matches &&
+        remaining <= 0.94 &&
+        queued?.video.readyState >= 3
+      ) {
+        select(queued.index, true);
+      }
     };
+    if (!old.hasAttribute("src") && runnable())
+      warmOpening(v, () => {
+        if (reel === v) sync();
+      });
     sync();
   }
   keys.forEach((btn, i) => (btn.onclick = () => select(i)));
   $(".next").onclick = () => select(active + 1);
   $(".prev").onclick = () => select(active - 1);
   toggle.onclick = () => {
+    warming.delete(reel);
     automatic = !automatic;
     sync();
   };
@@ -161,14 +253,26 @@
       sync();
     }
   };
+  compactLabel.onchange = paintScene;
+  paintScene();
   portrait.onchange = () => {
-    queued = null;
+    clearQueue();
     if (reel.hasAttribute("src")) select(active);
   };
-  new IntersectionObserver(([entry]) => {
+  const heroObserver = new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting;
     sync();
-  }).observe(hero);
+  });
+  const landing = document.getElementById(location.hash.slice(1));
+  if (landing && !hero.contains(landing)) {
+    // Let native fragment navigation settle before testing hero visibility.
+    const observe = () =>
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => heroObserver.observe(hero)),
+      );
+    if (document.readyState === "complete") observe();
+    else addEventListener("load", observe, { once: true });
+  } else heroObserver.observe(hero);
   document.addEventListener("visibilitychange", sync);
   paint();
   const screen = $(".screen"),
@@ -373,6 +477,306 @@
     clearTimeout(idle);
     sync();
   };
+  // Architecture studies share a single visible stage. Cue just the next
+  // chapter near a cut, and only while the user can actually see the film.
+  function initStructures(region) {
+    const buttons = [...region.querySelectorAll("[data-building]")];
+    const frame = region.querySelector(".landmark-frame");
+    const view = region.querySelector(".landmark-media");
+    const caption = region.querySelector(".landmark-caption");
+    const toggle = region.querySelector(".landmark-toggle");
+    let active = 0,
+      displayed = 0,
+      pending,
+      video,
+      fade,
+      next,
+      outgoing,
+      releaseTimer;
+    let visible = false,
+      automatic = !reduced.matches && !navigator.connection?.saveData;
+    let failed = false,
+      firstPlay = true;
+    const canPlay = () =>
+      automatic && visible && !document.hidden && !film.open;
+    function paint() {
+      toggle.classList.toggle("running", automatic);
+      label(
+        toggle,
+        failed ? "Retry video" : automatic ? "Pause scene" : "Play scene",
+        failed ? "重新播放镜头" : automatic ? "暂停镜头" : "播放镜头",
+      );
+    }
+    function indicate(index) {
+      active = index;
+      buttons.forEach((button, i) => {
+        button.setAttribute("aria-pressed", i === active);
+        button.style.removeProperty("--played");
+      });
+    }
+    function camera(index) {
+      const { movie, compact } = buttons[index].dataset;
+      const clip = document.createElement("video");
+      clip.muted = true;
+      clip.playsInline = true;
+      clip.setAttribute("aria-hidden", "true");
+      clip.preload = "auto";
+      clip.src =
+        frame.clientWidth <= 760 || navigator.connection?.saveData
+          ? compact
+          : movie;
+      return clip;
+    }
+    function still(index) {
+      const { caption: text, still: src } = buttons[index].dataset;
+      const image = new Image(1600, 900);
+      image.alt = text;
+      image.src = src;
+      return image;
+    }
+    function clearNext() {
+      if (next) discard(next.video);
+      next = null;
+    }
+    function finishCut() {
+      clearTimeout(releaseTimer);
+      if (outgoing) discard(outgoing);
+      outgoing = null;
+    }
+    function sync() {
+      paint();
+      if (!canPlay() || pending) {
+        video?.pause();
+        finishCut();
+        clearNext();
+        return;
+      }
+      if (!video) {
+        const clip =
+          next?.index === active && !next.video.error
+            ? next.video
+            : camera(active);
+        if (next?.video === clip) next = null;
+        else clearNext();
+        video = clip;
+        // The still and the decoded frame have the same composition. Paint
+        // frame zero before the first automatic advance; dissolve only when
+        // the previous camera is still in motion.
+        if (!outgoing) {
+          const show = () => clip.classList.add("ready");
+          if (clip.readyState >= 2) show();
+          else clip.addEventListener("loadeddata", show, { once: true });
+        }
+        view.append(clip);
+        clip.onplaying = () => {
+          if (video !== clip) return;
+          if (!canPlay() || pending) {
+            clip.pause();
+            return;
+          }
+          if (outgoing) revealVideo(clip, "ready", 380);
+          else clip.classList.add("ready");
+          if (outgoing) {
+            clearTimeout(releaseTimer);
+            releaseTimer = setTimeout(finishCut, 440);
+          }
+        };
+        clip.ontimeupdate = () => {
+          if (video !== clip || pending || !clip.duration) return;
+          buttons[active].style.setProperty(
+            "--played",
+            clip.currentTime / clip.duration,
+          );
+          if (
+            !canPlay() ||
+            reduced.matches ||
+            navigator.connection?.saveData ||
+            clip.paused
+          )
+            return;
+          const remaining = clip.duration - clip.currentTime;
+          if (remaining < 1.85 && !next) {
+            const index = (active + 1) % buttons.length;
+            const entry = (next = {
+              index,
+              video: camera(index),
+              image: still(index),
+            });
+            entry.image.decode().then(
+              () => (entry.decoded = true),
+              () => (entry.decoded = false),
+            );
+          }
+          if (
+            remaining <= 0.62 &&
+            next?.decoded &&
+            !next.video.error &&
+            next.video.readyState >= 3
+          )
+            select(next.index, true);
+        };
+        clip.onended = () => {
+          if (video === clip && !pending && canPlay()) select(active + 1);
+        };
+        clip.onerror = () => {
+          if (video !== clip || pending) return;
+          failed = true;
+          automatic = false;
+          video = null;
+          discard(clip);
+          sync();
+        };
+        if (firstPlay) {
+          firstPlay = false;
+          warmOpening(clip, () => {
+            if (video === clip) sync();
+          });
+        }
+      }
+      if (warming.has(video)) return;
+      const current = video;
+      current.play().catch((error) => {
+        if (video !== current || error.name === "AbortError") return;
+        automatic = false;
+        sync();
+      });
+    }
+
+    function select(index, rolling = false) {
+      index = (index + buttons.length) % buttons.length;
+      if (index === active) return;
+      fade?.cancel();
+      fade = null;
+      pending?.remove();
+      finishCut();
+      if (next?.index !== index) clearNext();
+      const photo = next?.image ?? still(index);
+      pending = photo;
+      failed = false;
+      indicate(index);
+      paint();
+      // A fast swipe may overtake another request. Never replace the current
+      // pixels with a loading image, or let a late response undo a selection.
+      const settle = () => {
+        if (pending !== photo) return;
+        fade = null;
+        pending = null;
+        displayed = active;
+        caption.textContent = photo.alt;
+        if (rolling && canPlay() && video) {
+          outgoing = video;
+          outgoing.onended = outgoing.ontimeupdate = outgoing.onerror = null;
+          view.querySelector("img").replaceWith(photo);
+        } else {
+          if (video) discard(video);
+          view.replaceChildren(photo);
+        }
+        video = null;
+        sync();
+      };
+      if (rolling && next?.decoded) return settle();
+      video?.pause();
+      photo.decode().then(
+        () => {
+          if (pending !== photo) return;
+          if (reduced.matches || !photo.animate) return settle();
+          view.append(photo);
+          fade = photo.animate([{ opacity: 0 }, { opacity: 1 }], {
+            duration: 320,
+            easing: "ease-out",
+          });
+          fade.onfinish = settle;
+        },
+        () => {
+          if (pending !== photo) return;
+          pending = null;
+          indicate(displayed);
+          automatic = false;
+          caption.textContent = zh
+            ? "画面加载失败，请重新选择建筑。"
+            : "This view failed to load. Select the scene to retry.";
+          sync();
+        },
+      );
+    }
+    // Chromium may suppress the click immediately after a fast horizontal
+    // swipe. Accept a stationary, primary touch release on a scene button.
+    // A subsequent native click is harmless because selection is idempotent.
+    let press;
+    buttons.forEach((button, i) => {
+      button.addEventListener("click", () => select(i));
+      button.addEventListener("pointerdown", (e) => {
+        press = e.pointerType === "touch" && e.isPrimary ? e : null;
+      });
+      button.addEventListener("pointercancel", () => {
+        press = null;
+      });
+      button.addEventListener("pointerup", (e) => {
+        const start = press;
+        press = null;
+        if (
+          !start ||
+          e.pointerId !== start.pointerId ||
+          start.target !== e.target
+        )
+          return;
+        if (
+          Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) < 8
+        )
+          select(i);
+      });
+    });
+    swipe(frame, (delta) => select(active + delta));
+    toggle.hidden = false;
+    toggle.onclick = () => {
+      warming.delete(video);
+      automatic = !automatic;
+      failed = false;
+      sync();
+    };
+    paint();
+    // Native lazy loading can fetch the full poster several screens early.
+    // Use the tiny print until the reader approaches this section.
+    const posterObserver = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return;
+        posterObserver.disconnect();
+        if (active !== 0 || view.querySelector("img")) return;
+        const first = still(0);
+        first.onerror = () => {
+          first.hidden = true;
+          if (first.isConnected && active === 0 && !video)
+            caption.textContent = zh
+              ? "海底神殿预览加载失败，可播放镜头或切换建筑。"
+              : "The preview failed to load. Play the scene or choose another structure.";
+        };
+        view.prepend(first);
+      },
+      { rootMargin: "900px 0px" },
+    );
+    posterObserver.observe(frame);
+    const updateVisibility = ([entry]) => {
+      visible = entry.isIntersecting && entry.intersectionRatio >= 0.25;
+      sync();
+    };
+    new IntersectionObserver(updateVisibility, {
+      threshold: [0, 0.25],
+    }).observe(frame);
+    document.addEventListener("visibilitychange", sync);
+    reduced.addEventListener?.("change", () => {
+      if (reduced.matches) {
+        automatic = false;
+        sync();
+      }
+    });
+    new MutationObserver(sync).observe(film, {
+      attributes: true,
+      attributeFilter: ["open"],
+    });
+  }
+  const structures = $("#structures");
+  if (structures) initStructures(structures);
+
   const exhibit = $(".exhibit");
   const tabs = [...document.querySelectorAll(".scene-tabs button")];
   const panels = tabs.map((btn) =>
