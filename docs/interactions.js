@@ -9,7 +9,10 @@
       "#install-guide": "docs.html#install",
       "#technology": "technology.html",
     };
-    if (document.querySelector(".hero") && Object.hasOwn(legacy, location.hash))
+    if (
+      document.querySelector(".hero") &&
+      Object.prototype.hasOwnProperty.call(legacy, location.hash)
+    )
       location.replace(legacy[location.hash]);
     const language = document.querySelector(".language");
     language?.addEventListener("click", () => {
@@ -17,7 +20,7 @@
     });
 
     const bridge = document.querySelector(".vb-sequence");
-    if (bridge)
+    if (bridge && typeof IntersectionObserver === "function")
       new IntersectionObserver(
         ([entry], observer) => {
           if (entry.isIntersecting) {
@@ -51,7 +54,11 @@
             activeMotion.delete(target);
         });
     };
-    motionPreference.addEventListener("change", () => {
+    const onMediaChange = (query, handle) => {
+      if (query.addEventListener) query.addEventListener("change", handle);
+      else query.addListener(handle);
+    };
+    onMediaChange(motionPreference, () => {
       if (motionPreference.matches)
         activeMotion.forEach((animation) => animation.cancel());
     });
@@ -200,7 +207,9 @@
       });
       range.addEventListener("change", sync);
       measure();
-      new ResizeObserver(measure).observe(compare);
+      if (typeof ResizeObserver === "function")
+        new ResizeObserver(measure).observe(compare);
+      else window.addEventListener("resize", measure);
 
       // Clicking the rendered scene also moves the divider. Do not supplant
       // interactions on the native range or any other interactive descendants.
@@ -270,6 +279,7 @@
     const nav = document.getElementById("nav-links");
     if (toggle && nav) {
       const setMenu = (open) => {
+        header.classList.toggle("menu-open", open);
         toggle.setAttribute("aria-expanded", String(open));
         toggle.classList.toggle("is-open", open);
         nav.classList.toggle("is-open", open);
@@ -279,9 +289,7 @@
       const opened = () => toggle.getAttribute("aria-expanded") === "true";
       toggle.setAttribute("aria-controls", nav.id);
       setMenu(false);
-      matchMedia("(max-width: 760px)").addEventListener("change", () =>
-        setMenu(false),
-      );
+      onMediaChange(matchMedia("(max-width: 760px)"), () => setMenu(false));
       document.addEventListener("focusin", (event) => {
         if (opened() && !event.target.closest(".header")) setMenu(false);
       });
@@ -373,7 +381,7 @@
     const dialog = document.getElementById("gallery-dialog");
     const preview = document.getElementById("gallery-preview");
     const caption = document.getElementById("gallery-caption");
-    if (dialog && preview) {
+    if (dialog && preview && typeof dialog.showModal === "function") {
       let origin = null;
       let current = null;
       const previous = document.getElementById("gallery-prev");

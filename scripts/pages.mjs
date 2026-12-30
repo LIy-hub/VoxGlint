@@ -8,6 +8,7 @@ const allow = new Set([
   "download.js",
   "github.js",
   "styles.css",
+  "noscript.css",
   "bridge.css",
   "cinema.js",
   "assets/cinema/voxglint-film.mp4",

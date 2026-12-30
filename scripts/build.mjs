@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { cp, readFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pages } from "../src/pages.mjs";
@@ -16,18 +17,37 @@ for (const file of [
 ])
   await cp(join("media", file), join("dist/assets", file), { recursive: true });
 await cp("src/voxglint.svg", "dist/assets/voxglint.svg");
+const revisions = new Map();
 for (const file of [
   "styles.css",
+  "noscript.css",
   "bridge.css",
   "cinema.js",
   "interactions.js",
   "github.js",
   "download.js",
-])
-  await cp("src/" + file, "dist/" + file);
+]) {
+  const bytes = await readFile("src/" + file);
+  revisions.set(
+    file,
+    createHash("sha256").update(bytes).digest("hex").slice(0, 12),
+  );
+  await writeFile("dist/" + file, bytes);
+}
 for (const lang of ["", "zh/"]) {
   for (const [id, html] of pages(Boolean(lang), release)) {
-    await writeFile(`dist/${lang}${id}.html`, html.replace(/[ \t]+$/gm, ""));
+    await writeFile(
+      `dist/${lang}${id}.html`,
+      html
+        .replace(/[ \t]+$/gm, "")
+        .replace(
+          /(href|src)="(\.\.?\/)([a-z]+\.(?:js|css))"/g,
+          (tag, attr, base, file) =>
+            revisions.has(file)
+              ? `${attr}="${base}${file}?v=${revisions.get(file)}"`
+              : tag,
+        ),
+    );
   }
 }
 

@@ -26,7 +26,7 @@
   display: block;
 }
 .vb-sequence strong {
-  font-size: clamp(17px, 2.05cqi, 32px);
+  font-size: clamp(17px, 1.76vw, 32px);
   margin-top: 0.75em;
   font-weight: 600;
   line-height: 1.2;
@@ -34,7 +34,7 @@
   letter-spacing: -0.034em;
 }
 .vb-sequence span {
-  font-size: clamp(13px, 1.12cqi, 17px);
+  font-size: clamp(13px, 1vw, 17px);
   margin-top: 0.45em;
   line-height: 1.6;
   color: var(--mute, #606066);
@@ -81,7 +81,7 @@
   position: absolute;
   height: 1px;
   width: 26%;
-  top: 12.6cqi;
+  top: min(10.84vw, 189px);
   left: -19.5%;
   background: linear-gradient(90deg, transparent, #7c8da4, transparent);
 }
@@ -132,12 +132,12 @@
     }
   }
 }
-@container (max-width:900px) {
+@media (max-width: 1050px) {
   .vb-draft {
     --vb-width: 1.15;
   }
 }
-@container (max-width:670px) {
+@media (max-width: 800px) {
   .vb-draft {
     --vb-width: 1.45;
     --vb-line: #415c72;
@@ -145,7 +145,8 @@
   .vb-sequence li {
     grid-column: 1/-1;
     display: grid;
-    grid-template-columns: 46% 1fr;
+    grid-template-columns: 46% minmax(0, 1fr);
+    overflow-wrap: anywhere;
     align-items: center;
     column-gap: 6%;
     text-align: left;
@@ -155,16 +156,16 @@
   }
   .vb-sequence li + li::before,
   .vb-sequence li + li::after {
-    top: -4cqi;
+    top: -3.52vw;
     left: 17%;
     width: 12%;
     transform: rotate(90deg);
   }
   .vb-sequence strong {
     margin-top: 0;
-    font-size: clamp(17px, 5.5cqi, 26px);
+    font-size: clamp(17px, 4.84vw, 26px);
   }
   .vb-sequence span {
-    font-size: clamp(12px, 3.3cqi, 15px);
+    font-size: clamp(12px, 2.9vw, 15px);
   }
 }

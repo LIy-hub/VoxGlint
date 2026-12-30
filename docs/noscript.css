@@ -1,0 +1,29 @@
+.no-js :is(.transport, .mobile-menu, .scene-tabs, .gallery-controls, .handle) {
+  display: none;
+}
+.no-js .header {
+  position: relative;
+  height: auto;
+  display: block;
+  background: white;
+  color: var(--ink) !important;
+  margin: 0;
+  padding-block: 12px;
+}
+.no-js .header nav,
+.no-js .nav-center {
+  position: static;
+  transform: none;
+  padding: 0;
+}
+
+.no-js .header nav {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+}
+.no-js .header .compact {
+  color: white !important;
+  background: var(--blue) !important;
+}
