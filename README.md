@@ -40,6 +40,8 @@ npm run dev
 - 官网镜头、画廊与对比图由 `src/cinema.mjs`、`src/photos.mjs` 管理。构建直接使用 `media/cinema` 和 0.33.0 的 Pool、Sea 两组 WebP。旧图仅作历史源文件保留。
 - 基于 0.33.0 开发构建、Minecraft 26.4.1 与 UE 5.8.4 录制，采用固定时间步和硬件光追，视频播放帧率不代表实测性能。主页用 OnBay 第 84 帧与原版渲染同机位对比，原版通过 Fabric 辅助模组控制相机，未装画质模组。画廊将 OnBay 与 OnDawn 的同轨迹画面对比。
 - 原始录制不随仓库分发。重制时安装 FFmpeg，配置 CAPTURES 指向相机轨迹实拍目录，运行 `node scripts/captures.mjs`。短片为独立剪辑。
+- 两档短片均来自同一套 60 fps 实拍和剪辑，时长 48 秒。替换时一并更新 `media/cinema/voxglint-film.mp4`（1920 × 804）和 `media/cinema/voxglint-film-mobile.mp4`（1280 × 536），保持时间轴、音乐与署名一致。触屏手机和节省流量模式优先加载小文件，用户可以在播放栏切换。
+- 构建会按文件内容为样式、脚本和短片生成版本参数。更新素材后运行 `npm run pages` 重新生成中英文页面，避免复用旧版浏览器缓存。
 
 ## 自动化测试
 
@@ -50,4 +52,4 @@ $env:BROWSERS='chromium,webkit,firefox'
 npm test
 ```
 
-默认仅执行 Chromium。测试涵盖链接、图片、菜单、滑杆、画廊、下载状态以及减少动态效果偏好。
+默认仅执行 Chromium。测试涵盖链接、图片、菜单、滑杆、画廊、下载状态、减少动态效果偏好、手机横竖屏、脚本延迟加载，以及短片播放和清晰度切换。

@@ -24,7 +24,7 @@ for (const name of (process.env.BROWSERS || "chromium").split(",")) {
       if (r.status() >= 400) errors.push(r.url());
     });
     page.on("request", (r) => {
-      if (r.url().endsWith(".mp4")) movies.push(r.url());
+      if (new URL(r.url()).pathname.endsWith(".mp4")) movies.push(r.url());
     });
     await page.goto("http://127.0.0.1:" + service.address().port + "/zh/");
     assert.equal(movies.length, 0);

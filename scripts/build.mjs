@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { cp, readFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pages } from "../src/pages.mjs";
@@ -34,6 +35,14 @@ for (const file of [
   );
   await writeFile("dist/" + file, bytes);
 }
+// A new edit must not seek into a previously cached byte range.
+for (const name of ["voxglint-film.mp4", "voxglint-film-mobile.mp4"]) {
+  const file = "assets/cinema/" + name;
+  const hash = createHash("sha256");
+  for await (const data of createReadStream(join("dist", file)))
+    hash.update(data);
+  revisions.set(file, hash.digest("hex").slice(0, 12));
+}
 for (const lang of ["", "zh/"]) {
   for (const [id, html] of pages(Boolean(lang), release)) {
     await writeFile(
@@ -41,7 +50,7 @@ for (const lang of ["", "zh/"]) {
       html
         .replace(/[ \t]+$/gm, "")
         .replace(
-          /(href|src)="(\.\.?\/)([a-z]+\.(?:js|css))"/g,
+          /(href|src|data-mobile-src)="(\.\.?\/)([a-z0-9\/-]+\.(?:js|css|mp4))"/g,
           (tag, attr, base, file) =>
             revisions.has(file)
               ? `${attr}="${base}${file}?v=${revisions.get(file)}"`

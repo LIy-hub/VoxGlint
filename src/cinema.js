@@ -166,11 +166,19 @@
   const label = (btn, en, cn) => btn.setAttribute("aria-label", zh ? cn : en);
   const clock = (n) =>
     Math.floor(n / 60) + ":" + String(Math.floor(n % 60)).padStart(2, "0");
+  const separateControls = matchMedia(
+    "(max-width:640px) and (min-height:520px) and (orientation:portrait)",
+  );
+  separateControls.onchange = wake;
   let idle;
   function wake() {
     clearTimeout(idle);
     screen.classList.remove("quiet");
-    if (!player.paused)
+    if (
+      !player.paused &&
+      player.readyState >= 3 &&
+      (!separateControls.matches || document.fullscreenElement === screen)
+    )
       idle = setTimeout(() => screen.classList.add("quiet"), 2400);
   }
   function drawPlayer() {
@@ -190,6 +198,7 @@
     seek.style.setProperty("--played", (n / Number(seek.max)) * 100 + "%");
   }
   function play() {
+    if (loadedCompact !== compact || player.error) loadFilm();
     player.play().catch((e) => {
       drawPlayer();
       if (e.name !== "AbortError" && e.name !== "NotAllowedError")
@@ -198,17 +207,27 @@
   }
   for (const event of ["play", "pause", "volumechange", "ended"])
     player.addEventListener(event, drawPlayer);
+  let resumeAt = 0;
+  player.addEventListener("playing", wake);
   player.onloadedmetadata = () => {
     seek.max = String(player.duration);
     $(".length").textContent = clock(player.duration);
-    showTime(0);
+    if (resumeAt > 0) player.currentTime = Math.min(resumeAt, player.duration);
+    showTime(resumeAt || player.currentTime);
   };
-  player.ontimeupdate = () => showTime(player.currentTime);
-  seek.oninput = () => {
-    player.currentTime = Number(seek.value);
+  player.ontimeupdate = () => {
+    // A new stream can briefly report the first decoded frame before its seek settles.
+    if (resumeAt && player.currentTime < resumeAt - 0.15) return;
+    resumeAt = 0;
     showTime(player.currentTime);
-    wake();
   };
+  function seekTo(target) {
+    resumeAt = player.readyState ? 0 : target;
+    player.currentTime = target;
+    showTime(target);
+    wake();
+  }
+  seek.oninput = () => seekTo(Number(seek.value));
   run.onclick = () => (player.paused ? play() : player.pause());
   player.onclick = () => {
     if (
@@ -247,13 +266,9 @@
   film.onkeydown = (e) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.target === seek) return;
     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-      player.currentTime = Math.max(
-        0,
-        Math.min(
-          player.duration,
-          player.currentTime + (e.key === "ArrowRight" ? 5 : -5),
-        ),
-      );
+      const time =
+        (resumeAt || player.currentTime) + (e.key === "ArrowRight" ? 5 : -5);
+      seekTo(Math.max(0, Math.min(Number(seek.max), time)));
     } else if (e.key === " " && !e.target.matches(".screen-tools button"))
       run.click();
     else if (e.key.toLowerCase() === "m") volume.click();
@@ -264,16 +279,76 @@
   };
 
   const watch = $(".watch");
+  const quality = $(".film-quality");
+  const loading = $(".film-loading");
+  const failure = $(".film-error");
+  let compact =
+    Boolean(navigator.connection?.saveData) ||
+    (matchMedia("(pointer: coarse)").matches &&
+      Math.min(innerWidth, innerHeight) <= 760);
+  let loadedCompact, loadingTimer;
+  function ready() {
+    clearTimeout(loadingTimer);
+    loading.hidden = true;
+  }
+  function waiting() {
+    clearTimeout(idle);
+    screen.classList.remove("quiet");
+    clearTimeout(loadingTimer);
+    loadingTimer = setTimeout(() => {
+      if (film.open && !player.error && player.readyState < 3)
+        loading.hidden = false;
+    }, 450);
+  }
+  for (const event of ["waiting", "loadstart", "seeking"])
+    player.addEventListener(event, waiting);
+  for (const event of ["canplay", "playing", "seeked", "ended"])
+    player.addEventListener(event, ready);
+  function labelQuality() {
+    quality.textContent = compact
+      ? zh
+        ? "高清"
+        : "HD"
+      : zh
+        ? "原画"
+        : "Full HD";
+    const prompt = compact
+      ? zh
+        ? "切换至原画"
+        : "Switch to Full HD"
+      : zh
+        ? "切换至高清，减少流量"
+        : "Switch to HD to use less data";
+    quality.title = prompt;
+    quality.setAttribute("aria-label", quality.textContent + " · " + prompt);
+  }
+  labelQuality();
+  function loadFilm() {
+    ready();
+    failure.hidden = true;
+    if (!resumeAt && player.readyState >= 1)
+      resumeAt = player.ended ? 0 : player.currentTime;
+    loadedCompact = compact;
+    player.preload = "auto";
+    player.src = compact ? watch.dataset.mobileSrc : watch.href;
+  }
+  quality.onclick = () => {
+    compact = !compact;
+    labelQuality();
+    // While paused keep the exact frame on screen. Fetch the selected track on play.
+    if (!player.paused) play();
+    else wake();
+  };
   watch.addEventListener("click", (e) => {
     if (e.metaKey || e.ctrlKey || !film.showModal) return;
     e.preventDefault();
     film.showModal();
     sync();
-    if (!player.src) player.src = watch.href;
     play();
   });
   player.addEventListener("error", () => {
-    film.querySelector(".film-error").hidden = false;
+    ready();
+    failure.hidden = false;
   });
   film.querySelector("button").onclick = () => film.close();
   film.onclick = (e) => {
@@ -281,6 +356,7 @@
   };
   film.onclose = () => {
     player.pause();
+    ready();
     clearTimeout(idle);
     sync();
   };

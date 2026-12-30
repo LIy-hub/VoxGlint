@@ -44,7 +44,8 @@
       const animation = target.animate(frames, {
         duration,
         delay,
-        easing: "cubic-bezier(.2,.65,.3,1)",
+        easing: "cubic-bezier(.22,.72,.22,1)",
+        fill: "backwards",
       });
       activeMotion.set(target, animation);
       animation.finished
@@ -63,55 +64,155 @@
         activeMotion.forEach((animation) => animation.cancel());
     });
 
-    // Switch the transparent cover navigation to a light toolbar on scroll.
     const header = document.querySelector(".header");
+    const contents = [...document.querySelectorAll('.manual nav a[href^="#"]')]
+      .map((link) => ({
+        link,
+        section: document.getElementById(link.hash.slice(1)),
+      }))
+      .filter((item) => item.section);
+    let currentSection;
+    function markSection() {
+      if (!contents.length) return;
+      // The guide has five headings. Only change the navigation on crossing one.
+      const line = Math.max(125, innerHeight * 0.3);
+      let next = contents[0].link;
+      for (const { link, section } of contents) {
+        if (section.getBoundingClientRect().top > line) break;
+        next = link;
+      }
+      if (next === currentSection) return;
+      currentSection?.removeAttribute("aria-current");
+      next.setAttribute("aria-current", "location");
+      currentSection = next;
+    }
     let scrollFrame = 0;
+    const initialY = scrollY;
     let hasScrolled = false;
-    let previousY = window.scrollY;
     const updateScroll = () => {
       scrollFrame = 0;
-      const y = window.scrollY;
-      if (Math.abs(y - previousY) > 2) hasScrolled = true;
-      previousY = y;
-      header?.classList.toggle("has-scrolled", y > 16);
+      markSection();
+      header?.classList.toggle("has-scrolled", scrollY > 16);
     };
+    function scheduleUpdate() {
+      if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScroll);
+    }
     updateScroll();
     addEventListener(
       "scroll",
       () => {
-        if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScroll);
+        if (Math.abs(scrollY - initialY) > 2) hasScrolled = true;
+        scheduleUpdate();
       },
       { passive: true },
     );
+    if (contents.length) {
+      addEventListener("resize", scheduleUpdate);
+      document.addEventListener("toggle", scheduleUpdate, true);
+    }
 
+    // Default styles always show the finished page. Only animate new arrivals,
+    // never the initial viewport, a deep link, or something being operated.
     if (typeof IntersectionObserver === "function") {
-      const entered = new WeakSet();
-      const observer = new IntersectionObserver(
-        (entries) => {
-          entries.forEach((entry) => {
-            if (!entry.isIntersecting || entered.has(entry.target)) return;
-            entered.add(entry.target);
-            observer.unobserve(entry.target);
-            if (!hasScrolled || motionPreference.matches) return;
-            motion(
-              entry.target,
-              [
-                { opacity: 0.86, transform: "translateY(7px)" },
-                { opacity: 1, transform: "translateY(0)" },
-              ],
-              300,
+      const wideScreen = matchMedia("(min-width:761px)");
+      const observer = new IntersectionObserver((entries) => {
+        let lastTop = -Infinity,
+          order = 0;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target;
+          observer.unobserve(el);
+          if (
+            !hasScrolled ||
+            motionPreference.matches ||
+            el.closest(":target") ||
+            el.matches(":focus-within") ||
+            el.hidden ||
+            activeMotion.has(el)
+          )
+            continue;
+          const top = entry.boundingClientRect.top;
+          if (top < 0 || document.hidden) continue;
+          // In a quick flick or Page Down jump, keep what is already at eye level legible.
+          const arrived = top < innerHeight * 0.55;
+          const desktop = wideScreen.matches;
+          order = Math.abs(lastTop - top) < 65 ? Math.min(order + 1, 2) : 0;
+          lastTop = top;
+          const delay = arrived ? 0 : order * 60;
+          const rise = arrived ? 8 : desktop ? 26 : 18;
+          const duration = arrived ? 320 : desktop ? 580 : 500;
+          if (el.matches(".exhibit, .cta")) {
+            const image = el.querySelector(
+              "article:not([hidden]) img, :scope > img",
             );
-          });
-        },
-        { threshold: 0.12 },
-      );
+            if (image && !arrived)
+              motion(
+                image,
+                [
+                  { transform: "scale(1.055)", opacity: 0.68 },
+                  { transform: "scale(1)", opacity: 1 },
+                ],
+                900,
+              );
+            continue;
+          }
+          const photo = el.matches(".gallery-card, .compare, .download-image");
+          const chapter = el.matches(".chapter");
+          motion(
+            el,
+            [
+              {
+                opacity: arrived ? 0.7 : photo ? 0.36 : 0.12,
+                transform:
+                  "translateY(" +
+                  rise +
+                  "px)" +
+                  (photo && !arrived ? " scale(.985)" : ""),
+              },
+              { opacity: 1, transform: "translateY(0)" },
+            ],
+            chapter ? Math.min(duration, 450) : duration,
+            delay,
+          );
+        }
+      });
+      const parts = [
+        ".section-head > *",
+        ".compare",
+        ".visual-note",
+        ".exhibit",
+        ".exhibit article:not([hidden]) .exhibit-copy",
+        ".scene-tabs",
+        ".engine > :is(p,h2,a)",
+        ".cta",
+        ".cta > div",
+        ".gallery-card",
+        ".chapter",
+        ".manual section > h2",
+        ".install-steps li",
+        ".download-image",
+        ".download aside",
+        ".quick > div",
+      ];
+      for (const el of document.querySelectorAll(parts.join(","))) {
+        const rect = el.getBoundingClientRect();
+        if (rect.top >= innerHeight && rect.height) observer.observe(el);
+      }
+      // A selection is an intentional change, not another scroll entrance.
       document
-        .querySelectorAll(".engine, .chapter, .wide, .cta")
-        .forEach((section) => {
-          const rect = section.getBoundingClientRect();
-          if (rect.top < innerHeight && rect.bottom > 0) entered.add(section);
-          else observer.observe(section);
+        .querySelector(".gallery-controls")
+        ?.addEventListener("click", () => {
+          document
+            .querySelectorAll(".gallery-card")
+            .forEach((el) => observer.unobserve(el));
         });
+      function settleTarget(event) {
+        for (const [node, animation] of activeMotion) {
+          if (node.contains(event.target)) animation.cancel();
+        }
+      }
+      document.addEventListener("focusin", settleTarget);
+      document.addEventListener("pointerdown", settleTarget, { passive: true });
     }
 
     // A single glint on deliberate activation. No polling or idle animation.

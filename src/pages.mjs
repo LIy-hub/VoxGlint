@@ -52,7 +52,7 @@ export function pages(zh, release) {
       dim = w + " × " + heightOf(source);
     const name = t(en, cn);
     return `<a class="gallery-card" id="photo-${id}" data-gallery-category="${subjects}" href="${asset(id, w)}" data-gallery-src="${asset(id, w)}" data-gallery-caption="${name}   /   ${dim}" data-gallery-alt="${t(alt, cnAlt)}">
-  ${img(id, "(max-width: 760px) 95vw, (max-width:1900px) 47vw, 880px", "", priority)}
+  <picture class="gallery-frame">${img(id, "(max-width: 760px) 95vw, (max-width:1900px) 47vw, 880px", "", priority)}</picture>
   <span>${name}<small>${dim}　↗</small></span></a>`;
   }
   const dialog = `<dialog id="gallery-dialog" aria-labelledby="gallery-caption"><div class="dialog-controls"><span id="number"></span><button type="button" id="gallery-prev">← ${t("Prev", "上一张")}</button><button type="button" id="gallery-next">${t("Next", "下一张")} →</button><button type="button" data-close-dialog class="close-dialog">${t("Close", "关闭")}</button></div><img id="gallery-preview" alt=""><p id="gallery-caption" aria-live="polite"></p><a id="open-frame" target="_blank" rel="noopener">${t("Open full size", "查看大图")} ↗</a></dialog>`;

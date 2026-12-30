@@ -12,6 +12,7 @@ const allow = new Set([
   "bridge.css",
   "cinema.js",
   "assets/cinema/voxglint-film.mp4",
+  "assets/cinema/voxglint-film-mobile.mp4",
   "assets/voxglint.svg",
   "assets/voxglint-48.png",
   "assets/voxglint-180.png",

@@ -96,7 +96,7 @@ export function cinema({
  <h1 id="hero-title"><span class="sr">VoxGlint</span>${lettering}</h1>
  <p>${t("Minecraft Java Edition, rendered in Unreal Engine", "用虚幻引擎实时渲染 Minecraft Java 版")}</p>
  <div class="hero-actions"><a class="button" href="download.html">${icon("download")}${t("Download", "下载")} ${release.tag_name}</a>
- <a class="watch" href="${root}assets/cinema/voxglint-film.mp4"><span>${icon("play")}</span>${t("Watch film", "观看短片")}</a></div>
+ <a class="watch" data-mobile-src="${root}assets/cinema/voxglint-film-mobile.mp4" href="${root}assets/cinema/voxglint-film.mp4"><span>${icon("play")}</span>${t("Watch film", "观看短片")}</a></div>
  </div>
  <div class="transport">
  <div class="timeline"><button class="playback" aria-label="${t("Pause scenes", "暂停场景播放")}">${icon("pause")}${icon("play")}</button>
@@ -105,11 +105,13 @@ export function cinema({
  <div class="switch"><span id="shot" aria-live="polite">${reels[0][1]}</span><button class="round prev" aria-label="${t("Previous scene", "上一场景")}">${icon("left")}</button><button class="round next" aria-label="${t("Next scene", "下一场景")}">${icon("right")}</button></div></div>
  </section>
  <dialog class="film" aria-label="${t("VoxGlint short film", "VoxGlint 实机短片")}"><button class="round" aria-label="${t("Close film", "关闭短片")}">${icon("close")}</button><div class="screen"><video playsinline preload="none" aria-label="${t("VoxGlint · Music only", "VoxGlint 实机短片 · 纯音乐")}"></video>
+ <span class="film-loading" role="status" hidden>${t("Buffering…", "缓冲中…")}</span>
  <div class="screen-tools">
  <button class="run-film" aria-label="${t("Play", "播放")}">${icon("play")}${icon("pause")}</button>
  <span class="runtime">0:00</span>
  <input type="range" id="seek" aria-label="${t("Film position", "短片进度")}" min="0" max="48" step="0.1" value="0">
  <span class="length">0:48</span>
+ <button class="film-quality" type="button">${t("Full HD", "原画")}</button>
  <button class="volume" aria-label="${t("Mute", "静音")}">${icon("sound")}${icon("mute")}</button>
  <button class="fullscreen" aria-label="${t("Full screen", "全屏")}">${icon("full")}${icon("shrink")}</button></div></div>
  <a class="film-error" hidden href="${root}assets/cinema/voxglint-film.mp4" download>${t("Playback failed. Download the film", "播放失败，下载短片")}</a><div class="credits"><span>VoxGlint &nbsp; / &nbsp; 0.33.0</span><span>LiisMoor · Emerge (Afterlight Mix)</span></div></dialog>
